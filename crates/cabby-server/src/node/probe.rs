@@ -195,8 +195,18 @@ struct ProbeInner {
     askers: Vec<ProbeRequest>,
     ask: Option<(Arc<ProbeChecks>, Arc<dyn Broker>)>,
     /// A restore on this server awaits the probe: it settles the probe when
-    /// it stops, so while the probe is not settled it waits.
+    /// it stops (unless a restore on another server awaits it too), so while
+    /// the probe is not settled it waits.
     awaited_here: bool,
+}
+
+impl ProbeInner {
+    /// The restore on this server stops awaiting the probe: whether no
+    /// restore awaits it any more (none on another server asked for it).
+    fn leave_here(&mut self) -> bool {
+        self.awaited_here = false;
+        self.askers.is_empty()
+    }
 }
 
 impl Probe {
@@ -237,11 +247,11 @@ impl Probe {
     }
 
     /// Records `outcome` if the probe is not settled and `may` allows it.
-    fn settle_if(&self, outcome: ProbeState, may: impl FnOnce(&ProbeInner) -> bool) -> bool {
+    fn settle_if(&self, outcome: ProbeState, may: impl FnOnce(&mut ProbeInner) -> bool) -> bool {
         debug_assert!(outcome.is_settled());
         let observers = {
             let mut st = self.lock();
-            if st.state.is_settled() || !may(&st) {
+            if st.state.is_settled() || !may(&mut st) {
                 return false;
             }
             st.state = outcome;
@@ -254,13 +264,39 @@ impl Probe {
         true
     }
 
-    /// The restore awaiting this probe stops at `now`: the session stays.
-    /// Whether it does: not when the session has gone meanwhile (its entry
+    /// The restore awaiting this probe stops at `now`: the session stays,
+    /// unless restores on other servers asked for the probe too (on the
+    /// session's server): the probe goes on for them, and they are asked
+    /// before the session is disconnected ([`Probe::confirmed`]). Whether
+    /// the restore stops: not when the session has gone meanwhile (its entry
     /// comes within a broker round trip), nor while it has promised to wait
     /// ([`Probe::hold`]).
     pub(super) fn give_up(&self, now: Instant) -> bool {
-        self.settle_if(ProbeState::Stays, |st| st.held_until.is_none_or(|until| until <= now))
-            || self.state() == ProbeState::Stays
+        let mut stops = false;
+        let settled = self.settle_if(ProbeState::Stays, |st| {
+            stops = st.held_until.is_none_or(|until| until <= now);
+            stops && st.leave_here()
+        });
+        settled
+            || match self.state() {
+                ProbeState::Stays => true,
+                ProbeState::Gone => false,
+                ProbeState::Asked | ProbeState::Pending => stops,
+            }
+    }
+
+    /// The restore on this server that awaited the probe has ended, however
+    /// it did; restores on this server that join the probe from now on are
+    /// not this one ([`Probe::release`] follows).
+    pub(super) fn leave_here(&self) {
+        self.lock().leave_here();
+    }
+
+    /// Once no restore awaits the probe (after [`Probe::leave_here`]), it is
+    /// settled: the session stays, the probe can no longer disconnect it.
+    /// One that restores on other servers asked for goes on for them.
+    pub(super) fn release(&self) {
+        self.settle_if(ProbeState::Stays, |st| !st.awaited_here && st.askers.is_empty());
     }
 
     /// The restore awaiting this probe promises to wait until `until`, if it
@@ -320,7 +356,7 @@ impl Probe {
             });
             if askers.is_empty() || late {
                 // Unless a restore joined since, in time: then it is looked at.
-                let nobody = |st: &ProbeInner| !st.awaited_here && (late || st.askers.is_empty());
+                let nobody = |st: &mut ProbeInner| !st.awaited_here && (late || st.askers.is_empty());
                 if self.settle_if(ProbeState::Stays, nobody) || self.state().is_settled() {
                     return false;
                 }
@@ -657,6 +693,43 @@ mod tests {
         let probe = Probe::new(ProbeState::Asked);
         assert!(probe.hold(Instant::now() + Duration::from_millis(450)));
         assert_eq!(ProbeState::Pending, probe.wait_change(ProbeState::Asked, Duration::ZERO));
+    }
+
+    /// A restore here that stops, by giving up or however it ends, leaves a
+    /// probe a restore on another server asked for to that one: the probe
+    /// is not settled, and its disconnect is no longer confirmed by the
+    /// restore here. Without such a request it settles the probe.
+    #[test]
+    fn a_restore_here_leaves_a_probe_other_servers_asked_for_to_them() {
+        let checks = Arc::new(ProbeChecks::new(Arc::new(LateClock(Mutex::new(Instant::now())))));
+        let request = ProbeRequest {
+            sid: "s1".into(),
+            identifiers: "{}".into(),
+            run: "r1".into(),
+            from: "r2".into(),
+            attempt: 1,
+        };
+        let shared = || {
+            let probe = Probe::new(ProbeState::Pending);
+            probe.awaited_by(Awaiting::Here);
+            probe.awaited_by(Awaiting::Remote(request.clone(), checks.clone(), memory_broker(None)));
+            probe
+        };
+        let given_up = shared();
+        assert!(given_up.give_up(Instant::now()), "the restore here stops");
+        let ended = shared();
+        ended.leave_here();
+        ended.release();
+        for probe in [given_up, ended] {
+            assert_eq!(ProbeState::Pending, probe.state());
+            assert!(!probe.lock().awaited_here);
+        }
+
+        let alone = Probe::new(ProbeState::Pending);
+        alone.awaited_by(Awaiting::Here);
+        alone.leave_here();
+        alone.release();
+        assert_eq!(ProbeState::Stays, alone.state());
     }
 
     /// A settled probe lets go of the checks and the broker it would have

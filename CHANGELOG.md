@@ -246,6 +246,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- A restore on a session's own server that stops (its client left, or its time ran out) while
+  restores on other servers wait for the same probe of the session no longer ends their wait: the
+  probe goes on for them, and a session whose connection does not answer is disconnected and
+  restored on their server (D-218).
 - A WebSocket connection whose client reads nothing holds at most one probe ping in its queue
   however many restores probe its session (D-195): a probe asked for while the ping of an earlier
   one still waits to be written shares that ping. Before, each probe queued a ping of its own past

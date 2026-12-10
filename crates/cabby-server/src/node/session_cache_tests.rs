@@ -2375,6 +2375,61 @@ fn deviation_d195_a_restore_whose_client_left_does_not_disconnect() {
     assert!(!alice.session.is_closed());
 }
 
+/// Pins D-195: a probe whose restore stopped waiting (its client left) does
+/// not hold the session off, since the session did not stay through it: the
+/// next restore probes the session again, and once the session stays
+/// through that probe it is held off.
+#[test]
+fn deviation_d195_a_probe_whose_restore_left_does_not_hold_off() {
+    let rig = rig();
+    let alice = alice_on_websocket(&rig, "alice-1");
+    let client = rig.client("alice-2", None, Some("alice-1"));
+    let (node, leaving) = (rig.node.clone(), client.session.clone());
+    let authenticating = std::thread::spawn(move || {
+        let _ = node.authenticate(&leaving, &[]);
+    });
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+    client.session.close();
+    authenticating.join().expect("the restore ends");
+
+    let restoring = rig.connect_later("mallory-1", Some("mallory"), Some("alice-1"));
+    test_support::wait_until("the next probe's ping", || alice.pings() == 2);
+    alice.session.handle_native_pong();
+    assert!(!is_restored(&restoring.join().expect("authenticated").1));
+    let (_, first) = restore_while_connected(&rig, "mallory-2", "alice-1");
+    assert!(!is_restored(&first), "{first}");
+    assert_eq!(2, alice.pings(), "held off once the session stayed");
+}
+
+/// Pins D-218 with D-195: a restore on the session's own server that joins a probe a
+/// restore on another server asked for, and stops (its client left), leaves
+/// the probe to that restore: the session, whose connection does not
+/// answer, is disconnected for it, and the other server restores it.
+#[test]
+fn deviation_d218_a_restore_that_leaves_a_shared_probe_leaves_it_to_the_others() {
+    let broker = RecordingBroker::with_sharing(true);
+    let (one, two) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    let alice = alice_on_websocket(&one, "alice-1");
+    let restoring = two.connect_later("alice-2", None, Some("alice-1"));
+    test_support::wait_until("the probe's ping", || alice.pings() == 1);
+
+    let client = one.client("alice-3", None, Some("alice-1"));
+    let (node, leaving) = (one.node.clone(), client.session.clone());
+    let joining = std::thread::spawn(move || {
+        let _ = node.authenticate(&leaving, &[]);
+    });
+    broker.wait_probing("alice-1", 2);
+    client.session.close();
+    joining.join().expect("the restore ends");
+    assert_eq!(1, alice.pings(), "one probe for both restores");
+
+    one.clock.advance(PROBE_TIMEOUT);
+    let (_, first) = restoring.join().expect("restored");
+    assert_eq!(RESTORED_ALICE, first);
+    assert!(alice.session.is_closed());
+    one.await_teardown(&alice);
+}
+
 /// Pins D-195: a session that closes while its probe is pending (its client
 /// left) writes its entry, and the waiting restore takes it at once.
 #[test]

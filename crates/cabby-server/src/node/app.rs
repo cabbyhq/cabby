@@ -225,7 +225,8 @@ struct RemoteProbe {
 /// The restore that waits for the probe of a session (one per session):
 /// [`Node::probing`] names it until it ends. When it ends, however it does,
 /// the probe is settled: one not yet settled, the session stays (the probe
-/// can no longer disconnect it).
+/// can no longer disconnect it), unless restores on other servers asked for
+/// the probe too: it goes on for them ([`Probe::release`]).
 struct ProbeWaiter<'a> {
     node: &'a Node,
     sid: String,
@@ -234,8 +235,12 @@ struct ProbeWaiter<'a> {
 
 impl Drop for ProbeWaiter<'_> {
     fn drop(&mut self) {
-        lock(&self.node.probing).remove(&self.sid);
-        self.probe.settle(ProbeState::Stays);
+        // Before another restore here may join the probe: that one awaits it.
+        let mut probing = lock(&self.node.probing);
+        probing.remove(&self.sid);
+        self.probe.leave_here();
+        drop(probing);
+        self.probe.release();
     }
 }
 
