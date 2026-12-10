@@ -152,7 +152,9 @@ pub trait Connection: Send + Sync {
 
     /// Queues a ping for a probe of the connection ([`Session::probe`]) with
     /// the write limit `timeout`, and calls `written` once it has been
-    /// written to the socket (never, if the connection fails first).
+    /// written to the socket (never, if the connection fails first). A
+    /// transport may let a later probe share a ping still queued: it then
+    /// calls only the later probe's `written`.
     fn write_probe(&self, timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
         self.write_ping(deadline_after(timeout))?;
         written();

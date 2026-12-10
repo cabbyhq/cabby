@@ -634,7 +634,10 @@ impl Connection for WsConnection {
 
     /// Queues the ping as a frame of the session's (its write limit starts
     /// with its batch's write), even when the queue is full; `written` runs
-    /// on the io loop once its batch is written.
+    /// on the io loop once its batch is written. A probe asked for while the
+    /// ping of an earlier one still waits in the queue shares that ping, and
+    /// the earlier probe's `written` is dropped: the session probes again
+    /// only once the earlier probe has settled.
     fn write_probe(&self, timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
         let shared = self.shared();
         let mut state = shared.lock();
@@ -644,16 +647,12 @@ impl Connection for WsConnection {
         if state.closing {
             return Err(ConnectionError(ERR_CLOSE_SENT.to_owned()));
         }
+        // The io loop takes the hook with the batch that holds the ping.
+        if state.probe.get_or_insert_default().written.replace(written).is_some() {
+            return Ok(());
+        }
         let was_empty = state.out.is_empty();
         state.out.push_back(Outbound::ping(WriteLimit::within(timeout)));
-        let hooks = state.probe.get_or_insert_default();
-        hooks.written = Some(match hooks.written.take() {
-            Some(earlier) => Box::new(move || {
-                earlier();
-                written();
-            }),
-            None => written,
-        });
         drop(state);
         if was_empty {
             shared.wake.notify_one();
@@ -2161,6 +2160,33 @@ mod tests {
         gate.allow(usize::MAX);
         until("the ping", || written.load(std::sync::atomic::Ordering::SeqCst)).await;
         assert_eq!([texts(["one", "two"]), b"\x89\x00".to_vec()].concat(), gate.out());
+    }
+
+    /// Probes asked for while the ping of an earlier one still waits to be
+    /// written, behind a full queue (a client that reads nothing), share that
+    /// ping: the queue holds one ping however many probes come, and only the
+    /// last probe's callback is kept, run once the ping is written.
+    #[tokio::test]
+    async fn probes_while_a_ping_waits_share_it() {
+        let gate = Gate::default();
+        let (conn, _inbox) = behind(&gate).await;
+        while conn.try_write_frame(&text("two"), Duration::from_secs(10)) == Ok(true) {}
+        let alive = Arc::new(());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        for probe in 0..1000 {
+            let (alive, written) = (alive.clone(), written.clone());
+            let callback = Box::new(move || {
+                let _alive = alive;
+                written.lock().unwrap().push(probe);
+            });
+            conn.write_probe(Duration::from_secs(10), callback).expect("queued");
+        }
+        assert_eq!(MAX_QUEUED + 1, conn.shared().lock().out.len(), "one ping in the queue");
+        assert_eq!(2, Arc::strong_count(&alive), "one callback kept");
+
+        gate.allow(usize::MAX);
+        until("the ping", || !written.lock().unwrap().is_empty()).await;
+        assert_eq!(vec![999], *written.lock().unwrap());
     }
 
     /// The verdict on a probe, as the io loop gives it: what happened, in order

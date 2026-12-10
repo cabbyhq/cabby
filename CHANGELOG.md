@@ -246,6 +246,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- A WebSocket connection whose client reads nothing holds at most one probe ping in its queue
+  however many restores probe its session (D-195): a probe asked for while the ping of an earlier
+  one still waits to be written shares that ping. Before, each probe queued a ping of its own past
+  the queue's limit.
 - The disconnect queue's workers now end before its shutdown returns, also a worker waiting for
   its turn under `--disconnect_rate`: before, such a worker stayed until its next turn, up to a
   second at the lowest rate.
