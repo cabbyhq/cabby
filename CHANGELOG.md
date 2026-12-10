@@ -87,9 +87,10 @@ Differences from the AnyCable Go server are listed by ID in
 ### Changed
 
 - **Breaking:** credentials in a `--nats_servers` URL that can't be read, an escape that isn't one
-  (`%zz`) or escapes that don't decode to UTF-8 text, stop the start, with an error that names the
-  server without them. Before, credentials were ignored, and such a URL connected without any.
-  Affected: a URL with such credentials; percent-encode the character, or remove them.
+  (`%zz`), escapes that don't decode to UTF-8 text, a tab or a line break, stop the start, with an
+  error that names the server without them. Before, credentials were ignored, and such a URL
+  connected without any. Affected: a URL with such credentials; percent-encode the character, or
+  remove them.
 - **Breaking:** embedded NATS requires the credentials in `--enats_addr` of its clients
   (`nats://<token>@host:port`, or `<user>:<password>@`), Cabby's own among them; routes and gateways
   are unaffected. Before, credentials in the address were ignored. Affected: anyone with credentials
@@ -97,13 +98,13 @@ Differences from the AnyCable Go server are listed by ID in
   other Cabby nodes, or a `--nats_servers` set without them. Give those clients the same
   credentials, or remove them from the address. Cabby's clients that are refused log a warning at
   most once a minute. These stop the start: credentials that can't be read (characters not
-  percent-encoded, or a `,`), an empty token, a password with an empty user, or a token or
-  password that begins like a bcrypt hash (`$2a$10$…`); percent-encode the character, or choose
-  another token or password. A start on an address another process listens on, a server of the
-  same name included, says so. A service address other hosts may reach without
-  credentials is logged at start-up. The credentials reach `nats-server` in a private configuration
-  file, removed once read, never its command line; logs, error texts, the default server name and
-  `Debug` output of NATS settings leave them out (D-217,
+  percent-encoded, a `,`, or credentials Cabby's clients would read otherwise from the address),
+  an empty token, a password with an empty user, or a token or password that begins like a bcrypt
+  hash (`$2a$10$…`); percent-encode the character, or choose another token or password. A start on
+  an address another process listens on, a server of the same name included, says so. A service
+  address other hosts may reach without credentials is logged at start-up. The credentials reach
+  `nats-server` in a private configuration file, removed once read, never its command line; logs,
+  error texts, the default server name and `Debug` output of NATS settings leave them out (D-217,
   [`docs/enats.md`](docs/enats.md#client-credentials)).
 - With `--client_command_rate`, a client message that needs a decode deeper than 128 levels (a
   ping whose `data` nests that deep, say) takes a command token before it is decoded on a
@@ -274,7 +275,8 @@ Differences from the AnyCable Go server are listed by ID in
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
   list that has any, read as the URL is: an entry without a scheme (`tok@h1:4222`) as a `nats://`
-  one, any character the URL takes in them, and an empty user with no password as none. Before,
+  one, a user with an empty password (`alice:@`) as such, and an empty user with no password as
+  none. Before,
   they connected without them ([`docs/nats.md`](docs/nats.md)). Anyone
   with credentials in those URLs notices: they are now sent. Nothing needs to change unless the
   server refuses them; then correct or remove them.

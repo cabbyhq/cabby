@@ -101,8 +101,9 @@ Credentials in the address are required of every client (D-217):
 - These stop the start, with an error that names the address without its credentials (or only
   `--enats_addr`, when they can't be read):
   - credentials that can't be read: an `@` in the address but no credentials read from it (a
-    character not percent-encoded, a bad escape), or a `,` in an address with credentials, which
-    would make it a list;
+    character not percent-encoded, a bad escape), a `,` in an address with credentials, which
+    would make it a list, or credentials Cabby's NATS clients would read otherwise from the address
+    (escapes that are not UTF-8 text, say), which the server would then refuse;
   - credentials the server would not require: an empty token (`nats://@host:port`), or a password
     with an empty user (`nats://:<password>@host:port`);
   - a token or password that begins like a bcrypt hash (`$2a$10$…`, `$2y$11$…`), which the server

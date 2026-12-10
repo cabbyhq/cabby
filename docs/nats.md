@@ -8,10 +8,11 @@ file. A list without a URL (empty, or only blanks and commas) connects to `nats:
 Credentials in a URL are presented to the servers: a user and a password (`nats://user:pass@host`)
 or a token (`nats://token@host`), percent-escapes decoded; those of the first URL in the list that
 has any go to every server. They are read as the URL is: an entry without a scheme
-(`tok@h1:4222`) as a `nats://` one, and an empty user with no password (`nats://@h1:4222`) as no
-credentials. Credentials that can't be read (an escape such as `%zz`, or escapes that don't decode
-to UTF-8 text) stop the start, with an error that names the server without them; percent-encode
-the character.
+(`tok@h1:4222`) as a `nats://` one, a user with an empty password (`nats://alice:@h1:4222`) as
+such, and an empty user with no password (`nats://@h1:4222`) as no credentials. Credentials that
+can't be read (an escape such as `%zz`, escapes that don't decode to UTF-8 text, a tab or a line
+break) stop the start, with an error that names the server without them; percent-encode the
+character.
 
 Logs and error texts leave out the credentials of the servers. In a list, a server with
 credentials but no scheme after another server with credentials may be the end of the first one's

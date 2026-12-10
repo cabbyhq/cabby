@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
-use cabby_core::nats::client::{Credentials, go_url_credentials, with_url_credentials};
+use cabby_core::nats::client::{Credentials, go_url_credentials, url_credentials, with_url_credentials};
 use cabby_core::nats::{SERVER_SCHEMES, servers_without_credentials};
 use cabby_core::toml_config::{string_list, toml_quote};
 use cabby_core::utils::{nanoid, redact_refused_listed_url};
@@ -117,7 +117,8 @@ pub fn started_message(service_addr: &str) -> String {
 
 /// The credentials of the service address `addr`, which the server requires
 /// of clients (D-217); none without. Credentials that cannot be read (an `@`
-/// in the address, but none read from it, or a `,` in it), that the server
+/// in the address, but none read from it, a `,` in it, or credentials
+/// Cabby's clients read otherwise from the address), that the server
 /// would not require (an empty token, a password with an empty user) or
 /// would read as a bcrypt hash are an error, which names no secret.
 fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
@@ -149,6 +150,9 @@ fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
         Some(Credentials::UserPassword(user, _)) if user.is_empty() => {
             return Err(refused("the user is empty, and the server would take clients without credentials"));
         }
+        // Cabby's clients would present others ([`url_credentials`]): the
+        // server would refuse them.
+        Some(_) if url_credentials(addr) != credentials => return Err(unreadable()),
         Some(Credentials::Token(secret) | Credentials::UserPassword(_, secret)) => secret,
     };
     if is_bcrypt_hash(secret) {
@@ -1768,7 +1772,7 @@ mod tests {
     #[test]
     fn starts_on_ipv6_and_on_every_interface() {
         let Some((bin, _turn)) = real_server() else { return };
-        let v6 = std::net::TcpListener::bind("[::1]:0").ok().map(|l| ("[::1]", l.local_addr().unwrap().port()));
+        let v6 = free_port_on(std::net::Ipv6Addr::LOCALHOST.into()).map(|port| ("[::1]", port));
         let any = Some(("", free_port()));
         for (host, port) in [v6, any].into_iter().flatten() {
             let store = std::env::temp_dir().join(format!("cabby-enats-test-{port}"));
@@ -1870,12 +1874,18 @@ mod tests {
     /// port 0 (from 32768 on Linux, 49152 on macOS): a listener a test binds
     /// to port 0 meanwhile ([`answering`]) never takes it before the server.
     fn free_port() -> u16 {
+        free_port_on(std::net::Ipv4Addr::LOCALHOST.into()).expect("the IPv4 loopback address")
+    }
+
+    /// [`free_port`] on `ip`; `None` when this machine has no such address.
+    fn free_port_on(ip: std::net::IpAddr) -> Option<u16> {
         use std::hash::{BuildHasher, Hasher};
+        std::net::TcpListener::bind((ip, 0)).ok()?;
         loop {
             let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
             let port = 20_000 + u16::try_from(random % 12_000).expect("below 12000");
-            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                return port;
+            if std::net::TcpListener::bind((ip, port)).is_ok() {
+                return Some(port);
             }
         }
     }
@@ -1907,6 +1917,7 @@ mod tests {
             // Control characters, a quote and a backslash, as the server reads them.
             ("nats://a%01b%22c%5Cd%09e@127.0.0.1", false),
             ("nats://alice:pa%01ss@127.0.0.1", false),
+            ("nats://alice:@127.0.0.1", false),
             ("nats://127.0.0.1", true),
         ] {
             let port = free_port();
@@ -2192,6 +2203,44 @@ mod tests {
             assert!(!signals::is_group(id), "{id}");
         }
         assert!(signals::is_group(2) && signals::is_group(i32::MAX as u32));
+    }
+
+    /// Pins D-217: a service address the server starts with has the
+    /// credentials Cabby's clients present to it: the server and its
+    /// clients read them alike, or the start stops (the clients would be
+    /// refused). Across generated forms of users, passwords, schemes and
+    /// hosts.
+    #[test]
+    fn deviation_d217_the_server_and_its_clients_read_the_credentials_alike() {
+        let users = [
+            "tok", "", "a%40b", "a%3Ab", "to^ken", "t%FFk", "t\tk", "t\nk", "al ice", "a%zz", "\u{e9}", "t%C3%A9",
+            "a,b", "a/b", "a?b", "a#b", "a[b", "a%25b", "a+b", "a@b", "a%00b",
+        ];
+        let passwords = [None, Some(""), Some("p"), Some("p%3Aq"), Some("p:q"), Some("p@q"), Some("p%FF"), Some("p\t")];
+        let schemes = ["nats://", "tls://", "//", ""];
+        let hosts = ["127.0.0.1:4222", "[::1]:4222", ":4222", "localhost:4222"];
+        let (mut accepted, mut refused) = (0, 0);
+        for user in users {
+            for password in passwords {
+                for scheme in schemes {
+                    for host in hosts {
+                        let info = password.map_or_else(|| user.to_owned(), |p| format!("{user}:{p}"));
+                        let addr = format!("{scheme}{info}@{host}");
+                        match required_credentials(&addr) {
+                            Ok(required) => {
+                                accepted += 1;
+                                assert_eq!(required, url_credentials(&addr), "{addr:?}");
+                            }
+                            Err(e) => {
+                                refused += 1;
+                                assert!(!e.0.contains(user) || user.len() < 3, "{addr:?}: {e}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 100 && refused > 100, "{accepted} accepted, {refused} refused");
     }
 
     /// Pins D-217: the description and the gateway errors show addresses

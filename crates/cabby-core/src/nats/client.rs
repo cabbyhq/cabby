@@ -116,26 +116,22 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
     configured_servers(servers)
         .into_iter()
         .map(|(s, shown)| {
+            let at = || match &shown {
+                Some(shown) => super::logged_server(s, Some(shown)),
+                None => redact_refused_listed_url(s, &super::SERVER_SCHEMES),
+            };
             let addr = server_addr(s).map_err(|e| match &shown {
-                Some(shown) => {
-                    NatsError(format!("nats: invalid server URL {:?}", super::logged_server(s, Some(shown))))
-                }
-                None => NatsError(format!(
-                    "nats: invalid server URL {:?}: {e}",
-                    redact_refused_listed_url(s, &super::SERVER_SCHEMES)
-                )),
+                Some(_) => NatsError(format!("nats: invalid server URL {:?}", at())),
+                None => NatsError(format!("nats: invalid server URL {:?}: {e}", at())),
             })?;
-            addr_credentials(&addr).map_err(|()| {
-                let at = match &shown {
-                    Some(shown) => super::logged_server(s, Some(shown)),
-                    None => redact_refused_listed_url(s, &super::SERVER_SCHEMES),
-                };
+            addr_credentials(s, &addr).map_err(|()| {
                 NatsError(format!(
-                    "nats: invalid credentials in server URL {at:?}: they can't be read; percent-encode special \
-                     characters in them"
+                    "nats: invalid credentials in server URL {:?}: they can't be read; percent-encode special \
+                     characters in them",
+                    at()
                 ))
             })?;
-            without_credentials(addr)
+            without_credentials(addr).ok_or_else(|| NatsError(format!("nats: invalid server URL {:?}: no host", at())))
         })
         .collect()
 }
@@ -146,25 +142,36 @@ fn server_addr(server: &str) -> std::io::Result<ServerAddr> {
     with_local_host(server).parse()
 }
 
-/// `addr` without its user and password.
-fn without_credentials(addr: ServerAddr) -> Result<ServerAddr, NatsError> {
+/// `addr` without its user and password; `None` for a URL without a host
+/// (a tab or a line break hid its host from [`with_local_host`]), which can
+/// hold none.
+fn without_credentials(addr: ServerAddr) -> Option<ServerAddr> {
     let mut url = addr.into_inner();
-    let cleared = url.set_username("").and_then(|()| url.set_password(None));
-    debug_assert!(cleared.is_ok(), "a NATS URL has a host");
-    ServerAddr::from_url(url).map_err(|e| NatsError(format!("nats: invalid server URL: {e}")))
+    url.set_username("").and_then(|()| url.set_password(None)).ok()?;
+    ServerAddr::from_url(url).ok()
 }
 
-/// The credentials of `addr`, as the client reads its URL, escapes decoded:
-/// a token (`nats://token@host`), or a user and a password; none without, or
-/// with an empty user and no password (`nats://@host`). `Err` for credentials
-/// that cannot be read: an escape that is not one (`%zz`), or one that does
-/// not decode to text.
-fn addr_credentials(addr: &ServerAddr) -> Result<Option<Credentials>, ()> {
+/// The credentials of `addr`, parsed from `raw`, as the client reads its URL,
+/// escapes decoded: a token (`nats://token@host`), or a user and a password
+/// (`nats://user:@host` is an empty one); none without, or with an empty
+/// user and no password (`nats://@host`). `Err` for credentials that cannot
+/// be read: an escape that is not one (`%zz`), one that does not decode to
+/// text, or a tab or a line break, which the URL parser drops.
+fn addr_credentials(raw: &str, addr: &ServerAddr) -> Result<Option<Credentials>, ()> {
+    let user_info = authority(raw).1.rsplit_once('@').map(|(info, _)| info);
+    if user_info.is_some_and(|info| info.contains(['\t', '\n', '\r'])) {
+        return Err(());
+    }
     let decode =
         |s: &str| crate::gourl::path_unescape(s).ok().and_then(|bytes| String::from_utf8(bytes).ok()).ok_or(());
     let user = decode(addr.username().unwrap_or_default())?;
-    Ok(match addr.password() {
-        Some(password) => Some(Credentials::UserPassword(user, decode(password)?)),
+    // The URL parser reads no password for an empty one: `user:` has one.
+    let password = match addr.password() {
+        Some(password) => Some(decode(password)?),
+        None => user_info.is_some_and(|info| info.contains(':')).then(String::new),
+    };
+    Ok(match password {
+        Some(password) => Some(Credentials::UserPassword(user, password)),
         None if user.is_empty() => None,
         None => Some(Credentials::Token(user)),
     })
@@ -193,7 +200,7 @@ impl std::fmt::Debug for Credentials {
 /// `nats://` one, as the client reads it), which a client presents to every
 /// server.
 pub fn url_credentials(servers: &str) -> Option<Credentials> {
-    configured_servers(servers).into_iter().find_map(|(s, _)| addr_credentials(&server_addr(s).ok()?).ok()?)
+    configured_servers(servers).into_iter().find_map(|(s, _)| addr_credentials(s, &server_addr(s).ok()?).ok()?)
 }
 
 /// The credentials of `url`, one URL read as Go reads it (escapes decoded):
@@ -218,13 +225,20 @@ pub fn with_url_credentials(options: ConnectOptions, servers: &str) -> ConnectOp
     }
 }
 
+/// Where the authority of `url` starts, and the authority (user info, host
+/// and port), as the client splits a server URL: after `://` (or from the
+/// start), up to the first `/`, `?` or `#`.
+fn authority(url: &str) -> (usize, &str) {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    (start, &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())])
+}
+
 /// `url` with the loopback address as its host when it has none
 /// (`nats://:4222`, `:4222`): an empty host names this machine, as it does for
 /// a TCP dial in Go. Other URLs are returned as they are, a malformed one too.
 fn with_local_host(url: &str) -> Cow<'_, str> {
-    let authority_start = url.find("://").map_or(0, |i| i + 3);
-    let rest = &url[authority_start..];
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let (authority_start, authority) = authority(url);
     let user_info = authority.rfind('@').map_or(0, |at| at + 1);
     let host_and_port = &authority[user_info..];
     if !host_and_port.is_empty() && !host_and_port.starts_with(':') {
@@ -851,16 +865,34 @@ mod tests {
             ("nats://t%C3%A9k@h1:4222", token("t\u{e9}k")),
             ("nats://@h1:4222, nats://s3cr3t@h2:4222", token("s3cr3t")),
             ("nats://@h1:4222", None),
+            ("nats://alice:@h1:4222", Some(Credentials::UserPassword("alice".into(), String::new()))),
+            ("alice:@h1:4222", Some(Credentials::UserPassword("alice".into(), String::new()))),
         ] {
             assert_eq!(want, url_credentials(servers), "{servers}");
             let addrs = server_addrs(servers).unwrap_or_else(|e| panic!("{servers}: {e}"));
             assert!(addrs.iter().all(|a| !a.has_user_pass() && a.password().is_none()), "{servers}: {addrs:?}");
         }
-        for servers in ["nats://Qx7m%zzZp9@h1:4222", "nats://alice:Qx7m%FFZp9@h1:4222", "Qx7m%zz@h1:4222"] {
+        // A tab or a line break, which the URL parser drops, cannot be read either.
+        for servers in [
+            "nats://Qx7m%zzZp9@h1:4222",
+            "nats://alice:Qx7m%FFZp9@h1:4222",
+            "Qx7m%zz@h1:4222",
+            "nats://Qx7m\tZp9@h1:4222",
+            "nats://alice:Qx7m\nZp9@h1:4222",
+            "nats://Qx7m\rZp9@h1:4222",
+        ] {
             let err = server_addrs(servers).expect_err(servers).to_string();
             assert!(err.contains("invalid credentials in server URL") && err.contains("h1:4222"), "{servers}: {err}");
             assert!(!err.contains("Qx7m") && !err.contains("Zp9"), "{servers}: {err}");
         }
+    }
+
+    /// A URL whose host a tab hid (the URL parser drops it) is an error,
+    /// not a panic.
+    #[test]
+    fn a_url_without_a_host_after_a_tab_is_an_error() {
+        let err = server_addrs("nats://\t/x").expect_err("no host").to_string();
+        assert!(err.starts_with("nats: invalid server URL"), "{err}");
     }
 
     #[test]
