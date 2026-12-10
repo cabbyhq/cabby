@@ -24,7 +24,7 @@ impl std::error::Error for NatsError {}
 /// zero value: an adapter's own NATS section in a configuration file is
 /// decoded over it, so a setting the section leaves out has its default
 /// (no limit on reconnect attempts, D-151).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NatsConfig {
     /// Comma-separated server URLs.
     pub servers: String,
@@ -74,11 +74,33 @@ pub(crate) fn listed_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
 
 /// A server URL of a list for logs ([`listed_servers`]).
 pub(crate) fn logged_server(server: &str, shown: Option<&Shown>) -> String {
+    shown_server(server, shown, logged_server_url)
+}
+
+/// A server URL of a list ([`listed_servers`]) as `url` shows one that holds
+/// no part of a password.
+fn shown_server(server: &str, shown: Option<&Shown>, url: impl Fn(&str) -> String) -> String {
     match shown {
         Some(shown @ Shown::Scheme(_)) => shown.text().into_owned(),
-        Some(Shown::Rest(rest)) => logged_server_url(rest),
-        None => logged_server_url(server),
+        Some(Shown::Rest(rest)) => url(rest),
+        None => url(server),
     }
+}
+
+/// The comma-separated server list with each URL as `url` shows it
+/// ([`shown_server`]), joined with `, `.
+fn shown_servers(servers: &str, url: impl Fn(&str) -> String) -> String {
+    listed_servers(servers)
+        .iter()
+        .map(|(s, shown)| shown_server(s, shown.as_ref(), &url))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The comma-separated server list without credentials, whatever the log
+/// filter: for `Debug` output (D-217).
+pub fn servers_without_credentials(servers: &str) -> String {
+    shown_servers(servers, |s| crate::utils::redact_refused_listed_url(s, &SERVER_SCHEMES))
 }
 
 /// The NATS client's default server URL (nats.go `DefaultURL`).
@@ -100,6 +122,18 @@ impl Default for NatsConfig {
     }
 }
 
+/// The servers without credentials (D-217).
+impl std::fmt::Debug for NatsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { servers, dont_randomize_servers, max_reconnect_attempts } = self;
+        f.debug_struct("NatsConfig")
+            .field("servers", &servers_without_credentials(servers))
+            .field("dont_randomize_servers", dont_randomize_servers)
+            .field("max_reconnect_attempts", max_reconnect_attempts)
+            .finish()
+    }
+}
+
 impl NatsConfig {
     /// Upstream `nats.NewNATSConfig()`.
     pub fn new() -> Self {
@@ -110,11 +144,7 @@ impl NatsConfig {
     /// Server list with credentials masked, for logs. A URL that may hold part
     /// of a password is shown as in error texts first (D-093).
     pub fn filtered_servers(&self) -> String {
-        listed_servers(&self.servers)
-            .iter()
-            .map(|(server, shown)| logged_server(server, shown.as_ref()))
-            .collect::<Vec<_>>()
-            .join(", ")
+        shown_servers(&self.servers, logged_server_url)
     }
 
     pub fn to_toml(&self) -> String {

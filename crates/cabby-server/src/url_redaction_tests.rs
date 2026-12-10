@@ -1,7 +1,8 @@
 //! No part of a password in error texts, log values or `Debug` output derived
 //! from the URLs of the templates below (D-080, D-093): Redis, NATS and HTTP
 //! URLs, apart from the cases D-093 lists as still shown, and the Postgres URLs
-//! of these templates only (other Postgres URLs are not covered here).
+//! of these templates only (other Postgres URLs are not covered here). NATS
+//! URLs include tokens, and embedded NATS service addresses (D-217).
 
 use cabby_core::nats::NatsConfig;
 use cabby_core::utils::redact_refused_listed_url;
@@ -96,7 +97,10 @@ const TEMPLATES: &[(Kind, &str)] = &[
     (Kind::Redis, "redis://:{p}@h1:26379,h2:26379"),
     (Kind::Redis, "redis://alice:{p}@h1:26379,alice:{p}@h2:26379"),
     (Kind::Redis, "redis://h1:26379,redis://alice:{p}@h2:26379,redis://h3:26379"),
-    // NATS.
+    // NATS, also as embedded NATS service addresses.
+    (Kind::Nats, "nats://{p}@host:4222"),
+    (Kind::Nats, "nats://{p}@0.0.0.0:4222"),
+    (Kind::Nats, "nats://alice:{p}@127.0.0.1:4222"),
     (Kind::Nats, "nats://alice:{p}@host:4222"),
     (Kind::Nats, "tls://alice:{p}@host:4222"),
     (Kind::Nats, "ws://alice:{p}@host:8080"),
@@ -180,6 +184,9 @@ fn texts(kind: Kind, raw: &str) -> Vec<(&'static str, String)> {
             }
             let nats = NatsConfig { servers: raw.to_owned(), ..NatsConfig::new() };
             out.push(("nats start log", nats.filtered_servers()));
+            out.push(("nats config debug", format!("{nats:?}")));
+            out.push(("nats credentials debug", format!("{:?}", cabby_core::nats::client::url_credentials(raw))));
+            out.extend(enats_texts(raw));
         }
         Kind::Http => match Origin::parse(raw) {
             Err(e) => out.push(("http origin", e)),
@@ -194,6 +201,37 @@ fn texts(kind: Kind, raw: &str) -> Vec<(&'static str, String)> {
             Err(e) => out.push(("postgres", e)),
             Ok((_, config)) => out.push(("postgres description", crate::postgres::connect::describe(&config))),
         },
+    }
+    out
+}
+
+/// The texts embedded NATS makes from its service address `raw` (D-217):
+/// the started line, the server name, errors and `Debug` output (of its
+/// configuration, also within the server's, with `raw` as a route and a
+/// gateway too). The configuration file the server reads is no text: it is
+/// private (`0600`), and holds the credentials it requires.
+fn enats_texts(raw: &str) -> Vec<(&'static str, String)> {
+    let enats = crate::enats::Config {
+        service_addr: raw.to_owned(),
+        routes: vec![raw.to_owned()],
+        gateways: vec![raw.to_owned()],
+        ..crate::enats::Config::new()
+    };
+    let service = crate::enats::Service::new(&enats);
+    let mut config = crate::config::Config::new();
+    config.nats.servers = raw.to_owned();
+    config.embedded_nats = enats.clone();
+    let mut out = vec![
+        ("enats started log", crate::enats::started_message(raw)),
+        ("enats server name", service.server_name()),
+        ("enats config debug", format!("{enats:?}")),
+        ("config debug", format!("{config:?}")),
+    ];
+    if let Err(e) = crate::enats::parse_host_port(raw) {
+        out.push(("enats address", e.to_string()));
+    }
+    if let Err(e) = service.server_config() {
+        out.push(("enats server config", e.to_string()));
     }
     out
 }

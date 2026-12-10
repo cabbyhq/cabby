@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
-use cabby_core::nats::SERVER_SCHEMES;
 use cabby_core::nats::client::{Credentials, url_credentials, with_url_credentials};
+use cabby_core::nats::{SERVER_SCHEMES, servers_without_credentials};
 use cabby_core::toml_config::{string_list, toml_quote};
 use cabby_core::utils::{nanoid, redact_refused_listed_url};
 use cabby_core::{log_at, log_debug, log_error, log_warn};
@@ -35,7 +35,7 @@ impl std::error::Error for EnatsError {}
 
 /// Upstream `enats.Config`. `Default` is Go's zero value (`var c Config`), which
 /// upstream tests use directly; defaults come from [`Config::new`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Config {
     pub enabled: bool,
     pub debug: bool,
@@ -54,6 +54,56 @@ pub struct Config {
     pub jetstream_ready_timeout: i64,
     /// Bytes; 0 means the server default.
     pub max_payload: i64,
+}
+
+/// The addresses without credentials (D-217).
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field, so that a new one is shown on purpose.
+        let Self {
+            enabled,
+            debug,
+            trace,
+            name,
+            service_addr,
+            cluster_addr,
+            cluster_name,
+            gateway_addr,
+            gateway_advertise,
+            gateways,
+            routes,
+            jetstream,
+            store_dir,
+            jetstream_ready_timeout,
+            max_payload,
+        } = self;
+        let shown = |addr: &str| servers_without_credentials(addr);
+        let all = |addrs: &[String]| addrs.iter().map(|a| shown(a)).collect::<Vec<_>>();
+        f.debug_struct("Config")
+            .field("enabled", enabled)
+            .field("debug", debug)
+            .field("trace", trace)
+            .field("name", name)
+            .field("service_addr", &shown(service_addr))
+            .field("cluster_addr", &shown(cluster_addr))
+            .field("cluster_name", cluster_name)
+            .field("gateway_addr", &shown(gateway_addr))
+            .field("gateway_advertise", &shown(gateway_advertise))
+            .field("gateways", &all(gateways))
+            .field("routes", &all(routes))
+            .field("jetstream", jetstream)
+            .field("store_dir", store_dir)
+            .field("jetstream_ready_timeout", jetstream_ready_timeout)
+            .field("max_payload", max_payload)
+            .finish()
+    }
+}
+
+/// The line that logs a started server: its address, credentials masked as
+/// in other URLs in logs (D-217).
+pub fn started_message(service_addr: &str) -> String {
+    let addr = cabby_core::nats::NatsConfig { servers: service_addr.to_owned(), ..cabby_core::nats::NatsConfig::new() };
+    format!("Embedded NATS server started: {}", addr.filtered_servers())
 }
 
 cabby_core::toml_section!(Config, "enats.Config" {
@@ -174,7 +224,7 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 /// `host` and `port` of a `scheme://[user@]host:port` address (upstream
 /// `url.Parse` + `Hostname()`/`Port()`). A missing port is reported as `None`.
 /// Errors name the address without its user and password (D-080).
-fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), EnatsError> {
+pub(crate) fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), EnatsError> {
     let invalid = |reason: &str| EnatsError(format!("{reason}: {}", redact_refused_listed_url(addr, &SERVER_SCHEMES)));
     let rest = addr.split_once("://").map_or(addr, |(_, r)| r);
     let rest = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -548,13 +598,15 @@ impl Service {
         *lock(&self.on_exit) = Some(Box::new(handler));
     }
 
-    /// The server name: the configured one, or the service address with `:`
-    /// and `/` replaced plus a random suffix (upstream `serverName`).
+    /// The server name: the configured one, or the service address without
+    /// its credentials (D-217), `:` and `/` replaced, plus a random suffix
+    /// (upstream `serverName`).
     pub fn server_name(&self) -> String {
         let mut name = lock(&self.name);
         if name.is_empty() {
             *name = if self.config.name.is_empty() {
-                format!("{}-{}", self.config.service_addr.replace(':', "-").replace('/', ""), nanoid(3))
+                let addr = redact_refused_listed_url(&self.config.service_addr, &SERVER_SCHEMES);
+                format!("{}-{}", addr.replace(':', "-").replace('/', ""), nanoid(3))
             } else {
                 self.config.name.clone()
             };
@@ -1428,6 +1480,68 @@ mod tests {
             assert!(client_publishes(&service_addr), "a client with the address's credentials, {addr}");
             service.shutdown().expect("shutdown");
         }
+    }
+
+    /// Pins D-217: the credentials of the service address reach the server
+    /// in its configuration file only, which is the owner's alone (`0600`)
+    /// and goes with the server: not in the arguments of the server or of its
+    /// watchdog, which other users of the machine can list.
+    #[test]
+    fn deviation_d217_the_credentials_stay_out_of_process_arguments() {
+        let Some(bin) = test_server_binary() else { return };
+        let service_addr = format!("nats://Qx7m%40Zp9%3ALw@127.0.0.1:{}", free_port());
+        let service = Service::new(&Config { service_addr, ..Config::new() });
+        start_or_retry(&service, &bin).expect("start");
+        let (pids, conf) = {
+            let running = lock(&service.running);
+            let r = running.as_ref().expect("running");
+            (
+                std::iter::once(r.child.id()).chain(r.watchdog.as_ref().map(Child::id)).collect::<Vec<_>>(),
+                r.conf_path.clone(),
+            )
+        };
+        for pid in pids {
+            let ps = Command::new("ps").args(["-o", "args=", "-p", &pid.to_string()]).output().expect("ps");
+            let args = String::from_utf8_lossy(&ps.stdout);
+            assert!(!args.trim().is_empty(), "process {pid} is listed");
+            assert!(!args.contains("Qx7m") && !args.contains("Zp9"), "process {pid}: {args}");
+        }
+        assert!(std::fs::read_to_string(&conf).expect("the configuration").contains("token: \"Qx7m@Zp9:Lw\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(0o600, std::fs::metadata(&conf).expect("the configuration").permissions().mode() & 0o777);
+        }
+        service.shutdown().expect("shutdown");
+        assert!(!conf.exists(), "the configuration goes with the server");
+    }
+
+    /// Pins D-217: the errors of a client the server refuses (wrong token,
+    /// wrong user and password) and of one that finds no server name no
+    /// credentials, the client's or the server's.
+    #[test]
+    fn deviation_d217_connection_errors_name_no_credentials() {
+        let Some(bin) = test_server_binary() else { return };
+        let port = free_port();
+        let service =
+            Service::new(&Config { service_addr: format!("nats://Rt5vYh2n@127.0.0.1:{port}"), ..Config::new() });
+        start_or_retry(&service, &bin).expect("start");
+        let closed = free_port();
+        for url in [
+            format!("nats://Qx7m%40Zp9@127.0.0.1:{port}"),
+            format!("nats://alice:Qx7m%3AZp9@127.0.0.1:{port}"),
+            format!("nats://Qx7m%40Zp9@127.0.0.1:{closed}"),
+        ] {
+            let err = cabby_core::nats::client::block_on({
+                let url = url.clone();
+                async move { async_connect(&url, &url).await.err().map(|e| format!("{e} {e:?}")) }
+            })
+            .expect("refused");
+            for piece in ["Qx7m", "Zp9", "Rt5v", "Yh2n"] {
+                assert!(!err.contains(piece), "{url}: {err}");
+            }
+        }
+        service.shutdown().expect("shutdown");
     }
 
     /// Pins D-217: two servers clustered with routes, each with a token in

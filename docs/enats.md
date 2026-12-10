@@ -98,8 +98,15 @@ Credentials in the address are required of every client (D-217):
   `WRN the embedded NATS server takes clients without credentials on an address other hosts may
   reach; put a token in --enats_addr (nats://<token>@host:port) for clients to present`
   (`context=enats`). The Fly preset listens on `0.0.0.0:4222`.
-- The started line, `Embedded NATS server started: <address>`, masks the credentials as other
-  URLs in logs.
+- Where the credentials show:
+  - The started line, `Embedded NATS server started: <address>`, masks them as other URLs in
+    logs; error texts leave them out.
+  - The default server name (the address plus a random suffix) leaves them out.
+  - They reach `nats-server` in its configuration file, which only Cabby's user can read (`0600`)
+    and which goes when the server stops. The server's command line, which other users of the
+    machine can list, names only that file.
+  - `--print-config` prints them as written, as it prints `--secret`, so that the printed file
+    loads back.
 
 Routes (`--enats_cluster`, `--enats_cluster_routes`) and gateways (`--enats_gateway`,
 `--enats_gateways`) connect servers to each other, not clients: the client credentials don't apply

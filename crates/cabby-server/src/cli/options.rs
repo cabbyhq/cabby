@@ -2741,6 +2741,26 @@ mod tests {
         assert_eq!(addr, config.nats.servers);
     }
 
+    /// Pins D-217 with D-135: `--print-config` prints the credentials of the
+    /// NATS URLs as written, as it prints `secret`, so that the printed file
+    /// loads back to the same settings.
+    #[test]
+    fn deviation_d217_print_config_prints_nats_credentials_as_secrets() {
+        let (addr, servers) = ("nats://Qx7m%40Zp9@127.0.0.1:4333", "nats://alice:Qx7m%3AZp9@h1:4222");
+        let args = [
+            "--print-config",
+            "--secret=Qx7mSecret",
+            &format!("--enats_addr={addr}"),
+            &format!("--nats_servers={servers}"),
+        ];
+        let (_, printed) = run(&args, &[]);
+        for line in
+            ["secret = \"Qx7mSecret\"", &format!("service_addr = \"{addr}\""), &format!("servers = \"{servers}\"")]
+        {
+            assert!(printed.contains(line), "{line} in:\n{printed}");
+        }
+    }
+
     /// Pins D-200: the per-connection limits are Cabby-only (`CABBY_<NAME>`,
     /// no `ANYCABLE_*` alias, `[app]` keys in a configuration file), off (0)
     /// by default, and listed under `CONNECTION LIMITS:` in help.

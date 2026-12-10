@@ -14,8 +14,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 - Embedded NATS requires the credentials in `--enats_addr` of its clients
   (`nats://<token>@host:port`, or `<user>:<password>@`), Cabby's own among them; routes and gateways
-  are unaffected. A service address other hosts may reach without credentials is logged at start-up,
-  and the started line masks credentials (D-217, [`docs/enats.md`](docs/enats.md#client-credentials)).
+  are unaffected. A service address other hosts may reach without credentials is logged at start-up.
+  The credentials reach `nats-server` in its private configuration file, never its command line;
+  logs, error texts, the default server name and `Debug` output of NATS settings leave them out
+  (D-217, [`docs/enats.md`](docs/enats.md#client-credentials)).
 - [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
   `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
   gets no reply; unsubscribing leaves a presence channel at once, disconnecting after

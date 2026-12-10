@@ -126,13 +126,22 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
         .collect()
 }
 
-/// Credentials in a NATS server URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Credentials in a NATS server URL. `Debug` hides them.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Credentials {
     /// `nats://user:pass@host`.
     UserPassword(String, String),
     /// `nats://token@host`.
     Token(String),
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UserPassword(..) => "UserPassword(***)",
+            Self::Token(_) => "Token(***)",
+        })
+    }
 }
 
 /// The credentials of the first URL of the comma-separated server list
