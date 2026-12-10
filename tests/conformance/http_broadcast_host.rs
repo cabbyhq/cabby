@@ -64,13 +64,15 @@ fn deviation_d211_a_preset_with_a_secret_keeps_its_host() {
 }
 
 /// Pins D-211: on the main port the broadcast endpoint shares the main
-/// server, whose host `--http_broadcast_host` does not change, either way;
-/// Cabby logs one warning that the setting is ignored.
+/// server on `127.0.0.1`, which an `--http_broadcast_host` that would widen
+/// it (`0.0.0.0`, never bound) or move it does not change; Cabby logs one
+/// warning that the setting is ignored.
 /// regression-for: broadcast/http_test.go#TestHttpHandler
 #[test]
 fn deviation_d211_the_main_port_keeps_the_main_host() {
     cabby_only();
-    for (host, broadcast_host) in [("127.0.0.1", "0.0.0.0"), ("0.0.0.0", "127.0.0.1")] {
+    for broadcast_host in ["0.0.0.0", "127.0.0.2"] {
+        let host = "127.0.0.1";
         let options = SutOptions { host, separate_broadcast_port: false, ..SutOptions::default() };
         let flag = format!("--http_broadcast_host={broadcast_host}");
         let sut = start(&["--noauth", "--secret=s", &flag], &[], options);

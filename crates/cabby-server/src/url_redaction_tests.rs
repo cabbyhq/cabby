@@ -437,7 +437,7 @@ fn pieces_of_three(password: &str) -> Vec<String> {
 }
 
 /// RPC hosts and Postgres URLs; `{p}` is the password.
-const D206_TEMPLATES: &[(&str, &str)] = &[
+const D210_TEMPLATES: &[(&str, &str)] = &[
     ("rpc", "http://u:{p}@host:3000/_anycable"),
     ("rpc", "https://alice:{p}@host/rpc"),
     ("rpc", "grpc://u:{p}@h:50051"),
@@ -562,7 +562,7 @@ fn deviation_d210_no_part_of_a_password_in_rpc_and_postgres_texts() {
     let mut written: Vec<String> = PASSWORDS.iter().map(|p| (*p).to_owned()).collect();
     written.extend(["s3cret", "4821/s3cret", "Qx7m@Zp9L/wK4j"].map(str::to_owned));
     let mut shown = Vec::new();
-    for (kind, template) in D206_TEMPLATES {
+    for (kind, template) in D210_TEMPLATES {
         shown.extend(d210_shown_pieces(kind, template, &generated, false));
         shown.extend(d210_shown_pieces(kind, template, &written, true));
     }

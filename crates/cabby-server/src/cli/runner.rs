@@ -552,9 +552,9 @@ impl Runner {
         runner_broker.start().map_err(|e| decorate(e, "failed to start broker"))?;
 
         if let Some(source) = self.broadcasters_factory.take() {
-            let metrics_port = self.metrics.http_endpoint().map(|e| e.port);
+            let metrics_port = shared_metrics_endpoint(&self.metrics).map(|e| e.port);
             let (host, ignored) = http_broadcast_host(&self.config, metrics_port);
-            if let Some(warning) = ignored {
+            if let Some(warning) = ignored.filter(|_| self.config.broadcasts("http")) {
                 crate::metrics::log(Level::Warn, &warning, &[Attr::new("context", LogValue::String("config".into()))]);
             }
             self.config.http_broadcast.host = host;
@@ -914,11 +914,10 @@ impl Runner {
 
     /// Upstream `startAPIServer`.
     fn start_api_server(&mut self, node: &Arc<Node>) -> Result<(), CliError> {
-        let c = &mut self.config;
-        let enabled = c.public_mode || c.api.port != 0 || !c.api.secret.is_empty() || !c.secret.is_empty();
-        if !enabled {
+        if !api_enabled(&self.config) {
             return Ok(());
         }
+        let c = &mut self.config;
         if c.api.secret.is_empty() && !c.secret.is_empty() {
             c.api.secret_base = c.secret.clone();
         }
@@ -933,10 +932,10 @@ impl Runner {
                 .map_err(|e| decorate(e, "failed to initialize API server"))?,
         );
         let port = c.api.port.to_string();
-        let srv = if !c.api.host.is_empty() && c.api.host != c.server.host {
-            ServerDefaults::from(&c.server).new_server(&c.api.host, &port)
-        } else {
+        let srv = if api_on_main_server(c) {
             server::for_port(&port)
+        } else {
+            ServerDefaults::from(&c.server).new_server(&c.api.host, &port)
         }
         .map_err(|e| decorate(format!("failed to initialize API server: {e}"), "failed to start API server"))?;
         api.start().map_err(|e| decorate(e, "failed to start API server"))?;
@@ -975,7 +974,7 @@ impl Runner {
     /// before any other route, as upstream mounts it in `NewRunner`, so a route
     /// mounted later at the same path (health, WebSocket, SSE, API) replaces it.
     fn mount_metrics(&self) -> Result<Option<(Arc<HttpServer>, String)>, CliError> {
-        let Some(endpoint) = self.metrics.http_endpoint().filter(|e| e.dedicated_host.is_none()) else {
+        let Some(endpoint) = shared_metrics_endpoint(&self.metrics) else {
             return Ok(None);
         };
         let srv = server::for_port(&endpoint.port.to_string()).map_err(|e| CliError(e.0))?;
@@ -1259,20 +1258,34 @@ fn cors_endpoints(c: &Config) -> Vec<&'static str> {
 const PUBLIC_MODE_EVERY_ORIGIN_WARNING: &str = "Server is running in the public mode; allowed_origins allows every \
 origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)";
 
-/// The startup warning about who may connect, with whether it carries
-/// `context=config`: upstream's public mode line, which also says when every
-/// origin is allowed, or else [`every_origin_warning`] when every origin is.
+/// The Prometheus endpoint when it is served by the server for its port, not
+/// by a dedicated metrics server (`--metrics_host`).
+fn shared_metrics_endpoint(metrics: &Metrics) -> Option<&crate::metrics::HttpEndpoint> {
+    metrics.http_endpoint().filter(|e| e.dedicated_host.is_none())
+}
+
+/// Whether the API server runs (upstream `startAPIServer`).
+fn api_enabled(c: &Config) -> bool {
+    c.public_mode || c.api.port != 0 || !c.api.secret.is_empty() || !c.secret.is_empty()
+}
+
+/// Whether the API uses the server for its port, not one on a host of its own.
+fn api_on_main_server(c: &Config) -> bool {
+    c.api.host.is_empty() || c.api.host == c.server.host
+}
+
 /// Where the HTTP broadcast endpoint listens (D-211), and a warning when
 /// `--http_broadcast_host` is ignored. On a port another endpoint is
 /// configured on (the main server, the API, the Pusher API, the metrics
-/// endpoint) it shares that endpoint's server, on `--host`; elsewhere it
-/// listens on [`HttpConfig::listen_host`](crate::broadcast::HttpConfig::listen_host).
+/// endpoint, each on the server for its port rather than on a host of its
+/// own) it shares that endpoint's server, on `--host`; elsewhere it listens
+/// on [`HttpConfig::listen_host`](crate::broadcast::HttpConfig::listen_host).
+/// `metrics_port`: the port of a metrics endpoint on the server for its port.
 fn http_broadcast_host(c: &Config, metrics_port: Option<i64>) -> (String, Option<String>) {
     let b = &c.http_broadcast;
-    let api_enabled = c.public_mode || c.api.port != 0 || !c.api.secret.is_empty() || !c.secret.is_empty();
     let shared = [
         (true, c.server.port, "the main server"),
-        (api_enabled, i64::from(c.api.port), "the API"),
+        (api_enabled(c) && api_on_main_server(c), i64::from(c.api.port), "the API"),
         (c.pusher.enabled(), c.pusher.api_port, "the Pusher API"),
         (metrics_port.is_some(), metrics_port.unwrap_or(0), "the metrics endpoint"),
     ]
@@ -1293,6 +1306,9 @@ endpoint listens on --host ({})",
     }
 }
 
+/// The startup warning about who may connect, with whether it carries
+/// `context=config`: upstream's public mode line, which also says when every
+/// origin is allowed, or else [`every_origin_warning`] when every origin is.
 fn access_warning(c: &Config) -> Option<(String, bool)> {
     let every_origin =
         !c.ws.paths.is_empty() && server::AllowedOrigins::new(&c.server.allowed_origins).allows_every_site();
@@ -1445,37 +1461,51 @@ mod tests {
     /// `--http_broadcast_host` that differs is ignored with a warning.
     #[test]
     fn deviation_d211_where_the_http_broadcast_endpoint_listens() {
-        let host = |args: &[&str], metrics_port: Option<i64>| {
+        let host_with = |args: &[&str], api_host: &str| {
             let args = [&["cabby", "--host=0.0.0.0", "--port=8080"][..], args].concat();
-            http_broadcast_host(&cli_config(&args), metrics_port)
+            let mut c = cli_config(&args);
+            c.api.host = api_host.to_owned();
+            let config = crate::metrics::Config::from(&c.metrics);
+            let metrics = Metrics::from_config_with_server_host(&config, &c.server.host).expect("metrics");
+            http_broadcast_host(&c, shared_metrics_endpoint(&metrics).map(|e| e.port))
         };
-        assert_eq!(("127.0.0.1".to_owned(), None), host(&[], None));
-        assert_eq!(("0.0.0.0".to_owned(), None), host(&["--secret=s"], None));
-        assert_eq!(("0.0.0.0".to_owned(), None), host(&["--broadcast_key=k", "--http_broadcast_port=8091"], None));
+        let host = |args: &[&str]| host_with(args, "");
+        assert_eq!(("127.0.0.1".to_owned(), None), host(&[]));
+        assert_eq!(("0.0.0.0".to_owned(), None), host(&["--secret=s"]));
+        assert_eq!(("0.0.0.0".to_owned(), None), host(&["--broadcast_key=k", "--http_broadcast_port=8091"]));
         for secret in [&[][..], &["--broadcast_key=k", "--http_broadcast_port=8091"][..]] {
             let args = [&["--http_broadcast_host=10.0.0.5"][..], secret].concat();
-            assert_eq!(("10.0.0.5".to_owned(), None), host(&args, None));
+            assert_eq!(("10.0.0.5".to_owned(), None), host(&args));
         }
 
         let pusher = ["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s", "--pusher_api_port=8090"];
-        for (args, metrics, endpoint) in [
-            (&["--secret=s", "--http_broadcast_host=127.0.0.1"][..], None, "the main server"),
-            (&["--http_broadcast_port=8080", "--http_broadcast_host=127.0.0.1"][..], None, "the main server"),
-            (&["--api_port=8090", "--http_broadcast_host=127.0.0.1"][..], None, "the API"),
-            (&[&pusher[..], &["--http_broadcast_host=127.0.0.1"]].concat()[..], None, "the Pusher API"),
-            (&["--http_broadcast_host=127.0.0.1"][..], Some(8090), "the metrics endpoint"),
+        let metrics = ["--metrics_port=8090", "--metrics_http=/metrics"];
+        let ignored = ["--http_broadcast_host=127.0.0.1"];
+        for (args, endpoint) in [
+            (&["--secret=s", "--http_broadcast_host=127.0.0.1"][..], "the main server"),
+            (&["--http_broadcast_port=8080", "--http_broadcast_host=127.0.0.1"][..], "the main server"),
+            (&["--api_port=8090", "--http_broadcast_host=127.0.0.1"][..], "the API"),
+            (&[&pusher[..], &ignored].concat()[..], "the Pusher API"),
+            (&[&metrics[..], &ignored].concat()[..], "the metrics endpoint"),
         ] {
-            let (picked, warning) = host(args, metrics);
+            let (picked, warning) = host(args);
             assert_eq!("0.0.0.0", picked, "{args:?}");
             let warning = warning.unwrap_or_else(|| panic!("a warning for {args:?}"));
             assert!(warning.starts_with("--http_broadcast_host is ignored: port "), "{warning}");
             assert!(warning.contains(&format!("is shared with {endpoint}, ")), "{warning}");
         }
-        for args in [&["--api_port=8090"][..], &pusher[..], &["--http_broadcast_port=8080"][..]] {
-            assert_eq!(("0.0.0.0".to_owned(), None), host(args, None), "{args:?}");
+        for args in [&["--api_port=8090"][..], &pusher[..], &metrics[..], &["--http_broadcast_port=8080"][..]] {
+            assert_eq!(("0.0.0.0".to_owned(), None), host(args), "{args:?}");
         }
-        assert_eq!(("0.0.0.0".to_owned(), None), host(&[], Some(8090)));
-        assert_eq!(("0.0.0.0".to_owned(), None), host(&["--secret=s", "--http_broadcast_host=0.0.0.0"], None));
+        assert_eq!(("0.0.0.0".to_owned(), None), host(&["--secret=s", "--http_broadcast_host=0.0.0.0"]));
+
+        // An API or metrics endpoint on a host of its own runs its own server:
+        // the port is not shared, and without a secret the endpoint stays on
+        // the loopback address.
+        assert_eq!(("127.0.0.1".to_owned(), None), host_with(&["--api_port=8090"], "127.0.0.1"));
+        assert_eq!(("0.0.0.0".to_owned(), None), host_with(&["--api_port=8090"], "0.0.0.0"));
+        let dedicated = [&metrics[..], &["--metrics_host=127.0.0.1"]].concat();
+        assert_eq!(("127.0.0.1".to_owned(), None), host(&dedicated));
     }
 
     /// Pins D-066: Pusher without a secret stops the server at startup, before

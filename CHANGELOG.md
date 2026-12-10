@@ -108,10 +108,11 @@ Differences from the AnyCable Go server are listed by ID in
 - **Breaking:** without a broadcast secret, the HTTP broadcast endpoint (port 8090 by default) now
   listens on `127.0.0.1` only and logs so at startup; with a secret it listens on `--host` as
   before. The new `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host` under
-  `[http_broadcast]`) sets the address; on a port another endpoint uses (the main port, the API,
-  the Pusher API, metrics) the endpoint keeps listening on `--host`. Affected: setups that broadcast over HTTP without a secret
-  from another host or container, the Docker image included. Set a secret
-  (`--broadcast_key` or `--secret`), or `--http_broadcast_host=0.0.0.0` (D-211).
+  `[http_broadcast]`) sets the address; on a port another endpoint uses (the main port, or the API,
+  the Pusher API or metrics without a host of their own) the endpoint keeps listening on `--host`.
+  Affected: setups that broadcast over HTTP without a secret from another host or container, the
+  Docker image included. Set a secret (`--broadcast_key` or `--secret`), or
+  `--http_broadcast_host=0.0.0.0` (D-211).
 - An `https://` HTTP RPC host now follows `--rpc_tls_verify` and `--rpc_tls_root_ca` without
   `--rpc_enable_tls`; before, it always verified against the system trust store (D-209).
 - **Breaking:** an `http://` `--rpc_host` with `--rpc_enable_tls` or `--rpc_tls_root_ca` now stops
@@ -124,13 +125,13 @@ Differences from the AnyCable Go server are listed by ID in
   scripts. With `cors_headers`, the API's presence endpoint now answers preflights and sends CORS
   headers, as the publish endpoint does (D-208).
 - **Breaking:** SSE requests (`GET`, and `POST` with any body type) and Durable Streams reads with
-  an `Origin` that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do, before
-  the application is called; they count as `disconnects_total{reason="origin"}`. With
-  `--allowed_origins` set, so are those without `Origin` that a browser marks
-  `Sec-Fetch-Site: cross-site`. Other requests without `Origin` and preflight requests are answered
-  as before. Affected: a site's own pages that `POST` to the SSE path when the list names only other
-  origins; requests with `Origin: null`, also with `*`; other clients that set `Origin`. Add the
-  origin to `--allowed_origins` (D-207).
+  an `Origin` that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do,
+  before the application is called; they count as `disconnects_total{reason="origin"}`. With
+  `--allowed_origins` set, so are those without `Origin` that a browser marks `Sec-Fetch-Site:
+  cross-site`. Other requests without `Origin` and preflight requests are answered as before.
+  Affected: a site's own pages that `POST` to the SSE path when the list names only other origins;
+  requests with `Origin: null`, also with `*`; other clients that set `Origin`. Add the origin to
+  `--allowed_origins` (D-207).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener
