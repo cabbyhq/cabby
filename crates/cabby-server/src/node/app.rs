@@ -3051,6 +3051,14 @@ impl Executor for Node {
         Node::disconnect(self, session)
     }
 
+    /// A refusal is logged at debug level; the session counts it as a
+    /// failed command.
+    fn admits_deep_message(&self, session: &Arc<Session>) -> bool {
+        self.charge(session, Bucket::Command)
+            .inspect_err(|why| log_debug!(session.logger(), "deeply nested message refused", "reason" => why.text()))
+            .is_ok()
+    }
+
     fn clock(&self) -> Option<Arc<dyn Clock>> {
         Some(self.clock.clone())
     }

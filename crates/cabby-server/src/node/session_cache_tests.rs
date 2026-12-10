@@ -1017,6 +1017,42 @@ fn deviation_d200_restored_subscriptions_are_not_charged() {
     assert_eq!(vec!["chat".to_owned()], restored.session.subscriptions().channels());
 }
 
+/// Pins D-216 with D-200 and D-056: a ping costs nothing, also with a deep
+/// value in a field it does not take (skipped without a deep-nesting
+/// thread); a client message whose fields need a deeper decode than the
+/// default decoder makes (here a ping's `data`) takes a command token
+/// before it is decoded on a deep-nesting thread, and without one it is
+/// dropped before: no thread is started for it.
+#[test]
+fn deviation_d216_a_deep_message_takes_a_command_token_first() {
+    const BURST: u32 = 3;
+    let limits = Limits {
+        max_subscriptions: None,
+        commands: Some(Rate { interval: Duration::from_secs(3600), burst: BURST }),
+        whispers: None,
+    };
+    let rig = rig_with(RecordingBroker::new(), vec![NodeOption::Limits(limits)]);
+    let (alice, _) = rig.connect("alice-1", Some("alice"), None);
+    let rate = limits.commands.expect("a command rate");
+    let taken = || alice.session.limits().taken(Bucket::Command, rate, rig.clock.now());
+    let nested = |field: &str| format!(r#"{{"command":"ping","{field}":{}{}}}"#, "[".repeat(5000), "]".repeat(5000));
+    let threads = cabby_core::gojson::deep::threads_started_here;
+
+    let started = threads();
+    for ping in [r#"{"command":"ping"}"#.to_owned(), nested("x")].iter().cycle().take(100) {
+        alice.session.read_message(ping.as_bytes()).expect("a ping");
+    }
+    assert_eq!((0, 0), (taken(), threads() - started), "pings are free");
+
+    let deep = nested("data");
+    for _ in 0..200 {
+        let _ = alice.session.read_message(deep.as_bytes());
+    }
+    let spawned = threads() - started;
+    assert!(spawned <= u64::from(BURST), "{spawned} deep-nesting threads for {BURST} tokens");
+    assert_eq!(BURST, taken());
+}
+
 /// Pins D-145: a restored session counts as restored; a restore asked for
 /// that does not happen (a session not in the cache, one disconnected
 /// remotely) counts as failed, the client being authenticated instead; a

@@ -202,6 +202,14 @@ pub trait Executor: Send + Sync {
     fn clock(&self) -> Option<Arc<dyn Clock>> {
         None
     }
+
+    /// Whether a client message of `session` that needs a deeper decode than
+    /// the default decoder makes may have it, on a deep-nesting thread: the
+    /// node charges it a command token when it limits commands (D-216).
+    /// `false` drops it before the decode.
+    fn admits_deep_message(&self, _session: &Arc<Session>) -> bool {
+        true
+    }
 }
 
 /// Session construction options (upstream `SessionOption` functions `With*`).
@@ -1771,6 +1779,11 @@ impl Session {
         let command = match self.encoder().decode(message) {
             Ok(c) => c,
             Err(e) if cabby_core::gojson::deep::hit_default_limit(&e.0) => {
+                // Deviation D-216: charged before its decode starts a thread.
+                if self.executor().is_some_and(|executor| !executor.admits_deep_message(self)) {
+                    metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+                    return Ok(());
+                }
                 // Nested deeper than serde_json's default limit, perhaps within
                 // Go's: decoded, handled and dropped on a thread whose stack fits it.
                 // The command may wait there for the application: the command pool

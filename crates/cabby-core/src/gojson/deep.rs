@@ -43,6 +43,8 @@ pub const DEEP_PERMIT_WAIT: Duration = Duration::from_millis(250);
 
 thread_local! {
     static DEEP: Cell<bool> = const { Cell::new(false) };
+    /// The deep-nesting threads this thread has started.
+    static STARTED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Why [`with_deep_nesting`] did not run its closure.
@@ -112,12 +114,19 @@ impl Limiter {
                     f()
                 })
                 .map_err(|_| DeepNestingError::Spawn)?;
+            STARTED.with(|n| n.set(n.get() + 1));
             Ok(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         })
     }
 }
 
 static DEEP_THREADS: Limiter = Limiter::new(MAX_CONCURRENT_DEEP_THREADS);
+
+/// How many deep-nesting threads ([`with_deep_nesting`]) the current thread
+/// has started.
+pub fn threads_started_here() -> u64 {
+    STARTED.with(Cell::get)
+}
 
 /// Whether the current thread may decode beyond serde_json's default limit.
 pub fn is_deep_thread() -> bool {

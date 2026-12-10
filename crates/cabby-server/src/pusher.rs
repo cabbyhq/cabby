@@ -1175,6 +1175,10 @@ impl NodeExecutor for Executor {
     fn clock(&self) -> Option<Arc<dyn crate::node::Clock>> {
         self.app.clock()
     }
+
+    fn admits_deep_message(&self, session: &Arc<Session>) -> bool {
+        self.app.admits_deep_message(session)
+    }
 }
 
 // --- WebSocket endpoint (cli.Runner.pusherWebsocketHandler) ---
