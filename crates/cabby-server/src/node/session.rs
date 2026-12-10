@@ -1446,9 +1446,10 @@ impl Session {
     }
 
     /// Disconnects the session for its unanswered `probe`, if a restore still
-    /// waits for it: restores on other servers are asked first
-    /// ([`Probe::confirmed`]); one on this server that stopped waiting has
-    /// settled the probe, as a pong that came meanwhile has. No clocks are
+    /// waits for it: one on this server, or one on another server that
+    /// answers when asked ([`Probe::confirm_gone`]); one on this server that
+    /// stopped waiting, with no restore on another server, has settled the
+    /// probe, as a pong that came meanwhile has. No clocks are
     /// compared: the session goes only where it settles the probe as gone.
     fn commit_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
         #[cfg(test)]
@@ -1465,13 +1466,11 @@ impl Session {
 
     /// [`Session::commit_probe`]'s decision.
     fn decide_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
-        if !probe.confirmed() {
-            log_debug!(self.logger(), "no restore waits for the probe any more");
-            return;
-        }
-        if probe.settle(ProbeState::Gone) {
+        if probe.confirm_gone() {
             log_debug!(self.logger(), "the connection did not answer its probe");
             self.disconnect_for_no_pong();
+        } else {
+            log_debug!(self.logger(), "no restore waits for the probe any more");
         }
     }
 

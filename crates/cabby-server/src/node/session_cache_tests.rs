@@ -2284,12 +2284,13 @@ fn deviation_d195_all_restores_on_other_servers_are_asked_at_once() {
     }
     let confirming = {
         let probe = probe.clone();
-        std::thread::spawn(move || probe.confirmed())
+        std::thread::spawn(move || probe.confirm_gone())
     };
     let questions = || lock(&broker.commands).iter().filter(|cmd| cmd.command == PROBE_CHECK_COMMAND).count();
     test_support::wait_until("both questions", || questions() == 2);
     checks.answered(&requests[1].attempt_key());
     assert!(confirming.join().expect("confirmed"), "the second restore waits");
+    assert_eq!(ProbeState::Gone, probe.state());
 }
 
 /// Pins D-195: the restore that awaits a probe is known before its ping

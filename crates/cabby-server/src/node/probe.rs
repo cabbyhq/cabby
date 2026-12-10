@@ -66,7 +66,7 @@ pub(super) const SERVER_COMMANDS: [&str; 4] =
 pub(super) const PROBE_CHECK_WINDOW: Duration = Duration::from_millis(150);
 
 /// How long after its first [`PROBE_CHECK_COMMAND`]s a probe looks at
-/// restores that join while it asks ([`Probe::confirmed`]): three check
+/// restores that join while it asks ([`Probe::confirm_gone`]): three check
 /// rounds, as long as a restore that answers promises to wait. The first
 /// round asks the restores waiting at the verdict, the next two those that
 /// joined meanwhile (one presenting the session again soon after). Restores
@@ -198,14 +198,33 @@ struct ProbeInner {
     /// it stops (unless a restore on another server awaits it too), so while
     /// the probe is not settled it waits.
     awaited_here: bool,
+    /// Restores on other servers that asked for the probe are being asked
+    /// whether they still wait ([`Probe::confirm_gone`]), out of `askers`.
+    checking: bool,
 }
 
 impl ProbeInner {
     /// The restore on this server stops awaiting the probe: whether no
-    /// restore awaits it any more (none on another server asked for it).
+    /// restore awaits it any more.
     fn leave_here(&mut self) -> bool {
         self.awaited_here = false;
-        self.askers.is_empty()
+        self.only_here()
+    }
+
+    /// Whether no restore on another server asked for the probe, nor is
+    /// being asked whether it still waits.
+    fn only_here(&self) -> bool {
+        self.askers.is_empty() && !self.checking
+    }
+}
+
+/// While it lives, restores on other servers are being asked whether they
+/// still wait ([`ProbeInner::checking`]).
+struct Checking<'a>(&'a Probe);
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        self.0.lock().checking = false;
     }
 }
 
@@ -218,6 +237,7 @@ impl Probe {
             askers: Vec::new(),
             ask: None,
             awaited_here: false,
+            checking: false,
         };
         Self { state: Mutex::new(inner), changed: Condvar::new() }
     }
@@ -267,7 +287,7 @@ impl Probe {
     /// The restore awaiting this probe stops at `now`: the session stays,
     /// unless restores on other servers asked for the probe too (on the
     /// session's server): the probe goes on for them, and they are asked
-    /// before the session is disconnected ([`Probe::confirmed`]). Whether
+    /// before the session is disconnected ([`Probe::confirm_gone`]). Whether
     /// the restore stops: not when the session has gone meanwhile (its entry
     /// comes within a broker round trip), nor while it has promised to wait
     /// ([`Probe::hold`]).
@@ -296,7 +316,7 @@ impl Probe {
     /// settled: the session stays, the probe can no longer disconnect it.
     /// One that restores on other servers asked for goes on for them.
     pub(super) fn release(&self) {
-        self.settle_if(ProbeState::Stays, |st| !st.awaited_here && st.askers.is_empty());
+        self.settle_if(ProbeState::Stays, |st| !st.awaited_here && st.only_here());
     }
 
     /// The restore awaiting this probe promises to wait until `until`, if it
@@ -335,38 +355,52 @@ impl Probe {
         }
     }
 
-    /// Whether the session may be disconnected for this probe: a restore on
-    /// this server awaits it, or one on another server still waits (all of
-    /// them are asked at once). Otherwise, once no restore is known to wait,
-    /// the probe is settled: the session stays. A restore that joins while
-    /// the others are asked is looked at in turn, for up to
-    /// [`PROBE_CONFIRM_LIMIT`] from the first questions.
-    pub(super) fn confirmed(&self) -> bool {
+    /// Settles the probe as gone if a restore still waits for it: one on this
+    /// server, seen under the same lock as the settling (so it cannot stop in
+    /// between), or one on another server that answers when asked (all of
+    /// them are asked at once). Whether it did: the session is disconnected.
+    /// Otherwise, once no restore is known to wait, the probe is settled: the
+    /// session stays. While restores on other servers are asked, a restore
+    /// here that stops leaves the probe to them; one that joins is looked at
+    /// in turn, for up to [`PROBE_CONFIRM_LIMIT`] from the first questions.
+    pub(super) fn confirm_gone(&self) -> bool {
         let mut first_asked = None;
         loop {
-            let (askers, ask) = {
+            if self.settle_if(ProbeState::Gone, |st| st.awaited_here) {
+                return true;
+            }
+            let (askers, ask, late) = {
                 let mut st = self.lock();
-                if st.awaited_here {
-                    return true;
+                if st.state.is_settled() {
+                    return false;
                 }
-                (std::mem::take(&mut st.askers), st.ask.clone())
+                if st.awaited_here {
+                    // A restore here joined since: it is looked at.
+                    continue;
+                }
+                let late = st.ask.as_ref().zip(first_asked).is_some_and(|((checks, _), asked)| {
+                    checks.clock.now().saturating_duration_since(asked) >= PROBE_CONFIRM_LIMIT
+                });
+                let askers = std::mem::take(&mut st.askers);
+                // In the same step as they are taken out, so that a restore
+                // here that stops meanwhile does not take them for none.
+                st.checking = !askers.is_empty() && !late && st.ask.is_some();
+                (askers, st.ask.clone(), late)
             };
-            let late = ask.as_ref().zip(first_asked).is_some_and(|((checks, _), asked)| {
-                checks.clock.now().saturating_duration_since(asked) >= PROBE_CONFIRM_LIMIT
-            });
-            if askers.is_empty() || late {
+            let Some((checks, broker)) = ask.filter(|_| !askers.is_empty() && !late) else {
                 // Unless a restore joined since, in time: then it is looked at.
                 let nobody = |st: &mut ProbeInner| !st.awaited_here && (late || st.askers.is_empty());
                 if self.settle_if(ProbeState::Stays, nobody) || self.state().is_settled() {
                     return false;
                 }
                 continue;
-            }
-            if ask.is_some_and(|(checks, broker)| {
-                first_asked.get_or_insert_with(|| checks.clock.now());
-                checks.ask(&askers, broker.as_ref())
-            }) {
-                return true;
+            };
+            let checking = Checking(self);
+            first_asked.get_or_insert_with(|| checks.clock.now());
+            let waits = checks.ask(&askers, broker.as_ref());
+            drop(checking);
+            if waits {
+                return self.settle(ProbeState::Gone);
             }
         }
     }
@@ -601,20 +635,20 @@ mod tests {
     fn a_disconnect_needs_a_restore_that_waits() {
         let waited = Probe::new(ProbeState::Pending);
         waited.awaited_by(Awaiting::Here);
-        assert!(waited.confirmed(), "a restore here waits");
-        assert_eq!(ProbeState::Pending, waited.state());
+        assert!(waited.confirm_gone(), "a restore here waits");
+        assert_eq!(ProbeState::Gone, waited.state(), "settled where the restore was seen");
 
         let unwaited = Probe::new(ProbeState::Pending);
-        assert!(!unwaited.confirmed(), "nobody waits");
+        assert!(!unwaited.confirm_gone(), "nobody waits");
         assert_eq!(ProbeState::Stays, unwaited.state());
     }
 
-    /// [`Probe::confirmed`] on another thread: what it returns, or a failure
+    /// [`Probe::confirm_gone`] on another thread: what it returns, or a failure
     /// if it does not return.
     fn confirmed_in_time(probe: &Arc<Probe>) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         let probe = probe.clone();
-        std::thread::spawn(move || tx.send(probe.confirmed()));
+        std::thread::spawn(move || tx.send(probe.confirm_gone()));
         rx.recv_timeout(Duration::from_secs(10)).expect("the decision")
     }
 
@@ -631,7 +665,8 @@ mod tests {
     }
 
     /// The server a probe asks through: each question goes unanswered for
-    /// [`PROBE_CHECK_WINDOW`], while another restore joins.
+    /// [`PROBE_CHECK_WINDOW`], while another restore joins the probe (when
+    /// there is one).
     struct Joiners {
         probe: std::sync::Weak<Probe>,
         checks: Arc<ProbeChecks>,
@@ -646,9 +681,10 @@ mod tests {
             let attempt = request.attempt;
             self.asked.lock().unwrap().push(attempt);
             *self.clock.0.lock().unwrap() += PROBE_CHECK_WINDOW;
-            let probe = self.probe.upgrade().expect("the probe");
-            let joiner = ProbeRequest { attempt: attempt + 1, ..request.clone() };
-            probe.awaited_by(Awaiting::Remote(joiner, self.checks.clone(), memory_broker(None)));
+            if let Some(probe) = self.probe.upgrade() {
+                let joiner = ProbeRequest { attempt: attempt + 1, ..request.clone() };
+                probe.awaited_by(Awaiting::Remote(joiner, self.checks.clone(), memory_broker(None)));
+            }
             self.checks.update(&[request.attempt_key()], CheckState::Expired);
         }
         fn subscribe(&self, _: &str) {}
@@ -730,6 +766,103 @@ mod tests {
         alone.leave_here();
         alone.release();
         assert_eq!(ProbeState::Stays, alone.state());
+    }
+
+    /// The server a probe asks through: a restore here joins the probe
+    /// while the restores on other servers are asked, and stops (by giving
+    /// up, or however it ends); then the asked restore answers if `answers`.
+    struct JoinsAndStops {
+        probe: std::sync::Weak<Probe>,
+        checks: Arc<ProbeChecks>,
+        gives_up: bool,
+        answers: bool,
+        /// The probe's state once the restore here has stopped.
+        seen: Mutex<Option<ProbeState>>,
+    }
+
+    impl cabby_core::broker::Broadcaster for JoinsAndStops {
+        fn broadcast(&self, _: &cabby_core::common::StreamMessage) {}
+        fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
+            let request: ProbeRequest = decode(cmd).expect("a check");
+            let probe = self.probe.upgrade().expect("the probe");
+            probe.awaited_by(Awaiting::Here);
+            if self.gives_up {
+                assert!(probe.give_up(Instant::now()), "the restore here stops");
+            } else {
+                probe.leave_here();
+                probe.release();
+            }
+            *self.seen.lock().unwrap() = Some(probe.state());
+            let to = if self.answers { CheckState::Waiting } else { CheckState::Expired };
+            self.checks.update(&[request.attempt_key()], to);
+        }
+        fn subscribe(&self, _: &str) {}
+        fn unsubscribe(&self, _: &str) {}
+    }
+
+    /// Pins D-218: a restore here that joins a probe while the restores on
+    /// other servers that asked for it are asked, and then stops, leaves the
+    /// probe to them: it is not settled as staying meanwhile, and their
+    /// answer decides. Before, the restore here found no other restore (they
+    /// were out being asked) and settled the probe as staying, which told
+    /// the waiting restores the session stays.
+    #[test]
+    fn deviation_d218_a_restore_here_that_stops_while_others_are_asked_leaves_it_to_them() {
+        for (gives_up, answers) in [(true, true), (false, true), (true, false), (false, false)] {
+            let checks = Arc::new(ProbeChecks::new(Arc::new(LateClock(Mutex::new(Instant::now())))));
+            let probe = Arc::new(Probe::new(ProbeState::Pending));
+            let server = Arc::new(JoinsAndStops {
+                probe: Arc::downgrade(&probe),
+                checks: checks.clone(),
+                gives_up,
+                answers,
+                seen: Mutex::new(None),
+            });
+            let request = ProbeRequest {
+                sid: "s1".into(),
+                identifiers: "{}".into(),
+                run: "r1".into(),
+                from: "r2".into(),
+                attempt: 1,
+            };
+            probe.awaited_by(Awaiting::Remote(request, checks, memory_broker(Some(server.clone()))));
+            let case = format!("gives up: {gives_up}, the other restore answers: {answers}");
+            assert_eq!(answers, confirmed_in_time(&probe), "{case}");
+            assert_eq!(Some(ProbeState::Pending), *server.seen.lock().unwrap(), "{case}: not settled meanwhile");
+            let outcome = if answers { ProbeState::Gone } else { ProbeState::Stays };
+            assert_eq!(outcome, probe.state(), "{case}");
+        }
+    }
+
+    /// Pins D-218: a restore here that stops before the disconnect is decided
+    /// leaves a probe a restore on another server asked for to that one,
+    /// which is asked before the session is disconnected. Before, the
+    /// decision could see the restore here, which then stopped, and the
+    /// session was disconnected without asking the other restore.
+    #[test]
+    fn deviation_d218_the_decision_asks_other_servers_once_the_restore_here_stopped() {
+        let clock = Arc::new(LateClock(Mutex::new(Instant::now())));
+        let checks = Arc::new(ProbeChecks::new(clock.clone()));
+        let probe = Arc::new(Probe::new(ProbeState::Pending));
+        let joiners = Arc::new(Joiners {
+            probe: std::sync::Weak::new(),
+            checks: checks.clone(),
+            clock,
+            asked: Mutex::new(Vec::new()),
+        });
+        let request = ProbeRequest {
+            sid: "s1".into(),
+            identifiers: "{}".into(),
+            run: "r1".into(),
+            from: "r2".into(),
+            attempt: 1,
+        };
+        probe.awaited_by(Awaiting::Here);
+        probe.awaited_by(Awaiting::Remote(request, checks, memory_broker(Some(joiners.clone()))));
+        assert!(probe.give_up(Instant::now()), "the restore here stops");
+        assert!(!confirmed_in_time(&probe), "the other restore does not answer");
+        assert_eq!(vec![1], *joiners.asked.lock().unwrap(), "it was asked");
+        assert_eq!(ProbeState::Stays, probe.state());
     }
 
     /// A settled probe lets go of the checks and the broker it would have
