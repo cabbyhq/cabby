@@ -1126,10 +1126,13 @@ impl PollConnection {
         authenticate()
     }
 
-    /// The authenticated session is accepted: a normal close is answered as
-    /// such again.
-    fn accepted(&self) {
-        lock(&self.state).authenticating = false;
+    /// Accepts the authenticated session, unless a close answered the
+    /// request meanwhile (it was refused then): whether it was accepted. A
+    /// normal close is answered as such again.
+    fn accepted(&self) -> bool {
+        let mut st = lock(&self.state);
+        st.authenticating = false;
+        !st.done
     }
 
     /// Cancelled once a response was written or the connection closed.
@@ -1519,7 +1522,7 @@ impl Handler {
                 }
                 // Accepted, unless a remote disconnect closed it meanwhile
                 // (D-213): it then reads nothing.
-                Ok(Some(res)) if res.status == Status::Success && !session.is_closed() => poll.accepted(),
+                Ok(Some(res)) if res.status == Status::Success && !session.is_closed() && poll.accepted() => {}
                 // Rejected, or closed while authenticating (Go would get a nil result).
                 Ok(_) => return (poll, Err(DsError("authentication rejected".to_owned()))),
             }
@@ -2795,17 +2798,28 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     /// once accepted, a normal close answers `200`.
     #[test]
     fn deviation_d213_a_close_delivered_after_the_authentication_refuses_the_session() {
-        let status = |accept: bool| {
-            let rec = Arc::new(Rec::default());
+        let poll_on = |rec: &Arc<Rec>| {
             let poll = PollConnection::new(Box::new(RecWriter { rec: rec.clone(), headers: http::HeaderMap::new() }));
             poll.authenticating(|| ());
+            poll
+        };
+        let status = |accept: bool| {
+            let rec = Arc::new(Rec::default());
+            let poll = poll_on(&rec);
             if accept {
-                poll.accepted();
+                assert!(poll.accepted());
             }
             poll.close(CLOSE_NORMAL_CLOSURE, "");
             rec.wait("the status", |st| st.status.is_some()).status
         };
         assert_eq!([Some(401), Some(200)], [status(false), status(true)]);
+        // Closed between the check of the session and its acceptance: it
+        // stays refused.
+        let rec = Arc::new(Rec::default());
+        let poll = poll_on(&rec);
+        poll.close(CLOSE_NORMAL_CLOSURE, "");
+        assert!(!poll.accepted());
+        assert_eq!(Some(401), rec.wait("the status", |st| st.status.is_some()).status);
     }
 
     #[test]
