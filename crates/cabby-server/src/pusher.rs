@@ -245,6 +245,17 @@ pub const AUTHORIZED_CHANNEL_PREFIXES: [&str; 2] = ["private-", "presence-"];
 pub fn requires_authorization(channel: &str) -> bool {
     AUTHORIZED_CHANNEL_PREFIXES.iter().any(|p| channel.starts_with(p))
 }
+
+/// Prefixes of Pusher cache channels, which send their last event to new
+/// subscribers. Cabby keeps no such event: subscriptions to them are refused
+/// (D-203).
+pub const CACHE_CHANNEL_PREFIXES: [&str; 4] =
+    ["cache-", "private-cache-", "private-encrypted-cache-", "presence-cache-"];
+
+/// Whether `channel` is a cache channel ([`CACHE_CHANNEL_PREFIXES`]).
+fn is_cache_channel(channel: &str) -> bool {
+    CACHE_CHANNEL_PREFIXES.iter().any(|p| channel.starts_with(p))
+}
 pub const PING_TYPE: &str = "pusher:ping";
 pub const PONG_TYPE: &str = "pusher:pong";
 pub const MEMBER_ADDED_TYPE: &str = "pusher_internal:member_added";
@@ -260,10 +271,13 @@ pub const ERROR_UNAUTHORIZED: i64 = 4009;
 pub const ERROR_GENERIC: i64 = 4200;
 pub const ERROR_CLIENT_EVENT_RATE_LIMITED: i64 = 4301;
 
-/// The event a subscription refused by a per-connection limit gets (D-200).
+/// The event a subscription refused by a per-connection limit (D-200) or for
+/// a cache channel (D-203) gets.
 pub const SUBSCRIPTION_LIMIT_ERROR_TYPE: &str = "pusher:subscription_error";
-/// The HTTP-like status of [`SUBSCRIPTION_LIMIT_ERROR_TYPE`].
+/// The HTTP-like status of [`SUBSCRIPTION_LIMIT_ERROR_TYPE`] for a limit.
 pub const SUBSCRIPTION_LIMIT_STATUS: u16 = 429;
+/// The HTTP-like status of [`SUBSCRIPTION_LIMIT_ERROR_TYPE`] for a cache channel.
+pub const CACHE_CHANNEL_STATUS: u16 = 400;
 
 /// Payload of `pusher:subscribe` / `pusher:unsubscribe` (upstream `PusherSubscriptionData`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -332,13 +346,20 @@ struct PusherErrorData<'a> {
     code: i64,
 }
 
-/// The data of a `pusher:subscription_error` (D-200).
+/// The data of a `pusher:subscription_error` (D-200, D-203), as the JSON
+/// string Pusher frames carry.
 #[derive(Serialize)]
 struct PusherSubscriptionErrorData<'a> {
     #[serde(rename = "type")]
     kind: &'a str,
     error: &'a str,
     status: u16,
+}
+
+impl PusherSubscriptionErrorData<'_> {
+    fn to_data(&self) -> String {
+        gojson::to_string(self)
+    }
 }
 
 /// Upstream `PusherConnectionData`.
@@ -372,7 +393,31 @@ fn error_frame(message: &str, code: i64) -> SentFrame {
 pub(crate) fn refused_subscription_frame(identifier: &str, error: &str) -> Option<SentFrame> {
     let channel = identifier_to_channel(identifier).ok().filter(|c| !c.is_empty())?;
     let data = PusherSubscriptionErrorData { kind: "LimitReached", error, status: SUBSCRIPTION_LIMIT_STATUS };
-    Some(frame(SUBSCRIPTION_LIMIT_ERROR_TYPE, Some(gojson::to_string(&data)), &channel))
+    Some(frame(SUBSCRIPTION_LIMIT_ERROR_TYPE, Some(data.to_data()), &channel))
+}
+
+/// The transmission refusing a subscription to a cache channel (D-203): the
+/// encoder sends it as `pusher:subscription_error` on the channel, with
+/// status 400.
+fn cache_channel_refusal(identifier: &str) -> String {
+    #[derive(Serialize)]
+    struct Event<'a> {
+        event: &'a str,
+        data: String,
+    }
+    #[derive(Serialize)]
+    struct Transmission<'a> {
+        identifier: &'a str,
+        message: Event<'a>,
+    }
+
+    let data = PusherSubscriptionErrorData {
+        kind: "UnsupportedChannel",
+        error: "cache channels are not supported",
+        status: CACHE_CHANNEL_STATUS,
+    };
+    let message = Event { event: SUBSCRIPTION_LIMIT_ERROR_TYPE, data: data.to_data() };
+    gojson::to_string(&Transmission { identifier, message })
 }
 
 /// What a Pusher client gets for a client event its rate limit refused
@@ -916,6 +961,16 @@ impl NodeController for Controller {
             return Outcome { result: Some(rejection()), error: None };
         }
 
+        if is_cache_channel(&stream) {
+            log_authorization_failed(sid, &format!("cache channel {stream:?} is not supported"));
+            let refusal = CommandResult {
+                status: Status::Failure,
+                transmissions: vec![cache_channel_refusal(identifier)],
+                ..Default::default()
+            };
+            return Outcome { result: Some(refusal), error: None };
+        }
+
         // With a public channel prefix, other public names are refused (D-168).
         let prefix = &self.conf.public_channel_prefix;
         if !requires_authorization(&stream) && !stream.starts_with(prefix.as_str()) {
@@ -1036,7 +1091,8 @@ impl Executor {
     fn verify_private_channel(&self, s: &Session, msg: &Message) -> Result<Option<StringMap>, String> {
         let channel = identifier_to_channel(&msg.identifier).map_err(|e| e.0)?;
 
-        if !requires_authorization(&channel) {
+        // The controller refuses cache channels, signed or not (D-203).
+        if !requires_authorization(&channel) || is_cache_channel(&channel) {
             return Ok(None);
         }
 

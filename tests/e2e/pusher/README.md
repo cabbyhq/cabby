@@ -13,6 +13,7 @@ as the Pusher server libraries sign them. The tests use only localhost.
 |---|---|
 | `public.test.js` | a public channel receives a REST event; an event with a `socket_id` skips that socket (`toOthers()`) |
 | `private.test.js` | private channel authorization; a bad signature (`pusher:error` 4009, nothing delivered); a 403 from the endpoint gives `pusher:subscription_error`* |
+| `cache.test.js` | a subscription to a cache channel (`cache-`, `private-cache-`, `private-encrypted-cache-`, `presence-cache-`), signed or not, gets `pusher:subscription_error` with status 400 and receives nothing |
 | `presence.test.js` | members, `member_added`, `member_removed` (unsubscribe, and disconnect after `--presence_ttl`); a duplicate subscribe with other `channel_data` is ignored and keeps the member data; a numeric `user_id` is the member with that id as text |
 | `client-events.test.js` | `client-*` events reach the other subscribers of private and presence channels, and are not delivered on public channels or from a socket not subscribed |
 | `reconnect.test.js` | after a restart of `cabby`, the client reconnects, resubscribes and receives events |

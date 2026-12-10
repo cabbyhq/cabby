@@ -1155,6 +1155,42 @@ fn deviation_d199_origin() {
     crate::node::test_support::assert_counted(&app.metrics, Some(DisconnectReason::Origin));
 }
 
+// --- D-203: cache channels ---
+
+/// Pins D-203: Cabby keeps no last event for Pusher cache channels, so a
+/// subscription to one (`cache-`, `private-cache-`,
+/// `private-encrypted-cache-`, `presence-cache-`), signed or not, gets
+/// `pusher:subscription_error` on its channel and receives nothing; other
+/// channels whose names merely contain `cache` are served as before.
+#[test]
+fn deviation_d203_cache_channels_are_refused() {
+    let app = app();
+    let (mut a, socket_id) = app.connect();
+    let refused = |channel: &str| {
+        format!(
+            r#"{{"event":"pusher:subscription_error","data":"{{\"type\":\"UnsupportedChannel\",\"error\":\"cache channels are not supported\",\"status\":400}}","channel":"{channel}"}}"#
+        )
+    };
+    for channel in ["cache-private-x", "cache-presence-x", "cache-x"] {
+        send(&mut a, &json!({"event": "pusher:subscribe", "data": {"channel": channel}}).to_string());
+        assert_eq!(refused(channel), recv(&mut a), "{channel}");
+    }
+    for channel in ["private-cache-x", "private-encrypted-cache-x"] {
+        assert_eq!(refused(channel), app.subscribe(&mut a, &socket_id, channel, None), "{channel}");
+    }
+    let member = r#"{"user_id":"10"}"#;
+    assert_eq!(refused("presence-cache-x"), app.subscribe(&mut a, &socket_id, "presence-cache-x", Some(member)));
+
+    let confirmed = app.subscribe(&mut a, &socket_id, "public-cache", None);
+    assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+    for channel in ["cache-private-x", "private-cache-x", "presence-cache-x"] {
+        app.trigger(channel, "missed");
+    }
+    app.trigger("public-cache", "marker");
+    assert_eq!(r#"{"event":"marker","data":"{}","channel":"public-cache"}"#, recv(&mut a));
+    assert_eq!(Vec::<String>::new(), app.users("presence-cache-x"));
+}
+
 // --- D-205: the socket id is the server's ---
 
 /// Pins D-205: with `request_id_as_session_id`, a Pusher connection still

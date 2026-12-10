@@ -23,7 +23,22 @@ The socket stays open and keeps its other subscriptions; the channel is not subs
 reports this frame as an `error` of the connection (`pusher.connection.bind('error', ...)`), not
 as the channel's `pusher:subscription_error`, so Laravel Echo's `.error()` callback does not run
 for it. `pusher:subscription_error` comes from the client when the application's authorization
-endpoint refuses the subscription (a 403, for example), before anything reaches Cabby.
+endpoint refuses the subscription (a 403, for example), before anything reaches Cabby, and from
+Cabby for a [cache channel](#cache-channels) or a per-connection limit.
+
+## Cache channels
+
+Cabby does not keep the last event of a channel, so it has no
+[cache channels](https://pusher.com/docs/channels/using_channels/cache-channels/). A subscription
+to a name starting with `cache-`, `private-cache-`, `private-encrypted-cache-` or `presence-cache-`
+is refused, signed or not, with
+
+```json
+{"event":"pusher:subscription_error","data":"{\"type\":\"UnsupportedChannel\",\"error\":\"cache channels are not supported\",\"status\":400}","channel":"cache-orders"}
+```
+
+pusher-js emits it on the channel (`channel.bind('pusher:subscription_error', ...)`, Laravel Echo's
+`.error()`); the channel is not subscribed. Use other names for these channels.
 
 ## Presence user ids
 

@@ -90,6 +90,11 @@ Differences from the AnyCable Go server are listed by ID in
   id is always one the server generates, and a valid `X-Request-ID` is logged as the session's
   `request_id`. Affected: setups that chose Pusher socket ids through `X-Request-ID`; read the
   socket id from `pusher:connection_established` instead (D-205).
+- **Breaking:** Pusher subscriptions to cache channels (names starting with `cache-`,
+  `private-cache-`, `private-encrypted-cache-` or `presence-cache-`) are refused with
+  `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
+  are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
+  subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-203).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener
