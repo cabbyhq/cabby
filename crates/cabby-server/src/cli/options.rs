@@ -301,6 +301,7 @@ pub fn new_config_from_cli_with(
     // TTLs beyond a year would overflow duration arithmetic (AnyCable 1.6.22).
     c.broker.validate().map_err(|e| CliError(e.message))?;
     check_api_secret(&c)?;
+    c.rpc.check_tls().map_err(CliError)?;
 
     if print_config {
         emit(&c.to_toml());

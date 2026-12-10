@@ -140,15 +140,31 @@ impl Config {
 
     /// The TLS client configuration when TLS is enabled (upstream `TLSConfig`).
     pub(crate) fn tls_config(&self, alpn: &[&[u8]]) -> Result<Option<Arc<rustls::ClientConfig>>, RpcError> {
-        if !self.tls_enabled() {
-            return Ok(None);
-        }
+        self.tls_enabled().then(|| self.client_tls(alpn)).transpose()
+    }
+
+    /// The TLS client configuration of these settings, whether TLS is enabled
+    /// or not: an `https://` host uses TLS in any case, with `tls_verify` and
+    /// `tls_root_ca` (D-205).
+    pub(crate) fn client_tls(&self, alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>, RpcError> {
         let options = crate::client_tls::TlsOptions {
             root_ca: self.tls_root_ca.clone(),
             verify: self.tls_verify,
             alpn: alpn.iter().map(|p| p.to_vec()).collect(),
         };
-        crate::client_tls::client_config(&options).map(Some).map_err(RpcError::Other)
+        crate::client_tls::client_config(&options).map_err(RpcError::Other)
+    }
+
+    /// Refuses TLS settings an `http://` HTTP RPC host would not use (D-205):
+    /// with TLS on, its calls would be sent without TLS.
+    pub fn check_tls(&self) -> Result<(), String> {
+        let plain_http = self.host.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
+        if self.implementation() == "http" && plain_http && self.tls_enabled() {
+            return Err("--rpc_host is an http:// URL, but RPC TLS is on (--rpc_enable_tls or --rpc_tls_root_ca): \
+                the calls would be sent without TLS. Use an https:// URL, or turn RPC TLS off"
+                .to_owned());
+        }
+        Ok(())
     }
 
     /// HTTP request timeout with the legacy fallbacks (ms).

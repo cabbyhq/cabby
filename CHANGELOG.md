@@ -105,6 +105,12 @@ Differences from the AnyCable Go server are listed by ID in
   `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
   are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
   subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-204).
+- An `https://` HTTP RPC host now follows `--rpc_tls_verify` and `--rpc_tls_root_ca` without
+  `--rpc_enable_tls`; before, it always verified against the system trust store (D-205).
+- **Breaking:** an `http://` `--rpc_host` with `--rpc_enable_tls` or `--rpc_tls_root_ca` now stops
+  the server at startup with an error; before, it started and sent the RPC calls without TLS.
+  Affected: configurations that set RPC TLS with an `http://` RPC URL. Set an `https://` URL, or
+  remove the TLS settings (D-205).
 - CORS responses of SSE now allow `GET` and `POST` with `Last-Event-ID` and `X-JID`, and those of
   Durable Streams allow `GET` and `HEAD` with `X-Signed`, `Last-Event-ID`, `If-None-Match` and
   `X-JID`, and expose `Stream-Next-Offset`, `Stream-Cursor`, `Stream-Up-To-Date` and `ETag` to

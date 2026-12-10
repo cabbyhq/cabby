@@ -589,6 +589,20 @@ AnyCable does not verify Redis certificates unless `--redis_tls_verify` is set; 
 them unless it is set to `false` (deviation D-138). `cabby --print-config` writes
 `tls_verify = true` or `tls_verify = false`.
 
+## RPC over TLS
+
+An `https://` `--rpc_host` (HTTP RPC) always uses TLS, and follows `--rpc_tls_verify` and
+`--rpc_tls_root_ca` whether `--rpc_enable_tls` is set or not: `--rpc_tls_verify=false` calls an
+application whose certificate is not trusted. An `http://` host with RPC TLS on
+(`--rpc_enable_tls`, or `--rpc_tls_root_ca`) stops the server at startup, since its calls would
+be sent without TLS:
+
+```text
+--rpc_host is an http:// URL, but RPC TLS is on (--rpc_enable_tls or --rpc_tls_root_ca): the calls would be sent without TLS. Use an https:// URL, or turn RPC TLS off
+```
+
+Use an `https://` URL, or remove the TLS settings (deviation D-205).
+
 ## Request body limits
 
 Request bodies of the HTTP broadcast endpoint and of the API are limited to 1 MiB by default;

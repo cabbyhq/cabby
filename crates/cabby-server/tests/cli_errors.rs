@@ -26,3 +26,29 @@ fn deviation_d018_malformed_metrics_tag_exits_1() {
         assert!(!stderr.contains("panicked"), "{stderr}");
     }
 }
+
+/// Pins D-205: an `http://` RPC host with TLS on (`--rpc_enable_tls`, or a
+/// root CA) stops the server, which would send the calls without TLS.
+#[test]
+fn deviation_d205_an_http_rpc_host_with_tls_exits_1() {
+    let host = "--rpc_host=http://localhost:3000/_anycable";
+    for (args, env) in [
+        (&[host, "--rpc_enable_tls"][..], &[][..]),
+        (&[host], &[("CABBY_RPC_ENABLE_TLS", "true")][..]),
+        (&[host, "--rpc_tls_root_ca=/etc/ssl/ca.pem"][..], &[][..]),
+    ] {
+        let (code, stderr) = cabby(args, env);
+        assert_eq!(code, Some(1), "{args:?} {env:?}: {stderr}");
+        assert!(
+            stderr.contains(
+                "--rpc_host is an http:// URL, but RPC TLS is on (--rpc_enable_tls or --rpc_tls_root_ca): \
+                 the calls would be sent without TLS. Use an https:// URL, or turn RPC TLS off"
+            ),
+            "{args:?} {env:?}: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+    for args in [&[host][..], &["--rpc_host=https://localhost:3000/_anycable", "--rpc_enable_tls"]] {
+        assert_eq!(Some(0), cabby(args, &[]).0, "{args:?}");
+    }
+}

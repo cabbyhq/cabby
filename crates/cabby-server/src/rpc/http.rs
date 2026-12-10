@@ -219,20 +219,9 @@ pub(crate) fn new_http_dialer(config: &Config) -> Result<Dialer, RpcError> {
 impl HttpService {
     pub fn new(config: &Config) -> Result<Self, RpcError> {
         let origin = Origin::parse(&config.host).map_err(RpcError::Other)?;
-        let tls = match config.tls_config(&[b"http/1.1"])? {
-            Some(tls) => Some(tls),
-            // An https URL without explicit TLS settings uses the defaults.
-            None if origin.https => Some(
-                crate::client_tls::client_config(&crate::client_tls::TlsOptions {
-                    root_ca: String::new(),
-                    verify: true,
-                    alpn: vec![b"http/1.1".to_vec()],
-                })
-                .map_err(RpcError::Other)?,
-            ),
-            None => None,
-        };
-        let tls = if origin.https { tls } else { None };
+        // An https URL uses TLS with the TLS settings, enabled or not (D-205);
+        // an http URL with TLS on is refused at start-up (`Config::check_tls`).
+        let tls = if origin.https { Some(config.client_tls(&[b"http/1.1"])?) } else { None };
         // Go's zero `MaxIdleConnsPerHost` means its default of 2.
         let max_idle = usize::try_from(config.concurrency).ok().filter(|c| *c > 0).unwrap_or(2);
         let timeout = u64::try_from(config.request_timeout).ok().filter(|t| *t > 0).map(Duration::from_millis);
@@ -492,6 +481,66 @@ mod tests {
         let default: protos::CommandResponse =
             service(addr, 0).perform(&Context::default(), "command", b"{}".to_vec()).await.expect("16 MiB by default");
         assert_eq!(1, default.status);
+    }
+
+    /// An HTTPS server with the self-signed `server.crt` (for `localhost`)
+    /// that answers every request with `{"status":1}`.
+    async fn serve_self_signed() -> std::net::SocketAddr {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let cert = CertificateDer::from_pem_file(format!("{fixtures}/server.crt")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(format!("{fixtures}/server.key")).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(sock).await else { return };
+                    let (mut buf, mut seen) = ([0u8; 4096], Vec::new());
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body = br#"{"status":1}"#;
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let _ = tls.write_all(&[head.as_bytes(), body].concat()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Pins D-205: an `https://` host follows `tls_verify` without
+    /// `enable_tls`: with `tls_verify = false` a server whose certificate is
+    /// not trusted is called; with the default, it is refused.
+    #[tokio::test]
+    async fn deviation_d205_an_https_host_follows_tls_verify() {
+        let addr = serve_self_signed().await;
+        let call = |tls_verify: bool| {
+            let mut config = Config::new();
+            config.host = format!("https://localhost:{}", addr.port());
+            config.tls_verify = tls_verify;
+            let service = HttpService::new(&config).expect("a service");
+            async move { service.perform::<protos::CommandResponse>(&Context::default(), "command", b"{}".to_vec()).await }
+        };
+        let unverified = call(false).await.expect("tls_verify = false calls a server that is not trusted");
+        assert_eq!(1, unverified.status);
+        let err = call(true).await.expect_err("an untrusted certificate is refused by default");
+        assert!(matches!(&err, ClientError::Status(s) if s.code == Code::Unauthenticated), "{err}");
     }
 
     /// Pins D-132: every metadata pair is sent as `x-cabby-meta-<key>` and as
