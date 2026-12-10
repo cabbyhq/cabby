@@ -1253,6 +1253,12 @@ fn deviation_d204_rest_requests_are_checked_as_pusher_defines() {
     assert_eq!(401, call(&api, "POST", &unsigned, event).0, "a parameter left out of the signature");
     let unsigned = format!("{}&info=user_count", signed_target(&conf, "GET", users, None));
     assert_eq!(401, call(&api, "GET", &unsigned, b"").0, "a parameter left out of the signature");
+    // A repeated key is signed in the order it was sent: parameters sort by key only.
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let query = format!("auth_key={}&auth_timestamp={ts}&auth_version=1.0&x=2&x=1", conf.app_key);
+    let signature = Verifier::new(&conf.app_key, &conf.secret).sign(&format!("GET\n{users}\n{query}"));
+    let repeated = format!("{users}?{query}&auth_signature={signature}");
+    assert_eq!(200, call(&api, "GET", &repeated, b"").0, "a repeated key signed in the order sent");
     let signed = signed_target(&conf, "POST", "/apps/app/events", Some(event));
     for pair in ["a;b=1", "x=%zz"] {
         assert_eq!(401, call(&api, "POST", &format!("{signed}&{pair}"), event).0, "the query pair {pair}");

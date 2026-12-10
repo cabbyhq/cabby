@@ -16,7 +16,7 @@ as the Pusher server libraries (pusher-http-node) sign them. The tests use only 
 | `cache.test.js` | a subscription to a cache channel (`cache-`, `private-cache-`, `private-encrypted-cache-`, `presence-cache-`), signed or not, gets `pusher:subscription_error` with status 400 and receives nothing |
 | `presence.test.js` | members, `member_added`, `member_removed` (unsubscribe, and disconnect after `--presence_ttl`); a duplicate subscribe with other `channel_data` is ignored and keeps the member data; a numeric `user_id` is the member with that id as text |
 | `client-events.test.js` | `client-*` events reach the other subscribers of private and presence channels, and are not delivered on public channels or from a socket not subscribed |
-| `rest.test.js` | REST requests signed as the Pusher server libraries sign them (with `info` and `filter_by_prefix`) are accepted; an unsigned parameter, another `auth_key` or `auth_version` is 401, a path that is not an endpoint 404, an event with more than 100 channels 400 |
+| `rest.test.js` | REST requests signed as the Pusher server libraries sign them, every query parameter included, are accepted; an unsigned parameter, another `auth_key` or `auth_version` is 401, a path that is not an endpoint 404, an event with more than 100 channels 400 |
 | `reconnect.test.js` | after a restart of `cabby`, the client reconnects, resubscribes and receives events |
 | `echo.test.js` | `Echo.channel`, `Echo.private` and `Echo.join` with `listen`, `whisper`, `listenForWhisper`, `here`, `joining` and `leaving`; `error` on a 403* |
 
