@@ -33,6 +33,10 @@ impl PartialEq for DialFun {
     }
 }
 
+/// The error of an `http://` HTTP RPC host with TLS on (D-209).
+pub(crate) const HTTP_HOST_WITH_TLS: &str = "--rpc_host is an http:// URL, but RPC TLS is on (--rpc_enable_tls or \
+--rpc_tls_root_ca): the calls would be sent without TLS. Use an https:// URL, or turn RPC TLS off";
+
 /// RPC controller configuration. Durations are milliseconds, as upstream; signed
 /// integers keep upstream sentinels (`wait_timeout = -1`: use the command timeout).
 /// `Debug` shows the host as the start log does and the secrets as `***`
@@ -208,9 +212,7 @@ impl Config {
     pub fn check_tls(&self) -> Result<(), String> {
         let plain_http = self.host.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));
         if self.implementation() == "http" && plain_http && self.tls_enabled() {
-            return Err("--rpc_host is an http:// URL, but RPC TLS is on (--rpc_enable_tls or --rpc_tls_root_ca): \
-                the calls would be sent without TLS. Use an https:// URL, or turn RPC TLS off"
-                .to_owned());
+            return Err(HTTP_HOST_WITH_TLS.to_owned());
         }
         Ok(())
     }

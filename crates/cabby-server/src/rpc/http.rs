@@ -218,10 +218,13 @@ pub(crate) fn new_http_dialer(config: &Config) -> Result<Dialer, RpcError> {
 
 impl HttpService {
     pub fn new(config: &Config) -> Result<Self, RpcError> {
-        config.check_tls().map_err(RpcError::Other)?;
         let origin = Origin::parse(&config.host).map_err(RpcError::Other)?;
         // An https URL uses TLS with the TLS settings, enabled or not (D-209);
-        // an http URL with TLS on is refused above (`Config::check_tls`).
+        // an http URL with TLS on is refused, whatever implementation the
+        // settings name.
+        if !origin.https && config.tls_enabled() {
+            return Err(RpcError::Other(super::config::HTTP_HOST_WITH_TLS.to_owned()));
+        }
         let tls = if origin.https { Some(config.client_tls(&[b"http/1.1"])?) } else { None };
         // Go's zero `MaxIdleConnsPerHost` means its default of 2.
         let max_idle = usize::try_from(config.concurrency).ok().filter(|c| *c > 0).unwrap_or(2);
@@ -550,6 +553,10 @@ mod tests {
     fn deviation_d209_an_http_host_with_tls_is_refused() {
         let config = Config { host: "http://localhost:3000/rpc".into(), enable_tls: true, ..Config::new() };
         let err = HttpService::new(&config).expect_err("refused");
+        assert!(err.to_string().starts_with("--rpc_host is an http:// URL, but RPC TLS is on"), "{err}");
+        // Whatever implementation the settings name.
+        let grpc = Config { implementation: "grpc".into(), ..config };
+        let err = HttpService::new(&grpc).expect_err("refused");
         assert!(err.to_string().starts_with("--rpc_host is an http:// URL, but RPC TLS is on"), "{err}");
     }
 

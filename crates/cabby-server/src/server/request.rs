@@ -458,14 +458,28 @@ pub fn write_cors_headers_with(headers: &mut http::HeaderMap, origin: &str, orig
         headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
     }
     headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(cors.allow_headers));
-    if let Some(expose) = cors.expose_headers {
-        headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(expose));
-    }
+    match cors.expose_headers {
+        Some(expose) => headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(expose)),
+        None => headers.remove(ACCESS_CONTROL_EXPOSE_HEADERS),
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A policy without exposed headers leaves none in the map, as the other
+    /// headers it writes replace the ones the map had.
+    #[test]
+    fn cors_headers_replace_the_exposed_headers() {
+        let mut headers = http::HeaderMap::new();
+        let origins = AllowedOrigins::new("");
+        let exposing = Cors { expose_headers: Some("ETag"), ..Cors::DEFAULT };
+        write_cors_headers_with(&mut headers, "https://a.example", &origins, &exposing);
+        assert_eq!("ETag", headers[http::header::ACCESS_CONTROL_EXPOSE_HEADERS]);
+        write_cors_headers_with(&mut headers, "https://a.example", &origins, &Cors::DEFAULT);
+        assert!(!headers.contains_key(http::header::ACCESS_CONTROL_EXPOSE_HEADERS), "{headers:?}");
+    }
 
     /// Low (HTTP framing): Go's `url.QueryUnescape` needs two hex digits after
     /// `%`; a pair with an invalid escape such as `%+f` is skipped. Before,
