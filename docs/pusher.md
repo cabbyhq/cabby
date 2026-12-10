@@ -17,10 +17,10 @@ the official server libraries do: `auth_key` is the application key, `auth_versi
 `auth_timestamp` is within 600 seconds of the server's clock, every query parameter is signed
 (keys lowercased, sorted, unescaped) by the one `auth_signature`, and a `POST` carries `body_md5`;
 a request that fails a check, or whose query does not parse, is `401`, and a `POST` without
-`body_md5` is refused before its body is read. An event names at most 100 channels; more is `400` and nothing is broadcast. `info` in an
-events body is accepted and ignored: the answer is always `{}`. `GET /apps/<app_id>/channels`,
-`GET /apps/<app_id>/channels/<channel>` and `POST /apps/<app_id>/users/<user_id>/terminate_connections`
-are not served.
+`body_md5` is refused before its body is read. An event names at most 100 channels; more is `400`
+and nothing is broadcast. `info` in an events body is accepted and ignored: the answer is always
+`{}`. `GET /apps/<app_id>/channels`, `GET /apps/<app_id>/channels/<channel>` and
+`POST /apps/<app_id>/users/<user_id>/terminate_connections` are not served.
 
 ## Private and presence subscriptions
 
@@ -54,7 +54,9 @@ is refused, signed or not, with
 ```
 
 pusher-js emits it on the channel (`channel.bind('pusher:subscription_error', ...)`, Laravel Echo's
-`.error()`); the channel is not subscribed. Use other names for these channels.
+`.error()`); the channel is not subscribed. Use other names for these channels. Events sent over
+the REST API to a cache channel name are accepted and reach no one, as no client can subscribe to
+it.
 
 ## Presence user ids
 
