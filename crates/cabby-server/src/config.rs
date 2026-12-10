@@ -838,7 +838,7 @@ mod tests {
         /// `stream_stall_timeout` (D-202) settings, the `[app]`
         /// `whisper_compat_0_5` and `shutdown_drain_window` settings and per-connection limits
         /// (D-200), the `[redis_pubsub]` `channel_prefix` setting and the
-        /// `[pusher]` `public_channel_prefix` and `[http_broadcast]` `host` (D-207)
+        /// `[pusher]` `public_channel_prefix` and `[http_broadcast]` `host` (D-211)
         /// settings (commented out), under
         /// Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
@@ -856,7 +856,7 @@ mod tests {
         /// `shutdown_drain_window` settings and
         /// per-connection limits (D-200), the `[redis_pubsub]`
         /// `channel_prefix` setting and the `[pusher]`
-        /// `public_channel_prefix` and `[http_broadcast]` `host` (D-207)
+        /// `public_channel_prefix` and `[http_broadcast]` `host` (D-211)
         /// settings (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
         /// limit on NATS reconnect attempts (`-1`, D-151).
@@ -868,9 +868,9 @@ mod tests {
             assert_eq!(c.to_toml(), fixture("plain_values.expected.toml"));
         }
 
-        /// Pins D-207: `[http_broadcast]` `host` loads and prints back.
+        /// Pins D-211: `[http_broadcast]` `host` loads and prints back.
         #[test]
-        fn deviation_d207_http_broadcast_host_loads_back() {
+        fn deviation_d211_http_broadcast_host_loads_back() {
             let mut c = Config::new();
             c.load_from_str("[http_broadcast]\nhost = \"10.0.0.7\"\n").unwrap();
             assert_eq!("10.0.0.7", c.http_broadcast.host);

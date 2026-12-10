@@ -220,7 +220,7 @@ impl HttpService {
     pub fn new(config: &Config) -> Result<Self, RpcError> {
         config.check_tls().map_err(RpcError::Other)?;
         let origin = Origin::parse(&config.host).map_err(RpcError::Other)?;
-        // An https URL uses TLS with the TLS settings, enabled or not (D-205);
+        // An https URL uses TLS with the TLS settings, enabled or not (D-209);
         // an http URL with TLS on is refused above (`Config::check_tls`).
         let tls = if origin.https { Some(config.client_tls(&[b"http/1.1"])?) } else { None };
         // Go's zero `MaxIdleConnsPerHost` means its default of 2.
@@ -525,11 +525,11 @@ mod tests {
         addr
     }
 
-    /// Pins D-205: an `https://` host follows `tls_verify` without
+    /// Pins D-209: an `https://` host follows `tls_verify` without
     /// `enable_tls`: with `tls_verify = false` a server whose certificate is
     /// not trusted is called; with the default, it is refused.
     #[tokio::test]
-    async fn deviation_d205_an_https_host_follows_tls_verify() {
+    async fn deviation_d209_an_https_host_follows_tls_verify() {
         let addr = serve_self_signed().await;
         let call = |tls_verify: bool| {
             let mut config = Config::new();
@@ -544,10 +544,10 @@ mod tests {
         assert!(matches!(&err, ClientError::Status(s) if s.code == Code::Unauthenticated), "{err}");
     }
 
-    /// Pins D-205 for embedders: an `http://` host with TLS on is refused
+    /// Pins D-209 for embedders: an `http://` host with TLS on is refused
     /// when the service is built, as at startup.
     #[test]
-    fn deviation_d205_an_http_host_with_tls_is_refused() {
+    fn deviation_d209_an_http_host_with_tls_is_refused() {
         let config = Config { host: "http://localhost:3000/rpc".into(), enable_tls: true, ..Config::new() };
         let err = HttpService::new(&config).expect_err("refused");
         assert!(err.to_string().starts_with("--rpc_host is an http:// URL, but RPC TLS is on"), "{err}");

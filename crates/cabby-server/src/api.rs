@@ -364,7 +364,7 @@ impl Server {
     }
 
     /// [`Server::presence_users`] with the CORS headers of `GET` requests, and
-    /// preflights answered, with `cors_headers` (D-204).
+    /// preflights answered, with `cors_headers` (D-208).
     fn presence(&self, req: &HttpRequest, path: &str) -> HttpResponse {
         const CORS: Cors = Cors { allow_methods: "GET, OPTIONS", ..Cors::DEFAULT };
         let mut cors = HttpResponse::default();

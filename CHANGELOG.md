@@ -111,18 +111,18 @@ Differences from the AnyCable Go server are listed by ID in
   `[http_broadcast]`) sets the address; on a port another endpoint uses (the main port, the API,
   the Pusher API, metrics) the endpoint keeps listening on `--host`. Affected: setups that broadcast over HTTP without a secret
   from another host or container, the Docker image included. Set a secret
-  (`--broadcast_key` or `--secret`), or `--http_broadcast_host=0.0.0.0` (D-207).
+  (`--broadcast_key` or `--secret`), or `--http_broadcast_host=0.0.0.0` (D-211).
 - An `https://` HTTP RPC host now follows `--rpc_tls_verify` and `--rpc_tls_root_ca` without
-  `--rpc_enable_tls`; before, it always verified against the system trust store (D-205).
+  `--rpc_enable_tls`; before, it always verified against the system trust store (D-209).
 - **Breaking:** an `http://` `--rpc_host` with `--rpc_enable_tls` or `--rpc_tls_root_ca` now stops
   the server at startup with an error; before, it started and sent the RPC calls without TLS.
   Affected: configurations that set RPC TLS with an `http://` RPC URL. Set an `https://` URL, or
-  remove the TLS settings (D-205).
+  remove the TLS settings (D-209).
 - CORS responses of SSE now allow `GET` and `POST` with `Last-Event-ID` and `X-JID`, and those of
   Durable Streams allow `GET` and `HEAD` with `X-Signed`, `Last-Event-ID`, `If-None-Match` and
   `X-JID`, and expose `Stream-Next-Offset`, `Stream-Cursor`, `Stream-Up-To-Date` and `ETag` to
   scripts. With `cors_headers`, the API's presence endpoint now answers preflights and sends CORS
-  headers, as the publish endpoint does (D-204).
+  headers, as the publish endpoint does (D-208).
 - **Breaking:** SSE requests (`GET`, and `POST` with any body type) and Durable Streams reads with
   an `Origin` that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do, before
   the application is called; they count as `disconnects_total{reason="origin"}`. With
@@ -130,7 +130,7 @@ Differences from the AnyCable Go server are listed by ID in
   `Sec-Fetch-Site: cross-site`. Other requests without `Origin` and preflight requests are answered
   as before. Affected: a site's own pages that `POST` to the SSE path when the list names only other
   origins; requests with `Origin: null`, also with `*`; other clients that set `Origin`. Add the
-  origin to `--allowed_origins` (D-203).
+  origin to `--allowed_origins` (D-207).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener
@@ -238,10 +238,10 @@ Differences from the AnyCable Go server are listed by ID in
   `password=` value); before, `postgres://alice:Qx7m@Zp9L/wK4j@db:5432/app` was described as
   `Zp9L:5432/wK4j@db:5432/app`. `Debug` output of the RPC and Postgres settings and of the RPC
   controller no longer shows the passwords or the RPC secrets, and an RPC host that names no
-  implementation is no longer quoted (D-206).
+  implementation is no longer quoted (D-210).
 - A gRPC `--rpc_host` with a user name or password (`grpc://user:password@host:50051`) now stops
   the server at startup with an error that leaves them out; before, it started and kept trying to
-  resolve a host name made of them (D-206).
+  resolve a host name made of them (D-210).
 - SSE and Durable Streams: a live stream (an SSE read or a Durable Streams SSE read) has no time
   limit for a client that takes no bytes, so a client that keeps reading keeps its stream, also
   with its 1 MiB queue full (D-202); one that reads more slowly than its stream sends still falls

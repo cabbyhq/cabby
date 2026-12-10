@@ -428,7 +428,7 @@ pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: 
 /// requests without cookies or authorization. Headers the map already had are
 /// replaced: a denied origin gets no `Access-Control-Allow-Origin`, an origin
 /// no entry names no credentials header. The methods, request headers and
-/// exposed headers are `cors`'s (D-204 for SSE, Durable Streams and the API's
+/// exposed headers are `cors`'s (D-208 for SSE, Durable Streams and the API's
 /// presence endpoint).
 pub fn write_cors_headers_with(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins, cors: &Cors) {
     use http::HeaderValue;

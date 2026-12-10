@@ -36,7 +36,7 @@ pub struct HttpConfig {
     pub max_body_size: i64,
 }
 
-/// Where an endpoint without a secret listens unless told otherwise (D-207).
+/// Where an endpoint without a secret listens unless told otherwise (D-211).
 pub const LOOPBACK_HOST: &str = "127.0.0.1";
 
 /// Upstream `defaultHTTPPath`.
@@ -72,7 +72,7 @@ impl HttpConfig {
 
     /// The address the endpoint listens on: `host` when set, else the main
     /// server's `server_host` with a secret, else the loopback address only
-    /// (D-207).
+    /// (D-211).
     pub fn listen_host<'a>(&'a self, server_host: &'a str) -> &'a str {
         if !self.host.is_empty() {
             &self.host
@@ -175,7 +175,7 @@ const OPEN_BROADCAST_ENDPOINT: &str = "anyone who can reach it can broadcast to 
 clients; set --broadcast_key or --secret to require authorization";
 
 /// The startup record of an endpoint without a secret that listens on the
-/// loopback address (D-207).
+/// loopback address (D-211).
 const LOOPBACK_ONLY: &str = "The HTTP broadcast endpoint has no secret, so it accepts requests from this \
 host only; set --broadcast_key or --secret, or --http_broadcast_host to listen on other addresses";
 
@@ -735,10 +735,10 @@ mod tests {
         fn handle_pubsub(&self, _json: &[u8]) {}
     }
 
-    /// Pins D-207: without a secret the endpoint listens on the loopback
+    /// Pins D-211: without a secret the endpoint listens on the loopback
     /// address unless a host is set; with one, on the main server's host.
     #[test]
-    fn deviation_d207_the_endpoint_without_a_secret_listens_on_loopback() {
+    fn deviation_d211_the_endpoint_without_a_secret_listens_on_loopback() {
         let open = HttpConfig::new();
         assert_eq!(LOOPBACK_HOST, open.listen_host("0.0.0.0"));
         let secured = HttpConfig { secret: "s".into(), ..HttpConfig::new() };

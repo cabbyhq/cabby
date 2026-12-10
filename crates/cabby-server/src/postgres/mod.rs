@@ -48,7 +48,7 @@ const LONGEST_CHANNEL_SUFFIX: usize = "_cmd".len();
 pub const SHARDS: usize = 16;
 
 /// `[postgres]`: the PostgreSQL connection and the names Cabby uses in it.
-/// `Debug` shows the URL as records do (D-206).
+/// `Debug` shows the URL as records do (D-210).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PostgresConfig {
     /// Connection URI (`postgres://user:password@host:5432/db?sslmode=require`)

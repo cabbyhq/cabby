@@ -27,10 +27,10 @@ fn deviation_d018_malformed_metrics_tag_exits_1() {
     }
 }
 
-/// Pins D-205: an `http://` RPC host with TLS on (`--rpc_enable_tls`, or a
+/// Pins D-209: an `http://` RPC host with TLS on (`--rpc_enable_tls`, or a
 /// root CA) stops the server, which would send the calls without TLS.
 #[test]
-fn deviation_d205_an_http_rpc_host_with_tls_exits_1() {
+fn deviation_d209_an_http_rpc_host_with_tls_exits_1() {
     let host = "--rpc_host=http://localhost:3000/_anycable";
     for (args, env) in [
         (&[host, "--rpc_enable_tls"][..], &[][..]),

@@ -1262,7 +1262,7 @@ origin, so pages on any site can open WebSocket connections too (set allowed_ori
 /// The startup warning about who may connect, with whether it carries
 /// `context=config`: upstream's public mode line, which also says when every
 /// origin is allowed, or else [`every_origin_warning`] when every origin is.
-/// Where the HTTP broadcast endpoint listens (D-207), and a warning when
+/// Where the HTTP broadcast endpoint listens (D-211), and a warning when
 /// `--http_broadcast_host` is ignored. On a port another endpoint is
 /// configured on (the main server, the API, the Pusher API, the metrics
 /// endpoint) it shares that endpoint's server, on `--host`; elsewhere it
@@ -1439,12 +1439,12 @@ mod tests {
         c
     }
 
-    /// Pins D-207: the HTTP broadcast endpoint listens on 127.0.0.1 without a
+    /// Pins D-211: the HTTP broadcast endpoint listens on 127.0.0.1 without a
     /// secret and on `--host` with one, or on `--http_broadcast_host`; on a
     /// port another endpoint is configured on it takes `--host`, and an
     /// `--http_broadcast_host` that differs is ignored with a warning.
     #[test]
-    fn deviation_d207_where_the_http_broadcast_endpoint_listens() {
+    fn deviation_d211_where_the_http_broadcast_endpoint_listens() {
         let host = |args: &[&str], metrics_port: Option<i64>| {
             let args = [&["cabby", "--host=0.0.0.0", "--port=8080"][..], args].concat();
             http_broadcast_host(&cli_config(&args), metrics_port)

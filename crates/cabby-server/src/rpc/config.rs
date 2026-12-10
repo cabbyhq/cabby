@@ -36,7 +36,7 @@ impl PartialEq for DialFun {
 /// RPC controller configuration. Durations are milliseconds, as upstream; signed
 /// integers keep upstream sentinels (`wait_timeout = -1`: use the command timeout).
 /// `Debug` shows the host as the start log does and the secrets as `***`
-/// (D-206).
+/// (D-210).
 #[derive(Clone, PartialEq)]
 pub struct Config {
     /// RPC instance host (`host:port`, `grpc://`, `grpc-list://a,b`, `dns:///`, `http(s)://`).
@@ -177,7 +177,7 @@ impl Config {
                 "http" | "https" => "http".to_owned(),
                 _ => "grpc".to_owned(),
             },
-            // Without the host, which may hold a password (D-206).
+            // Without the host, which may hold a password (D-210).
             _ => "<invalid RPC host>".to_owned(),
         }
     }
@@ -193,7 +193,7 @@ impl Config {
 
     /// The TLS client configuration of these settings, whether TLS is enabled
     /// or not: an `https://` host uses TLS in any case, with `tls_verify` and
-    /// `tls_root_ca` (D-205).
+    /// `tls_root_ca` (D-209).
     pub(crate) fn client_tls(&self, alpn: &[&[u8]]) -> Result<Arc<rustls::ClientConfig>, RpcError> {
         let options = crate::client_tls::TlsOptions {
             root_ca: self.tls_root_ca.clone(),
@@ -203,7 +203,7 @@ impl Config {
         crate::client_tls::client_config(&options).map_err(RpcError::Other)
     }
 
-    /// Refuses TLS settings an `http://` HTTP RPC host would not use (D-205):
+    /// Refuses TLS settings an `http://` HTTP RPC host would not use (D-209):
     /// with TLS on, its calls would be sent without TLS.
     pub fn check_tls(&self) -> Result<(), String> {
         let plain_http = self.host.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"));

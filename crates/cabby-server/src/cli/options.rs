@@ -1797,10 +1797,10 @@ mod tests {
         assert!(out.contains("DEPRECATION WARNING: turbo_rails_key option is deprecated\n"), "{out}");
     }
 
-    /// Pins D-207: `--http_broadcast_host` and `CABBY_HTTP_BROADCAST_HOST`
+    /// Pins D-211: `--http_broadcast_host` and `CABBY_HTTP_BROADCAST_HOST`
     /// set the host as given; empty by default, it is picked at startup.
     #[test]
-    fn deviation_d207_http_broadcast_host() {
+    fn deviation_d211_http_broadcast_host() {
         let host = |args: &[&str], env: &[(&str, &str)]| run(args, env).0.unwrap().0.http_broadcast.host;
         for secret in [&[][..], &["--secret=s"][..]] {
             assert_eq!("", host(&[&["--host=0.0.0.0"][..], secret].concat(), &[]));

@@ -336,7 +336,7 @@ impl GrpcClient {
         resolver: Resolver,
         min_resolution_interval: Duration,
     ) -> Result<Self, RpcError> {
-        // Texts show the host as the start log does (D-206).
+        // Texts show the host as the start log does (D-210).
         let targets = parse_targets(&config.host);
         if targets.is_empty() {
             return Err(RpcError::Other(format!("invalid RPC host: {}", super::logged_host(&config.host))));

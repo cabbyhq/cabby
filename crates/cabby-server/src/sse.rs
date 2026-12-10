@@ -865,7 +865,7 @@ fn new_sse_session(
 
 pub use crate::server::SharedHeadersExtractor;
 
-/// The CORS headers of the endpoint's responses (D-204): `GET` and `POST`,
+/// The CORS headers of the endpoint's responses (D-208): `GET` and `POST`,
 /// with the `Last-Event-ID` of a reconnection and the default token header.
 const CORS: server::Cors = server::Cors {
     allow_methods: "GET, POST, OPTIONS",
@@ -1150,7 +1150,7 @@ impl Handler {
                 return None;
             }
 
-            // A page on an origin that is not allowed, as a WebSocket upgrade (D-203).
+            // A page on an origin that is not allowed, as a WebSocket upgrade (D-207).
             if self.allowed_hosts.refuses(&origin, &header(req, "Sec-Fetch-Site")) {
                 crate::metrics::log(Level::Debug, "request origin not allowed", &[transport_attr()]);
                 DisconnectReason::Origin.count(self.node.instrumenter().as_ref());
@@ -1837,7 +1837,7 @@ mod tests {
     }
 
     /// A preflight from an origin that is not allowed is answered 200 without
-    /// `Access-Control-Allow-Origin` (the request it announces gets 403, D-203),
+    /// `Access-Control-Allow-Origin` (the request it announces gets 403, D-207),
     /// and without waiting for the body its headers announce.
     #[test]
     fn deviation_d096_a_preflight_is_answered_without_its_body() {
@@ -1864,14 +1864,14 @@ mod tests {
         });
     }
 
-    /// Pins D-203 on SSE: a GET, and a POST with a `text/plain` body (which a
+    /// Pins D-207 on SSE: a GET, and a POST with a `text/plain` body (which a
     /// page sends without a preflight), from an origin `allowed_origins` does
     /// not allow, or without `Origin` but marked `Sec-Fetch-Site: cross-site`,
     /// are answered 403 before sign-in, without waiting for the body, and
     /// counted as `origin`. Requests from an allowed origin, or with no
     /// `Origin` otherwise, stream as before.
     #[test]
-    fn deviation_d203_a_request_from_a_disallowed_origin_is_refused() {
+    fn deviation_d207_a_request_from_a_disallowed_origin_is_refused() {
         let mut config = Config::new();
         config.allowed_origins = "https://a.example".into();
         let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
@@ -1903,11 +1903,11 @@ mod tests {
         assert_eq!(3, sign_ins());
     }
 
-    /// Pins D-204 on SSE: a preflight lets a page on an allowed origin send a
+    /// Pins D-208 on SSE: a preflight lets a page on an allowed origin send a
     /// GET with `Last-Event-ID` and the token header, and a POST with a JSON
     /// body.
     #[test]
-    fn deviation_d204_a_preflight_allows_what_a_page_sends() {
+    fn deviation_d208_a_preflight_allows_what_a_page_sends() {
         use crate::server::tests::support::assert_preflight_allows;
         let mut config = Config::new();
         config.allowed_origins = "https://a.example".into();

@@ -1,5 +1,5 @@
 //! Where the main server and the HTTP broadcast endpoint listen, observed
-//! through the server binary and its start-up lines (D-207): presets that pick
+//! through the server binary and its start-up lines (D-211): presets that pick
 //! the host, and an `--http_broadcast_host` on the main port.
 
 use std::time::{Duration, Instant};
@@ -39,17 +39,17 @@ fn assert_announced(out: &str, what: &str, host: &str, port: u16) {
 
 fn cabby_only() {
     if backend() == Backend::Go {
-        unimplemented!("not_observable: --http_broadcast_host is a Cabby setting (D-207)");
+        unimplemented!("not_observable: --http_broadcast_host is a Cabby setting (D-211)");
     }
 }
 
-/// Pins D-207 with a preset: the Heroku preset sets the host to `0.0.0.0`,
+/// Pins D-211 with a preset: the Heroku preset sets the host to `0.0.0.0`,
 /// and with a secret the main server, which the broadcast endpoint shares,
 /// listens there, as in Go; a broadcast endpoint on its own port listens there
 /// too.
 /// external-for: config/presets_test.go#TestHerokuPresets
 #[test]
-fn deviation_d207_a_preset_with_a_secret_keeps_its_host() {
+fn deviation_d211_a_preset_with_a_secret_keeps_its_host() {
     let shared = SutOptions { host: "", separate_broadcast_port: false, ..SutOptions::default() };
     let sut = start(&["--noauth", "--secret=s"], &HEROKU_ENV, shared);
     let out = started_output(&sut);
@@ -63,12 +63,12 @@ fn deviation_d207_a_preset_with_a_secret_keeps_its_host() {
     assert_announced(&out, "Accept broadcast requests", "0.0.0.0", sut.broadcast_port);
 }
 
-/// Pins D-207: on the main port the broadcast endpoint shares the main
+/// Pins D-211: on the main port the broadcast endpoint shares the main
 /// server, whose host `--http_broadcast_host` does not change, either way;
 /// Cabby logs one warning that the setting is ignored.
 /// regression-for: broadcast/http_test.go#TestHttpHandler
 #[test]
-fn deviation_d207_the_main_port_keeps_the_main_host() {
+fn deviation_d211_the_main_port_keeps_the_main_host() {
     cabby_only();
     for (host, broadcast_host) in [("127.0.0.1", "0.0.0.0"), ("0.0.0.0", "127.0.0.1")] {
         let options = SutOptions { host, separate_broadcast_port: false, ..SutOptions::default() };

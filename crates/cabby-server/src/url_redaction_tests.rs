@@ -453,7 +453,7 @@ const D206_TEMPLATES: &[(&str, &str)] = &[
 /// values and `Debug` output. `clients` adds the texts of the RPC clients,
 /// which take longer to build (an `https://` client loads the system's CAs),
 /// and the `Debug` output of the Postgres settings (which parse the URL again).
-fn d206_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String)> {
+fn d210_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if kind == "postgres" {
         match crate::postgres::connect::parse(raw) {
@@ -502,7 +502,7 @@ fn d206_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String
 /// The generated passwords: three distinctive parts joined and framed by the
 /// characters that end, split, escape or quote parts of a URL or a text
 /// (14,400 in all).
-fn d206_generated_passwords() -> Vec<String> {
+fn d210_generated_passwords() -> Vec<String> {
     const OUTER: &[&str] = &["", "@", "/", "?", "#", ":", "&", "`", "\"", " "];
     const INNER: &[&str] = &["", "@", "/", "?", "#", ",", "=", "%", "@/", "`", "\"", "'"];
     let mut out = Vec::with_capacity(OUTER.len() * INNER.len() * INNER.len() * OUTER.len());
@@ -530,9 +530,9 @@ fn d093_still_shown(kind: &str, raw: &str) -> bool {
 /// The texts of `template` for `passwords` that show part of a password: 3 or
 /// more consecutive characters of it that the same texts do not hold for
 /// another password.
-fn d206_shown_pieces(kind: &str, template: &str, passwords: &[String], clients: bool) -> Vec<String> {
+fn d210_shown_pieces(kind: &str, template: &str, passwords: &[String], clients: bool) -> Vec<String> {
     let baseline: String =
-        d206_texts(kind, &template.replace("{p}", "Ab"), clients).into_iter().map(|(_, t)| t).collect();
+        d210_texts(kind, &template.replace("{p}", "Ab"), clients).into_iter().map(|(_, t)| t).collect();
     let mut shown = Vec::new();
     for password in passwords {
         let raw = template.replace("{p}", password);
@@ -540,7 +540,7 @@ fn d206_shown_pieces(kind: &str, template: &str, passwords: &[String], clients: 
             continue;
         }
         let pieces = pieces_of_three(password);
-        for (what, text) in d206_texts(kind, &raw, clients) {
+        for (what, text) in d210_texts(kind, &raw, clients) {
             if let Some(piece) = pieces.iter().find(|p| text.contains(p.as_str()) && !baseline.contains(p.as_str())) {
                 shown.push(format!("{what}: {raw:?} -> {text:?} (contains {piece:?})"));
             }
@@ -549,30 +549,30 @@ fn d206_shown_pieces(kind: &str, template: &str, passwords: &[String], clients: 
     shown
 }
 
-/// Pins D-206: no text made from an RPC host or a Postgres URL (errors, the
+/// Pins D-210: no text made from an RPC host or a Postgres URL (errors, the
 /// start log, `Debug` output) contains 3 or more consecutive characters of
 /// its password, beyond what the same texts hold for another password: a
 /// `/` or `?` and then an `@` in the password, an `@` in a `password=`
 /// value, user info in a gRPC address. The generated passwords go through
 /// every template's texts but the clients'; the written ones through all.
 #[test]
-fn deviation_d206_no_part_of_a_password_in_rpc_and_postgres_texts() {
-    let generated = d206_generated_passwords();
+fn deviation_d210_no_part_of_a_password_in_rpc_and_postgres_texts() {
+    let generated = d210_generated_passwords();
     assert_eq!(14_400, generated.len());
     let mut written: Vec<String> = PASSWORDS.iter().map(|p| (*p).to_owned()).collect();
     written.extend(["s3cret", "4821/s3cret", "Qx7m@Zp9L/wK4j"].map(str::to_owned));
     let mut shown = Vec::new();
     for (kind, template) in D206_TEMPLATES {
-        shown.extend(d206_shown_pieces(kind, template, &generated, false));
-        shown.extend(d206_shown_pieces(kind, template, &written, true));
+        shown.extend(d210_shown_pieces(kind, template, &generated, false));
+        shown.extend(d210_shown_pieces(kind, template, &written, true));
     }
     let first: Vec<&String> = shown.iter().take(40).collect();
     assert!(shown.is_empty(), "{} texts show part of a password:\n{first:#?}", shown.len());
 }
 
-/// D-206: the Postgres URL of the follow-up, and RPC hosts, written out.
+/// D-210: the Postgres URL of the follow-up, and RPC hosts, written out.
 #[test]
-fn deviation_d206_postgres_and_rpc_cases_written_out() {
+fn deviation_d210_postgres_and_rpc_cases_written_out() {
     let description = |url: &str| {
         let (parsed, config) = crate::postgres::connect::parse(url).unwrap();
         crate::postgres::connect::description(&parsed, &config)

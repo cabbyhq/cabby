@@ -75,7 +75,7 @@ pub const SIGNED_STREAM_PARAM: &str = "signed";
 /// Signed stream name header (stream authorization).
 pub const SIGNED_STREAM_HEADER: &str = "x-signed";
 
-/// The CORS headers of the endpoint's responses (D-204): reads (`GET`,
+/// The CORS headers of the endpoint's responses (D-208): reads (`GET`,
 /// `HEAD`) with the headers a client sends (the signed stream name, the
 /// `Last-Event-ID` of an SSE reconnection, `If-None-Match`, the default token
 /// header), and the cursor headers and `ETag` readable by a page's script.
@@ -1552,7 +1552,7 @@ impl Handler {
             return None;
         }
 
-        // A page on an origin that is not allowed, as a WebSocket upgrade (D-203).
+        // A page on an origin that is not allowed, as a WebSocket upgrade (D-207).
         if self.allowed_hosts.refuses(req.header("Origin"), req.header("Sec-Fetch-Site")) {
             log(Level::Debug, "request origin not allowed", &[]);
             DisconnectReason::Origin.count(self.node.instrumenter().as_ref());
@@ -2209,13 +2209,13 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         });
     }
 
-    /// Pins D-203 on Durable Streams: reads from an origin `allowed_origins`
+    /// Pins D-207 on Durable Streams: reads from an origin `allowed_origins`
     /// does not allow, or without `Origin` but marked `Sec-Fetch-Site:
     /// cross-site`, are answered 403 before sign-in, and counted as origin
     /// refusals (D-199). Reads from an allowed origin, or with no `Origin`
     /// otherwise, are served as before.
     #[test]
-    fn deviation_d203_a_read_from_a_disallowed_origin_is_refused() {
+    fn deviation_d207_a_read_from_a_disallowed_origin_is_refused() {
         let app = Arc::new(Answering::new(Status::Success));
         let endpoint = Served::with_config(Some(app.clone()), |conf| conf.allowed_origins = "https://a.example".into());
         let (other, cross_site) = ("Origin: https://other.example\r\n", "Sec-Fetch-Site: cross-site\r\n");
@@ -2240,12 +2240,12 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert_eq!(3, app.1.lock().unwrap().len());
     }
 
-    /// Pins D-204 on Durable Streams: a preflight lets a page on an allowed
+    /// Pins D-208 on Durable Streams: a preflight lets a page on an allowed
     /// origin send a read with the headers a client sends (`X-Signed`,
     /// `Last-Event-ID`, `If-None-Match`, the token header), and the page's
     /// script can read the cursor headers of the response.
     #[test]
-    fn deviation_d204_a_page_can_read_across_origins() {
+    fn deviation_d208_a_page_can_read_across_origins() {
         use crate::server::tests::support::{assert_preflight_allows, lists};
         let endpoint = Served::with_config(None, |conf| conf.allowed_origins = "https://a.example".into());
         let headers = ["X-Signed", "Last-Event-ID", "If-None-Match", "X-JID"];

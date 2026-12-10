@@ -138,14 +138,14 @@ pub(crate) enum Verify {
 
 /// The TLS-related parameters taken out of a connection string, and the
 /// string tokio-postgres parses (with `sslmode` mapped to what it knows).
-/// `Debug` leaves the connection string out (D-206).
+/// `Debug` leaves the connection string out (D-210).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ParsedUrl {
     pub conninfo: String,
     pub sslmode: SslMode,
     pub sslrootcert: Option<String>,
     /// What the connection string points at may be part of its password, so
-    /// texts don't show it ([`description`], D-206): the hosts and database
+    /// texts don't show it ([`description`], D-210): the hosts and database
     /// are read after an `@` that may be in the password (a `/` in it ended
     /// the user info early), or after an `@` in a `password=` value.
     pub hidden: bool,
@@ -244,7 +244,7 @@ pub(crate) fn parse(url: &str) -> Result<(ParsedUrl, tokio_postgres::Config), St
 
 /// Replaces what an error quotes (`...` or "...") with an ellipsis: all from
 /// the first quote character to the last, as a quoted value may hold quote
-/// characters itself (D-206); to the end when there is only one.
+/// characters itself (D-210); to the end when there is only one.
 fn sanitize(text: &str) -> String {
     let is_quote = |c: char| c == '`' || c == '"';
     let Some(first) = text.find(is_quote) else { return text.to_owned() };
@@ -730,7 +730,7 @@ fn truncate(s: &str, max: usize) -> &str {
 }
 
 /// What texts show of a parsed connection string: [`describe`], or `***`
-/// when that may be part of the password ([`ParsedUrl::hidden`], D-206).
+/// when that may be part of the password ([`ParsedUrl::hidden`], D-210).
 pub(crate) fn description(parsed: &ParsedUrl, config: &tokio_postgres::Config) -> String {
     if parsed.hidden { "***".to_owned() } else { describe(config) }
 }
@@ -1502,7 +1502,7 @@ mod tests {
         assert_eq!("db:5432/app", s.description);
     }
 
-    /// D-206: everything from the first quote character to the last is left
+    /// D-210: everything from the first quote character to the last is left
     /// out, so a quote inside a quoted value does not end it early.
     #[test]
     fn sanitize_leaves_out_all_that_is_quoted() {
@@ -1512,12 +1512,12 @@ mod tests {
         assert_eq!("nothing quoted", sanitize("nothing quoted"));
     }
 
-    /// Pins D-206: when the description is hidden, what the server's error
+    /// Pins D-210: when the description is hidden, what the server's error
     /// quotes (here the database name, part of the password) is left out of
     /// the connection error. A server that answers the startup message with
     /// an error stands in for Postgres.
     #[tokio::test]
-    async fn deviation_d206_a_hidden_url_leaves_the_server_error_quotes_out() {
+    async fn deviation_d210_a_hidden_url_leaves_the_server_error_quotes_out() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1555,7 +1555,7 @@ mod tests {
     #[test]
     fn credentials_in_the_query_stay_out_of_the_host() {
         let s = spec("postgres://db/app?user=u&password=s3cret@x").unwrap();
-        // An `@` in the query: what it names may be part of a password (D-206).
+        // An `@` in the query: what it names may be part of a password (D-210).
         assert_eq!("***", s.description);
         assert_eq!(Some(&b"s3cret@x"[..]), s.config.get_password());
         assert_eq!(Some("u"), s.config.get_user());

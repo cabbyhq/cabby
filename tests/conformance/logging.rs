@@ -188,7 +188,7 @@ const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 /// mode with every origin allowed, the public mode warning says so; the
 /// broadcast endpoint and the API without authorization are announced at
 /// warn level, with what they accept, and the broadcast endpoint without a
-/// secret says it listens on the loopback address only (D-207).
+/// secret says it listens on the loopback address only (D-211).
 const CABBY_LINES: &[(&str, &[&str])] = &[
     (
         "WRN Server is running in the public mode",

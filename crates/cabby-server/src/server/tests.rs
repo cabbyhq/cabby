@@ -537,7 +537,7 @@ pub(crate) mod support {
     /// `method` and the request `headers`, and checks that the answer lets the
     /// request be sent: `200`, the origin allowed, the method listed in
     /// `Access-Control-Allow-Methods` (even one a browser does not need listed)
-    /// and every header in `Access-Control-Allow-Headers` (D-204).
+    /// and every header in `Access-Control-Allow-Headers` (D-208).
     pub(crate) fn assert_preflight_allows(addr: SocketAddr, path: &str, origin: &str, method: &str, headers: &[&str]) {
         let resp = request(
             addr,
@@ -1518,11 +1518,11 @@ fn deviation_d186_api_cors_credentials_only_for_listed_origins() {
     });
 }
 
-/// Pins D-204 on the API: with `cors_headers`, the presence endpoint answers
+/// Pins D-208 on the API: with `cors_headers`, the presence endpoint answers
 /// a preflight before authorization, and its responses carry the CORS
 /// headers, as the publish endpoint's do.
 #[test]
-fn deviation_d204_api_presence_has_cors_headers() {
+fn deviation_d208_api_presence_has_cors_headers() {
     let (server, addr, _) = api_support::api_server_with(BODY_READ_TIMEOUT, |conf| {
         conf.secret = "sekret".into();
         conf.add_cors_headers = true;

@@ -97,7 +97,7 @@ impl AllowedOrigins {
     }
 
     /// Whether SSE and Durable Streams refuse a request with these `Origin`
-    /// and `Sec-Fetch-Site` header values (empty when absent) (D-203): one a
+    /// and `Sec-Fetch-Site` header values (empty when absent) (D-207): one a
     /// page sends from an origin the setting does not allow, or, when the
     /// setting is not empty, one without `Origin` that a browser marks
     /// `cross-site` (a request in `no-cors` mode, such as an image's). Other
@@ -574,12 +574,12 @@ mod tests {
         }
     }
 
-    /// Pins D-203: SSE and Durable Streams refuse an `Origin` the setting does
+    /// Pins D-207: SSE and Durable Streams refuse an `Origin` the setting does
     /// not allow (an opaque `null` origin too, also with `*`), and a request
     /// without one only when a browser marks it `cross-site` and the setting
     /// is not empty.
     #[test]
-    fn deviation_d203_refuses_only_origins_not_allowed() {
+    fn deviation_d207_refuses_only_origins_not_allowed() {
         let listed = AllowedOrigins::new("https://a.example");
         for (origin, site) in [("", ""), ("", "same-origin"), ("", "none"), ("https://a.example", "cross-site")] {
             assert!(!listed.refuses(origin, site), "{origin:?} {site:?}");

@@ -191,7 +191,7 @@ level and end in `(authorization required)`.
 The HTTP broadcast endpoint listens on `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`,
 `host` under `[http_broadcast]`). Empty, the default, it listens on `--host` when a secret is set
 and on `127.0.0.1` only when none is, so without a secret only processes on the same host can
-broadcast (deviation D-207). `127.0.0.1` is IPv4 only: use `127.0.0.1` in the broadcast URL your
+broadcast (deviation D-211). `127.0.0.1` is IPv4 only: use `127.0.0.1` in the broadcast URL your
 application posts to, rather than a `localhost` that may resolve to `::1`, or set
 `--http_broadcast_host=::1`. On a port another endpoint is configured on (the main port, the
 default with a secret, or that of `--api_port`, `--pusher_api_port` or `--metrics_port`) the
@@ -210,7 +210,7 @@ and the Pusher REST API. Empty, the default, allows every origin. `cors_hosts` u
 same entries for the API's CORS headers.
 
 A WebSocket upgrade, an SSE request or a Durable Streams read whose `Origin` the list does not
-allow gets `403 Forbidden`, before the application is called (deviation D-203). `Origin: null`
+allow gets `403 Forbidden`, before the application is called (deviation D-207). `Origin: null`
 is refused whenever the list is set, `*` included. A page's `POST` to the SSE path carries its
 `Origin` even from the site's own pages, so when the list names only other origins, add your
 site's origin too. SSE and Durable Streams requests without `Origin`, as clients other than
@@ -281,7 +281,7 @@ Durable Streams reads (`GET`, `HEAD`) with `X-Signed`, `Last-Event-ID`, `If-None
 `X-JID`; a page's script can read the Durable Streams headers `Stream-Next-Offset`,
 `Stream-Cursor`, `Stream-Up-To-Date` and `ETag`. With `cors_headers`, the API's presence endpoint
 gets the CORS headers too. A token header named by another `--jwt_param` is not in the list: pass
-the token in the query string instead (deviation D-204).
+the token in the query string instead (deviation D-208).
 
 An entry that can never match is ignored, and Cabby logs one warning for it at startup:
 
@@ -551,7 +551,7 @@ Escape such characters in a password (`%40` for `@`, `%2C` for a comma) and the 
 meant; Cabby then shows every host.
 
 The same holds for `--postgres_url`: when an `@` in the password is followed by a `/` or `?`, or
-sits in a `password=` value, Postgres records and errors name the server as `***` (deviation D-206).
+sits in a `password=` value, Postgres records and errors name the server as `***` (deviation D-210).
 `--rpc_host` is shown as the RPC start record shows it in `Debug` output and errors too, and a gRPC
 address with a user name or password (`grpc://user:password@host:50051`) stops the server at
 startup: gRPC RPC takes none.
@@ -626,7 +626,7 @@ be sent without TLS:
 --rpc_host is an http:// URL, but RPC TLS is on (--rpc_enable_tls or --rpc_tls_root_ca): the calls would be sent without TLS. Use an https:// URL, or turn RPC TLS off
 ```
 
-Use an `https://` URL, or remove the TLS settings (deviation D-205).
+Use an `https://` URL, or remove the TLS settings (deviation D-209).
 
 ## Request body limits
 
