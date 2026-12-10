@@ -206,13 +206,18 @@ fn texts(kind: Kind, raw: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The texts embedded NATS makes from its service address `raw` (D-217):
-/// the started line, the server name, errors and `Debug` output (of its
-/// configuration, also within the server's, with `raw` as a route and a
-/// gateway too). The configuration file the server reads is no text: it is
-/// private (`0600`), and holds the credentials it requires.
+/// the started line, the server name, its description, errors and `Debug`
+/// output (of its configuration, also within the server's, with `raw` as
+/// its cluster and gateway addresses, a route and a gateway too). The
+/// configuration file the server reads is no text: it is private (`0600`),
+/// and holds the credentials it requires.
 fn enats_texts(raw: &str) -> Vec<(&'static str, String)> {
     let enats = crate::enats::Config {
         service_addr: raw.to_owned(),
+        cluster_addr: raw.to_owned(),
+        cluster_name: "c1".into(),
+        gateway_addr: raw.to_owned(),
+        gateway_advertise: raw.to_owned(),
         routes: vec![raw.to_owned()],
         gateways: vec![raw.to_owned()],
         ..crate::enats::Config::new()
@@ -224,6 +229,7 @@ fn enats_texts(raw: &str) -> Vec<(&'static str, String)> {
     let mut out = vec![
         ("enats started log", crate::enats::started_message(raw)),
         ("enats server name", service.server_name()),
+        ("enats description", service.description()),
         ("enats config debug", format!("{enats:?}")),
         ("config debug", format!("{config:?}")),
     ];

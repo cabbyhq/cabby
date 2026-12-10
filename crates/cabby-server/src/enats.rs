@@ -77,8 +77,7 @@ impl std::fmt::Debug for Config {
             jetstream_ready_timeout,
             max_payload,
         } = self;
-        let shown = |addr: &str| servers_without_credentials(addr);
-        let all = |addrs: &[String]| addrs.iter().map(|a| shown(a)).collect::<Vec<_>>();
+        let (shown, all) = (shown_addr, shown_addrs);
         f.debug_struct("Config")
             .field("enabled", enabled)
             .field("debug", debug)
@@ -97,6 +96,17 @@ impl std::fmt::Debug for Config {
             .field("max_payload", max_payload)
             .finish()
     }
+}
+
+/// An address of the configuration (a route, a gateway's, ...) as texts show
+/// it: without credentials (D-217).
+fn shown_addr(addr: &str) -> String {
+    servers_without_credentials(addr)
+}
+
+/// Addresses of the configuration as texts show them ([`shown_addr`]).
+fn shown_addrs(addrs: &[String]) -> Vec<String> {
+    addrs.iter().map(|a| shown_addr(a)).collect()
 }
 
 /// The line that logs a started server: its address without credentials
@@ -839,7 +849,10 @@ impl Service {
                 out.push_str("  gateways: [\n");
                 for g in &c.gateways {
                     let (gname, urls) = g.split_once(':').ok_or_else(|| {
-                        EnatsError(format!("failed to configure NATS gateway, cause: gateway has unknown format: {g}"))
+                        EnatsError(format!(
+                            "failed to configure NATS gateway, cause: gateway has unknown format: {}",
+                            shown_addr(g)
+                        ))
                     })?;
                     out.push_str(&format!(
                         "    {{ name: {}, urls: {} }}\n",
@@ -1077,15 +1090,16 @@ impl Service {
         let c = &self.config;
         let mut out = format!("server_name: {}", self.server_name());
         if !c.cluster_addr.is_empty() {
-            out.push_str(&format!(", cluster: {}, cluster_name: {}", c.cluster_addr, c.cluster_name));
+            out.push_str(&format!(", cluster: {}, cluster_name: {}", shown_addr(&c.cluster_addr), c.cluster_name));
         }
         if !c.routes.is_empty() {
-            out.push_str(&format!(", routes: {}", c.routes.join(",")));
+            out.push_str(&format!(", routes: {}", shown_addrs(&c.routes).join(",")));
         }
         if !c.gateway_addr.is_empty() {
-            out.push_str(&format!(", gateway: {}, gateways: [{}]", c.gateway_addr, c.gateways.join(" ")));
+            let gateways = shown_addrs(&c.gateways).join(" ");
+            out.push_str(&format!(", gateway: {}, gateways: [{gateways}]", shown_addr(&c.gateway_addr)));
             if !c.gateway_advertise.is_empty() {
-                out.push_str(&format!(", gateway_advertise: {}", c.gateway_advertise));
+                out.push_str(&format!(", gateway_advertise: {}", shown_addr(&c.gateway_advertise)));
             }
         }
         out
@@ -2147,6 +2161,26 @@ mod tests {
             assert!(!signals::is_group(id), "{id}");
         }
         assert!(signals::is_group(2) && signals::is_group(i32::MAX as u32));
+    }
+
+    /// Pins D-217: the description and the gateway errors show addresses
+    /// without credentials, as `Debug` output does.
+    #[test]
+    fn deviation_d217_the_description_and_gateway_errors_name_no_credentials() {
+        let service = Service::new(&Config {
+            cluster_addr: "nats://Qx7mZp9Lw@127.0.0.1:6222".into(),
+            cluster_name: "c1".into(),
+            routes: vec!["nats://alice:Qx7mZp9Lw@127.0.0.1:6223".into()],
+            gateway_addr: "nats://Qx7mZp9Lw@127.0.0.1:7222".into(),
+            gateway_advertise: "nats://Qx7mZp9Lw@gw.example:7222".into(),
+            gateways: vec!["Qx7mZp9Lw@gw.example".into()],
+            ..Config::new()
+        });
+        let description = service.description();
+        assert!(description.contains("cluster: nats://127.0.0.1:6222"), "{description}");
+        assert!(!description.contains("Qx7m"), "{description}");
+        let err = service.server_config().expect_err("a gateway without a name").to_string();
+        assert!(err.contains("gateway has unknown format") && !err.contains("Qx7m"), "{err}");
     }
 
     /// An exit is seen without reaping the server: its process ID, and its
