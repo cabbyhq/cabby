@@ -1212,6 +1212,18 @@ fn deviation_d204_cache_channels_are_refused() {
     assert_eq!(Vec::<String>::new(), app.users("presence-cache-x"));
 }
 
+/// D-204: events posted over the REST API to a cache channel name are
+/// accepted ([`App::trigger`] expects `200 {}`); they reach no one, as no
+/// client can subscribe there
+/// ([`deviation_d204_cache_channels_are_refused`]).
+#[test]
+fn deviation_d204_rest_events_to_cache_channels_are_accepted() {
+    let app = app();
+    for channel in ["cache-x", "private-cache-x", "private-encrypted-cache-x", "presence-cache-x"] {
+        app.trigger(channel, "missed");
+    }
+}
+
 // --- D-205: REST API requests ---
 
 /// Serves one request with [`RestApi::handle`]: the status and the body.
