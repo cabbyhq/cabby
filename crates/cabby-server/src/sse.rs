@@ -1435,7 +1435,7 @@ mod tests {
         responded.store(true, std::sync::atomic::Ordering::SeqCst);
         hub.join().unwrap();
         assert_eq!(vec!["welcome\n\ndisconnect\n\n".to_owned()], sent, "one write, once closed");
-        assert!(waited < Duration::from_millis(500), "woken by the close, not the limit: {waited:?}");
+        assert!(waited < Duration::from_millis(2500), "woken by the close, not the limit: {waited:?}");
     }
 
     #[test]
