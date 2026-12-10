@@ -1314,10 +1314,10 @@ fn http_broadcast_listener(c: &Config, metrics_port: Option<i64>) -> BroadcastLi
     match shared {
         Some((_, port, endpoint)) => {
             let ignored = (!b.host.is_empty() && b.host != c.server.host).then(|| {
+                let host = if c.server.host.is_empty() { "all interfaces" } else { &c.server.host };
                 format!(
                     "--http_broadcast_host is ignored: port {port} is shared with {endpoint}, so the HTTP broadcast \
-endpoint listens on --host ({})",
-                    c.server.host
+endpoint listens on --host ({host})"
                 )
             });
             BroadcastListener::Shared { ignored }
@@ -1515,7 +1515,14 @@ mod tests {
             };
             assert!(warning.starts_with("--http_broadcast_host is ignored: port "), "{warning}");
             assert!(warning.contains(&format!("is shared with {endpoint}, ")), "{warning}");
+            assert!(warning.ends_with(" listens on --host (0.0.0.0)"), "{warning}");
         }
+        let BroadcastListener::Shared { ignored: Some(warning) } =
+            listener(&["--host=", "--secret=s", "--http_broadcast_host=127.0.0.1"])
+        else {
+            panic!("shared, with a warning, for an empty --host")
+        };
+        assert!(warning.ends_with(" listens on --host (all interfaces)"), "{warning}");
         for args in [&["--api_port=8090"][..], &pusher[..], &metrics[..], &["--http_broadcast_port=8080"][..]] {
             assert_eq!(shared(), listener(args), "{args:?}");
         }

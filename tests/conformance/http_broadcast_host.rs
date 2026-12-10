@@ -96,6 +96,9 @@ fn deviation_d211_the_main_port_keeps_the_main_host() {
 fn deviation_d211_a_shared_port_keeps_the_host_of_its_server() {
     cabby_only();
     let pusher = "--pusher_app_id=a --pusher_app_key=k --pusher_secret=s --pusher_api_port={port}";
+    // `--host=""` listens on all interfaces for the few seconds the server
+    // runs: a loopback address cannot stand in for it, as the empty host is
+    // what this case covers.
     for host in ["", "127.0.0.1"] {
         for (endpoint, flags) in [
             ("Handle API requests", "--api_port={port}"),
