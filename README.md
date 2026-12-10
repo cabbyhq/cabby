@@ -54,8 +54,7 @@ streams, Cabby can skip step 2.
 ## Quick start
 
 ```sh
-docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 ghcr.io/cabbyhq/cabby:0.6.2 --norpc --public \
-  --http_broadcast_host=0.0.0.0
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 ghcr.io/cabbyhq/cabby:0.6.2 --norpc --public
 
 curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'
