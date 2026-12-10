@@ -705,12 +705,18 @@ pub fn current_defaults() -> ServerDefaults {
 /// The server for `port`, created on first use with the current defaults
 /// (upstream `ForPort`).
 pub fn for_port(port: &str) -> Result<Arc<HttpServer>, ServerError> {
+    for_host_port("", port)
+}
+
+/// [`for_port`] listening on `host` (empty: the defaults' host) when it
+/// creates the server; a server already created for `port` keeps its host.
+pub fn for_host_port(host: &str, port: &str) -> Result<Arc<HttpServer>, ServerError> {
     let mut servers = registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(server) = servers.get(port) {
         return Ok(Arc::clone(server));
     }
     let d = current_defaults();
-    let server = d.new_server(&d.host, port)?;
+    let server = d.new_server(if host.is_empty() { &d.host } else { host }, port)?;
     servers.insert(port.to_owned(), Arc::clone(&server));
     Ok(server)
 }

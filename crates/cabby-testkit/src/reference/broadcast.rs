@@ -399,6 +399,8 @@ impl From<GoHttpConfig> for HttpConfig {
     fn from(g: GoHttpConfig) -> Self {
         HttpConfig {
             port: g.port,
+            // Cabby only (D-207): Go has no such setting.
+            host: String::new(),
             path: g.path,
             secret: g.secret,
             secret_base: g.secret_base,

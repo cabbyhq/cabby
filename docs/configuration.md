@@ -71,6 +71,7 @@ means `false`.
 | `--redis_broker_key_prefix`, `--redis_broker_timeout` | `CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT` only |
 | `--redis_pubsub_channel_prefix` | `CABBY_REDIS_PUBSUB_CHANNEL_PREFIX` only |
 | `--redis_sentinel_tls` | `CABBY_REDIS_SENTINEL_TLS` only |
+| `--http_broadcast_host` | `CABBY_HTTP_BROADCAST_HOST` only |
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
 | `--idle_timeout` | `CABBY_IDLE_TIMEOUT` only |
@@ -178,13 +179,22 @@ the API (mounted with `--api_port`, or in the public mode) also answers presence
 then announces them at warn level:
 
 ```text
-WRN Accept broadcast requests at http://0.0.0.0:8090/_broadcast (no authorization): anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization context=broadcast provider=http
+WRN Accept broadcast requests at http://127.0.0.1:8090/_broadcast (no authorization): anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization context=broadcast provider=http
+INF The HTTP broadcast endpoint has no secret, so it accepts requests from this host only; set --broadcast_key or --secret, or --http_broadcast_host to listen on other addresses context=broadcast provider=http
 WRN Handle API requests at http://localhost:8080/api (no authorization): anyone who can reach it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization context=api
 ```
 
 Set `--secret` (or `--broadcast_key` and `--api_secret`) to require authorization, or make sure
 only your application can reach these ports. With authorization the lines are logged at info
 level and end in `(authorization required)`.
+
+The HTTP broadcast endpoint listens on `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`,
+`host` under `[http_broadcast]`). Empty, the default, it listens on `--host` when a secret is set
+and on `127.0.0.1` only when none is, so without a secret only processes on the same host can
+broadcast (deviation D-207). On the main port (`--http_broadcast_port` equal to `--port`, the
+default with a secret) the endpoint shares the main server and its `--host`. To take broadcasts
+without a secret from other hosts, as from another container, set `--http_broadcast_host=0.0.0.0`
+and make sure only your application can reach the port.
 
 ## Allowed origins
 
@@ -811,7 +821,7 @@ seconds, instead of N at once.
 The listener that closes is the main port's: `/metrics`, the API and the Pusher HTTP API stop
 accepting connections with it unless `--metrics_port`, `--api_port` or `--pusher_api_port` is set,
 and so does the HTTP broadcast endpoint when it uses the main port, which it does with a broadcast
-secret and no `--http_broadcast_port` (without a secret it listens on port 8090).
+secret and no `--http_broadcast_port` (without a secret it listens on `127.0.0.1:8090`).
 
 The drain closes the sessions open when it starts. A client still connecting then (its connect
 call to the application, or a session restore, in progress) or an upgrade accepted just before
@@ -924,7 +934,11 @@ those names.
 The image (`ghcr.io/cabbyhq/cabby`) sets two defaults with the `ANYCABLE_*` names:
 `ANYCABLE_HOST=0.0.0.0` (so it can be reached from outside the container, over IPv4 and, where
 the container has an IPv6 address, IPv6; see [Listening on all interfaces](#listening-on-all-interfaces)) and
-`ANYCABLE_BROADCAST_ADAPTER=http` (so it runs without Redis). Override either with `-e` and
+`ANYCABLE_BROADCAST_ADAPTER=http` (so it runs without Redis). Without a secret, the HTTP broadcast
+endpoint on port 8090 listens on `127.0.0.1` inside the container, so it answers only processes in
+the container, and a published `-p 8090:8090` reaches nothing; add `--http_broadcast_host=0.0.0.0`
+(or `-e CABBY_HTTP_BROADCAST_HOST=0.0.0.0`) to take broadcasts from outside it, or set a secret
+(see [Endpoints without a secret](#endpoints-without-a-secret)). Override either default with `-e` and
 either name, `CABBY_*` or `ANYCABLE_*`, or with the flag. The image lists the two defaults in
 `CABBY_IMAGE_DEFAULTS="ANYCABLE_HOST=0.0.0.0 ANYCABLE_BROADCAST_ADAPTER=http"`: an `ANYCABLE_*`
 variable that still holds the value listed there is the image's default, so a `CABBY_*` override

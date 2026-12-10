@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
@@ -646,6 +646,16 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Result<Config, CliError
         c.http_broadcast.secret_base.clear();
     }
 
+    // Without a secret the HTTP broadcast endpoint listens on the loopback
+    // address, unless it shares the main server (D-207).
+    if c.http_broadcast.host.is_empty() {
+        c.http_broadcast.host = if c.http_broadcast.port == c.server.port {
+            c.server.host.clone()
+        } else {
+            c.http_broadcast.listen_host(&c.server.host).to_owned()
+        };
+    }
+
     Ok(c)
 }
 
@@ -1114,6 +1124,12 @@ fn http_broadcast_flags(c: &Config) -> Vec<Flag> {
             str_flag("http_broadcast_path", &c.http_broadcast.path, "HTTP pub/sub endpoint path", |s, v| {
                 s.c.http_broadcast.path = v
             }),
+            cabby_only(str_flag(
+                "http_broadcast_host",
+                &c.http_broadcast.host,
+                "HTTP pub/sub server host (default: --host with a secret, else 127.0.0.1)",
+                |s, v| s.c.http_broadcast.host = v,
+            )),
             int_flag(
                 "http_broadcast_max_body_size",
                 c.http_broadcast.max_body_size,
@@ -1789,6 +1805,25 @@ mod tests {
         assert_eq!(c.streams.turbo_secret, "k");
         assert_eq!(c.app.disconnect_mode, "never");
         assert!(out.contains("DEPRECATION WARNING: turbo_rails_key option is deprecated\n"), "{out}");
+    }
+
+    /// Pins D-207: without a secret the HTTP broadcast endpoint listens on
+    /// 127.0.0.1; with one it follows `--host`; `--http_broadcast_host` (or
+    /// `CABBY_HTTP_BROADCAST_HOST`) overrides both; a port shared with the
+    /// main server keeps the main host.
+    #[test]
+    fn deviation_d207_http_broadcast_host() {
+        let host = |args: &[&str], env: &[(&str, &str)]| run(args, env).0.unwrap().0.http_broadcast.host;
+        assert_eq!("127.0.0.1", host(&["--host=0.0.0.0"], &[]));
+        assert_eq!("0.0.0.0", host(&["--host=0.0.0.0", "--secret=s"], &[]));
+        assert_eq!("0.0.0.0", host(&["--host=0.0.0.0", "--broadcast_key=k", "--http_broadcast_port=8091"], &[]));
+        for secret in [&[][..], &["--secret=s"][..]] {
+            let args = [&["--host=0.0.0.0", "--http_broadcast_host=10.0.0.5"][..], secret].concat();
+            assert_eq!("10.0.0.5", host(&args, &[]));
+            let env = [("CABBY_HTTP_BROADCAST_HOST", "10.0.0.6")];
+            assert_eq!("10.0.0.6", host(&[&["--host=0.0.0.0"][..], secret].concat(), &env));
+        }
+        assert_eq!("0.0.0.0", host(&["--host=0.0.0.0", "--http_broadcast_port=8080"], &[]));
     }
 
     #[test]
@@ -2856,6 +2891,7 @@ mod tests {
         .chain([
             "CABBY_REDIS_PUBSUB_CHANNEL_PREFIX",
             "CABBY_REDIS_SENTINEL_TLS",
+            "CABBY_HTTP_BROADCAST_HOST",
             "CABBY_METRICS_NAMESPACE",
             "CABBY_MAX_SUBSCRIPTIONS_PER_SESSION",
             "CABBY_CLIENT_COMMAND_RATE",

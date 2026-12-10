@@ -21,6 +21,8 @@ use crate::redis::RedisConfig as RedisClientConfig;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HttpConfig {
     pub port: i64,
+    /// Address to listen on (empty: [`HttpConfig::listen_host`] picks it).
+    pub host: String,
     pub path: String,
     /// Bearer token required on requests (empty: none).
     pub secret: String,
@@ -34,6 +36,9 @@ pub struct HttpConfig {
     pub max_body_size: i64,
 }
 
+/// Where an endpoint without a secret listens unless told otherwise (D-207).
+pub const LOOPBACK_HOST: &str = "127.0.0.1";
+
 /// Upstream `defaultHTTPPath`.
 pub const DEFAULT_HTTP_PATH: &str = "/_broadcast";
 /// Upstream `defaultMaxBodySize` (1 MB).
@@ -46,6 +51,7 @@ fn decode(target: &mut impl TomlSection, toml: &str) -> Result<(), BroadcastErro
 
 cabby_core::toml_section!(HttpConfig, "broadcast.HTTPConfig" {
     "port" => port,
+    "host" => host,
     "path" => path,
     "secret" => secret,
     "SecretBase" => secret_base,
@@ -64,10 +70,29 @@ impl HttpConfig {
         !self.secret.is_empty() || !self.secret_base.is_empty()
     }
 
+    /// The address the endpoint listens on: `host` when set, else the main
+    /// server's `server_host` with a secret, else the loopback address only
+    /// (D-207).
+    pub fn listen_host<'a>(&'a self, server_host: &'a str) -> &'a str {
+        if !self.host.is_empty() {
+            &self.host
+        } else if self.is_secured() {
+            server_host
+        } else {
+            LOOPBACK_HOST
+        }
+    }
+
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
         out.push_str("# HTTP server port (can be the same as the main server port)\n");
         out.push_str(&format!("port = {}\n", self.port));
+        out.push_str("# HTTP server host; empty: the main server host with a secret, else 127.0.0.1 (Cabby only)\n");
+        if self.host.is_empty() {
+            out.push_str("# host = \"\"\n");
+        } else {
+            out.push_str(&format!("host = {}\n", toml_quote(&self.host)));
+        }
         out.push_str("# HTTP endpoint path for broadcasts\n");
         out.push_str(&format!("path = {}\n", toml_quote(&self.path)));
         out.push_str("# Secret token to authenticate broadcasting requests\n");
@@ -148,6 +173,11 @@ impl Prepared {
 /// authorization.
 const OPEN_BROADCAST_ENDPOINT: &str = "anyone who can reach it can broadcast to any stream and disconnect \
 clients; set --broadcast_key or --secret to require authorization";
+
+/// The startup record of an endpoint without a secret that listens on the
+/// loopback address (D-207).
+const LOOPBACK_ONLY: &str = "The HTTP broadcast endpoint has no secret, so it accepts requests from this \
+host only; set --broadcast_key or --secret, or --http_broadcast_host to listen on other addresses";
 
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
     let mut all = Vec::with_capacity(attrs.len() + 2);
@@ -320,16 +350,20 @@ impl Broadcaster for HttpBroadcaster {
     /// if needed (upstream `Start`). Bind errors are returned; `done` is unused
     /// since a listening server does not stop on its own.
     fn start(&self, _done: Sender<BroadcastError>) -> Result<(), BroadcastError> {
-        let (port, path) = {
+        let (port, path, host, secured) = {
             let conf = self.inner.conf.lock().unwrap_or_else(|e| e.into_inner());
-            (conf.port, conf.path.clone())
+            let host = conf.listen_host(&http_server::current_defaults().host).to_owned();
+            (conf.port, conf.path.clone(), host, conf.is_secured())
         };
-        let server = http_server::for_port(&port.to_string()).map_err(|e| BroadcastError(e.0))?;
+        let server = http_server::for_host_port(&host, &port.to_string()).map_err(|e| BroadcastError(e.0))?;
         self.prepare()?;
         server.setup_handler(&path, self.http_handler());
 
         let (level, msg) = self.announcement(&format!("{}{path}", server.address()));
         log(level, &msg, &[]);
+        if !secured && host == LOOPBACK_HOST {
+            log(Level::Info, LOOPBACK_ONLY, &[]);
+        }
 
         server
             .start_and_announce("broadcasting HTTP server")
@@ -693,6 +727,40 @@ mod tests {
         }
 
         fn handle_pubsub(&self, _json: &[u8]) {}
+    }
+
+    /// Pins D-207: without a secret the endpoint listens on the loopback
+    /// address unless a host is set; with one, on the main server's host; on
+    /// a port another server already has, it joins that server.
+    #[test]
+    fn deviation_d207_the_endpoint_without_a_secret_listens_on_loopback() {
+        let open = HttpConfig::new();
+        assert_eq!(LOOPBACK_HOST, open.listen_host("0.0.0.0"));
+        let secured = HttpConfig { secret: "s".into(), ..HttpConfig::new() };
+        assert_eq!("0.0.0.0", secured.listen_host("0.0.0.0"));
+        let based = HttpConfig { secret_base: "s".into(), ..HttpConfig::new() };
+        assert_eq!("0.0.0.0", based.listen_host("0.0.0.0"));
+        for conf in [&open, &secured] {
+            let set = HttpConfig { host: "10.0.0.5".into(), ..conf.clone() };
+            assert_eq!("10.0.0.5", set.listen_host("0.0.0.0"));
+        }
+
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
+        let broadcaster = HttpBroadcaster::new(
+            Arc::new(Recorder::default()) as Arc<dyn Handler>,
+            &HttpConfig { port: i64::from(port), ..open },
+        );
+        broadcaster.start(std::sync::mpsc::channel().0).unwrap();
+        let server = broadcaster.server.lock().unwrap().clone().expect("started");
+        assert_eq!(format!("http://127.0.0.1:{port}"), server.address());
+        broadcaster.shutdown().unwrap();
+
+        let shared = free_port().to_string();
+        let main = http_server::for_host_port("localhost", &shared).unwrap();
+        let joined = http_server::for_host_port(LOOPBACK_HOST, &shared).unwrap();
+        assert!(Arc::ptr_eq(&main, &joined), "a port shared with another server keeps its host");
+        assert_eq!(format!("http://localhost:{shared}"), joined.address());
     }
 
     /// Pins D-084: a broadcast whose remote disconnect the broker could not

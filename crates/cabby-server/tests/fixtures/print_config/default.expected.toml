@@ -279,6 +279,8 @@ max_reconnect_attempts = -1
 [http_broadcast]
 # HTTP server port (can be the same as the main server port)
 port = 0
+# HTTP server host; empty: the main server host with a secret, else 127.0.0.1 (Cabby only)
+# host = ""
 # HTTP endpoint path for broadcasts
 path = "/_broadcast"
 # Secret token to authenticate broadcasting requests

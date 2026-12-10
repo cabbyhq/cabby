@@ -27,10 +27,13 @@ The default broadcast adapters are `http,redis`, so a standalone binary needs
 ### Docker
 
 ```sh
-docker run --rm -p 8080:8080 -p 8090:8090 ghcr.io/cabbyhq/cabby:@VERSION@ --norpc --public
+docker run --rm -p 8080:8080 -p 8090:8090 ghcr.io/cabbyhq/cabby:@VERSION@ --norpc --public \
+  --http_broadcast_host=0.0.0.0
 ```
 
-The image listens on `0.0.0.0` and takes broadcasts over HTTP only, so it runs without Redis. It
+The image listens on `0.0.0.0` and takes broadcasts over HTTP only, so it runs without Redis.
+Without a secret, the broadcast port 8090 listens on `127.0.0.1` inside the container unless
+`--http_broadcast_host=0.0.0.0` is set, as above. It
 runs as a non-root user and has a health check. Configure it with flags or `CABBY_*` environment
 variables (`-e`; the `ANYCABLE_*` names work too). To broadcast through Redis, set
 `CABBY_BROADCAST_ADAPTER` or `ANYCABLE_BROADCAST_ADAPTER` to include `redis` or `redisx`. The

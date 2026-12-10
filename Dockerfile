@@ -47,7 +47,8 @@ ENV ANYCABLE_BROADCAST_ADAPTER=http
 # -e CABBY_BROADCAST_ADAPTER=... overrides it without the "both CABBY_X and
 # ANYCABLE_X are set" warning. Keep the values in step with the lines above.
 ENV CABBY_IMAGE_DEFAULTS="ANYCABLE_HOST=0.0.0.0 ANYCABLE_BROADCAST_ADAPTER=http"
-# 8080: WebSocket, SSE and /health. 8090: HTTP broadcasts when no secret is set;
+# 8080: WebSocket, SSE and /health. 8090: HTTP broadcasts when no secret is set,
+# on 127.0.0.1 inside the container unless CABBY_HTTP_BROADCAST_HOST=0.0.0.0;
 # with a secret, set CABBY_HTTP_BROADCAST_PORT=8090 to keep broadcasts off the
 # public port.
 EXPOSE 8080 8090

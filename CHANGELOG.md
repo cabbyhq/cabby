@@ -105,6 +105,12 @@ Differences from the AnyCable Go server are listed by ID in
   `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
   are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
   subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-204).
+- **Breaking:** without a broadcast secret, the HTTP broadcast endpoint (port 8090 by default) now
+  listens on `127.0.0.1` only and logs so at startup; with a secret it listens on `--host` as
+  before. The new `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host` under
+  `[http_broadcast]`) sets the address. Affected: setups that broadcast over HTTP without a secret
+  from another host or container, the Docker image included. Set a secret
+  (`--broadcast_key` or `--secret`), or `--http_broadcast_host=0.0.0.0` (D-207).
 - An `https://` HTTP RPC host now follows `--rpc_tls_verify` and `--rpc_tls_root_ca` without
   `--rpc_enable_tls`; before, it always verified against the system trust store (D-205).
 - **Breaking:** an `http://` `--rpc_host` with `--rpc_enable_tls` or `--rpc_tls_root_ca` now stops

@@ -838,7 +838,8 @@ mod tests {
         /// `stream_stall_timeout` (D-202) settings, the `[app]`
         /// `whisper_compat_0_5` and `shutdown_drain_window` settings and per-connection limits
         /// (D-200), the `[redis_pubsub]` `channel_prefix` setting and the
-        /// `[pusher]` `public_channel_prefix` setting (commented out), under
+        /// `[pusher]` `public_channel_prefix` and `[http_broadcast]` `host` (D-207)
+        /// settings (commented out), under
         /// Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
         /// reconnect attempts (`-1`, D-151).
@@ -855,7 +856,8 @@ mod tests {
         /// `shutdown_drain_window` settings and
         /// per-connection limits (D-200), the `[redis_pubsub]`
         /// `channel_prefix` setting and the `[pusher]`
-        /// `public_channel_prefix` setting (commented out), under
+        /// `public_channel_prefix` and `[http_broadcast]` `host` (D-207)
+        /// settings (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
         /// limit on NATS reconnect attempts (`-1`, D-151).
         #[test]
@@ -864,6 +866,17 @@ mod tests {
             c.load_from_str(&fixture("plain_values.toml")).unwrap();
             assert!(c.unknown_config_keys.is_empty(), "{:?}", c.unknown_config_keys);
             assert_eq!(c.to_toml(), fixture("plain_values.expected.toml"));
+        }
+
+        /// Pins D-207: `[http_broadcast]` `host` loads and prints back.
+        #[test]
+        fn deviation_d207_http_broadcast_host_loads_back() {
+            let mut c = Config::new();
+            c.load_from_str("[http_broadcast]\nhost = \"10.0.0.7\"\n").unwrap();
+            assert_eq!("10.0.0.7", c.http_broadcast.host);
+            let mut again = Config::new();
+            again.load_from_str(&c.to_toml()).unwrap();
+            assert_eq!("10.0.0.7", again.http_broadcast.host);
         }
 
         /// Pins D-135: the printed configuration starts with a header naming
