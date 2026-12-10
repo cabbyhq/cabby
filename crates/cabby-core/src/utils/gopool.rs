@@ -9,7 +9,7 @@
 //! a worker, and blocks while both are full.
 //!
 //! Cabby's pool runs at most `size` workers and buffers at most `size / 2` tasks, and
-//! its `schedule` waits while both are full; it keeps one mutex-guarded state and two
+//! its `schedule` waits while both are full; it keeps one mutex-guarded state and three
 //! condition variables:
 //!
 //! * Workers start **on demand** and an idle worker exits after [`WORKER_IDLE_TIMEOUT`].
@@ -38,6 +38,8 @@
 //!   past that, a schedule tries a worker for the queued tasks first and keeps its
 //!   own task, so the pool refuses it or blocks as when saturated, and a blocked
 //!   scheduler tries again every [`SPAWN_RETRY`] while no worker can start.
+//!   [`GoPool::ensure_worker`] starts a worker for tasks left without one,
+//!   [`SPAWN_RETRY`] after the last failed start.
 //! * [`GoPool::schedule`] blocks the calling thread while the pool is saturated, so a
 //!   caller that schedules faster than the tasks run slows down. On an async runtime's
 //!   worker it waits through [`blocking::wait`], so the runtime's other tasks move to
@@ -112,8 +114,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct State {
     /// Tasks waiting for a worker.
     queue: VecDeque<Task>,
-    /// Live workers (bounded by `size`).
+    /// Live workers (bounded by `size`), the ones still starting included.
     workers: usize,
+    /// Worker starts under way.
+    starting: usize,
+    /// When a worker start last failed.
+    failed_start: Option<Instant>,
     /// Parked workers that have not been handed a wake-up token.
     idle: usize,
     /// Wake-up tokens handed to parked workers and not consumed yet.
@@ -122,6 +128,19 @@ struct State {
     blocked: usize,
     /// The pool was dropped: workers drain the queue and exit.
     closed: bool,
+}
+
+impl State {
+    /// Whether a running worker takes the queued tasks, or none are queued.
+    fn runs_queue(&self) -> bool {
+        self.workers > self.starting || self.queue.is_empty()
+    }
+
+    /// Counts a worker about to be started with [`start_worker`].
+    fn count_start(&mut self) {
+        self.workers += 1;
+        self.starting += 1;
+    }
 }
 
 struct Shared {
@@ -134,6 +153,8 @@ struct Shared {
     work: Condvar,
     /// Blocked schedulers wait here.
     space: Condvar,
+    /// [`GoPool::ensure_worker`] waits here for a worker start under way.
+    start_ended: Condvar,
     /// Thread starts that fail, as the system's do when it has no thread to
     /// give (tests set it).
     #[cfg(test)]
@@ -207,6 +228,8 @@ impl GoPool {
             state: Mutex::new(State {
                 queue: VecDeque::with_capacity(queue_cap),
                 workers: 0,
+                starting: 0,
+                failed_start: None,
                 idle: 0,
                 wakeups: 0,
                 blocked: 0,
@@ -214,6 +237,7 @@ impl GoPool {
             }),
             work: Condvar::new(),
             space: Condvar::new(),
+            start_ended: Condvar::new(),
             #[cfg(test)]
             failing_spawns: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -234,29 +258,49 @@ impl GoPool {
     }
 
     /// Makes sure that queued tasks have a worker to run them: when every
-    /// worker start failed and none is left, starts one, trying again every
-    /// [`SPAWN_RETRY`] until `within` has passed (waiting through
-    /// [`blocking::wait`]). Whether the pool has a worker or nothing queued.
+    /// worker start failed and none is left, starts one, [`SPAWN_RETRY`]
+    /// after the last failed start, and again after each failure until
+    /// `within` has passed (waiting through [`blocking::wait`]). A start
+    /// under way is waited for. Whether the pool has a worker or nothing
+    /// queued.
     pub fn ensure_worker(&self, within: Duration) -> bool {
+        if lock(&self.shared.state).runs_queue() {
+            return true;
+        }
         let deadline = Instant::now() + within;
+        blocking::wait(|| self.ensure_worker_until(deadline))
+    }
+
+    /// [`ensure_worker`](Self::ensure_worker), starting no worker after `deadline`.
+    fn ensure_worker_until(&self, deadline: Instant) -> bool {
+        let mut failed = false;
+        let mut st = lock(&self.shared.state);
         loop {
-            {
-                let mut st = lock(&self.shared.state);
-                if st.workers > 0 || st.queue.is_empty() {
-                    return true;
-                }
-                st.workers += 1;
-            }
-            if start_worker(&self.shared) {
+            if st.runs_queue() {
                 return true;
             }
-            // The slot taken for the start is free again.
-            self.shared.give_up_after_failed_start();
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let now = Instant::now();
+            let retry_at = st.failed_start.map_or(now, |at| at + SPAWN_RETRY);
+            if st.starting == 0 && retry_at <= now {
+                st.count_start();
+                drop(st);
+                if start_worker(&self.shared) {
+                    return true;
+                }
+                failed = true;
+                st = lock(&self.shared.state);
+                continue;
+            }
+            // Wait for the end of the start under way, or for the retry.
+            let until = if st.starting > 0 { deadline } else { retry_at };
+            if until <= now || until > deadline {
+                drop(st);
+                if failed {
+                    self.shared.give_up_after_failed_start();
+                }
                 return false;
             }
-            blocking::wait(|| std::thread::sleep(SPAWN_RETRY.min(left)));
+            st = self.shared.start_ended.wait_timeout(st, until - now).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -373,7 +417,7 @@ impl GoPool {
             // the workers still starting while workers can be added (the
             // buffer fills only once they all run).
             let room = st.queue.len() < st.workers + self.shared.queue_cap;
-            st.workers += 1;
+            st.count_start();
             if !room {
                 return Placement::SpawnFirst(task);
             }
@@ -412,14 +456,19 @@ impl std::fmt::Debug for GoPool {
     }
 }
 
-/// Starts a worker for a slot already counted in `State::workers`; false
-/// when the system has no thread to give: the slot is given back, and the
-/// queued tasks stay queued for a running worker or one started later.
+/// Starts a worker counted by [`State::count_start`]; false when the system
+/// has no thread to give: the slot is given back, and the queued tasks stay
+/// queued for a running worker or one started later.
 fn start_worker(shared: &Arc<Shared>) -> bool {
     let started = spawn_worker(shared);
+    let mut st = lock(&shared.state);
+    st.starting -= 1;
     if !started {
-        lock(&shared.state).workers -= 1;
+        st.workers -= 1;
+        st.failed_start = Some(Instant::now());
     }
+    drop(st);
+    shared.start_ended.notify_all();
     started
 }
 
@@ -664,6 +713,49 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         pool.schedule(Box::new(move || tx.send(GoPool::current_worker_id()).unwrap()));
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_some());
+    }
+
+    /// A caller of `ensure_worker` that finds another worker start under
+    /// way waits for its end: when it fails, the caller starts one itself
+    /// (within its time), and the queued task runs.
+    #[test]
+    fn ensure_worker_waits_for_a_start_under_way() {
+        thread_local! {
+            /// Run by the test thread's wait hook before its next wait.
+            static BEFORE_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+        }
+        fn before_wait() {
+            if let Some(f) = BEFORE_WAIT.with(|f| f.borrow_mut().take()) {
+                f();
+            }
+        }
+        fn hook(wait: &mut dyn FnMut()) {
+            before_wait();
+            wait();
+        }
+        let pool = Arc::new(GoPool::new("t", 2));
+        let held = Arc::new(std::sync::Barrier::new(2));
+        *lock(&pool.shared.held_spawn) = Some(Arc::clone(&held));
+        let (tx, rx) = mpsc::channel();
+        let other = std::thread::spawn({
+            let pool = Arc::clone(&pool);
+            move || pool.try_schedule(Box::new(move || tx.send(()).unwrap())).is_ok()
+        });
+        held.wait();
+        // The start under way fails once this caller waits for it.
+        pool.fail_spawns(1);
+        BEFORE_WAIT.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move || {
+                held.wait();
+            }))
+        });
+        blocking::set_thread_hook(Some(hook));
+        assert!(pool.ensure_worker(Duration::from_secs(5)));
+        blocking::set_thread_hook(None);
+        // A start this caller did not wait for goes on now.
+        before_wait();
+        assert!(other.join().unwrap(), "queued");
+        rx.recv_timeout(Duration::from_secs(5)).expect("the queued task runs");
     }
 
     /// `ensure_worker` starts a worker for tasks queued while no worker

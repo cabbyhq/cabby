@@ -1,7 +1,7 @@
 //! Synchronous waits on threads that other work shares.
 //!
-//! Cabby's synchronous interfaces (a hub gate's queue, the brokers' and
-//! pub/sub adapters' network calls) are called from
+//! Cabby's synchronous interfaces (a hub gate's queue, the remote-commands
+//! pool, the brokers' and pub/sub adapters' network calls) are called from
 //! plain threads and from the workers of Tokio runtimes. A worker that parks
 //! in a synchronous wait runs none of its runtime's other tasks meanwhile; as
 //! many of them as the runtime has workers stop every connection on it. A
