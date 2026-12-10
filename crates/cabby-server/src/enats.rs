@@ -973,17 +973,23 @@ impl Service {
                 std::thread::sleep(WATCH_INTERVAL);
                 let mut guard = lock(&running);
                 let Some(r) = guard.as_mut() else { return };
-                let Ok(Some(status)) = r.child.try_wait() else { continue };
+                if !has_exited(&mut r.child) {
+                    continue;
+                }
                 let Some(mut r) = guard.take() else { return };
                 drop(guard);
-                // First, so that it never signals the server's pid once reused.
+                // Before the server is reaped (the exit above leaves it
+                // unreaped), so that the watchdog never signals its process
+                // group once its ID is free for reuse.
                 stop_watchdog(&mut r.watchdog);
-                // What the server started (a wrapper's child) goes too.
+                // What the server started (a wrapper's child) goes too; the
+                // server is reaped there.
                 stop_child(&mut r.child, SHUTDOWN_TIMEOUT);
+                let status = exit_status(&mut r.child);
                 remove_run_files(&r.dir);
                 let output = lock(&r.output).text(EXIT_OUTPUT_LIMIT);
                 let err = EnatsError(format!("embedded NATS server exited unexpectedly: {status}"));
-                log_error!(log, "embedded NATS server exited unexpectedly", "status" => status.to_string(), "output" => output);
+                log_error!(log, "embedded NATS server exited unexpectedly", "status" => status.clone(), "output" => output);
                 if let Some(handler) = lock(&on_exit).as_ref() {
                     handler(err);
                 }
@@ -1010,22 +1016,23 @@ impl Service {
                 let Some(r) = running.as_mut() else {
                     return Err(EnatsError("NATS server is not started".into()));
                 };
-                let exited = r.child.try_wait().ok().flatten();
+                let exited = has_exited(&mut r.child);
                 // After the exit too, so that what answers then is known.
                 let answer = listener(&r.host, r.port, &name);
-                match exited {
+                if exited {
                     // The server is gone: anything that answers is another process.
-                    Some(status) => {
-                        in_use |= answer != Listener::None;
-                        let out = lock(&r.output).text(OUTPUT_LIMIT);
-                        let note = r.in_use_note(in_use);
-                        return Err(EnatsError(format!(
-                            "failed to start NATS server{note}: exited with {status}\n{out}"
-                        )));
-                    }
-                    None if answer == Listener::Ours && ports_file_written(&r.dir) => return Ok(()),
-                    None => in_use |= answer == Listener::Foreign,
+                    in_use |= answer != Listener::None;
+                    // Before the server is reaped, as in the supervision.
+                    stop_watchdog(&mut r.watchdog);
+                    let status = exit_status(&mut r.child);
+                    let out = lock(&r.output).text(OUTPUT_LIMIT);
+                    let note = r.in_use_note(in_use);
+                    return Err(EnatsError(format!("failed to start NATS server{note}: exited with {status}\n{out}")));
                 }
+                if answer == Listener::Ours && ports_file_written(&r.dir) {
+                    return Ok(());
+                }
+                in_use |= answer == Listener::Foreign;
                 if Instant::now() >= deadline {
                     let secs = SERVER_START_TIMEOUT.as_secs();
                     let why = if ports_file_written(&r.dir) {
@@ -1354,6 +1361,31 @@ fn stop_watchdog(watchdog: &mut Option<Child>) {
         let _ = w.kill();
         let _ = w.wait();
     }
+}
+
+/// Whether `child` has exited, leaving it unreaped on Unix (`waitid` with
+/// `WNOWAIT`): its process ID, and so its process group's, is not handed out
+/// again until it is reaped ([`Child::wait`], [`Child::try_wait`]), which
+/// its caller does once the watchdog, which signals that group, is stopped.
+/// One reaped already reads as exited.
+fn has_exited(child: &mut Child) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        match waitid(WaitId::Pid(Pid::from_child(child)), options) {
+            Ok(status) => status.is_some(),
+            // Reaped already (no such child): its status is kept.
+            Err(_) => matches!(child.try_wait(), Ok(Some(_))),
+        }
+    }
+    #[cfg(not(unix))]
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+/// How `child`, which has exited, ended, reaping it.
+fn exit_status(child: &mut Child) -> String {
+    child.wait().map_or_else(|e| e.to_string(), |status| status.to_string())
 }
 
 /// Stops the server and what it started, its process group
@@ -2115,6 +2147,31 @@ mod tests {
             assert!(!signals::is_group(id), "{id}");
         }
         assert!(signals::is_group(2) && signals::is_group(i32::MAX as u32));
+    }
+
+    /// An exit is seen without reaping the server: its process ID, and its
+    /// process group's, stays taken until the caller reaps it, once the
+    /// watchdog that signals the group is stopped. A reaped server still
+    /// reads as exited.
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_is_seen_without_reaping_the_server() {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let unreaped = |child: &Child| {
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            matches!(waitid(WaitId::Pid(Pid::from_child(child)), options), Ok(Some(_)))
+        };
+        let mut child = Command::new("/bin/sh").arg("-c").arg("exit 3").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_exited(&mut child) {
+            assert!(Instant::now() < deadline, "the exit");
+            std::thread::sleep(PROBE_INTERVAL);
+        }
+        assert!(unreaped(&child), "seen exited, not reaped");
+        assert_eq!("exit status: 3", exit_status(&mut child));
+        assert!(!unreaped(&child), "reaped");
+        assert!(has_exited(&mut child), "a reaped child reads as exited");
     }
 
     /// A stop ends what a server started, even once the server (a wrapper)
