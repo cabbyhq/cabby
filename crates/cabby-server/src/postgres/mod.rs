@@ -378,6 +378,24 @@ impl Names {
         format!("{}_cmd", self.channel)
     }
 
+    /// Whether `channel` is [`Names::command_channel`].
+    pub fn is_command_channel(&self, channel: &str) -> bool {
+        self.suffix_of(channel) == Some("cmd")
+    }
+
+    /// The shard whose channel is `channel` ([`Names::shard_channel`]), if
+    /// it is one (spelled as that names it).
+    pub fn shard_of(&self, channel: &str) -> Option<usize> {
+        self.suffix_of(channel)
+            .and_then(|i| i.parse().ok())
+            .filter(|i| *i < SHARDS && self.shard_channel(*i) == channel)
+    }
+
+    /// What follows `<channel>_` in `channel`.
+    fn suffix_of<'a>(&self, channel: &'a str) -> Option<&'a str> {
+        channel.strip_prefix(self.channel.as_str())?.strip_prefix('_')
+    }
+
     /// The broadcast ingestion channel (the outbox trigger and direct `NOTIFY`).
     pub fn ingest_channel(&self) -> String {
         format!("{}_in", self.channel)
@@ -554,6 +572,18 @@ pub(crate) fn logger(context: &str) -> cabby_core::logger::Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shard's channel is the one [`Names::shard_channel`] names, and no
+    /// other spelling of its number.
+    #[test]
+    fn a_shard_is_found_by_its_channel_only() {
+        let names = Names::from_config(&PostgresConfig::new()).unwrap();
+        let shards: Vec<_> = (0..SHARDS).map(|i| names.shard_of(&names.shard_channel(i))).collect();
+        assert_eq!((0..SHARDS).map(Some).collect::<Vec<_>>(), shards);
+        for other in ["_00", "_+0", "_01", "_16", "_cmd", "_in", ""] {
+            assert_eq!(None, names.shard_of(&format!("{}{other}", names.channel)), "{other}");
+        }
+    }
 
     /// Nodes of every version take the same locks: the keys of the default
     /// names do not change, and they differ per lock, schema and prefix.

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use crate::broker::{Broadcaster, Broker};
-use crate::common::{RemoteCommandMessage, StreamMessage};
-use crate::logger::{LogValue, LogValuer};
+use crate::common::{PubSubMessage, RemoteCommandMessage, StreamMessage, WHISPER_COMMAND};
+use crate::logger::{LogValue, LogValuer, Logger, compact_value_bytes};
 
 mod activations;
 mod catch_up;
@@ -60,6 +60,85 @@ pub fn stream_publication<R>(msg: &StreamMessage, publish: impl FnOnce(Published
     }
 }
 
+/// A pub/sub message as a subscriber hands it to the node.
+#[derive(Debug, PartialEq)]
+pub enum Received {
+    Stream(StreamMessage),
+    /// The whisper a [`WHISPER_COMMAND`] carries (D-155), to deliver as a
+    /// stream message.
+    Whisper(StreamMessage),
+    /// Any other remote command, a whisper command that does not decode
+    /// included (the node reports it).
+    Command(RemoteCommandMessage),
+    /// Not delivered.
+    Batch(Vec<StreamMessage>),
+}
+
+impl From<PubSubMessage> for Received {
+    fn from(msg: PubSubMessage) -> Self {
+        match msg {
+            PubSubMessage::Stream(m) => Received::Stream(m),
+            PubSubMessage::Batch(b) => Received::Batch(b),
+            PubSubMessage::RemoteCommand(cmd) if cmd.command == WHISPER_COMMAND => {
+                cmd.to_whisper_message().map_or(Received::Command(cmd), Received::Whisper)
+            }
+            PubSubMessage::RemoteCommand(cmd) => Received::Command(cmd),
+        }
+    }
+}
+
+/// What a pub/sub channel carries (D-212).
+pub enum Carries<'a> {
+    /// The internal channel: remote commands, and messages for any stream.
+    Anything,
+    /// A stream's channel, or one that streams share (a Postgres shard): the
+    /// messages and whispers of the streams it accepts.
+    Streams(&'a dyn Fn(&str) -> bool),
+}
+
+impl Received {
+    /// Whether it belongs on a channel that carries `carries`: a stream's
+    /// channel takes the messages and whispers of its streams only (a
+    /// batch, which is not delivered, goes anywhere).
+    pub fn belongs_on(&self, carries: &Carries<'_>) -> bool {
+        match (carries, self) {
+            (Carries::Anything, _) | (_, Received::Batch(_)) => true,
+            (Carries::Streams(accepts), Received::Stream(m) | Received::Whisper(m)) => accepts(&m.stream),
+            (Carries::Streams(_), Received::Command(_)) => false,
+        }
+    }
+
+    /// Hands it to `node`, logged at debug level as received on `channel`:
+    /// a stream message or whisper to broadcast, a command to execute. A
+    /// batch is not delivered.
+    pub fn deliver(self, node: &dyn Handler, log: &Logger, channel: &str) {
+        match self {
+            Received::Stream(msg) => {
+                crate::log_debug!(log, "received broadcast message", "channel" => channel);
+                node.broadcast(&msg);
+            }
+            Received::Whisper(msg) => {
+                crate::log_debug!(log, "received remote command", "channel" => channel);
+                node.broadcast(&msg);
+            }
+            Received::Command(cmd) => {
+                crate::log_debug!(log, "received remote command", "channel" => channel);
+                node.execute_remote_command(&cmd);
+            }
+            Received::Batch(_) => {}
+        }
+    }
+}
+
+/// Drops `payload`, which arrived on `channel` and does not belong there
+/// ([`Received::belongs_on`]): logged at debug level and counted by the
+/// node ([`Handler::misrouted`]).
+pub fn drop_misrouted(node: &dyn Handler, log: &Logger, channel: &str, payload: &[u8]) {
+    crate::log_debug!(log, "dropped a message that does not belong on its channel",
+        "channel" => channel, "data" => compact_value_bytes(payload).log_value());
+    node.misrouted();
+}
+
 /// Receives messages from pub/sub (upstream `pubsub.Handler`, implemented by the
 /// node). Messages are borrowed, as upstream passes pointers.
 pub trait Handler: Send + Sync {
@@ -79,6 +158,11 @@ pub trait Handler: Send + Sync {
     fn shared_history(&self) -> Option<Arc<dyn Broker>> {
         None
     }
+
+    /// Counts a message that a subscriber dropped because it arrived on a
+    /// channel it does not belong on ([`drop_misrouted`], D-212). The
+    /// default counts nothing.
+    fn misrouted(&self) {}
 }
 
 /// Subscribes to individual streams and publishes messages to streams

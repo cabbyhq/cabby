@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 
 use super::{Activations, Handler};
 use crate::broker::{Broker, BrokerError, StreamPosition};
-use crate::common::{RemoteCommandMessage, StreamMessage, WHISPER_COMMAND};
+use crate::common::{RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
 use crate::utils::blocking;
 use crate::{log_debug, log_error, log_info, log_warn};
@@ -650,18 +650,10 @@ impl Handler for CatchUp {
         shared.deliver(&mut st, msg);
     }
 
-    /// A whisper travels as the [`WHISPER_COMMAND`] on its stream's channel
-    /// (D-155): the whisper it carries takes the live path, so it is held
-    /// with the stream's messages and keeps its place among them. Other
-    /// commands, and a whisper command that does not decode (the node reports
-    /// it), go to the node.
+    /// Commands go to the node. (A whisper, which travels as a command on
+    /// its stream's channel, D-155, reaches [`CatchUp::broadcast`] decoded,
+    /// [`super::Received`], and keeps its place among the stream's messages.)
     fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
-        if cmd.command == WHISPER_COMMAND
-            && let Ok(whisper) = cmd.to_whisper_message()
-        {
-            self.broadcast(&whisper);
-            return;
-        }
         self.shared.node.execute_remote_command(cmd);
     }
 
@@ -671,6 +663,10 @@ impl Handler for CatchUp {
 
     fn shared_history(&self) -> Option<Arc<dyn Broker>> {
         self.shared.node.shared_history()
+    }
+
+    fn misrouted(&self) {
+        self.shared.node.misrouted();
     }
 }
 
@@ -1112,7 +1108,8 @@ mod tests {
 
     use super::*;
     use crate::broker::{Cacheable, Config, Memory, PresenceInfoOptions, SystemClock};
-    use crate::common::{PresenceEvent, PresenceInfo, StreamMessageMetadata};
+    use crate::common::{PresenceEvent, PresenceInfo, PubSubMessage, StreamMessageMetadata};
+    use crate::pubsub::Received;
 
     fn msg(epoch: &str, offset: u64) -> StreamMessage {
         StreamMessage { stream: "s".into(), epoch: epoch.into(), offset, ..Default::default() }
@@ -1399,14 +1396,7 @@ mod tests {
             let data = if whisper { format!("{} (whisper)", msg.data) } else { msg.data.clone() };
             lock(&self.handed).push((msg.stream.clone(), data));
         }
-        /// Delivers the whisper of a whisper command, as the node does.
-        fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
-            if cmd.command == WHISPER_COMMAND
-                && let Ok(msg) = cmd.to_whisper_message()
-            {
-                self.broadcast(&msg);
-            }
-        }
+        fn execute_remote_command(&self, _: &RemoteCommandMessage) {}
         fn shared_history(&self) -> Option<Arc<dyn Broker>> {
             self.broker.clone().map(|b| b as Arc<dyn Broker>)
         }
@@ -1680,19 +1670,23 @@ mod tests {
         f.restore();
         let mut reader = f.start_read().expect("the stream is read");
         reader.read_history();
+        // As a subscriber hands on the whisper command it receives.
         let whisper = |data: &str| {
             let meta = StreamMessageMetadata { exclude_socket: "sender".into(), transient: true, ..Default::default() };
             let msg = StreamMessage { stream: "s".into(), data: data.into(), meta: Some(meta), ..Default::default() };
-            RemoteCommandMessage::whisper(&msg)
+            match Received::from(PubSubMessage::RemoteCommand(RemoteCommandMessage::whisper(&msg))) {
+                Received::Whisper(whisper) => whisper,
+                other => panic!("not a whisper: {other:?}"),
+            }
         };
         f.live("s", "2");
-        f.catch_up.execute_remote_command(&whisper("w"));
+        f.catch_up.broadcast(&whisper("w"));
         f.live("s", "3");
         assert_eq!(vec!["1"], f.handed("s"), "held while the read is in flight");
         assert_eq!(Some(3), f.held("s"));
         assert!(f.finish_read(reader, true).is_none());
         assert_eq!(vec!["1", "2", "w (whisper)", "3"], f.handed("s"));
-        f.catch_up.execute_remote_command(&whisper("later"));
+        f.catch_up.broadcast(&whisper("later"));
         assert_eq!(vec!["1", "2", "w (whisper)", "3", "later (whisper)"], f.handed("s"));
     }
 

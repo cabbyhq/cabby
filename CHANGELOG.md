@@ -86,6 +86,23 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- **Breaking:** a connection whose `connect` call is in flight when a remote disconnect of its
+  identifiers arrives is closed once the application accepts it: the client gets its welcome, then
+  the remote disconnect (`reason` `remote`, with the command's `reconnect`, or `true` when the
+  server's record of remote disconnects is full), and the session counts in
+  `disconnects_total{reason="remote"}`; the application gets the session's Disconnect call as
+  usual. An SSE request gets these events in a `200` response that then ends; a Durable Streams
+  read is answered `401`. A connection whose `connect` starts after the remote disconnect is
+  accepted. Affected: clients that connect while their identifiers are being disconnected; they
+  reconnect as after any remote disconnect, and nothing needs to change (D-213).
+- **Breaking:** with Redis, NATS or Postgres pub/sub, a stream's channel (Redis channel, NATS
+  subject, Postgres shard channel) carries only the messages and whispers of its streams. A message
+  for another stream, or a remote command, that arrives on it is dropped, logged at debug level and
+  counted in `failed_broadcast_msg_total`; the internal channel (`__anycable_internal__`, Postgres
+  `<channel>_cmd`) carries remote commands and messages for any stream. Affected: tools that
+  publish straight to the pub/sub service with a stream name that differs from the channel, or
+  send remote commands on a stream's channel; publish each message on its stream's channel and
+  remote commands on the internal channel (D-212).
 - **Breaking:** The Pusher REST API serves only `POST /apps/<app_id>/events`,
   `POST /apps/<app_id>/batch_events` and `GET /apps/<app_id>/channels/<channel>/users`; other paths
   answer `404`. A request answers `401` unless `auth_key` is the application key, `auth_version`
@@ -229,6 +246,18 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- With the NATS broker, a new `--sessions_ttl` changes the TTL of the revocation bucket
+  `_cabby_revocations_` in place: the remote disconnects it keeps stay, and so do settings changed
+  with the NATS tools, such as more replicas on a cluster. The update needs the NATS permission
+  `$JS.API.STREAM.UPDATE.KV__cabby_revocations_`. When NATS refuses it, a bucket that keeps its
+  entries at least as long, or has no TTL, keeps its TTL and the server starts; a shorter one stops
+  the server from starting, with an error that names the permission, and leaves the session bucket
+  as it was (D-214).
+- A remote disconnect that the broker fails to keep is written once more, also before the HTTP
+  broadcast endpoint or the API answers; when that fails too, it is counted in the new
+  `failed_revocation_writes_total`. A cache write that raced with a remote
+  disconnect also writes the remote disconnect to the broker again, once for the sessions of one
+  identifiers written together, so the broker keeps it as long as the server does (D-215).
 - A pub/sub reader no longer waits for room in the remote-commands pool (D-203): when 256 remote
   disconnects are in progress and 128 more wait, as when sessions wait for a broker that does not
   answer while they disconnect, further remote disconnects join a queue that holds one of each

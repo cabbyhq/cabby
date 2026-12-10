@@ -152,6 +152,12 @@ milliseconds, at most 1 s; past that it is confirmed anyway, with a warning), so
 every message published after its confirmation, as with Redis pub/sub (D-105). Remote commands (disconnects through the API, for example) use
 `cabby_internal_cmd`, which every node listens to.
 
+A shard's channel carries the messages and whispers of the streams hashed into it, and nothing
+else: a message for a stream of another shard, or a remote command, that arrives there is dropped,
+logged at debug level (`dropped a message that does not belong on its channel`) and counted in
+`failed_broadcast_msg_total`. `cabby_internal_cmd` carries remote commands and messages for any
+stream (D-212).
+
 `NOTIFY` payloads must stay under 8000 bytes. A message larger than 7500 bytes (after its
 envelope) is stored in `cabby_pubsub_overflow` for 60 seconds and the notification carries the
 row's ID; receivers read it from there. A node deletes expired rows every 30 seconds, so a node

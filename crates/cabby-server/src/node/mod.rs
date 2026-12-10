@@ -129,6 +129,9 @@ pub const METRICS_FAILED_RESTORES: &str = "failed_session_restores_total";
 /// Of those, the restores refused because the broker's revocations could not
 /// be read (D-084): the reason `revocation_store`.
 pub const METRICS_FAILED_RESTORES_REVOCATION_STORE: &str = "failed_session_restores_revocation_store_total";
+/// Remote disconnects that the broker failed to keep (D-084), after one more
+/// attempt.
+pub const METRICS_FAILED_REVOCATION_WRITES: &str = "failed_revocation_writes_total";
 
 /// Client connections the server refused or closed, by [`DisconnectReason`]
 /// (D-199).

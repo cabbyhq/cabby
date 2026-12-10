@@ -1215,6 +1215,16 @@ impl Handler {
             }
         };
 
+        // Accepted, then closed by a remote disconnect that arrived meanwhile
+        // (D-213): the response carries what the session got, its welcome and
+        // the remote disconnect, and ends, without subscriptions.
+        if session.is_closed() {
+            log(Level::Debug, "session closed while authenticating", &ids, &[]);
+            lock_writer(w).write_header(200);
+            conn.established();
+            return None;
+        }
+
         // The session leaves the node when done, also when a subscription fails.
         let guard = SessionGuard(Some(session.clone()));
         Some(Started { session, conn, ids, cmds, guard })

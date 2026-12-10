@@ -19,11 +19,12 @@ use cabby_testkit::fake_rpc::{FakeRpc, Method, Reply};
 use cabby_testkit::nats::NatsServer;
 use cabby_testkit::postgres::PgScope;
 use cabby_testkit::publish::nats_publish;
-use cabby_testkit::raw_http;
+use cabby_testkit::raw_http::{self, EventStream};
 use cabby_testkit::revocations::nats_subject;
 use cabby_testkit::services::{self, RedisScope};
 use cabby_testkit::sqlite_broker::{self as ext, DEADLINE, DataDir};
 use cabby_testkit::sut::Sut;
+use cabby_testkit::sync::Gate;
 use serde_json::{Value, json};
 
 /// A restore refuses sessions authenticated up to a second after a remote
@@ -187,12 +188,11 @@ impl Store {
     }
 }
 
-/// An application that authenticates every connection as `identifiers` and
+/// The Connect reply that authenticates a connection as `identifiers` and
 /// welcomes it with its session ID.
-fn app(identifiers: &str) -> FakeRpc {
-    let fake = FakeRpc::start();
+fn welcome_as(identifiers: &str) -> Reply {
     let identifiers = identifiers.to_owned();
-    fake.on(Method::Connect).reply(Reply::with(move |call| {
+    Reply::with(move |call| {
         let sid = call.meta("sid").or_else(|| call.meta("x-anycable-meta-sid")).unwrap_or_default().to_owned();
         cabby_core::protos::ConnectionResponse {
             status: cabby_core::protos::Status::Success as i32,
@@ -201,17 +201,28 @@ fn app(identifiers: &str) -> FakeRpc {
             ..Default::default()
         }
         .into()
-    }));
+    })
+}
+
+/// An application that authenticates every connection as `identifiers` and
+/// welcomes it with its session ID.
+pub(crate) fn app(identifiers: &str) -> FakeRpc {
+    let fake = FakeRpc::start();
+    fake.on(Method::Connect).reply(welcome_as(identifiers));
     fake
 }
 
 /// Identifiers of their own for the test `tag`.
-fn identifiers(tag: &str) -> String {
+pub(crate) fn identifiers(tag: &str) -> String {
     json!({"user": services::unique(tag)}).to_string()
 }
 
 fn start(store: &Store, fake: &FakeRpc) -> Sut {
-    let mut args = store.args();
+    start_with(store.args(), fake)
+}
+
+/// A server with the arguments `args` on `fake`.
+fn start_with(mut args: Vec<String>, fake: &FakeRpc) -> Sut {
     args.extend([
         format!("--rpc_host={}", fake.http_url()),
         "--public_streams".to_owned(),
@@ -275,7 +286,7 @@ fn unix_now_micros() -> i64 {
 }
 
 /// The value of `anycable_go_<name>` on the metrics endpoint.
-fn metric(sut: &Sut, name: &str) -> Option<u64> {
+pub(crate) fn metric(sut: &Sut, name: &str) -> Option<u64> {
     let r = raw_http::request(sut.addr(), "GET", "/metrics", &[], None).expect("metrics request");
     let body = String::from_utf8_lossy(&r.body).into_owned();
     let prefix = format!("anycable_go_{name} ");
@@ -506,4 +517,147 @@ fn deviation_d084_postgres_a_broker_that_cannot_tell_refuses_the_restore() {
 fn deviation_d084_nats_a_broker_that_cannot_tell_refuses_the_restore() {
     ext::rust_only();
     assert_unable_to_tell_refuses(&Store::nats(), "d084-untold");
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-084: as `deviation_d084_redis_a_remote_disconnect_is_kept_across_a_restart`, but the remote disconnect's key is deleted before the new server starts, as an evicting `maxmemory-policy` may do: the new server restores the session (docs/redis-broker.md asks for `noeviction`).
+/// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
+#[test]
+fn deviation_d084_redis_an_evicted_remote_disconnect_reads_as_none() {
+    cabby_testkit::redis_broker::rust_only();
+    let store = Store::redis("d084-evicted");
+    let ids = identifiers("d084-evicted");
+    let fake = app(&ids);
+    let mut first = start(&store, &fake);
+    let sid = session_gone(&store, &first);
+    assert_eq!(201, remote_disconnect(&first, &ids));
+    ext::kill_hard(&mut first);
+    let Store::Redis(scope) = &store else { unreachable!() };
+    scope.command(&["DEL", &format!("{}:rev:{}", scope.prefix, revocation_key(&ids))]).expect("DEL");
+
+    let second = start(&store, &fake);
+    assert_restored(&second, &sid);
+}
+
+/// Identifiers of their own for `tag`, and an application that holds each
+/// Connect call at its gate, then authenticates the connection as them.
+fn held_connects(tag: &str) -> (String, FakeRpc, Gate) {
+    let ids = identifiers(tag);
+    let fake = FakeRpc::start();
+    let gate = fake.gate();
+    fake.on(Method::Connect).held_by(&gate).reply(welcome_as(&ids));
+    (ids, fake, gate)
+}
+
+/// Runs `request` on a thread of its own; while its Connect call is held at
+/// `gate`, a remote disconnect of `ids` is delivered. Its result once the
+/// Connect answers.
+fn during_a_remote_disconnect<T: Send + 'static>(
+    sut: &Sut,
+    gate: &Gate,
+    ids: &str,
+    request: impl FnOnce(SocketAddr) -> T + Send + 'static,
+) -> T {
+    let addr = sut.addr();
+    let requesting = std::thread::spawn(move || request(addr));
+    gate.await_held(1, DEADLINE);
+    assert_eq!(201, remote_disconnect(sut, ids));
+    gate.release_one();
+    requesting.join().expect("the request")
+}
+
+/// A server with the memory broker whose application holds each Connect
+/// call at a gate. A connection's Connect is held while a remote disconnect
+/// of its identifiers is sent (answered 201 once delivered); once the
+/// Connect answers, the session gets its welcome, then the remote
+/// disconnect, and counts in `disconnects_total{reason="remote"}`. A
+/// connection whose Connect starts after the remote disconnect is accepted
+/// and gets broadcasts.
+/// regression-for: node/node_test.go#TestAuthenticatedRacesWithDisconnect
+/// note: Deviation D-213: one cabby with the memory broker and the HTTP broadcast endpoint; the fake application holds the Connect call at a gate (no sleeps) while the remote disconnect is delivered.
+/// note: not_observable on Go: a Cabby deviation.
+#[test]
+fn deviation_d213_a_remote_disconnect_refuses_a_connect_in_flight() {
+    if cabby_testkit::backend::backend() == cabby_testkit::backend::Backend::Go {
+        unimplemented!("not_observable: a Cabby deviation (D-213)");
+    }
+    let (ids, fake, gate) = held_connects("d213");
+    let sut = start_with(vec!["--broadcast_adapter=http".to_owned()], &fake);
+    let mut client = during_a_remote_disconnect(&sut, &gate, &ids, |addr| ext::connect_to(addr, None).0);
+    let msg = client.receive_within(DEADLINE).expect("the remote disconnect");
+    assert_eq!(json!({"type": "disconnect", "reason": "remote", "reconnect": true}), msg);
+    assert_eq!(Some(1), metric(&sut, r#"disconnects_total{reason="remote"}"#));
+
+    gate.release_one();
+    let (mut later, _) = ext::connect(&sut, None);
+    let stream = services::unique("d213");
+    ext::subscribe(&mut later, &stream);
+    ext::broadcast(&sut, &stream, "after");
+    assert_eq!(json!("after"), later.receive_within(DEADLINE).expect("the broadcast")["message"]);
+    assert_eq!(Some(1), metric(&sut, r#"disconnects_total{reason="remote"}"#), "the later session stays");
+}
+
+/// As `deviation_d213_a_remote_disconnect_refuses_a_connect_in_flight`, over
+/// SSE: a GET and a POST each get their welcome, then the remote disconnect,
+/// and the response ends; no subscription is made for them.
+/// regression-for: node/node_test.go#TestAuthenticatedRacesWithDisconnect
+/// note: Deviation D-213: one cabby with `--sse`, the memory broker and the HTTP broadcast endpoint; the fake application holds the Connect call at a gate (no sleeps) while the remote disconnect is delivered.
+/// note: not_observable on Go: a Cabby deviation.
+#[test]
+fn deviation_d213_sse_a_remote_disconnect_refuses_a_connect_in_flight() {
+    if cabby_testkit::backend::backend() == cabby_testkit::backend::Backend::Go {
+        unimplemented!("not_observable: a Cabby deviation (D-213)");
+    }
+    let (ids, fake, gate) = held_connects("d213-sse");
+    let sut = start_with(vec!["--broadcast_adapter=http".to_owned(), "--sse".to_owned()], &fake);
+    let stream = services::unique("d213-sse");
+    let subscribe =
+        json!({"command": "subscribe", "identifier": json!({"channel": "$pubsub", "stream_name": stream}).to_string()});
+    let requests = [
+        ("GET", format!("/events?stream={stream}"), None),
+        ("POST", "/events".to_owned(), Some(subscribe.to_string())),
+    ];
+    for (n, (method, target, body)) in requests.into_iter().enumerate() {
+        let mut events = during_a_remote_disconnect(&sut, &gate, &ids, move |addr| {
+            EventStream::open(addr, method, &target, &[], body.as_deref().map(str::as_bytes)).expect("a response")
+        });
+        assert_eq!(200, events.status, "{method}");
+        let mut next = || events.next_event(DEADLINE).expect("an event, or the end");
+        assert!(next().is_some_and(|e| e.starts_with("event: welcome\n")), "{method}: the welcome");
+        let disconnect = next().expect("the remote disconnect");
+        assert!(
+            disconnect.contains(r#""type":"disconnect","reason":"remote","reconnect":true"#),
+            "{method}: {disconnect}"
+        );
+        assert_eq!(None, next(), "{method}: the response ends");
+        assert_eq!(Some(n as u64 + 1), metric(&sut, r#"disconnects_total{reason="remote"}"#), "{method}");
+    }
+    assert!(!sut.process.output().contains("failed to subscribe"), "{}", sut.process.output());
+}
+
+/// As `deviation_d213_a_remote_disconnect_refuses_a_connect_in_flight`, over
+/// Durable Streams: a catch-up read, a long poll and an SSE read of a stream
+/// with history are each refused (`401`) without its history.
+/// regression-for: node/node_test.go#TestAuthenticatedRacesWithDisconnect
+/// note: Deviation D-213: one cabby with `--ds`, the memory broker and the HTTP broadcast endpoint; the fake application holds the Connect call at a gate (no sleeps) while the remote disconnect is delivered.
+/// note: not_observable on Go: a Cabby deviation.
+#[test]
+fn deviation_d213_ds_a_remote_disconnect_refuses_a_connect_in_flight() {
+    if cabby_testkit::backend::backend() == cabby_testkit::backend::Backend::Go {
+        unimplemented!("not_observable: a Cabby deviation (D-213)");
+    }
+    let (ids, fake, gate) = held_connects("d213-ds");
+    let args = ["--broadcast_adapter=http", "--ds", "--broker=memory"].map(str::to_owned).to_vec();
+    let sut = start_with(args, &fake);
+    let stream = services::unique("d213-ds");
+    ext::broadcast(&sut, &stream, "kept");
+    let reads = ["offset=-1", "offset=-1&live=long-poll", "offset=-1&live=sse"];
+    for query in reads {
+        let target = format!("/ds/{stream}?{query}");
+        let res = during_a_remote_disconnect(&sut, &gate, &ids, move |addr| {
+            raw_http::request_until(addr, "GET", &target, &[], None, Instant::now() + DEADLINE)
+        })
+        .unwrap_or_else(|e| panic!("{query}: {e:#}"));
+        assert_eq!((401, false), (res.status, res.text().contains("kept")), "{query}: {}", res.text());
+    }
 }

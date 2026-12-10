@@ -2016,11 +2016,12 @@ impl Session {
 
     /// Closes for the disconnect message reason `code`, recording its
     /// [`DisconnectReason`] if it has one.
-    fn close_for_message(&self, code: &str) {
+    /// Closes for the disconnect reason `code`: whether this closed it.
+    fn close_for_message(&self, code: &str) -> bool {
         if let Some(why) = DisconnectReason::of_message(code) {
             self.note_disconnect_reason(why);
         }
-        self.close();
+        self.close()
     }
 
     /// Sends `msg`, then disconnects with the WebSocket code matching `code`
@@ -2053,18 +2054,25 @@ impl Session {
     }
 
     /// The session's part of [`Session::disconnect_with_message`]: closes,
-    /// then queues `msg` and the close frame for `code`.
+    /// then queues `msg` and the close frame for `code`. A session closed
+    /// already (by another disconnect) gets neither: one disconnect message
+    /// and one close frame at most.
     fn close_with_message(&self, msg: &dyn EncodedMessageJson, code: &str) {
-        // Closed before the message is queued, so whoever reads the message
-        // sees a closed session (upstream closes right after queuing).
-        self.close_for_message(code);
-        self.send(msg);
-        self.send_close_for(code);
+        self.close_then(code, || self.send(msg));
     }
 
-    fn finish_disconnect_with_message(self: &Arc<Self>, code: &str) {
-        self.send_close_for(code);
-        self.disconnect_from_node();
+    /// Closes for the disconnect reason `code` and, when this closed the
+    /// session, queues the message `send` queues, then the close frame. A
+    /// remote disconnect marks the cache entry unrecoverable either way.
+    fn close_then(&self, code: &str, send: impl FnOnce()) {
+        // Closed before the message is queued, so whoever reads the message
+        // sees a closed session (upstream closes right after queuing).
+        if self.close_for_message(code) {
+            send();
+            self.send_close_for(code);
+        } else if code == REMOTE_DISCONNECT_REASON {
+            self.mark_unrecoverable_in_cache();
+        }
     }
 
     /// Queues the close frame for the disconnect reason `code`.
@@ -2156,12 +2164,12 @@ impl Session {
     }
 
     /// Closes the session (once): its timers stop and its close context is
-    /// cancelled.
-    pub(super) fn close(&self) {
+    /// cancelled. Whether this call closed it.
+    pub(super) fn close(&self) -> bool {
         {
             let mut l = lock(&self.lifecycle);
             if l.closed {
-                return;
+                return false;
             }
             l.closed = true;
         }
@@ -2183,6 +2191,7 @@ impl Session {
         }
 
         self.close_token.cancel();
+        true
     }
 
     pub fn is_closed(&self) -> bool {
@@ -2596,11 +2605,12 @@ impl cabby_core::hub::HubSession for Session {
         }
     }
 
+    /// As [`Session::disconnect_with_message`]: a session closed already
+    /// gets no message nor close frame, and is detached all the same.
     fn disconnect_with_message(&self, msg: &cabby_core::hub::EncodedMessage, code: &str) {
         let me = self.me();
-        me.close_for_message(code);
-        cabby_core::hub::HubSession::send(self, msg);
-        me.finish_disconnect_with_message(code);
+        me.close_then(code, || cabby_core::hub::HubSession::send(self, msg));
+        me.disconnect_from_node();
     }
 
     /// The subscription's whisper stream (`$w` in its channel state) is
@@ -3022,7 +3032,9 @@ mod tests {
                 // Armed for the next ping.
                 "message" => s.keepalive(),
                 // Not armed.
-                _ => s.close(),
+                _ => {
+                    s.close();
+                }
             }
             let armed = lock(&s.timers).armed;
             let state = || (s.is_closed(), lock(&s.timers).armed, clock.armed(), clock.pending());
@@ -4022,6 +4034,23 @@ mod tests {
         assert_eq!(want, events);
         crate::node::test_support::wait_until("the writer is idle", || sse.writer_state() == WRITER_IDLE);
         drop(crate::server::lock_writer(&sse.writer));
+    }
+
+    /// A session disconnected with a message twice, as by the hub and by
+    /// its own server, queues one disconnect message and one close frame:
+    /// the second disconnect finds it closed.
+    #[test]
+    fn a_session_disconnected_twice_queues_one_disconnect() {
+        let sse = StalledSse::new(64, Duration::from_secs(60), Vec::new());
+        sse.session.send_messages();
+        sse.send(10);
+        crate::node::test_support::wait_until("seven events queued", || sse.session.write_queue.len() == 7);
+
+        let msg = DisconnectMessage::new(REMOTE_DISCONNECT_REASON, true);
+        let encoded = cabby_core::hub::EncodedMessage::new(cabby_core::common::EncodedMessage::Disconnect(msg.clone()));
+        cabby_core::hub::HubSession::disconnect_with_message(sse.session.as_ref(), &encoded, REMOTE_DISCONNECT_REASON);
+        sse.session.disconnect_with_message(&msg, REMOTE_DISCONNECT_REASON);
+        assert_eq!(9, sse.session.write_queue.len(), "the events, a disconnect message and a close frame");
     }
 
     /// D-141: the ping timer of a stalled SSE session does not wait for the

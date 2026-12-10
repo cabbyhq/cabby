@@ -1072,6 +1072,8 @@ struct PollState {
     /// The most bytes the gate holds before the poll is answered `204` (0: no
     /// limit).
     hold_limit: u64,
+    /// The session is being authenticated: a normal close then refuses it.
+    authenticating: bool,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1112,6 +1114,14 @@ impl PollConnection {
             cache_control: Mutex::new(String::new()),
             etag: Mutex::new(None),
         }
+    }
+
+    /// Runs `authenticate`, the session's authentication ([`PollState::authenticating`]).
+    fn authenticating<T>(&self, authenticate: impl FnOnce() -> T) -> T {
+        lock(&self.state).authenticating = true;
+        let result = authenticate();
+        lock(&self.state).authenticating = false;
+        result
     }
 
     /// Cancelled once a response was written or the connection closed.
@@ -1279,9 +1289,13 @@ impl Connection for PollConnection {
         Err(ConnectionError("unsupported".to_owned()))
     }
 
-    /// Writes the status for `code` (WebSocket close codes map to HTTP statuses).
+    /// Writes the status for `code` (WebSocket close codes map to HTTP
+    /// statuses). A session closed normally before its authentication
+    /// returns, by a remote disconnect that arrived meanwhile (D-213), is
+    /// refused (`401`).
     fn close(&self, code: i32, reason: &str) {
         let mut st = lock(&self.state);
+        let code = if st.authenticating && code == CLOSE_NORMAL_CLOSURE { 401 } else { code };
         self.close_with(&mut st, code, reason);
     }
 }
@@ -1487,7 +1501,7 @@ impl Handler {
             log_debug!(session_logger(&info.uid, &info.request_id, &stream.params.path), "skip authentication");
             self.node.authenticated(&session, &format!("ds::{}", session.get_id()));
         } else {
-            match self.node.authenticate(&session, &[]) {
+            match poll.authenticating(|| self.node.authenticate(&session, &[])) {
                 Err(e) => {
                     // The session closes the connection with an internal error
                     // (`500`) from its writer; so does this, first, so that the
@@ -1495,7 +1509,9 @@ impl Handler {
                     poll.close(CLOSE_INTERNAL_SERVER_ERR, "Auth Error");
                     return (poll, Err(DsError(e.0)));
                 }
-                Ok(Some(res)) if res.status == Status::Success => {}
+                // Accepted, unless a remote disconnect closed it meanwhile
+                // (D-213): it then reads nothing.
+                Ok(Some(res)) if res.status == Status::Success && !session.is_closed() => {}
                 // Rejected, or closed while authenticating (Go would get a nil result).
                 Ok(_) => return (poll, Err(DsError("authentication rejected".to_owned()))),
             }

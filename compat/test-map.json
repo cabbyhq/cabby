@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 448
+      "cases": 455
     },
     "translation": {
       "reviewed": 919,
@@ -29815,6 +29815,33 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::pubsub_channels::deviation_d212_nats_a_stream_channel_carries_its_stream_only",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/nats_test.go#TestNATSCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_channels::deviation_d212_postgres_a_shard_channel_carries_its_streams_only",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/subscriber_test.go#TestLegacySubscriber/Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pubsub_channels::deviation_d212_redis_a_stream_channel_carries_its_stream_only",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::pubsub_subscribe::deviation_d105_postgres_messages_published_right_after_a_confirmation_are_delivered",
       "relation": "regression",
       "links": [
@@ -30340,6 +30367,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "conformance::revocations::deviation_d084_redis_an_evicted_remote_disconnect_reads_as_none",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "conformance::revocations::deviation_d084_redis_cluster_a_broker_that_cannot_tell_refuses_the_restore",
       "relation": "regression",
       "links": [
@@ -30389,6 +30425,33 @@
       "relation": "regression",
       "links": [
         "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::revocations::deviation_d213_a_remote_disconnect_refuses_a_connect_in_flight",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestAuthenticatedRacesWithDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::revocations::deviation_d213_ds_a_remote_disconnect_refuses_a_connect_in_flight",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestAuthenticatedRacesWithDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::revocations::deviation_d213_sse_a_remote_disconnect_refuses_a_connect_in_flight",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestAuthenticatedRacesWithDisconnect"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"

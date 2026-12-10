@@ -872,12 +872,15 @@ impl Inner {
 
     async fn init_jetstream(self: &Arc<Self>, client: Client) -> Result<(), String> {
         let js = jetstream::new(client);
-        let kv = fetch_bucket_with_ttl(&js, KV_BUCKET, secs(self.conf.sessions_ttl))
-            .await
-            .map_err(|e| format!("failed to connect to JetStream KV, cause: {e}"))?;
-        let revocations = fetch_bucket_with_ttl(&js, REVOCATIONS_BUCKET, revocation_ttl(&self.conf))
-            .await
-            .map_err(|e| format!("failed to connect to JetStream KV, cause: {e}"))?;
+        let [(revoked, revoked_ttl, revoked_new_ttl), (sessions, sessions_ttl, sessions_new_ttl)] =
+            kv_buckets(&self.conf);
+        let failed = |e: BrokerError| format!("failed to connect to JetStream KV, cause: {e}");
+        // The session bucket is made first, as the first JetStream request
+        // (a server without JetStream fails on it); one that exists with
+        // another TTL is left for after the revocation bucket.
+        create_bucket(&js, sessions, sessions_ttl).await.map_err(failed)?;
+        let revocations = fetch_bucket_with_ttl(&js, revoked, revoked_ttl, revoked_new_ttl).await.map_err(failed)?;
+        let kv = fetch_bucket_with_ttl(&js, sessions, sessions_ttl, sessions_new_ttl).await.map_err(failed)?;
         let (epoch, epoch_kv) =
             self.calculate_epoch(&js).await.map_err(|e| format!("failed to calculate epoch, cause: {e}"))?;
         self.write_epoch(&epoch);
@@ -921,7 +924,7 @@ impl Inner {
         let candidate = nanoid(4);
         let ttl = secs(self.conf.history_ttl.max(self.conf.sessions_ttl)).saturating_mul(10);
         loop {
-            let bucket = fetch_bucket_with_ttl(js, EPOCH_BUCKET, ttl)
+            let bucket = fetch_bucket_with_ttl(js, EPOCH_BUCKET, ttl, NewTtl::Recreate)
                 .await
                 .map_err(|e| format!("failed to connect to JetStream KV, cause: {e}"))?;
             match bucket.create(EPOCH_KEY, candidate.clone().into_bytes().into()).await {
@@ -1045,10 +1048,8 @@ impl Inner {
     /// [`Inner::after_stream_loss`]'s work: the session and revocation
     /// buckets and the epoch.
     async fn refresh_after_loss(self: &Arc<Self>, js: &Js) -> bool {
-        for (bucket, ttl) in
-            [(KV_BUCKET, secs(self.conf.sessions_ttl)), (REVOCATIONS_BUCKET, revocation_ttl(&self.conf))]
-        {
-            if let Err(e) = fetch_bucket_with_ttl(&js.js, bucket, ttl).await {
+        for (bucket, ttl, new_ttl) in kv_buckets(&self.conf) {
+            if let Err(e) = fetch_bucket_with_ttl(&js.js, bucket, ttl, new_ttl).await {
                 log_error!(log(), "failed to connect to JetStream KV", "error" => e.message);
             }
         }
@@ -1626,44 +1627,144 @@ async fn keep_later_revocation(kv: &kv::Store, key: &str, at: i64) -> Result<(),
     Err("the revocation changed on every attempt to write it".to_owned())
 }
 
+/// What [`fetch_bucket_with_ttl`] does with an existing bucket whose TTL
+/// differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewTtl {
+    /// Deletes it and creates it again (upstream).
+    Recreate,
+    /// Sets its TTL, keeping its entries and its other settings, its
+    /// replicas included (D-214).
+    Update,
+}
+
+/// The revocation and session buckets, in the order their TTLs are set,
+/// with their TTLs under `conf` and what a new TTL does to each (D-214).
+/// The revocation bucket comes first: a start it fails leaves the session
+/// bucket as it was (one that was missing is made, empty, before).
+fn kv_buckets(conf: &Config) -> [(&'static str, Duration, NewTtl); 2] {
+    [(REVOCATIONS_BUCKET, revocation_ttl(conf), NewTtl::Update), (KV_BUCKET, secs(conf.sessions_ttl), NewTtl::Recreate)]
+}
+
 /// Upstream `fetchBucketWithTTL`: creates the bucket, or reuses an existing
-/// one, recreating it when its TTL differs from `ttl`.
-async fn fetch_bucket_with_ttl(js: &jetstream::Context, key: &str, ttl: Duration) -> Result<kv::Store, BrokerError> {
+/// one, recreating it (or updating it, [`NewTtl`]) when its TTL differs from
+/// `ttl`.
+async fn fetch_bucket_with_ttl(
+    js: &jetstream::Context,
+    key: &str,
+    ttl: Duration,
+    new_ttl: NewTtl,
+) -> Result<kv::Store, BrokerError> {
+    loop {
+        if let Some(store) = create_bucket(js, key, ttl).await? {
+            return Ok(store);
+        }
+        let bucket =
+            js.get_key_value(key).await.map_err(|e| decorate(format!("failed to retrieve bucket: {key}"), e))?;
+        let status =
+            bucket.status().await.map_err(|e| decorate(format!("failed to retrieve bucket status: {key}"), e))?;
+        if status.max_age() == ttl {
+            return Ok(bucket);
+        }
+        if new_ttl == NewTtl::Update {
+            let old_ttl = go_duration(status.max_age());
+            log_info!(log(), "bucket TTL has been changed, updating the bucket", "bucket" => key,
+                "old_ttl" => old_ttl.as_str(), "ttl" => go_duration(ttl));
+            let Err(e) = update_bucket_ttl(js, &status, ttl).await else { return Ok(bucket) };
+            match after_failed_update(&e.kind(), status.max_age(), ttl) {
+                AfterFailedUpdate::CreateAgain => continue,
+                AfterFailedUpdate::Keep => {
+                    log_warn!(log(), "failed to update the bucket TTL, keeping its TTL", "bucket" => key,
+                        "ttl" => old_ttl, "error" => js_error_text(&e));
+                }
+                AfterFailedUpdate::Refuse => {
+                    return Err(decorate(
+                        format!(
+                            "the bucket {key} keeps entries for {old_ttl}, less than {}: allow the NATS user \
+                             $JS.API.STREAM.UPDATE.KV_{key}, set its TTL with the NATS tools, or lower \
+                             --sessions_ttl",
+                            go_duration(ttl)
+                        ),
+                        js_error_text(&e),
+                    ));
+                }
+            }
+            return Ok(bucket);
+        }
+        // The TTL changed: discard the bucket and create a new one.
+        log_warn!(
+            log(),
+            "bucket TTL has been changed, recreating the bucket",
+            "bucket" => key,
+            "old_ttl" => go_duration(status.max_age()),
+            "ttl" => go_duration(ttl),
+        );
+        js.delete_key_value(key).await.map_err(|e| decorate(format!("failed to delete bucket: {key}"), e))?;
+    }
+}
+
+/// Creates the bucket `key` with TTL `ttl`, or opens it when it has that
+/// TTL already (a timed out request is made again): `None` when the bucket
+/// exists with another TTL, left as it is.
+async fn create_bucket(js: &jetstream::Context, key: &str, ttl: Duration) -> Result<Option<kv::Store>, BrokerError> {
     let mut attempts = 5;
     loop {
         let config = kv::Config { bucket: key.to_owned(), max_age: ttl, num_replicas: 1, ..Default::default() };
         match js.create_key_value(config).await {
-            Ok(store) => return Ok(store),
+            Ok(store) => return Ok(Some(store)),
             Err(e) if e.kind() == jetstream::context::CreateKeyValueErrorKind::TimedOut && attempts > 0 => {
                 attempts -= 1;
                 log_warn!(log(), "failed to retrieve bucket, retrying in 500ms...", "bucket" => key);
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            Err(e) if stream_name_in_use(&e) => {
-                let bucket = js
-                    .get_key_value(key)
-                    .await
-                    .map_err(|e| decorate(format!("failed to retrieve bucket: {key}"), e))?;
-                let status = bucket
-                    .status()
-                    .await
-                    .map_err(|e| decorate(format!("failed to retrieve bucket status: {key}"), e))?;
-                if status.max_age() == ttl {
-                    return Ok(bucket);
-                }
-                // The TTL changed: discard the bucket and create a new one.
-                log_warn!(
-                    log(),
-                    "bucket TTL has been changed, recreating the bucket",
-                    "bucket" => key,
-                    "old_ttl" => go_duration(status.max_age()),
-                    "ttl" => go_duration(ttl),
-                );
-                js.delete_key_value(key).await.map_err(|e| decorate(format!("failed to delete bucket: {key}"), e))?;
-            }
+            Err(e) if stream_name_in_use(&e) => return Ok(None),
             Err(e) => return Err(decorate(format!("failed to create bucket: {key}"), js_error_text(&e))),
         }
     }
+}
+
+/// What [`fetch_bucket_with_ttl`] does with a bucket whose TTL it failed
+/// to update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterFailedUpdate {
+    /// Deleted meanwhile: it is created again.
+    CreateAgain,
+    /// Refused (as without the permission to update streams), it keeps its
+    /// entries as long as asked, or for ever (no TTL): it is used as it is.
+    Keep,
+    /// Refused, it would drop them before the sessions they refuse expire:
+    /// it is not used.
+    Refuse,
+}
+
+/// [`AfterFailedUpdate`] for an update of a bucket with TTL `old` (zero:
+/// none) to `ttl` that failed with `kind`.
+fn after_failed_update(
+    kind: &jetstream::context::CreateStreamErrorKind,
+    old: Duration,
+    ttl: Duration,
+) -> AfterFailedUpdate {
+    if *kind == jetstream::context::CreateStreamErrorKind::NotFound {
+        AfterFailedUpdate::CreateAgain
+    } else if old.is_zero() || old >= ttl {
+        AfterFailedUpdate::Keep
+    } else {
+        AfterFailedUpdate::Refuse
+    }
+}
+
+/// Sets the TTL of the existing bucket whose `status` was read to `ttl` (and
+/// its duplicate window, which may not exceed it), keeping its entries and
+/// other settings.
+async fn update_bucket_ttl(
+    js: &jetstream::Context,
+    status: &kv::bucket::Status,
+    ttl: Duration,
+) -> Result<(), jetstream::context::UpdateStreamError> {
+    let mut config = status.info.config.clone();
+    config.max_age = ttl;
+    config.duplicate_window = config.duplicate_window.min(ttl);
+    js.update_stream(config).await.map(drop)
 }
 
 impl Broker for Nats {
@@ -2088,9 +2189,23 @@ mod tests {
         /// Starts a server on a port it picks itself (`-p -1`), read from the
         /// ports file it writes into its directory.
         fn start(bin: &std::path::Path, jetstream: bool, tag: &str) -> Self {
+            Self::launch(bin, jetstream, tag, None)
+        }
+
+        /// As [`NatsProcess::start`] with JetStream, and the configuration
+        /// file `conf` too.
+        fn start_with_config(bin: &std::path::Path, tag: &str, conf: &str) -> Self {
+            Self::launch(bin, true, tag, Some(conf))
+        }
+
+        fn launch(bin: &std::path::Path, jetstream: bool, tag: &str, conf: Option<&str>) -> Self {
             let dir = scratch_dir(tag);
             let mut cmd = Self::command(bin, jetstream, "-1", &dir);
             cmd.arg("--ports_file_dir").arg(&dir);
+            if let Some(conf) = conf {
+                std::fs::write(dir.join("server.conf"), conf).unwrap();
+                cmd.arg("-c").arg(dir.join("server.conf"));
+            }
             let mut server = Self::spawn(cmd, dir, 0);
             server.port = server.wait_for(|dir| {
                 std::fs::read_dir(dir)
@@ -2366,6 +2481,293 @@ mod tests {
 
     fn run<F: Future>(fut: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(fut)
+    }
+
+    /// The buckets of the test's own on the NATS server at
+    /// `CABBY_TEST_NATS_URL`, deleted when dropped, even after a failed
+    /// assertion.
+    struct TestBuckets {
+        rt: tokio::runtime::Runtime,
+        js: jetstream::Context,
+        names: Vec<String>,
+    }
+
+    impl TestBuckets {
+        /// None without `CABBY_TEST_NATS_URL` (the test is skipped).
+        fn new(kinds: &[&str]) -> Option<Self> {
+            let url = std::env::var("CABBY_TEST_NATS_URL").ok().filter(|u| !u.is_empty())?;
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let js = rt.block_on(async { jetstream::new(async_nats::connect(&url).await.expect("connected")) });
+            let tag = format!("{}_{}", std::process::id(), unique_port());
+            Some(Self { rt, js, names: kinds.iter().map(|k| format!("cabby_test_{k}_{tag}")).collect() })
+        }
+
+        /// Creates bucket `name` with TTL `ttl` and an entry, then gives it
+        /// a setting an operator may change (as replicas on a cluster).
+        async fn made_with_an_entry(&self, name: &str, ttl: Duration) -> jetstream::stream::Config {
+            let kv = fetch_bucket_with_ttl(&self.js, name, ttl, NewTtl::Recreate).await.expect("a bucket");
+            kv.put("k", "1".into()).await.expect("put");
+            let mut config = self.config(name).await;
+            config.max_bytes = 1 << 20;
+            self.js.update_stream(config.clone()).await.expect("updated");
+            config
+        }
+
+        async fn config(&self, name: &str) -> jetstream::stream::Config {
+            self.js.get_stream(format!("KV_{name}")).await.expect("the stream").cached_info().config.clone()
+        }
+
+        /// Whether bucket `name` holds the entry, and its TTL, whether it
+        /// keeps the operator's setting and its duplicate window.
+        async fn kept(&self, kv: &kv::Store, name: &str) -> (bool, Duration, bool, Duration) {
+            let config = self.config(name).await;
+            let entry = kv.get("k").await.expect("get").is_some();
+            (entry, config.max_age, config.max_bytes == 1 << 20, config.duplicate_window)
+        }
+    }
+
+    impl Drop for TestBuckets {
+        fn drop(&mut self) {
+            self.rt.block_on(async {
+                for name in &self.names {
+                    let _ = self.js.delete_key_value(name).await;
+                }
+            });
+        }
+    }
+
+    /// What a new TTL does to each bucket the broker starts with, in the
+    /// order it fetches them.
+    #[test]
+    fn deviation_d214_a_new_ttl_updates_the_revocation_bucket_only() {
+        let policies = kv_buckets(&Config::new()).map(|(bucket, _, new_ttl)| (bucket, new_ttl));
+        assert_eq!([(REVOCATIONS_BUCKET, NewTtl::Update), (KV_BUCKET, NewTtl::Recreate)], policies);
+    }
+
+    /// Pins D-214 on the NATS server at `CABBY_TEST_NATS_URL` (skipped
+    /// without it), in buckets of the test's own: a new TTL changes the
+    /// revocation bucket's in place, keeping its entries and the settings an
+    /// operator changed (its duplicate window follows the TTL down); the
+    /// session bucket is made again, as before.
+    #[test]
+    fn deviation_d214_a_new_ttl_keeps_the_revocations() {
+        let Some(buckets) = TestBuckets::new(&["rev", "sess"]) else { return };
+        let ttl = Duration::from_secs(90);
+        let (revocations, sessions) = buckets.rt.block_on(async {
+            let mut kept = Vec::new();
+            for (name, new_ttl) in buckets.names.iter().zip([NewTtl::Update, NewTtl::Recreate]) {
+                buckets.made_with_an_entry(name, Duration::from_secs(330)).await;
+                let kv = fetch_bucket_with_ttl(&buckets.js, name, ttl, new_ttl).await.expect("the bucket");
+                kept.push(buckets.kept(&kv, name).await);
+            }
+            (kept[0], kept[1])
+        });
+        assert_eq!((true, ttl, true, ttl), revocations, "kept, with the operator's setting, under the new TTL");
+        assert_eq!((false, ttl, false, ttl), sessions, "the session bucket is made again");
+    }
+
+    /// A NATS user with every permission (`admin`), and one that may not
+    /// update streams (`limited`).
+    const USERS: &str = r#"authorization { users = [
+        { user: admin, password: a }
+        { user: limited, password: l, permissions: { publish: { deny: ["$JS.API.STREAM.UPDATE.>"] } } }
+    ] }"#;
+
+    /// A client of `url` as `user` (`password`), whose requests time out
+    /// after a second (a refused update gets no answer).
+    async fn client_as(url: &str, user: &str, password: &str) -> Client {
+        let options = async_nats::ConnectOptions::with_user_and_password(user.into(), password.into())
+            .request_timeout(Some(Duration::from_secs(1)));
+        options.connect(url).await.expect("connected")
+    }
+
+    /// The TTL of `bucket`, and whether it holds `key`.
+    async fn bucket_state(js: &jetstream::Context, bucket: &str, key: &str) -> (Duration, bool) {
+        let kv = js.get_key_value(bucket).await.expect("the bucket");
+        let ttl = kv.status().await.expect("its status").max_age();
+        (ttl, kv.get(key).await.expect("get").is_some())
+    }
+
+    /// Pins D-214: when NATS refuses to update the revocation bucket (a
+    /// user without the permission to update streams; needs `nats-server`),
+    /// a bucket that keeps its entries at least as long as asked is used as
+    /// it is, with its TTL and entries; a shorter one fails, naming the
+    /// permission, so that the server does not start with it.
+    #[test]
+    fn deviation_d214_a_refused_update_keeps_a_longer_bucket_only() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start_with_config(&bin, "refused", USERS);
+        let url = server.url();
+        let outcomes = block_on(async move {
+            let admin = jetstream::new(client_as(&url, "admin", "a").await);
+            let limited = jetstream::new(client_as(&url, "limited", "l").await);
+            let mut outcomes = Vec::new();
+            for (name, ttl, wanted) in [("longer", 330, 90), ("forever", 0, 90), ("shorter", 90, 330)] {
+                let kv = fetch_bucket_with_ttl(&admin, name, Duration::from_secs(ttl), NewTtl::Update)
+                    .await
+                    .expect("a bucket");
+                kv.put("k", "1".into()).await.expect("put");
+                let fetched = fetch_bucket_with_ttl(&limited, name, Duration::from_secs(wanted), NewTtl::Update).await;
+                let (max_age, entry) = bucket_state(&admin, name, "k").await;
+                outcomes.push((fetched.map(|_| ()).map_err(|e| e.message), entry, max_age.as_secs()));
+            }
+            outcomes
+        });
+        let [longer, forever, (refused, entry, max_age)] = <[_; 3]>::try_from(outcomes).expect("three");
+        assert_eq!((Ok(()), true, 330), longer, "the entry, under the TTL it had");
+        assert_eq!((Ok(()), true, 0), forever, "a bucket that keeps its entries for ever");
+        assert_eq!((true, 90), (entry, max_age), "left as it is");
+        let message = refused.expect_err("a bucket that keeps entries too briefly");
+        assert!(
+            message.starts_with(
+                "the bucket shorter keeps entries for 1m30s, less than 5m30s: allow the NATS user \
+                 $JS.API.STREAM.UPDATE.KV_shorter, set its TTL with the NATS tools, or lower --sessions_ttl, cause: "
+            ),
+            "{message}"
+        );
+    }
+
+    /// Pins D-214: a start that the revocation bucket fails (its update
+    /// refused, and its TTL shorter than asked) leaves the session bucket as
+    /// it was, with its TTL and entries (needs `nats-server`).
+    #[test]
+    fn deviation_d214_a_refused_start_leaves_the_session_bucket() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start_with_config(&bin, "refusedstart", USERS);
+        let broker = Nats::new(None, &Config { sessions_ttl: 300, ..Config::new() }, &nats_config(server.port));
+        let (inner, url) = (Arc::clone(&broker.inner), server.url());
+        let (started, sessions) = block_on(async move {
+            let admin = jetstream::new(client_as(&url, "admin", "a").await);
+            fetch_bucket_with_ttl(&admin, REVOCATIONS_BUCKET, Duration::from_secs(90), NewTtl::Update).await.unwrap();
+            let kv = fetch_bucket_with_ttl(&admin, KV_BUCKET, Duration::from_secs(60), NewTtl::Recreate).await.unwrap();
+            kv.put("sid", "{}".into()).await.expect("put");
+            let started = inner.init_jetstream(client_as(&url, "limited", "l").await).await;
+            (started, bucket_state(&admin, KV_BUCKET, "sid").await)
+        });
+        assert!(started.is_err_and(|e| e.contains("$JS.API.STREAM.UPDATE.KV__cabby_revocations_")));
+        assert_eq!((Duration::from_secs(60), true), sessions);
+    }
+
+    /// What a failed update of the revocation bucket's TTL leads to (D-214).
+    #[test]
+    fn deviation_d214_a_failed_update_keeps_only_a_bucket_long_enough() {
+        use jetstream::context::CreateStreamErrorKind::{NotFound, TimedOut};
+        let secs = Duration::from_secs;
+        assert_eq!(AfterFailedUpdate::CreateAgain, after_failed_update(&NotFound, secs(90), secs(330)));
+        assert_eq!(AfterFailedUpdate::Keep, after_failed_update(&TimedOut, secs(330), secs(90)));
+        assert_eq!(AfterFailedUpdate::Keep, after_failed_update(&TimedOut, Duration::ZERO, secs(90)), "no TTL");
+        assert_eq!(AfterFailedUpdate::Refuse, after_failed_update(&TimedOut, secs(90), secs(330)));
+    }
+
+    /// Pins D-214 on the NATS server at `CABBY_TEST_NATS_URL` (skipped
+    /// without it): a bucket deleted between the read of its status and its
+    /// update is reported missing, and created again.
+    #[test]
+    fn deviation_d214_a_bucket_deleted_meanwhile_is_created_again() {
+        let Some(buckets) = TestBuckets::new(&["gone"]) else { return };
+        let (gone, created) = buckets.rt.block_on(async {
+            let name = &buckets.names[0];
+            let kv = fetch_bucket_with_ttl(&buckets.js, name, Duration::from_secs(330), NewTtl::Update).await.unwrap();
+            let status = kv.status().await.expect("its status");
+            buckets.js.delete_key_value(name).await.expect("deleted");
+            let gone = update_bucket_ttl(&buckets.js, &status, Duration::from_secs(90)).await.map_err(|e| e.kind());
+            fetch_bucket_with_ttl(&buckets.js, name, Duration::from_secs(90), NewTtl::Update).await.unwrap();
+            (gone, buckets.config(name).await.max_age)
+        });
+        assert_eq!(Err(jetstream::context::CreateStreamErrorKind::NotFound), gone);
+        assert_eq!(Duration::from_secs(90), created);
+    }
+
+    /// Pins D-214 through the broker's start: a server that starts with a
+    /// new `--sessions_ttl` updates the revocation bucket in place, keeping
+    /// its remote disconnects, and makes the session bucket again (needs
+    /// `nats-server`).
+    #[test]
+    fn deviation_d214_a_start_with_a_new_sessions_ttl_keeps_the_revocations() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "newttl");
+        let session: Vec<u8> = b"{}".to_vec();
+        let start = |sessions_ttl: i64| {
+            let broker = Nats::new(None, &Config { sessions_ttl, ..Config::new() }, &nats_config(server.port));
+            broker.start().unwrap();
+            broker.ready(Duration::from_secs(30)).expect("JetStream ready");
+            broker
+        };
+        let first = start(300);
+        first.record_revocation("ids", 42).expect("recorded");
+        first.commit_session("sid", &session).expect("committed");
+        first.shutdown().unwrap();
+
+        let second = start(60);
+        let kept = (second.revoked_at("ids").expect("read"), second.restore_session("sid").ok().flatten());
+        second.shutdown().unwrap();
+        let url = server.url();
+        let ttls = block_on(async move {
+            let js = jetstream::new(async_nats::connect(url).await.expect("connected"));
+            let mut ttls = Vec::new();
+            for bucket in [REVOCATIONS_BUCKET, KV_BUCKET] {
+                let info = js.get_stream(format!("KV_{bucket}")).await.expect("the stream");
+                ttls.push(info.cached_info().config.max_age);
+            }
+            ttls
+        });
+        assert_eq!((Some(42), None), kept, "the remote disconnect is kept, the session is not");
+        assert_eq!(vec![Duration::from_secs(90), Duration::from_secs(60)], ttls);
+    }
+
+    /// Pins D-214 after a loss of JetStream data: the refresh updates the
+    /// revocation bucket in place, keeping its remote disconnects, and makes
+    /// the session bucket again, when their TTLs differ (needs
+    /// `nats-server`).
+    #[test]
+    fn deviation_d214_a_refresh_after_a_loss_keeps_the_revocations() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "refresh");
+        let broker = Nats::new(None, &Config { sessions_ttl: 60, ..Config::new() }, &nats_config(server.port));
+        broker.start().unwrap();
+        broker.ready(Duration::from_secs(30)).expect("JetStream ready");
+        broker.record_revocation("ids", 42).expect("recorded");
+        broker.commit_session("sid", &b"{}".to_vec()).expect("committed");
+        let (inner, js) = (Arc::clone(&broker.inner), broker.inner.js_ready().expect("JetStream"));
+        let states = block_on(async move {
+            for bucket in [REVOCATIONS_BUCKET, KV_BUCKET] {
+                let mut config = js.js.get_stream(format!("KV_{bucket}")).await.unwrap().cached_info().config.clone();
+                config.max_age = Duration::from_secs(600);
+                js.js.update_stream(config).await.expect("changed");
+            }
+            inner.refresh_after_loss(&js).await;
+            let revocation = bucket_state(&js.js, REVOCATIONS_BUCKET, &revocation_key("ids")).await;
+            (revocation, bucket_state(&js.js, KV_BUCKET, "sid").await)
+        });
+        broker.shutdown().unwrap();
+        assert_eq!(((Duration::from_secs(90), true), (Duration::from_secs(60), false)), states);
+    }
+
+    /// Pins D-214 after a loss of JetStream data: a revocation bucket the
+    /// refresh may not use (its update refused, and its TTL shorter than
+    /// asked) is left as it is, and the refresh goes on, as a running server
+    /// does (needs `nats-server`).
+    #[test]
+    fn deviation_d214_a_refused_refresh_leaves_the_bucket_and_goes_on() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start_with_config(&bin, "refusedrefresh", USERS);
+        let broker = Nats::new(None, &Config { sessions_ttl: 300, ..Config::new() }, &nats_config(server.port));
+        let (inner, url) = (Arc::clone(&broker.inner), server.url());
+        let (refreshed, revocations) = block_on(async move {
+            let admin = jetstream::new(client_as(&url, "admin", "a").await);
+            let revocations =
+                fetch_bucket_with_ttl(&admin, REVOCATIONS_BUCKET, Duration::from_secs(90), NewTtl::Update)
+                    .await
+                    .unwrap();
+            revocations.put("k", "1".into()).await.expect("put");
+            let kv =
+                fetch_bucket_with_ttl(&admin, KV_BUCKET, Duration::from_secs(300), NewTtl::Recreate).await.unwrap();
+            let js = Js { js: jetstream::new(client_as(&url, "limited", "l").await), kv, revocations };
+            let refreshed = inner.refresh_after_loss(&js).await;
+            (refreshed, bucket_state(&admin, REVOCATIONS_BUCKET, "k").await)
+        });
+        assert!(refreshed, "the epoch, read after the buckets");
+        assert_eq!((Duration::from_secs(90), true), revocations);
     }
 
     /// A touch writes the value back as a new revision, which restarts the

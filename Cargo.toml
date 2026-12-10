@@ -17,7 +17,7 @@ cabby-server = { path = "crates/cabby-server" }
 cabby-testkit = { path = "crates/cabby-testkit" }
 anyhow = "1.0.104"
 arc-swap = "1.9.3"
-async-nats = { version = "=0.51.0", default-features = false, features = ["jetstream", "kv", "ring", "nuid", "server_2_10", "server_2_11"] }
+async-nats = { version = "=0.51.0", default-features = false, features = ["jetstream", "kv", "ring", "nuid", "server_2_10", "server_2_11", "server_2_12"] }
 base64 = "0.22.1"
 bytes = "1.12.1"
 # Builds the vendored mruby (cabby-mruby-sys); already in the lockfile through ring.

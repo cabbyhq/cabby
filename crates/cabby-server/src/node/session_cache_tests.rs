@@ -16,9 +16,9 @@ use cabby_core::broker::{
     TouchFailures,
 };
 use cabby_core::common::{
-    CommandResult, ConnectResult, ControllerError, Message, Outcome, PRESENCE_STREAM_STATE, PresenceEvent,
-    PresenceInfo, RemoteCommandMessage, RemoteDisconnectMessage, SessionEnv, Status, StreamMessage, StringMap,
-    UNAUTHORIZED_REASON, disconnection_message,
+    CommandResult, ConnectResult, ControllerError, DisconnectMessage, Message, Outcome, PRESENCE_STREAM_STATE,
+    PresenceEvent, PresenceInfo, RemoteCommandMessage, RemoteDisconnectMessage, SessionEnv, Status, StreamMessage,
+    StringMap, UNAUTHORIZED_REASON, disconnection_message,
 };
 use cabby_core::encoders::SentFrame;
 use serde_json::Value;
@@ -122,6 +122,8 @@ struct RecordingBroker {
     /// Runs once when the next commit has been serialized, before it is
     /// stored: a commit on its way to the broker.
     on_commit: Mutex<Option<Callback>>,
+    /// Runs once when the next broadcast is published, before it is.
+    on_broadcast: Mutex<Option<Callback>>,
     /// The next commits fail, one per item: `true` for one whose answer is
     /// lost (stored all the same), `false` for one that is not stored.
     failing_commits: Mutex<VecDeque<bool>>,
@@ -165,6 +167,10 @@ struct RecordingBroker {
     revocation_reads: AtomicUsize,
     /// Revocations can be neither written nor read.
     fail_revocations: AtomicBool,
+    /// How many of the next revocation writes fail.
+    failing_revocation_writes: AtomicUsize,
+    /// Revocation writes that succeeded.
+    revocation_writes: AtomicUsize,
 }
 
 impl RecordingBroker {
@@ -178,6 +184,7 @@ impl RecordingBroker {
             writes: Mutex::new(Vec::new()),
             on_restore: Mutex::new(None),
             on_commit: Mutex::new(None),
+            on_broadcast: Mutex::new(None),
             failing_commits: Mutex::new(VecDeque::new()),
             reads: Mutex::new(Vec::new()),
             presence_moves: Mutex::new(Vec::new()),
@@ -197,6 +204,8 @@ impl RecordingBroker {
             revocations: Mutex::new(HashMap::new()),
             revocation_reads: AtomicUsize::new(0),
             fail_revocations: AtomicBool::new(false),
+            failing_revocation_writes: AtomicUsize::new(0),
+            revocation_writes: AtomicUsize::new(0),
         })
     }
 
@@ -332,6 +341,10 @@ impl Broker for RecordingBroker {
         self.memory.announce()
     }
     fn handle_broadcast(&self, msg: &StreamMessage) -> Result<(), BrokerError> {
+        let on_broadcast = lock(&self.on_broadcast).take();
+        if let Some(f) = on_broadcast {
+            f();
+        }
         self.memory.handle_broadcast(msg)
     }
     fn handle_command(&self, msg: &RemoteCommandMessage) -> Result<(), BrokerError> {
@@ -457,6 +470,10 @@ impl Broker for RecordingBroker {
     }
     fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
         self.revocation_failure()?;
+        if self.failing_revocation_writes.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(BrokerError { message: "database is locked".into() });
+        }
+        self.revocation_writes.fetch_add(1, Ordering::SeqCst);
         let mut kept = lock(&self.revocations);
         let latest = kept.entry(identifiers.to_owned()).or_insert(at);
         *latest = (*latest).max(at);
@@ -475,6 +492,8 @@ impl Broker for RecordingBroker {
 #[derive(Default)]
 struct App {
     authentications: AtomicUsize,
+    /// What the replies to Connect calls broadcast.
+    connect_broadcasts: Mutex<Vec<StreamMessage>>,
 }
 
 impl App {
@@ -498,6 +517,7 @@ impl Controller for App {
                 status: Status::Success,
                 identifier: format!(r#"{{"user":"{user}"}}"#),
                 transmissions: vec![format!(r#"{{"type":"welcome","sid":"{sid}"}}"#)],
+                broadcasts: lock(&self.connect_broadcasts).clone(),
                 ..Default::default()
             },
             None => ConnectResult {
@@ -1189,6 +1209,118 @@ fn deviation_d084_the_record_expires_after_the_sessions_ttl_and_a_margin() {
     lock(&rig.broker.revocations).clear();
     let (_, first) = rig.connect("alice-3", None, Some("alice-1"));
     assert!(is_restored(&first), "{first}");
+}
+
+/// Pins D-213: a remote disconnect that arrives once the application has
+/// accepted a connection, while the node handles the reply (here, as it
+/// publishes the reply's broadcast), closes the session after its welcome,
+/// with one disconnect message, and the session gets its Disconnect call.
+#[test]
+fn deviation_d213_a_remote_disconnect_while_the_reply_is_handled_follows_the_welcome() {
+    let rig = rig();
+    *lock(&rig.app.connect_broadcasts) =
+        vec![StreamMessage { stream: "news".into(), data: "{}".into(), ..Default::default() }];
+    let alice = rig.client("alice-1", Some("alice"), None);
+    let (node, session) = (Arc::downgrade(&rig.node), alice.session.clone());
+    *lock(&rig.broker.on_broadcast) = Some(Box::new(move || {
+        let node = node.upgrade().expect("the node");
+        node.remote_disconnect(&RemoteDisconnectMessage { identifier: ALICE.into(), reconnect: true });
+        // A session the hub has by now is disconnected, and let go, by one of
+        // its workers.
+        if node.size() > 0 {
+            test_support::wait_until("the hub's disconnect", || session.is_closed() && node.size() == 0);
+        }
+    }));
+    rig.node.authenticate(&alice.session, &[]).expect("authenticate");
+
+    rig.await_teardown(&alice);
+    let welcome = r#"{"type":"welcome","sid":"alice-1"}"#.to_owned();
+    assert_eq!(vec![welcome, disconnection_message("remote", true)], alice.until_close());
+    assert!(alice.frames.try_iter().all(|f| f.starts_with("close ")), "one disconnect message");
+}
+
+/// Deviation D-084: a remote disconnect that the hub carries out on a
+/// session closed already, but not yet let go, sends nothing, but still
+/// marks its cache entry unrecoverable.
+#[test]
+fn deviation_d084_a_remote_disconnect_of_a_closed_session_marks_its_entry() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    alice.next();
+    assert!(alice.session.close());
+    let msg = cabby_core::common::EncodedMessage::Disconnect(DisconnectMessage::new("remote", true));
+    let hub_session: &dyn cabby_core::hub::HubSession = alice.session.as_ref();
+    hub_session.disconnect_with_message(&cabby_core::hub::EncodedMessage::new(msg), "remote");
+
+    rig.await_teardown(&alice);
+    assert!(alice.frames.try_iter().all(|f| f.starts_with("close ")), "no disconnect message");
+    let (again, first) = rig.connect("alice-2", None, Some("alice-1"));
+    assert!(!is_restored(&first), "{first}");
+    again.until_close();
+}
+
+/// Pins D-215: a cache write that raced with a remote disconnect makes
+/// the node keep its record longer than the entry written; the node writes
+/// the remote disconnect to the broker again then, so the broker's record
+/// lasts as long, even when the write reached the broker past the margin.
+#[test]
+fn deviation_d215_a_racing_write_keeps_the_brokers_record_as_long() {
+    let rig = rig();
+    let alice = alice_subscribed(&rig, "alice-1");
+    let (node, clock) = (Arc::downgrade(&rig.node), rig.clock.clone());
+    *lock(&rig.broker.on_commit) = Some(Box::new(move || {
+        node.upgrade()
+            .expect("the node")
+            .remote_disconnect(&RemoteDisconnectMessage { identifier: ALICE.into(), reconnect: true });
+        clock.advance(super::revocations::EXPIRY_MARGIN + Duration::from_secs(1));
+    }));
+    let news = Message { command: "subscribe".into(), identifier: "news".into(), ..Default::default() };
+    let _ = rig.node.subscribe(&alice.session, &news);
+
+    test_support::wait_until("the broker's record, written again", || {
+        rig.broker.revocation_writes.load(Ordering::SeqCst) == 2
+    });
+    assert_eq!(Some(UNIX_START_MICROS), rig.broker.kept_revocation(ALICE), "the time of the remote disconnect");
+}
+
+/// Pins D-215: a remote disconnect that the broker fails to keep is
+/// written again once; when that fails too, it counts in
+/// `failed_revocation_writes_total`.
+#[test]
+fn deviation_d215_a_failed_revocation_write_is_retried_once_and_counted() {
+    let rig = rig();
+    rig.broker.failing_revocation_writes.store(1, Ordering::SeqCst);
+    remote_disconnect(&rig, ALICE);
+    test_support::wait_until("the broker's record", || rig.broker.kept_revocation(ALICE).is_some());
+    assert_eq!(0, rig.metrics.counter(METRICS_FAILED_REVOCATION_WRITES).expect("registered").value());
+
+    let bob = r#"{"user":"bob"}"#;
+    rig.broker.failing_revocation_writes.store(2, Ordering::SeqCst);
+    remote_disconnect(&rig, bob);
+    test_support::wait_until("the failure counted", || {
+        rig.metrics.counter(METRICS_FAILED_REVOCATION_WRITES).is_some_and(|c| c.value() == 1)
+    });
+    assert_eq!(0, rig.broker.failing_revocation_writes.load(Ordering::SeqCst), "written twice");
+    assert_eq!(None, rig.broker.kept_revocation(bob));
+}
+
+/// Deviation D-215 for a remote disconnect that an endpoint answers for: a
+/// failed write to the broker is made once more before the answer, and one
+/// that fails twice is counted, and answered 503 (D-084).
+#[test]
+fn deviation_d215_an_acknowledged_revocation_write_is_retried_once_and_counted() {
+    let rig = rig();
+    let failed = || rig.metrics.counter(METRICS_FAILED_REVOCATION_WRITES).expect("registered").value();
+    rig.broker.failing_revocation_writes.store(1, Ordering::SeqCst);
+    assert_eq!(Ok(()), rig.node.handle_acknowledged_broadcast(&disconnect_payload(ALICE)));
+    assert_eq!(Some(0), rig.broker.kept_revocation(ALICE).map(|_| failed()), "kept, nothing counted");
+    // The server's own write, as it handles the command, made too.
+    test_support::wait_until("written again", || rig.broker.revocation_writes.load(Ordering::SeqCst) == 2);
+
+    let bob = r#"{"user":"bob"}"#;
+    rig.broker.failing_revocation_writes.store(2, Ordering::SeqCst);
+    let answer = rig.node.handle_acknowledged_broadcast(&disconnect_payload(bob)).map_err(|e| e.status());
+    assert_eq!((Err(503), 1), (answer, failed()));
 }
 
 /// Deviation D-084: a remote disconnect that arrives while a restore is

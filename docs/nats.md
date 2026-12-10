@@ -82,7 +82,11 @@ at debug level as `subscription rejected` with the reason, and broadcasts to it 
 `failed to subscribe`), and the channel keeps its other streams. A cached session holding such a
 stream, written by an earlier server, is not restored: its client connects afresh and subscribes
 again. Inside a token, `*` and `>` are ordinary characters (`a*`, `b>`). The internal channel stays
-subscribed whatever streams clients use (deviation D-177). A publication NATS refuses (larger than
+subscribed whatever streams clients use (deviation D-177). A stream's subject carries that
+stream's messages and whispers, and nothing else: a message for another stream, or a remote
+command, that arrives on it is dropped, logged at debug level (`dropped a message that does not
+belong on its channel`) and counted in `failed_broadcast_msg_total`; the internal channel carries
+remote commands and messages for any stream (D-212). A publication NATS refuses (larger than
 the server's `max_payload`, 1 MB by default) is logged, `ERR failed to publish message` with the
 error.
 
@@ -118,6 +122,33 @@ requests are rejected. Consumers dropped after `--history_ttl` are deleted in th
 no subscriber waits for it.
 
 None of this costs a healthy broadcast a request: the checks follow a failure.
+
+## The NATS broker's buckets
+
+The NATS broker keeps sessions in the key-value bucket `_anycable_`, the epoch in
+`_anycable_epoch_`, and remote disconnects in `_cabby_revocations_` (D-084). When the session or
+epoch bucket's TTL changes, Cabby deletes the bucket and creates it again. When `--sessions_ttl`
+changes, Cabby updates the TTL of `_cabby_revocations_` in place, keeping its other settings (those
+NATS 2.12 knows: one a later NATS added, such as `allow_batched`, goes back to its default), so a
+NATS user with restricted permissions needs `$JS.API.STREAM.UPDATE.KV__cabby_revocations_` besides
+its key-value access to the buckets. A user denied it gets no answer, so each start waits one NATS
+request timeout (10 s) for the update. Cabby reads `_cabby_revocations_` before the session bucket,
+and creates it again if it was deleted meanwhile. When NATS refuses the update:
+
+- if the bucket keeps its entries at least as long as asked (`--sessions_ttl` was lowered, or the
+  bucket has no TTL), the server logs `WRN failed to update the bucket TTL, keeping its TTL` with the bucket and its TTL,
+  starts, and uses the bucket with its TTL and the remote disconnects in it;
+- if the bucket keeps them for less (`--sessions_ttl` was raised), its remote disconnects would
+  expire before the sessions they refuse, so the server does not start: JetStream initialization
+  is tried 6 times, 0.25 s and then 2 to 32 s apart, each waiting for the update, so the server
+  exits 1.5 to 2 minutes after it started, with an error that names the permission, and leaves
+  the session bucket as it was. Allow it, set the bucket's TTL with the NATS tools
+  (`nats stream edit KV__cabby_revocations_ --max-age <sessions_ttl + 30s>`), or lower
+  `--sessions_ttl` (D-214).
+
+A running server that finds its JetStream data lost reads the buckets again under the same rules.
+There, a bucket it may not use is logged (`ERR failed to connect to JetStream KV`) and left as it
+is, and the server keeps running.
 
 ## Embedded NATS
 

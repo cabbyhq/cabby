@@ -90,6 +90,12 @@ stream, written by an earlier server, is not restored: its client connects afres
 again. With the Redis broker on the same Redis, a broadcast to such a stream is stored, and its
 broadcast script publishes nothing.
 
+A stream's channel carries that stream's messages and whispers, and nothing else: a message for
+another stream, or a remote command, that arrives on it is dropped, logged at debug level
+(`dropped a message that does not belong on its channel`) and counted in
+`failed_broadcast_msg_total`. The internal channel carries remote commands and messages for any
+stream (D-212).
+
 | Flag | Variable | `[redis_pubsub]` key | Default | Meaning |
 |---|---|---|---|---|
 | `--redis_pubsub_channel_prefix` | `CABBY_REDIS_PUBSUB_CHANNEL_PREFIX` | `channel_prefix` | none | Prefix of every Redis pub/sub channel: `<prefix>:<stream>`, and `<prefix>:__anycable_internal__` for remote commands |
@@ -164,7 +170,10 @@ pending for it.
 ### Memory policy
 
 Use `maxmemory-policy noeviction` on the Redis that holds the broker's keys. Every broker key
-has a TTL, so the `volatile-*` policies evict them as readily as the `allkeys-*` ones. When
+has a TTL, so the `volatile-*` policies evict them as readily as the `allkeys-*` ones. That
+includes the remote disconnects the broker keeps (`<prefix>:rev:<sha256>`, D-084): one that is
+evicted reads as none, so a server that did not see the command itself (after a restart, or a
+new one) restores the sessions it refused. When
 Redis is full under `noeviction`, broadcasts fail with an error instead of losing history
 silently. Presence needs it too: its keys are meant to go together. If one of a stream's
 presence keys is lost on its own anyway, the scripts repair what they can: the session counts

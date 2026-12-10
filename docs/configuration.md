@@ -374,6 +374,16 @@ one that recorded the disconnect may restore a session authenticated just before
 restore is not a lockout: the client gets a new session through the application's `connect`. A
 session authenticated later restores as usual (D-084).
 
+A connection whose `connect` call is in flight when a remote disconnect of the identifiers it
+gets arrives on its server is closed as soon as the application accepts it: the client gets the
+application's transmissions (its welcome), then the remote disconnect (`reason` `remote`, with
+the command's `reconnect`), and the session counts in `disconnects_total{reason="remote"}`. When
+the server's record of remote disconnects is full (16,384 identifiers) and only its overflow
+record refuses the session, `reconnect` is `true`, so the application decides. An SSE request
+gets these events in a `200` response that then ends, without subscribing; a Durable Streams read
+is answered `401` without data. A connection whose `connect` call starts after the remote
+disconnect arrived is accepted (D-213).
+
 The refusal lasts `--sessions_ttl` and 30 s, and a broker that keeps sessions (Redis, Postgres,
 SQLite, NATS) keeps it across restarts and across servers. The memory broker keeps none: its
 sessions go with the server.
@@ -389,15 +399,23 @@ sessions go with the server.
   starts: one kept with something other than a time refuses every restore of its identifiers, as a
   remote disconnect (logged at start), and a file it cannot read stops the start.
 - A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker
-  before the endpoint answers 201. When the write fails, it is delivered all the same, and the
-  endpoint answers 503: the sessions are disconnected now, every server records the disconnect
+  before the endpoint answers 201. A write that fails is made once more; when that fails too, it
+  is counted in `failed_revocation_writes_total`, delivered all the same, and the endpoint
+  answers 503: the sessions are disconnected now, every server records the disconnect
   and writes it again, but it is not kept across restarts. A server that restarts before one of
   those writes succeeds restores the sessions again.
 - A remote disconnect that arrives through a broadcast adapter (Redis, Redis Streams, NATS,
   Postgres) is written by every server that handles it: the server queues the write, then
   disconnects the sessions. The write keeps the later time, so the repeats are harmless. These
-  writes are best effort: a write that fails is logged at warn level (`failed to keep a remote
-  disconnect`), and the servers that saw the command still refuse the restores until they restart.
+  writes are best effort: a write that fails is made once more, and when that fails too it is
+  logged at warn level (`failed to keep a remote disconnect`) and counted in
+  `failed_revocation_writes_total`; the servers that saw the command still refuse the restores
+  until they restart.
+- A cache write that raced with a remote disconnect (a session's write that was on its way when
+  the command arrived) makes the server refuse that session's restores for `--sessions_ttl` and
+  30 s from the write; when that is more than a second longer than the server's last write of the
+  remote disconnect to the broker, the server writes it to the broker again, so the broker keeps
+  it as long (the sessions of one identifiers written together make one write).
 
 Every broker keeps a remote disconnect under the SHA-256 of the identifiers (hex), so identifiers
 of any length fit:
@@ -413,8 +431,15 @@ of any length fit:
   `fullfsync` on macOS) before the call returns, rather than through the write queue, and swept
   with expired sessions. The file keeps schema version 1, so Cabby 0.6 still opens it.
 - **NATS:** the key-value bucket `_cabby_revocations_` (its TTL `--sessions_ttl` and 30 s), each
-  write made at the revision it read. The bucket has one replica and JetStream's default sync
-  interval, so a crash of the NATS server can lose the writes of its last interval.
+  write made at the revision it read. Cabby creates the bucket with one replica and JetStream's
+  default sync interval, so a crash of the NATS server can lose the writes of its last interval,
+  and on a NATS cluster the bucket lives on one server. On a cluster, raise its replicas with the
+  NATS tools (`nats stream edit KV__cabby_revocations_ --replicas 3`): Cabby keeps the bucket's
+  settings, and a new `--sessions_ttl` changes its TTL in place, keeping the remote disconnects in
+  it (D-214). That change needs the permission to update the bucket's stream
+  ([docs/nats.md](nats.md#the-nats-brokers-buckets)); without it, a bucket that keeps its
+  entries at least as long keeps its TTL, and a shorter one stops the server from starting. The
+  session bucket `_anycable_` is created again when its TTL changes.
 
 ## Public streams
 
@@ -873,7 +898,7 @@ the server at startup (deviation D-133).
 
 ## Recovery metrics
 
-Five counters show how clients recover what they missed, through stream history and session
+Seven counters show how clients recover what they missed, through stream history and session
 restores (deviation D-145). They are named like the other metrics (`anycable_go_history_requests_total`,
 or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at 0.
 
@@ -885,6 +910,7 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
 | `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), is still connected, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
 | `failed_session_restores_revocation_store_total` | Restores refused because the broker could not tell its remote disconnects | Of `failed_session_restores_total`: the broker did not answer the read of the session's remote disconnects, or what it keeps is not a time, so the client was authenticated again (D-084). On SQLite, a kept value that is not a time refuses as a remote disconnect instead |
+| `failed_revocation_writes_total` | Remote disconnects the broker failed to keep | A server's write of a remote disconnect to the broker failed twice (it is made once more after a failure); the server still refuses the restores itself until it restarts (D-084, D-215) |
 
 Each request counts once, on the node that serves it. Pusher clients have no stream history or
 session restore, so they move none of these counters.

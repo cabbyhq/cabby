@@ -68,6 +68,17 @@ jobs:
       # unreviewed pass (docs/implementing.md, "Workflow").
       - run: cargo xtask test --backend rust
         if: ${{ !cancelled() && steps.reference.outcome == 'success' && steps.services.outcome == 'success' }}
+      # The NATS broker's unit tests that need the shared NATS
+      # (CABBY_TEST_NATS_URL) or a nats-server of their own skip without them
+      # in the unit-test step above; here both are present, or the step fails.
+      - name: NATS broker unit tests against the services
+        if: ${{ !cancelled() && steps.reference.outcome == 'success' && steps.services.outcome == 'success' }}
+        run: |
+          bin="$PWD/target/test-services/nats-server"
+          [ -x "$bin" ] || (cd compat/reference && go build -o "$bin" github.com/nats-io/nats-server/v2)
+          [ -n "$CABBY_TEST_NATS_URL" ] || { echo "CABBY_TEST_NATS_URL is not set"; exit 1; }
+          echo "NATS at $CABBY_TEST_NATS_URL, $("$bin" --version)"
+          CABBY_NATS_SERVER_BIN="$bin" cargo test -p cabby-core --lib -- broker::nats
 
   mruby-asan:
     name: mruby binding under AddressSanitizer

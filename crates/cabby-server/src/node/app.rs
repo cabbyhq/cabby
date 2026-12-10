@@ -15,9 +15,10 @@ use cabby_core::common::{
     CommandResult, ConnectResult, ControllerError, DisconnectMessage, ERROR_TYPE, HISTORY_CONFIRMED_TYPE,
     HISTORY_REJECTED_TYPE, HistoryRequest, Message, MessageData, Outcome, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE,
     PRESENCE_SET_BY_APPLICATION, PRESENCE_SET_BY_APPLICATION_STATE, PRESENCE_STREAM_STATE, PRESENCE_TYPE,
-    PresenceEvent, PresenceInfo, PubSubMessage, RemoteCommandMessage, RemoteDisconnectMessage, Reply, SessionEnv,
-    Status, StreamMessage, StreamMessageMetadata, StringMap, UNAUTHORIZED_REASON, WELCOME_TYPE, WHISPER_COMMAND,
-    WHISPER_STREAM_STATE, disconnection_message, filtered_identifier, pub_sub_message_from_json, rejection_message,
+    PresenceEvent, PresenceInfo, PubSubMessage, REMOTE_DISCONNECT_REASON, RemoteCommandMessage,
+    RemoteDisconnectMessage, Reply, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap,
+    UNAUTHORIZED_REASON, WELCOME_TYPE, WHISPER_COMMAND, WHISPER_STREAM_STATE, disconnection_message,
+    filtered_identifier, pub_sub_message_from_json, rejection_message,
 };
 use cabby_core::encoders::{EncodedMessage, EncodedMessageJson};
 use cabby_core::logger::{LogValue, LogValuer, Logger, compact_value_bytes, error_value, filtered_map, filtered_url};
@@ -383,6 +384,19 @@ impl Drop for JoiningPusherSocket {
     fn drop(&mut self) {
         JOINING_PUSHER_SOCKET.set(None);
     }
+}
+
+/// Writes a remote disconnect to the broker, once more at once when that
+/// fails; a write that fails twice counts in `failed_revocation_writes_total`
+/// (D-215).
+fn keep_revocation(
+    broker: &dyn Broker,
+    metrics: &dyn Instrumenter,
+    identifiers: &str,
+    at: i64,
+) -> Result<(), BrokerError> {
+    let record = || broker.record_revocation(identifiers, at);
+    record().or_else(|_| record()).inspect_err(|_| metrics.counter_increment(METRICS_FAILED_REVOCATION_WRITES))
 }
 
 fn broker_error(e: BrokerError) -> NodeError {
@@ -822,6 +836,10 @@ impl Node {
             METRICS_FAILED_RESTORES_REVOCATION_STORE,
             "The total number of session restores refused because the broker could not tell the remote disconnects",
         );
+        m.register_counter(
+            METRICS_FAILED_REVOCATION_WRITES,
+            "The total number of remote disconnects the broker failed to keep, after one more attempt",
+        );
     }
 
     /// Disconnects active sessions, then stops the hub, the disconnector and the
@@ -1076,11 +1094,11 @@ impl Node {
     pub fn handle_acknowledged_broadcast(&self, raw: &[u8]) -> Result<(), Undelivered> {
         let Some(msg) = self.parse_broadcast(raw) else { return Ok(()) };
         let not_kept = match &msg {
-            PubSubMessage::RemoteCommand(c) if c.command == "disconnect" => c
-                .to_remote_disconnect_message()
-                .ok()
-                .filter(|d| !d.identifier.is_empty())
-                .and_then(|d| self.broker().record_revocation(&d.identifier, self.clock.unix_micros()).err()),
+            PubSubMessage::RemoteCommand(c) if c.command == "disconnect" => {
+                c.to_remote_disconnect_message().ok().filter(|d| !d.identifier.is_empty()).and_then(|d| {
+                    keep_revocation(&*self.broker(), &*self.metrics, &d.identifier, self.clock.unix_micros()).err()
+                })
+            }
             _ => None,
         };
         if let Some(e) = &not_kept {
@@ -1218,9 +1236,13 @@ impl Node {
     }
 
     /// After a cache write: a remote disconnect recorded meanwhile outlives
-    /// the entry just written.
+    /// the entry just written, in the node's record and the broker's.
     fn cache_written(&self, cache: &CacheWrite) {
-        self.revocations.extend(&cache.identifiers, cache.authenticated_at, self.clock.now(), self.sessions_ttl());
+        let extended =
+            self.revocations.extend(&cache.identifiers, cache.authenticated_at, self.clock.now(), self.sessions_ttl());
+        if let Some(at) = extended {
+            self.record_revocation_later(&cache.identifiers, at);
+        }
     }
 
     /// Queues the cache touch of `s` (its keepalive timer): the node's sender
@@ -1291,8 +1313,9 @@ impl Node {
         }
 
         // A session counts as authenticated when its authentication started
-        // (D-084: a remote disconnect meanwhile makes it an earlier session).
-        let started = self.clock.unix_micros();
+        // (D-084: a remote disconnect meanwhile makes it an earlier session,
+        // D-213: and closes it once authenticated).
+        let (started, revocations_seen) = (self.clock.unix_micros(), self.revocations.mark());
         let env = s.get_env();
         let Outcome { result, error } =
             with_close_context(s.close_context(), || self.controller().authenticate(&s.get_id(), Some(&env)));
@@ -1315,15 +1338,12 @@ impl Node {
         }
         let Some(res) = result else { return Ok(None) };
 
-        let mut disconnect_after = false;
         let authenticated = res.status == Status::Success;
-        if authenticated {
-            self.authenticated_since(s, &res.identifier, started);
-        } else {
+        let disconnect_after = !authenticated && disconnect_on_failure;
+        if !authenticated {
             if res.status == Status::Failure {
                 self.metrics.counter_increment(METRICS_FAILED_AUTHS);
             }
-            disconnect_after = disconnect_on_failure;
             if disconnect_after {
                 // Before the reply's transmissions, whose writes may fail too.
                 s.note_disconnect_reason(DisconnectReason::AuthFailed);
@@ -1334,10 +1354,32 @@ impl Node {
         // A session the application did not authenticate has no Disconnect
         // interest (in the `auto` mode), as in AnyCable 1.6.22.
         self.mark_disconnectable(s, if authenticated { res.disconnect_interest } else { -1 });
-        self.commit_session(s);
+        // Registered with the hub once it has its welcome and its Disconnect
+        // interest: a remote disconnect the hub carries out follows the
+        // welcome and makes the Disconnect call. One that arrives before
+        // the hub has it is told by the revocations, read after the
+        // registration: the hub's state lock orders the two, as
+        // `Node::remote_disconnect` records the revocation before the hub
+        // reads that state, so one of them sees the other.
+        let revoked = authenticated
+            .then(|| {
+                self.authenticated_since(s, &res.identifier, started);
+                self.revocations.revoked_since(&res.identifier, revocations_seen, self.clock.now())
+            })
+            .flatten();
+        // A session closed by a remote disconnect writes no entry (D-084).
+        if revoked.is_none() {
+            self.commit_session(s);
+        }
 
         if disconnect_after {
             s.disconnect("Auth Failed", CLOSE_NORMAL_CLOSURE);
+        } else if let Some(reconnect) = revoked {
+            log_debug!(s.logger(), "disconnected remotely while authenticating");
+            s.disconnect_with_message(
+                &DisconnectMessage::new(REMOTE_DISCONNECT_REASON, reconnect),
+                REMOTE_DISCONNECT_REASON,
+            );
         }
 
         Ok(Some(res))
@@ -2651,9 +2693,12 @@ impl Node {
         // A command that names no identifiers revokes nothing.
         if !msg.identifier.is_empty() {
             let at = self.clock.unix_micros();
-            self.revocations.revoke(&msg.identifier, at, self.clock.now(), self.sessions_ttl());
+            self.revocations.revoke(&msg.identifier, at, msg.reconnect, self.clock.now(), self.sessions_ttl());
             self.record_revocation_later(&msg.identifier, at);
         }
+        // After the revocation: the hub reads its state under the lock that
+        // a registration takes, so a session registered meanwhile either is
+        // found here or finds the revocation (`Node::authenticate`).
         self.hub.remote_disconnect(msg.clone());
     }
 
@@ -2662,12 +2707,15 @@ impl Node {
     /// which does not wait for the broker). Every server that gets the
     /// command writes it, and the broker keeps the latest: a remote
     /// disconnect that came through a broadcast adapter, which answers the
-    /// application nothing, is kept once any server has written it. A
-    /// failure is logged.
+    /// application nothing, is kept once any server has written it. A write
+    /// that fails is made once more (a busy database, a dropped connection);
+    /// when that fails too, it is logged and counted in
+    /// [`METRICS_FAILED_REVOCATION_WRITES`].
     fn record_revocation_later(&self, identifiers: &str, at: i64) {
-        let (broker, identifiers, log) = (self.broker(), identifiers.to_owned(), self.log.clone());
+        let (broker, identifiers) = (self.broker(), identifiers.to_owned());
+        let (log, metrics) = (self.log.clone(), self.metrics.clone());
         super::tasks::execute(Box::new(move || {
-            if let Err(e) = broker.record_revocation(&identifiers, at) {
+            if let Err(e) = keep_revocation(&*broker, &*metrics, &identifiers, at) {
                 log_warn!(log, "failed to keep a remote disconnect", "error" => e.message.as_str());
             }
         }));
@@ -3035,6 +3083,11 @@ impl SubscriberHandler for Node {
         let broker = self.broker();
         broker.shares_history().then_some(broker)
     }
+
+    /// Counted as a broadcast that failed (D-212).
+    fn misrouted(&self) {
+        self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
+    }
 }
 
 /// The node as its broker (the presence announcements) and its pub/sub
@@ -3088,6 +3141,10 @@ impl SubscriberHandler for WeakNode {
 
     fn shared_history(&self) -> Option<Arc<dyn Broker>> {
         self.0.upgrade().and_then(|node| SubscriberHandler::shared_history(node.as_ref()))
+    }
+
+    fn misrouted(&self) {
+        self.with(SubscriberHandler::misrouted);
     }
 }
 

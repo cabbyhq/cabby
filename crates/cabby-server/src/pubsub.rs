@@ -7,12 +7,12 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use cabby_core::common::{PubSubMessage, RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
+use cabby_core::common::{RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
 use cabby_core::gojson;
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
 use cabby_core::nats::NatsError;
 use cabby_core::nats::client::{Connection, Incoming};
-use cabby_core::pubsub::{CatchUp, Handler, PubSubError, Published, Subscriber};
+use cabby_core::pubsub::{Carries, CatchUp, Handler, PubSubError, Published, Received, Subscriber, drop_misrouted};
 use cabby_core::toml_config::{self, TomlSection, toml_quote};
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
@@ -140,32 +140,41 @@ use crate::redis::subscription as redis_sub;
 struct NodeSink {
     node: Arc<CatchUp>,
     log: Logger,
+    /// The internal channel, prefixed.
+    internal: String,
+    prefix: ChannelPrefix,
 }
 
 impl redis_sub::Sink for NodeSink {
     fn message(&self, channel: &str, payload: &[u8]) {
-        handle_message(self.node.as_ref(), &self.log, channel, payload, false);
+        let stream = self.prefix.name_of(channel);
+        let on = Channel { name: channel, internal: channel == self.internal, stream };
+        handle_message(self.node.as_ref(), &self.log, &on, payload, false);
     }
+}
+
+/// The Redis channel or NATS subject a message arrived on.
+struct Channel<'a> {
+    name: &'a str,
+    internal: bool,
+    /// The stream whose channel it is.
+    stream: Option<&'a str>,
 }
 
 /// Upstream `OnMessage` (Redis) / `handleMessage` (NATS): stream messages and
 /// remote commands go to the node; NATS warns about anything else (batches),
-/// Redis ignores it.
-fn handle_message(node: &dyn Handler, log: &Logger, channel: &str, payload: &[u8], warn_unknown: bool) {
-    match pub_sub_message_from_json(payload) {
-        Ok(PubSubMessage::Stream(msg)) => {
-            log_debug!(log, "received broadcast message", "channel" => channel);
-            node.broadcast(&msg);
+/// Redis ignores it. A stream's channel carries only the messages and
+/// whispers of its stream; anything else there is dropped (D-212).
+fn handle_message(node: &dyn Handler, log: &Logger, on: &Channel<'_>, payload: &[u8], warn_unknown: bool) {
+    let channel = on.name;
+    let its_stream = |stream: &str| on.stream == Some(stream);
+    let carries = if on.internal { Carries::Anything } else { Carries::Streams(&its_stream) };
+    match pub_sub_message_from_json(payload).map(Received::from) {
+        Ok(msg) if !msg.belongs_on(&carries) => drop_misrouted(node, log, channel, payload),
+        Ok(Received::Batch(_)) if warn_unknown => {
+            log_warn!(log, "received unknown message", "channel" => channel, "data" => compact_value_bytes(payload).log_value());
         }
-        Ok(PubSubMessage::RemoteCommand(cmd)) => {
-            log_debug!(log, "received remote command", "channel" => channel);
-            node.execute_remote_command(&cmd);
-        }
-        Ok(PubSubMessage::Batch(_)) => {
-            if warn_unknown {
-                log_warn!(log, "received unknown message", "channel" => channel, "data" => compact_value_bytes(payload).log_value());
-            }
-        }
+        Ok(msg) => msg.deliver(node, log, channel),
         Err(e) => {
             log_warn!(log, "failed to parse pubsub message", "data" => compact_value_bytes(payload).log_value(), "error" => e.to_string());
         }
@@ -246,7 +255,12 @@ impl Subscriber for RedisSubscriber {
         drop(publisher);
 
         self.catch_up.start();
-        let sink = Arc::new(NodeSink { node: Arc::clone(&self.catch_up), log: self.log.clone() });
+        let sink = Arc::new(NodeSink {
+            node: Arc::clone(&self.catch_up),
+            log: self.log.clone(),
+            internal: self.channel.clone(),
+            prefix: self.prefix.clone(),
+        });
         self.subscriptions.start(
             self.spec.clone(),
             sink,
@@ -457,9 +471,11 @@ impl Subscriber for NatsSubscriber {
     fn start(&self, done: Sender<PubSubError>) -> Result<(), PubSubError> {
         let nats = self.config.nats.clone().ok_or_else(|| PubSubError("NATS configuration is missing".into()))?;
         self.catch_up.start();
-        let node = self.catch_up.clone();
-        let log = self.log.clone();
-        let on_message = move |msg: Incoming| handle_message(node.as_ref(), &log, &msg.subject, &msg.payload, true);
+        let (node, log, internal) = (self.catch_up.clone(), self.log.clone(), self.config.channel.clone());
+        let on_message = move |msg: Incoming| {
+            let on = Channel { name: &msg.subject, internal: msg.subject == internal, stream: Some(&msg.subject) };
+            handle_message(node.as_ref(), &log, &on, &msg.payload, true);
+        };
         // Out of reconnect attempts: fatal, as for Redis pub/sub.
         let gave_up = move |e: NatsError| {
             let _ = done.send(PubSubError(e.0));
@@ -595,6 +611,104 @@ mod tests {
         for good in ["", "staging", "app:prod"] {
             assert!(RedisConfig { channel_prefix: good.into(), ..RedisConfig::new() }.validate().is_ok());
         }
+    }
+}
+
+/// What tests of the subscribers' delivery share: a node that records what
+/// reaches it, and the pub/sub JSON of messages, whispers and a command.
+#[cfg(test)]
+pub(crate) mod delivery_support {
+    use std::sync::Mutex;
+
+    use cabby_core::common::{RemoteCommandMessage, StreamMessage, StreamMessageMetadata};
+    use cabby_core::pubsub::Handler;
+
+    /// What reaches the node: messages and whispers by stream, commands by
+    /// name, and the drops it counts.
+    #[derive(Default)]
+    pub(crate) struct Delivered(pub(crate) Mutex<Vec<String>>);
+
+    impl Handler for Delivered {
+        fn broadcast(&self, msg: &StreamMessage) {
+            let kind = if msg.meta.as_ref().is_some_and(|m| m.whisper) { "whisper" } else { "message" };
+            self.0.lock().unwrap().push(format!("{kind} {}", msg.stream));
+        }
+
+        fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
+            self.0.lock().unwrap().push(format!("command {}", cmd.command));
+        }
+
+        fn misrouted(&self) {
+            self.0.lock().unwrap().push("dropped".to_owned());
+        }
+    }
+
+    /// The pub/sub JSON a server publishes for `msg`.
+    fn published(msg: &StreamMessage) -> Vec<u8> {
+        cabby_core::pubsub::stream_publication(msg, |_, json| json)
+    }
+
+    pub(crate) fn message(stream: &str) -> Vec<u8> {
+        published(&StreamMessage { stream: stream.into(), data: "{}".into(), ..Default::default() })
+    }
+
+    /// A whisper, which travels as the whisper command (D-155).
+    pub(crate) fn whisper(stream: &str) -> Vec<u8> {
+        let meta = StreamMessageMetadata { whisper: true, ..Default::default() };
+        published(&StreamMessage { stream: stream.into(), data: "{}".into(), meta: Some(meta), ..Default::default() })
+    }
+
+    pub(crate) const DISCONNECT: &[u8] = br#"{"command":"disconnect","payload":"{\"identifier\":\"x\"}"}"#;
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use cabby_core::logger::Logger;
+
+    use super::delivery_support::{DISCONNECT, Delivered, message, whisper};
+    use super::{Channel, handle_message};
+
+    const BAD_WHISPER: &[u8] = br#"{"command":"whisper","payload":"x"}"#;
+
+    /// Pins D-212 (Redis, NATS): a stream's channel carries the messages and
+    /// whispers of its stream only; a message or whisper of another stream,
+    /// and any remote command (a whisper command that does not decode
+    /// included), are dropped there and counted. The internal channel
+    /// carries remote commands and messages for any stream; a channel of no
+    /// stream (one without the Redis channel prefix) carries nothing.
+    #[test]
+    fn deviation_d212_a_stream_channel_carries_its_stream_only() {
+        let node = Delivered::default();
+        let log = Logger::default();
+        let chat = Channel { name: "app:chat", internal: false, stream: Some("chat") };
+        for payload in [message("news"), whisper("news"), DISCONNECT.to_vec(), BAD_WHISPER.to_vec()] {
+            handle_message(&node, &log, &chat, &payload, true);
+        }
+        for payload in [message("chat"), whisper("chat")] {
+            handle_message(&node, &log, &chat, &payload, true);
+        }
+        let internal = Channel { name: "app:__anycable_internal__", internal: true, stream: None };
+        for payload in [message("news"), DISCONNECT.to_vec(), BAD_WHISPER.to_vec()] {
+            handle_message(&node, &log, &internal, &payload, true);
+        }
+        let unprefixed = Channel { name: "chat", internal: false, stream: None };
+        handle_message(&node, &log, &unprefixed, &message("chat"), true);
+
+        assert_eq!(
+            vec![
+                "dropped",
+                "dropped",
+                "dropped",
+                "dropped",
+                "message chat",
+                "whisper chat",
+                "message news",
+                "command disconnect",
+                "command whisper",
+                "dropped"
+            ],
+            *node.0.lock().unwrap()
+        );
     }
 }
 

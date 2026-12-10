@@ -39,11 +39,11 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use cabby_core::common::{
-    PubSubMessage, RemoteCommandMessage, StreamMessage, WHISPER_COMMAND, pub_sub_message_from_json,
-};
+use cabby_core::common::{RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
-use cabby_core::pubsub::{Activations, CatchUp, Handler, PubSubError, Published, Subscriber};
+use cabby_core::pubsub::{
+    Activations, Carries, CatchUp, Handler, PubSubError, Published, Received, Subscriber, drop_misrouted,
+};
 use cabby_core::utils::backpressure;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 use serde_json::value::RawValue;
@@ -303,6 +303,7 @@ struct Dispatcher {
     node: Arc<dyn Handler>,
     pool: Arc<Pool>,
     subscriptions: Arc<Mutex<Subscriptions>>,
+    names: Names,
     overflow_select: String,
     log: Logger,
 }
@@ -346,32 +347,23 @@ impl Dispatcher {
 
     /// Upstream `handleMessage`: stream messages for local streams and
     /// remote commands go to the node. A whisper travels as the
-    /// [`WHISPER_COMMAND`] on its stream's shard channel (D-155): as a
-    /// stream message, it goes to the node, as the whisper it carries, only
-    /// for a local stream; one that does not decode goes to the node, which
-    /// reports it.
+    /// [`cabby_core::common::WHISPER_COMMAND`] on its stream's shard channel
+    /// (D-155): like a stream message, it goes to the node, as the whisper it
+    /// carries, only for a local stream. A shard's channel carries only the
+    /// messages and whispers of its streams; anything else there is dropped
+    /// (D-212).
     fn deliver(&self, channel: &str, json: &[u8]) {
-        match pub_sub_message_from_json(json) {
-            Ok(PubSubMessage::Stream(msg)) => {
-                if self.subscribed(&msg.stream) {
-                    log_debug!(self.log, "received broadcast message", "channel" => channel);
-                    self.node.broadcast(&msg);
-                }
-            }
-            Ok(PubSubMessage::RemoteCommand(cmd)) => {
-                let whisper = (cmd.command == WHISPER_COMMAND).then(|| cmd.to_whisper_message().ok()).flatten();
-                if whisper.as_ref().is_some_and(|w| !self.subscribed(&w.stream)) {
-                    return;
-                }
-                log_debug!(self.log, "received remote command", "channel" => channel);
-                match whisper {
-                    Some(whisper) => self.node.broadcast(&whisper),
-                    None => self.node.execute_remote_command(&cmd),
-                }
-            }
-            Ok(PubSubMessage::Batch(_)) => {
+        let on_shard = self.names.shard_of(channel);
+        let in_shard = |stream: &str| on_shard == Some(shard(stream));
+        let carries =
+            if self.names.is_command_channel(channel) { Carries::Anything } else { Carries::Streams(&in_shard) };
+        match pub_sub_message_from_json(json).map(Received::from) {
+            Ok(msg) if !msg.belongs_on(&carries) => drop_misrouted(self.node.as_ref(), &self.log, channel, json),
+            Ok(Received::Stream(msg) | Received::Whisper(msg)) if !self.subscribed(&msg.stream) => {}
+            Ok(Received::Batch(_)) => {
                 log_warn!(self.log, "received unknown message", "channel" => channel, "data" => compact_value_bytes(json).log_value());
             }
+            Ok(msg) => msg.deliver(self.node.as_ref(), &self.log, channel),
             Err(e) => {
                 log_warn!(self.log, "failed to parse pubsub message", "data" => compact_value_bytes(json).log_value(), "error" => e.to_string());
             }
@@ -677,6 +669,7 @@ impl Subscriber for PostgresSubscriber {
             node: self.catch_up.clone(),
             pool,
             subscriptions: self.subscriptions.clone(),
+            names: self.names.clone(),
             overflow_select: format!("SELECT payload FROM {overflow} WHERE id = $1"),
             log: self.log.clone(),
         };
@@ -821,6 +814,7 @@ impl cabby_core::broker::Broadcaster for PostgresSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pubsub::delivery_support::{DISCONNECT, Delivered, message, whisper};
 
     /// Connections to a port nothing listens on.
     fn unreachable_spec() -> Arc<ConnectSpec> {
@@ -901,24 +895,9 @@ mod tests {
         drop(silent);
     }
 
-    /// What reaches the node: messages and whispers by stream (a whisper
-    /// command as the whisper it carries, as the catch-up hands it on), and
-    /// other commands by name.
-    #[derive(Default)]
-    struct Delivered(Mutex<Vec<String>>);
-
-    impl Handler for Delivered {
-        fn broadcast(&self, msg: &StreamMessage) {
-            let kind = if msg.meta.as_ref().is_some_and(|m| m.whisper) { "whisper" } else { "message" };
-            self.0.lock().unwrap().push(format!("{kind} {}", msg.stream));
-        }
-
-        fn execute_remote_command(&self, cmd: &RemoteCommandMessage) {
-            match cmd.to_whisper_message() {
-                Ok(whisper) if cmd.command == WHISPER_COMMAND => self.broadcast(&whisper),
-                _ => self.0.lock().unwrap().push(format!("command {}", cmd.command)),
-            }
-        }
+    /// The names of the dispatcher's channels (`cabby_<shard>`, `cabby_cmd`).
+    fn names() -> Names {
+        Names::from_config(&PostgresConfig { channel: "cabby".into(), ..PostgresConfig::new() }).unwrap()
     }
 
     /// A dispatcher whose node is `delivered`, with `streams` subscribed;
@@ -932,46 +911,76 @@ mod tests {
             node: delivered,
             pool: Pool::new(spec, "test", 1, metrics),
             subscriptions: Arc::new(Mutex::new(subscriptions)),
+            names: names(),
             overflow_select: String::new(),
             log: super::super::logger("pubsub"),
         }
     }
 
-    /// The pub/sub JSON a server publishes for `msg`.
-    fn published(msg: &StreamMessage) -> Vec<u8> {
-        cabby_core::pubsub::stream_publication(msg, |_, json| json)
-    }
-
     /// A whisper travels as a command on its stream's shard channel, which
     /// other streams share: like a stream message, it reaches the node only
     /// when its stream is subscribed here. Other commands reach the node as
-    /// before, and so does a whisper command that does not decode (the node
-    /// reports it).
+    /// before on the command channel, and so does a whisper command that
+    /// does not decode (the node reports it).
     #[test]
     fn a_whisper_reaches_the_node_only_for_a_stream_subscribed_here() {
         let delivered = Arc::new(Delivered::default());
         let dispatcher = dispatcher(Arc::clone(&delivered), &["chat"]);
-        let whisper = |stream: &str| {
-            let meta = cabby_core::common::StreamMessageMetadata { whisper: true, ..Default::default() };
-            published(&StreamMessage {
-                stream: stream.into(),
-                data: "{}".into(),
-                meta: Some(meta),
-                ..Default::default()
-            })
-        };
-        let message =
-            |stream: &str| published(&StreamMessage { stream: stream.into(), data: "{}".into(), ..Default::default() });
-
-        for stream in ["other", "chat"] {
-            dispatcher.deliver("cabby_0", &message(stream));
-            dispatcher.deliver("cabby_0", &whisper(stream));
+        let other = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
+            .find(|s| shard(s) == shard("chat"))
+            .unwrap();
+        let on = names().stream_channel("chat");
+        for stream in [other.as_str(), "chat"] {
+            dispatcher.deliver(&on, &message(stream));
+            dispatcher.deliver(&on, &whisper(stream));
         }
-        dispatcher.deliver("cabby_cmd", br#"{"command":"disconnect","payload":"{\"identifier\":\"x\"}"}"#);
-        dispatcher.deliver("cabby_0", br#"{"command":"whisper","payload":"not a message"}"#);
+        dispatcher.deliver("cabby_cmd", DISCONNECT);
+        dispatcher.deliver("cabby_cmd", br#"{"command":"whisper","payload":"not a message"}"#);
 
         assert_eq!(
             vec!["message chat", "whisper chat", "command disconnect", "command whisper"],
+            *delivered.0.lock().unwrap()
+        );
+    }
+
+    /// Pins D-212: a shard's channel carries the messages and whispers of
+    /// its streams only; a message or whisper of a stream of another shard,
+    /// and any remote command (a whisper command that does not decode
+    /// included), are dropped there and counted. The command channel carries
+    /// remote commands and messages for any stream.
+    #[test]
+    fn deviation_d212_a_shard_channel_carries_its_streams_only() {
+        let delivered = Arc::new(Delivered::default());
+        let elsewhere = std::iter::successors(Some("news".to_owned()), |s| Some(format!("{s}_")))
+            .find(|s| shard(s) != shard("chat"))
+            .unwrap();
+        let dispatcher = dispatcher(Arc::clone(&delivered), &["chat", &elsewhere]);
+        let on = names().stream_channel("chat");
+        for json in [
+            message(&elsewhere),
+            whisper(&elsewhere),
+            DISCONNECT.to_vec(),
+            b"{\"command\":\"whisper\",\"payload\":\"x\"}".to_vec(),
+        ] {
+            dispatcher.deliver(&on, &json);
+        }
+        dispatcher.deliver(&on, &message("chat"));
+        dispatcher.deliver("cabby_cmd", &message(&elsewhere));
+        dispatcher.deliver("cabby_cmd", DISCONNECT);
+        dispatcher.deliver("cabby_in", &message("chat"));
+
+        let elsewhere = format!("message {elsewhere}");
+        assert_eq!(
+            vec![
+                "dropped",
+                "dropped",
+                "dropped",
+                "dropped",
+                "message chat",
+                &elsewhere,
+                "command disconnect",
+                "dropped"
+            ],
             *delivered.0.lock().unwrap()
         );
     }
