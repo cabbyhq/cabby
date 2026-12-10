@@ -447,12 +447,14 @@ const D210_TEMPLATES: &[(&str, &str)] = &[
     ("postgres", "postgres://alice:{p}@db:5432/app"),
     ("postgres", "postgres://db/app?user=alice&password={p}"),
     ("postgres", "postgresql://alice:{p}@db/app?sslmode=disable"),
+    ("postgres", "postgres://alice:4821?sslrootcert={p}@db:5432/app"),
 ];
 
 /// Every text made from an RPC host or a Postgres URL: errors, start log
 /// values and `Debug` output. `clients` adds the texts of the RPC clients,
 /// which take longer to build (an `https://` client loads the system's CAs),
-/// and the `Debug` output of the Postgres settings (which parse the URL again).
+/// and the `Debug` output and errors of the Postgres settings (which parse
+/// the URL again and read its CA file).
 fn d210_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if kind == "postgres" {
@@ -467,6 +469,9 @@ fn d210_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String
             let config =
                 crate::postgres::PostgresConfig { url: raw.to_owned(), ..crate::postgres::PostgresConfig::new() };
             out.push(("postgres config debug", format!("{config:?}")));
+            if let Err(e) = crate::postgres::connect::ConnectSpec::from_config(&config, "--pubsub=postgres") {
+                out.push(("postgres settings error", e));
+            }
         }
         return out;
     }
@@ -570,7 +575,7 @@ fn deviation_d210_no_part_of_a_password_in_rpc_and_postgres_texts() {
     assert!(shown.is_empty(), "{} texts show part of a password:\n{first:#?}", shown.len());
 }
 
-/// D-210: the Postgres URL of the follow-up, and RPC hosts, written out.
+/// D-210: Postgres URLs and RPC hosts, written out.
 #[test]
 fn deviation_d210_postgres_and_rpc_cases_written_out() {
     let description = |url: &str| {
@@ -584,6 +589,15 @@ fn deviation_d210_postgres_and_rpc_cases_written_out() {
     // No user info read (`alice`, port 4821), but the query names a host
     // that may hold the rest of the password.
     assert_eq!("***", description("postgres://alice:4821?host=Zp9LwK4j@db:5432/app"));
+    // The same with `sslrootcert`: a hidden URL's CA path is not shown either,
+    // in `Debug` output or in the error of a path that cannot be read.
+    let url = "postgres://alice:4821?sslrootcert=Zp9LwK4j@db:5432/app";
+    let (parsed, _) = crate::postgres::connect::parse(url).unwrap();
+    let debug = format!("{parsed:?}");
+    assert!(!debug.contains("Zp9L"), "{debug}");
+    let config = crate::postgres::PostgresConfig { url: url.into(), ..crate::postgres::PostgresConfig::new() };
+    let err = crate::postgres::connect::ConnectSpec::from_config(&config, "--pubsub=postgres").err().unwrap();
+    assert!(err.contains("sslrootcert in --postgres_url") && !err.contains("Zp9L"), "{err}");
     // Without an `@`, the URL reads as host `alice`, port 4821 and database
     // `s3cret`, as `postgres://db:5432/app` reads: it is shown as such.
     assert_eq!("alice:4821/s3cret", description("postgres://alice:4821/s3cret"));

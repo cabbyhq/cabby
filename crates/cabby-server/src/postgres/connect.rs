@@ -154,10 +154,12 @@ pub(crate) struct ParsedUrl {
 impl std::fmt::Debug for ParsedUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { conninfo: _, sslmode, sslrootcert, hidden } = self;
+        // A hidden URL's query values may be part of its password.
+        let sslrootcert = sslrootcert.as_ref().map(|path| if *hidden { "***" } else { path.as_str() });
         f.debug_struct("ParsedUrl")
             .field("conninfo", &"***")
             .field("sslmode", sslmode)
-            .field("sslrootcert", sslrootcert)
+            .field("sslrootcert", &sslrootcert)
             .field("hidden", hidden)
             .finish()
     }
@@ -448,18 +450,31 @@ pub(crate) fn verification(mode: SslMode, tls_verify: bool) -> Verify {
     }
 }
 
-/// The CA file to verify with and the setting it came from: the flag first,
-/// else `sslrootcert` from the URL; `None` for the system roots
-/// (`sslrootcert=system` means them too, as in libpq).
-pub(crate) fn ca_file(c: &PostgresConfig, sslrootcert: Option<&str>) -> Option<(String, &'static str)> {
+/// A CA file to verify the server with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CaFile {
+    pub path: String,
+    /// How errors name it: the setting it came from and, unless it came from
+    /// a URL whose description is hidden (D-210), its path.
+    pub named: String,
+}
+
+/// The CA file to verify with: the flag first, else `sslrootcert` from the
+/// URL (`hidden`: from a URL whose description is hidden); `None` for the
+/// system roots (`sslrootcert=system` means them too, as in libpq).
+pub(crate) fn ca_file(c: &PostgresConfig, parsed: &ParsedUrl) -> Option<CaFile> {
     if !c.tls_ca_cert_path.is_empty() {
-        return Some((c.tls_ca_cert_path.clone(), "--postgres_tls_ca_cert_path"));
+        let path = c.tls_ca_cert_path.clone();
+        return Some(CaFile { named: format!("--postgres_tls_ca_cert_path {path:?}"), path });
     }
-    sslrootcert.filter(|p| !p.is_empty() && *p != "system").map(|p| (p.to_owned(), "sslrootcert in --postgres_url"))
+    let path = parsed.sslrootcert.as_deref().filter(|p| !p.is_empty() && *p != "system")?;
+    let from = "sslrootcert in --postgres_url";
+    let named = if parsed.hidden { from.to_owned() } else { format!("{from} {path:?}") };
+    Some(CaFile { path: path.to_owned(), named })
 }
 
 /// Builds the rustls client configuration (ring, TLS 1.2+).
-pub(crate) fn tls_config(verify: Verify, ca: Option<(String, &'static str)>) -> Result<ClientConfig, String> {
+pub(crate) fn tls_config(verify: Verify, ca: Option<CaFile>) -> Result<ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
@@ -471,7 +486,7 @@ pub(crate) fn tls_config(verify: Verify, ca: Option<(String, &'static str)>) -> 
             .with_no_client_auth());
     }
     let native = if ca.is_none() { rustls_native_certs::load_native_certs().certs } else { Vec::new() };
-    let roots = roots(native, ca.as_ref().map(|(path, from)| (path.as_str(), *from)))?;
+    let roots = roots(native, ca.as_ref())?;
     let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
         .build()
         .map_err(|e| format!("failed to build the TLS verifier: {e}"))?;
@@ -482,12 +497,12 @@ pub(crate) fn tls_config(verify: Verify, ca: Option<(String, &'static str)>) -> 
     Ok(builder.dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth())
 }
 
-/// The CA certificates to verify the server with: the file `ca` (its path
-/// and the setting it came from), or else the system roots (`native`). None
-/// at all is an error naming the settings that fix it.
-fn roots(native: Vec<CertificateDer<'static>>, ca: Option<(&str, &str)>) -> Result<RootCertStore, String> {
+/// The CA certificates to verify the server with: the file `ca`, or else the
+/// system roots (`native`). None at all is an error naming the settings that
+/// fix it.
+fn roots(native: Vec<CertificateDer<'static>>, ca: Option<&CaFile>) -> Result<RootCertStore, String> {
     let mut roots = RootCertStore::empty();
-    let Some((ca_path, from)) = ca else {
+    let Some(CaFile { path, named }) = ca else {
         for cert in native {
             let _ = roots.add(cert);
         }
@@ -498,10 +513,10 @@ fn roots(native: Vec<CertificateDer<'static>>, ca: Option<(&str, &str)>) -> Resu
         }
         return Ok(roots);
     };
-    let pem = std::fs::read(ca_path).map_err(|e| format!("failed to read {from} {ca_path:?}: {e}"))?;
+    let pem = std::fs::read(path).map_err(|e| format!("failed to read {named}: {e}"))?;
     let added = CertificateDer::pem_slice_iter(&pem).flatten().filter(|c| roots.add(c.clone()).is_ok()).count();
     if added == 0 {
-        return Err(format!("no CA certificate found in {from} {ca_path:?}"));
+        return Err(format!("no CA certificate found in {named}"));
     }
     Ok(roots)
 }
@@ -617,7 +632,7 @@ impl ConnectSpec {
             // Never used: the connection is plain.
             tls_config(Verify::None, None)?
         } else {
-            tls_config(verification(parsed.sslmode, c.tls_verify), ca_file(c, parsed.sslrootcert.as_deref()))?
+            tls_config(verification(parsed.sslmode, c.tls_verify), ca_file(c, &parsed))?
         };
         Ok(Self {
             description: description(&parsed, &config),
@@ -1639,9 +1654,9 @@ mod tests {
     #[test]
     fn sslrootcert_system_means_the_system_roots() {
         let p = parse_url("postgres://db/app?sslmode=verify-full&sslrootcert=system").unwrap();
-        assert_eq!(None, ca_file(&PostgresConfig::new(), p.sslrootcert.as_deref()).map(|(path, _)| path));
+        assert_eq!(None, ca_file(&PostgresConfig::new(), &p));
         let p = parse_url("host=db sslrootcert=system").unwrap();
-        assert_eq!(None, ca_file(&PostgresConfig::new(), p.sslrootcert.as_deref()).map(|(path, _)| path));
+        assert_eq!(None, ca_file(&PostgresConfig::new(), &p));
     }
 
     #[test]
