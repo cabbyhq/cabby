@@ -336,9 +336,16 @@ impl GrpcClient {
         resolver: Resolver,
         min_resolution_interval: Duration,
     ) -> Result<Self, RpcError> {
+        // Texts show the host as the start log does (D-206).
         let targets = parse_targets(&config.host);
         if targets.is_empty() {
-            return Err(RpcError::Other(format!("invalid RPC host: {}", config.host)));
+            return Err(RpcError::Other(format!("invalid RPC host: {}", super::logged_host(&config.host))));
+        }
+        if config.host.contains('@') {
+            return Err(RpcError::Other(format!(
+                "invalid RPC host {}: a gRPC address has no user name or password",
+                super::logged_host(&config.host)
+            )));
         }
         let size = |v: i64| usize::try_from(v).ok().filter(|v| *v > 0);
         Ok(Self {

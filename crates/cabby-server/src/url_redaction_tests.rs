@@ -419,3 +419,182 @@ fn a_postgres_password_with_a_slash_and_an_at_names_the_host_only() {
     assert_eq!(Some(&b"4821/6@s3cret"[..]), config.get_password());
     assert_eq!("db:5432/app", crate::postgres::connect::describe(&config));
 }
+
+/// Pieces of 3 or more characters of `password` with a letter or digit in
+/// them (separators such as `://` alone name nothing).
+fn pieces_of_three(password: &str) -> Vec<String> {
+    let chars: Vec<char> = password.chars().collect();
+    let mut out = Vec::new();
+    for start in 0..chars.len() {
+        for end in start + 3..=chars.len() {
+            let piece: String = chars[start..end].iter().collect();
+            if piece.chars().any(|c| c.is_ascii_alphanumeric()) {
+                out.push(piece);
+            }
+        }
+    }
+    out
+}
+
+/// RPC hosts and Postgres URLs; `{p}` is the password.
+const D206_TEMPLATES: &[(&str, &str)] = &[
+    ("rpc", "http://u:{p}@host:3000/_anycable"),
+    ("rpc", "https://alice:{p}@host/rpc"),
+    ("rpc", "grpc://u:{p}@h:50051"),
+    ("rpc", "u:{p}@h:50051"),
+    ("rpc", "grpc-list://h1:50051,u:{p}@h2:50051"),
+    ("rpc", "dns:///u:{p}@h:50051"),
+    ("postgres", "postgres://alice:{p}@db:5432/app"),
+    ("postgres", "postgres://db/app?user=alice&password={p}"),
+    ("postgres", "postgresql://alice:{p}@db/app?sslmode=disable"),
+];
+
+/// Every text made from an RPC host or a Postgres URL: errors, start log
+/// values and `Debug` output. `clients` adds the texts of the RPC clients,
+/// which take longer to build (an `https://` client loads the system's CAs).
+fn d206_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if kind == "postgres" {
+        match crate::postgres::connect::parse(raw) {
+            Err(e) => out.push(("postgres", e)),
+            Ok((parsed, config)) => {
+                out.push(("postgres description", crate::postgres::connect::description(&parsed, &config)));
+            }
+        }
+        return out;
+    }
+    let config = crate::rpc::Config { host: raw.to_owned(), secret: "Ab".into(), ..crate::rpc::Config::new() };
+    out.push(("rpc implementation", config.implementation()));
+    out.push(("rpc config debug", format!("{config:?}")));
+    out.push(("rpc start log", crate::rpc::logged_host(raw)));
+    if let Err(e) = config.check_tls() {
+        out.push(("rpc tls check", e));
+    }
+    if !clients {
+        return out;
+    }
+    let metrics: std::sync::Arc<dyn crate::metrics::Instrumenter> =
+        std::sync::Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+    match crate::rpc::Controller::new(metrics, config.clone()) {
+        Ok(c) => out.push(("rpc controller debug", format!("{c:?}"))),
+        Err(e) => out.push(("rpc controller", e.to_string())),
+    }
+    match config.implementation().as_str() {
+        "http" => match crate::rpc::http::HttpService::new(&config) {
+            Ok(s) => out.push(("http rpc debug", format!("{s:?}"))),
+            Err(e) => out.push(("http rpc", e.to_string())),
+        },
+        _ => match crate::rpc::grpc::GrpcClient::new(&config) {
+            Ok(c) => out.push(("grpc debug", format!("{c:?}"))),
+            Err(e) => out.push(("grpc", e.to_string())),
+        },
+    }
+    out
+}
+
+/// The generated passwords: three distinctive parts joined and framed by the
+/// characters that end, split or escape parts of a URL (12,100 in all).
+fn d206_generated_passwords() -> Vec<String> {
+    const OUTER: &[&str] = &["", "@", "/", "?", "#", ":", ",", "&", "=", "%"];
+    const INNER: &[&str] = &["", "@", "/", "?", "#", ":", ",", "&", "=", "%", "@/"];
+    let mut out = Vec::with_capacity(OUTER.len() * INNER.len() * INNER.len() * OUTER.len());
+    for pre in OUTER {
+        for a in INNER {
+            for b in INNER {
+                for post in OUTER {
+                    out.push(format!("{pre}Qx7m{a}Zp9L{b}wK4j{post}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An HTTP URL whose password, from an `@` in it, reads as a host and a
+/// query (`@Zp9L?a=wK4j`): one of the cases D-093 keeps showing, as the URL
+/// reads as valid with that host.
+fn d093_still_shown(kind: &str, raw: &str) -> bool {
+    kind == "rpc"
+        && crate::rpc::Config { host: raw.to_owned(), ..crate::rpc::Config::new() }.implementation() == "http"
+        && crate::http_client::query_values_masked(raw)
+}
+
+/// The leaks among the texts of `template` for `passwords`: 3 or more
+/// consecutive characters of a password that the same texts do not hold
+/// for another password.
+fn d206_leaks(kind: &str, template: &str, passwords: &[String], clients: bool) -> Vec<String> {
+    let baseline: String =
+        d206_texts(kind, &template.replace("{p}", "Ab"), clients).into_iter().map(|(_, t)| t).collect();
+    let mut leaks = Vec::new();
+    for password in passwords {
+        let raw = template.replace("{p}", password);
+        if d093_still_shown(kind, &raw) {
+            continue;
+        }
+        let pieces = pieces_of_three(password);
+        for (what, text) in d206_texts(kind, &raw, clients) {
+            if let Some(piece) = pieces.iter().find(|p| text.contains(p.as_str()) && !baseline.contains(p.as_str())) {
+                leaks.push(format!("{what}: {raw:?} -> {text:?} (contains {piece:?})"));
+            }
+        }
+    }
+    leaks
+}
+
+/// Pins D-206: no text made from an RPC host or a Postgres URL (errors, the
+/// start log, `Debug` output) contains 3 or more consecutive characters of
+/// its password, beyond what the same texts hold for another password: a
+/// `/` or `?` and then an `@` in the password, an `@` in a `password=`
+/// value, user info in a gRPC address. The generated passwords go through
+/// every template's texts but the clients'; the written ones through all.
+#[test]
+fn deviation_d206_no_part_of_a_password_in_rpc_and_postgres_texts() {
+    let generated = d206_generated_passwords();
+    assert_eq!(12_100, generated.len());
+    let mut written: Vec<String> = PASSWORDS.iter().map(|p| (*p).to_owned()).collect();
+    written.extend(["s3cret", "4821/s3cret", "Qx7m@Zp9L/wK4j"].map(str::to_owned));
+    let mut leaks = Vec::new();
+    for (kind, template) in D206_TEMPLATES {
+        leaks.extend(d206_leaks(kind, template, &generated, false));
+        leaks.extend(d206_leaks(kind, template, &written, true));
+    }
+    let shown: Vec<&String> = leaks.iter().take(40).collect();
+    assert!(leaks.is_empty(), "{} texts contain part of a password:\n{shown:#?}", leaks.len());
+}
+
+/// D-206: the Postgres URL of the follow-up, and RPC hosts, written out.
+#[test]
+fn deviation_d206_postgres_and_rpc_cases_written_out() {
+    let description = |url: &str| {
+        let (parsed, config) = crate::postgres::connect::parse(url).unwrap();
+        crate::postgres::connect::description(&parsed, &config)
+    };
+    assert_eq!("***", description("postgres://alice:Qx7m@Zp9L/wK4j@db:5432/app"));
+    assert_eq!("***", description("postgres://db/app?user=alice&password=Qx7m@Zp9L&a=wK4j"));
+    assert_eq!("db:5432/app", description("postgres://alice:4821/6@s3cret@db:5432/app"));
+    assert_eq!("db:5432/app", description("postgres://alice:pw@db:5432/app"));
+    // Without an `@`, the URL reads as host `alice`, port 4821 and database
+    // `s3cret`, as `postgres://db:5432/app` reads: it is shown as such.
+    assert_eq!("alice:4821/s3cret", description("postgres://alice:4821/s3cret"));
+
+    for host in ["grpc://u:s3cret@h:50051", "grpc://u:4821/s3cret@h:50051", "dns:///u:s3cret@h:50051"] {
+        let grpc = crate::rpc::Config { host: host.into(), ..crate::rpc::Config::new() };
+        let err = crate::rpc::grpc::GrpcClient::new(&grpc).expect_err("user info in a gRPC address").to_string();
+        assert!(err.ends_with(": a gRPC address has no user name or password"), "{host}: {err}");
+        assert!(!err.contains("s3cret") && !err.contains("4821"), "{host}: {err}");
+    }
+    let invalid = crate::rpc::Config { host: "u:Qx7m/Zp9L://wK4j@h:50051".into(), ..crate::rpc::Config::new() };
+    assert_eq!("<invalid RPC host>", invalid.implementation());
+
+    let http = crate::rpc::Config {
+        host: "http://u:s3cret@host:3000/rpc".into(),
+        secret: "Rt5vYh2n".into(),
+        ..crate::rpc::Config::new()
+    };
+    let metrics: std::sync::Arc<dyn crate::metrics::Instrumenter> =
+        std::sync::Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+    let controller = crate::rpc::Controller::new(metrics, http.clone()).unwrap();
+    for debug in [format!("{controller:?}"), format!("{http:?}")] {
+        assert!(!debug.contains("s3cret") && !debug.contains("Rt5v"), "{debug}");
+    }
+}

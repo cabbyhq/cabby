@@ -143,6 +143,11 @@ pub(crate) struct ParsedUrl {
     pub conninfo: String,
     pub sslmode: SslMode,
     pub sslrootcert: Option<String>,
+    /// What the connection string points at may be part of its password, so
+    /// texts don't show it ([`description`], D-206): the hosts and database
+    /// are read after an `@` that may be in the password (a `/` in it ended
+    /// the user info early), or after an `@` in a `password=` value.
+    pub hidden: bool,
 }
 
 fn parse_sslmode(v: &str) -> Result<SslMode, String> {
@@ -240,6 +245,7 @@ fn sanitize(text: &str) -> String {
 fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
     let mut sslmode = SslMode::Prefer;
     let mut sslrootcert = None;
+    let mut hidden = false;
     let uri = scheme_end(url).filter(|i| SCHEMES.iter().any(|s| url[..*i].eq_ignore_ascii_case(s)));
     let conninfo = if let Some(scheme_len) = uri {
         let scheme = format!("{}://", url[..scheme_len].to_ascii_lowercase());
@@ -249,6 +255,11 @@ fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
             Some((b, q)) => (b, Some(q)),
             None => (hostpart, None),
         };
+        // tokio-postgres reads the user info up to the first `@`: one left
+        // before the query means the hosts or database it reads may be part of
+        // the password; so may they when the user info read holds a query
+        // with a `password=` (an `@` in its value).
+        hidden = base.contains('@') || (lenient && userinfo.is_some_and(|u| u.contains("password=")));
         let mut kept = Vec::new();
         for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -284,7 +295,7 @@ fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
         kept.push(format!("sslmode={}", tokio_sslmode(sslmode)));
         kept.join(" ")
     };
-    Ok(ParsedUrl { conninfo, sslmode, sslrootcert })
+    Ok(ParsedUrl { conninfo, sslmode, sslrootcert, hidden })
 }
 
 /// Splits `[userinfo@]host...` as RFC 3986 does: the authority ends at the
@@ -568,6 +579,9 @@ pub(crate) struct ConnectSpec {
     tls: MakeRustlsConnect,
     /// `host:port/database`, without credentials (for logs and errors).
     pub description: String,
+    /// The description is hidden ([`ParsedUrl::hidden`]): so is what the
+    /// server's errors quote, such as the database name.
+    hidden: bool,
     pub keepalive: Option<Duration>,
 }
 
@@ -587,7 +601,13 @@ impl ConnectSpec {
         } else {
             tls_config(verification(parsed.sslmode, c.tls_verify), ca_file(c, parsed.sslrootcert.as_deref()))?
         };
-        Ok(Self { description: describe(&config), config, tls: MakeRustlsConnect::new(tls), keepalive: c.keepalive() })
+        Ok(Self {
+            description: description(&parsed, &config),
+            hidden: parsed.hidden,
+            config,
+            tls: MakeRustlsConnect::new(tls),
+            keepalive: c.keepalive(),
+        })
     }
 
     /// Opens a command connection named `app` (`application_name`); its I/O
@@ -617,7 +637,10 @@ impl ConnectSpec {
             .map_err(|_| {
                 PgError(format!("timed out after {} connecting to {}", seconds(CONNECT_TIMEOUT), self.description))
             })?
-            .map_err(|e| PgError(format!("failed to connect to {}: {}", self.description, error_text(&e))))?;
+            .map_err(|e| {
+                let error = if self.hidden { sanitize(&error_text(&e)) } else { error_text(&e) };
+                PgError(format!("failed to connect to {}: {error}", self.description))
+            })?;
         let ended = Ended::default();
         let end = ended.clone();
         runtime().spawn(async move {
@@ -686,6 +709,12 @@ fn truncate(s: &str, max: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// What texts show of a parsed connection string: [`describe`], or `***`
+/// when that may be part of the password ([`ParsedUrl::hidden`], D-206).
+pub(crate) fn description(parsed: &ParsedUrl, config: &tokio_postgres::Config) -> String {
+    if parsed.hidden { "***".to_owned() } else { describe(config) }
 }
 
 /// `host:port[,host:port]/database`: what a connection string points at,

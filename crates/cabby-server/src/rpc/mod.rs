@@ -336,7 +336,7 @@ pub struct Controller {
 
 impl fmt::Debug for Controller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Controller").field("host", &self.config.host).finish_non_exhaustive()
+        f.debug_struct("Controller").field("host", &logged_host(&self.config.host)).finish_non_exhaustive()
     }
 }
 

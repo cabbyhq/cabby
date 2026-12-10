@@ -35,7 +35,9 @@ impl PartialEq for DialFun {
 
 /// RPC controller configuration. Durations are milliseconds, as upstream; signed
 /// integers keep upstream sentinels (`wait_timeout = -1`: use the command timeout).
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` shows the host as the start log does and the secrets as `***`
+/// (D-206).
+#[derive(Clone, PartialEq)]
 pub struct Config {
     /// RPC instance host (`host:port`, `grpc://`, `grpc-list://a,b`, `dns:///`, `http(s)://`).
     pub host: String,
@@ -67,6 +69,31 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret = |s: &str| if s.is_empty() { "" } else { "***" };
+        f.debug_struct("Config")
+            .field("host", &super::logged_host(&self.host))
+            .field("proxy_headers", &self.proxy_headers)
+            .field("proxy_cookies", &self.proxy_cookies)
+            .field("concurrency", &self.concurrency)
+            .field("enable_tls", &self.enable_tls)
+            .field("tls_verify", &self.tls_verify)
+            .field("tls_root_ca", &self.tls_root_ca)
+            .field("max_recv_size", &self.max_recv_size)
+            .field("max_send_size", &self.max_send_size)
+            .field("implementation", &self.implementation)
+            .field("dial_fun", &self.dial_fun)
+            .field("secret", &secret(&self.secret))
+            .field("request_timeout", &self.request_timeout)
+            .field("command_timeout", &self.command_timeout)
+            .field("wait_timeout", &self.wait_timeout)
+            .field("http_request_timeout", &self.http_request_timeout)
+            .field("secret_base", &secret(&self.secret_base))
+            .finish()
     }
 }
 
@@ -130,7 +157,8 @@ impl Config {
                 "http" | "https" => "http".to_owned(),
                 _ => "grpc".to_owned(),
             },
-            _ => format!("<invalid RPC host: {}>", self.host),
+            // Without the host, which may hold a password (D-206).
+            _ => "<invalid RPC host>".to_owned(),
         }
     }
 
