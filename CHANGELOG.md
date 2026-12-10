@@ -92,10 +92,11 @@ Differences from the AnyCable Go server are listed by ID in
   in `--enats_addr` whose other NATS clients connect without them: the application's broadcaster,
   other Cabby nodes, or a `--nats_servers` set without them. Give those clients the same
   credentials, or remove them from the address. Cabby's clients that are refused log a warning at
-  most once a minute. These stop the start: credentials that cannot be read (an unescaped `,` or
-  space), an empty token, a password with an empty user, or a token or password that begins like a
-  bcrypt hash (`$2a$10$…`); escape the character, or choose another token or password. A start on
-  an address another process listens on says so. A service address other hosts may reach without
+  most once a minute. These stop the start: credentials that can't be read (characters not
+  percent-encoded, or a `,`), an empty token, a password with an empty user, or a token or
+  password that begins like a bcrypt hash (`$2a$10$…`); percent-encode the character, or choose
+  another token or password. A start on an address another process listens on, a server of the
+  same name included, says so. A service address other hosts may reach without
   credentials is logged at start-up. The credentials reach `nats-server` in a private configuration
   file, removed once read, never its command line; logs, error texts, the default server name and
   `Debug` output of NATS settings leave them out (D-217,

@@ -31,8 +31,9 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   `nats-server` next to the Cabby executable, then `nats-server` on `PATH`. Release artifacts
   don't bundle it: install the version you want (the test kit builds the one pinned by the
   reference `go.mod` into `target/test-services/nats-server`).
-- **Configuration:** `Service::server_config` writes a nats-server configuration file that
-  mirrors upstream's `server.Options`:
+- **Configuration:** `Service::server_config` writes a nats-server configuration file (in a new
+  private run directory, mode 0700, when the server starts) that mirrors upstream's
+  `server.Options`:
   - server name: the configured name, or the service address plus a random suffix, as upstream;
   - host and port from `service_addr`, and its credentials, if any (see "Client credentials");
   - `debug`, `trace` and `max_payload`;
@@ -48,15 +49,16 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   Address parsing and error texts follow upstream. IPv6 addresses are given in brackets
   (`nats://[::1]:4222`); the file holds the bare host, and routes and gateway URLs as given.
 - **Startup:** `start` spawns `nats-server -c <file>` and waits up to 5 s
-  (upstream `serverStartTimeout`) for the port to answer with the server's `INFO` line, which
-  names the server started (on `127.0.0.1` when the host is empty, which listens on every
-  interface). Another process answering there fails the start: the error says the address is in
-  use, with the server's output. The NATS broker and pub/sub connect to
-  such an address (`--enats_addr=nats://:4222`) on `127.0.0.1` too: a NATS server URL without a
-  host, in `--nats_servers` as well, names this machine. If the process
-  exits early, the error includes its output. As upstream does, `start` doesn't wait for
-  JetStream: `wait_jetstream_ready(max_seconds)` polls JetStream's account info over a
-  regular client connection.
+  (upstream `serverStartTimeout`) for the server to write its ports file (`ports_file_dir`, the
+  run directory) under its own process ID, which it does once it listens, and for the port to
+  answer with the server's `INFO` line, which names it (on `127.0.0.1` when the host is empty,
+  which listens on every interface). Another process answering there, a server of the same name
+  included, fails the start: the error says the address is in use, with the server's output.
+  The NATS broker and pub/sub connect to such an address (`--enats_addr=nats://:4222`) on
+  `127.0.0.1` too: a NATS server URL without a host, in `--nats_servers` as well, names this
+  machine. If the process exits early, the error includes its output. As upstream does, `start`
+  doesn't wait for JetStream: `wait_jetstream_ready(max_seconds)` polls JetStream's account info
+  over a regular client connection.
 - **Logs:** the server's output is always drained. It is echoed to stderr when `debug` or
   `trace` is set. Upstream routes server logs to its logger only in debug mode. Only the last
   64 KiB are kept, for start-up and exit errors.
@@ -75,7 +77,7 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   under the name `cabby-enats-watchdog` (in its own process group too), waits for the end of a
   pipe only Cabby holds open; the system closes it when Cabby exits however it ends (SIGKILL
   included). The watchdog then stops the child as `shutdown` does (SIGINT, then SIGKILL if it
-  is still running after 10 s) and removes its configuration file. It needs no shell, so it
+  is still running after 10 s) and removes its run directory. It needs no shell, so it
   runs in the distroless image too. `shutdown`, and the supervision when the child exits on its
   own, end the watchdog first, so it never signals a reused process ID. A program that embeds
   Cabby as a library has this watchdog only if its `main` calls
@@ -91,8 +93,11 @@ Credentials in the address are required of every client (D-217):
 - `--enats_addr=nats://<token>@0.0.0.0:4222` requires the token; `nats://<user>:<password>@...` a
   user and a password. Percent-escape `@`, `:`, `/`, `,` and spaces in them (`%40`, `%3A`, `%2F`,
   `%2C`, `%20`).
-- These stop the start, with an error that names the address without its credentials:
-  - credentials that cannot be read: an `@` in the address, but an unescaped `,` or space before it;
+- These stop the start, with an error that names the address without its credentials (or only
+  `--enats_addr`, when they can't be read):
+  - credentials that can't be read: an `@` in the address but no credentials read from it (a
+    character not percent-encoded, a bad escape), or a `,` in an address with credentials, which
+    would make it a list;
   - credentials the server would not require: an empty token (`nats://@host:port`), or a password
     with an empty user (`nats://:<password>@host:port`);
   - a token or password that begins like a bcrypt hash (`$2a$10$…`, `$2y$11$…`), which the server
@@ -115,11 +120,11 @@ Credentials in the address are required of every client (D-217):
 - Where the credentials show:
   - The started line, `Embedded NATS server started: <address>`, leaves them out, as error texts
     and the default server name (the address plus a random suffix) do.
-  - They reach `nats-server` in its configuration file, which only Cabby's user can read (`0600`)
-    and which goes once the server has read it (or when a start fails). The server's command
-    line, which other users of the machine can list, names only that file. The server reads the
-    file again only to reload it, which Cabby never asks for: a `SIGHUP` sent to it by hand finds
-    no file, and the server keeps its configuration.
+  - They reach `nats-server` in its configuration file, which only Cabby's user can read (`0600`,
+    in a private run directory) and which goes once the server has read it (or when a start
+    fails). The server's command line, which other users of the machine can list, names only
+    that file. The server reads the file again only to reload it, which Cabby never asks for: a
+    `SIGHUP` sent to it by hand finds no file, and the server keeps its configuration.
   - `--print-config` prints them as written, as it prints `--secret`, so that the printed file
     loads back.
 

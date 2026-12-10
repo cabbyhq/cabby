@@ -107,9 +107,9 @@ pub fn started_message(service_addr: &str) -> String {
 
 /// The credentials of the service address `addr`, which the server requires
 /// of clients (D-217); none without. Credentials that cannot be read (an `@`
-/// in the address, but a `,` or a space not escaped before it), that the
-/// server would not require (an empty token, a password with an empty user)
-/// or would read as a bcrypt hash are an error, which names no secret.
+/// in the address, but none read from it, or a `,` in it), that the server
+/// would not require (an empty token, a password with an empty user) or
+/// would read as a bcrypt hash are an error, which names no secret.
 fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
     let refused = |why: &str| {
         EnatsError(format!(
@@ -117,13 +117,21 @@ fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
             servers_without_credentials(addr)
         ))
     };
+    // Credentials that cannot be read leave no part of the address that is
+    // known not to be part of them: the error names none.
+    let unreadable = || {
+        EnatsError(
+            "invalid credentials in the embedded NATS service address (--enats_addr): they can't be read; \
+             percent-encode special characters in them"
+                .into(),
+        )
+    };
     let credentials = url_credentials(addr);
     let secret = match &credentials {
-        None if addr.contains('@') => {
-            return Err(refused(
-                "they cannot be read; percent-escape `@`, `:`, `/`, `,` and spaces in them (%40, %3A, %2F, %2C, %20)",
-            ));
-        }
+        None if addr.contains('@') => return Err(unreadable()),
+        // A comma would make it a list, of which clients read the first URL
+        // with credentials.
+        Some(_) if addr.contains(',') => return Err(unreadable()),
         None => return Ok(None),
         Some(Credentials::Token(token)) if token.is_empty() => {
             return Err(refused("the token is empty, and the server would take clients without one"));
@@ -532,31 +540,53 @@ fn create_private_file(
     Ok(file)
 }
 
-/// Writes the `nats-server` config to a new private file with a random
-/// suffix in the temp dir; returns its path and its owner (this process's
-/// user, on Unix).
-fn write_private_config(port: u16, conf: &str) -> std::io::Result<(PathBuf, u32)> {
-    use std::io::Write as _;
+/// The name of the configuration file in a server's run directory.
+const CONF_FILE: &str = "nats.conf";
 
-    let path = std::env::temp_dir().join(format!("cabby-enats-{}-{}-{}.conf", std::process::id(), port, nanoid(12)));
-    let file = create_private_file(&path, |f| f.write_all(conf.as_bytes()))?;
+/// Creates a new private run directory (mode 0700 on Unix, never through an
+/// existing path or symlink) with a random suffix in the temp dir, for the
+/// server's configuration file and its ports file; returns its path and its
+/// owner (this process's user, on Unix).
+fn create_run_dir(port: u16) -> std::io::Result<(PathBuf, u32)> {
+    let dir = std::env::temp_dir().join(format!("cabby-enats-{}-{}-{}", std::process::id(), port, nanoid(12)));
+    let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).map_err(named)?;
     #[cfg(unix)]
     let owner = {
         use std::os::unix::fs::MetadataExt;
-        file.metadata().map(|m| m.uid())
+        std::fs::symlink_metadata(&dir).map(|m| m.uid())
     };
     #[cfg(not(unix))]
-    let owner: std::io::Result<u32> = {
-        drop(file);
-        Ok(0)
-    };
+    let owner: std::io::Result<u32> = Ok(0);
     match owner {
-        Ok(owner) => Ok((path, owner)),
+        Ok(owner) => Ok((dir, owner)),
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
-            Err(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+            remove_run_files(&dir);
+            Err(named(e))
         }
     }
+}
+
+/// Removes a server's run directory, or a file (the watchdog's tests give it
+/// one).
+fn remove_run_files(path: &Path) {
+    if std::fs::remove_dir_all(path).is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Whether the server with process ID `pid` has written its ports file in
+/// `dir` (`<executable>_<pid>.ports`), which it does once it listens.
+fn ports_file_written(dir: &Path, pid: u32) -> bool {
+    let suffix = format!("_{pid}.ports");
+    std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(&suffix))))
 }
 
 /// The variables naming the `nats-server` executable, in precedence order:
@@ -619,7 +649,8 @@ struct Running {
     /// [`spawn_watchdog`]); `None` when it could not be started.
     watchdog: Option<Child>,
     output: Arc<Mutex<OutputTail>>,
-    conf_path: PathBuf,
+    /// The run directory ([`create_run_dir`]).
+    dir: PathBuf,
     host: String,
     port: u16,
 }
@@ -733,11 +764,13 @@ impl Service {
 
     /// The nats-server configuration equivalent to upstream's `server.Options`.
     pub fn server_config(&self) -> Result<String, EnatsError> {
-        self.config_text(self.default_store_dir().as_deref())
+        self.config_text(self.default_store_dir().as_deref(), None)
     }
 
     /// [`Service::server_config`] with the default store directory, if any.
-    fn config_text(&self, default_store: Option<&Path>) -> Result<String, EnatsError> {
+    /// [`Service::server_config`] with the default store directory, if any,
+    /// and the run directory the server writes its ports file in, if any.
+    fn config_text(&self, default_store: Option<&Path>, run_dir: Option<&Path>) -> Result<String, EnatsError> {
         let c = &self.config;
         let (host, port) = match parse_host_port(&c.service_addr) {
             Ok((host, Some(port))) => (host, port),
@@ -761,6 +794,9 @@ impl Service {
                 quote(&password)
             )),
             None => {}
+        }
+        if let Some(dir) = run_dir {
+            out.push_str(&format!("ports_file_dir: {}\n", quote(&dir.display().to_string())));
         }
         out.push_str(&format!("debug: {}\ntrace: {}\n", c.debug, c.trace));
         if c.max_payload > 0 {
@@ -834,18 +870,28 @@ impl Service {
             return Err(EnatsError("failed to start NATS server, cause: it is running already".into()));
         }
         let default_store = self.default_store_dir();
-        let conf = self.config_text(default_store.as_deref())?;
+        // Checked before anything is created.
+        self.config_text(default_store.as_deref(), None)?;
         let (host, port) = match parse_host_port(&self.config.service_addr)? {
             (h, Some(p)) => (h, p),
             (_, None) => return Err(EnatsError("failed to parse NATS server URL, can not fetch port".into())),
         };
 
-        let (conf_path, owner) = write_private_config(port, &conf)
+        let (dir, owner) = create_run_dir(port)
             .map_err(|e| EnatsError(format!("failed to start NATS server, cause: writing config: {e}")))?;
+        let conf_path = dir.join(CONF_FILE);
+        let written = self.config_text(default_store.as_deref(), Some(&dir)).and_then(|conf| {
+            create_private_file(&conf_path, |f| std::io::Write::write_all(f, conf.as_bytes()))
+                .map_err(|e| EnatsError(format!("failed to start NATS server, cause: writing config: {e}")))
+        });
+        if let Err(e) = written {
+            remove_run_files(&dir);
+            return Err(e);
+        }
         if default_store.is_some()
             && let Err(e) = create_default_store(&default_store_parent(), &self.server_name(), owner)
         {
-            let _ = std::fs::remove_file(&conf_path);
+            remove_run_files(&dir);
             return Err(EnatsError(format!("failed to start NATS server, cause: creating store dir: {e}")));
         }
 
@@ -855,7 +901,7 @@ impl Service {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
-                let _ = std::fs::remove_file(&conf_path);
+                remove_run_files(&dir);
                 return Err(EnatsError(format!("failed to start NATS server, cause: running {bin:?}: {e}")));
             }
         };
@@ -876,25 +922,25 @@ impl Service {
         }
 
         let url = client_url(&host, port);
-        let watchdog = spawn_watchdog(child.id(), &conf_path);
+        let watchdog = spawn_watchdog(child.id(), &dir);
         if watchdog.is_none() {
             log_debug!(
                 self.log,
                 "cannot start the embedded NATS server watchdog; the server outlives a killed process"
             );
         }
-        *lock(&self.running) = Some(Running { child, watchdog, output, conf_path, host, port });
+        *lock(&self.running) = Some(Running { child, watchdog, output, dir, host, port });
         if let Err(e) = self.wait_ready() {
             // Nothing is left of a start that failed: the server (if it still
             // runs), its watchdog and its config file go.
             let _ = self.shutdown();
             return Err(e);
         }
-        // The server answered with the name from its configuration, so it has
-        // read it, and reads it again only to reload it, which Cabby never
-        // asks for: the file, which may hold credentials, goes now (D-217).
+        // The server has read its configuration (it wrote its ports file),
+        // and reads it again only to reload it, which Cabby never asks for:
+        // the file, which may hold credentials, goes now (D-217).
         if let Some(r) = lock(&self.running).as_ref() {
-            let _ = std::fs::remove_file(&r.conf_path);
+            let _ = std::fs::remove_file(r.dir.join(CONF_FILE));
         }
         self.watch();
         if self.config.takes_anonymous_clients_from_other_hosts() {
@@ -932,7 +978,7 @@ impl Service {
                 drop(guard);
                 // First, so that it never signals the server's pid once reused.
                 stop_watchdog(&mut r.watchdog);
-                let _ = std::fs::remove_file(&r.conf_path);
+                remove_run_files(&r.dir);
                 let output = lock(&r.output).text(EXIT_OUTPUT_LIMIT);
                 let err = EnatsError(format!("embedded NATS server exited unexpectedly: {status}"));
                 log_error!(log, "embedded NATS server exited unexpectedly", "status" => status.to_string(), "output" => output);
@@ -945,9 +991,11 @@ impl Service {
         drop(spawned);
     }
 
-    /// Waits until the server answers on its address (upstream `WaitReady`):
-    /// until a client gets its `INFO` line, which names the server started
-    /// (so it has read its configuration), not another process.
+    /// Waits until the server started is ready (upstream `WaitReady`): it
+    /// has written its ports file, which it does once it has read its
+    /// configuration and listens, and a client of its address gets its
+    /// `INFO` line, which names it. A server of the same name that another
+    /// process runs writes no ports file of this one's process ID.
     pub fn wait_ready(&self) -> Result<(), EnatsError> {
         let deadline = Instant::now() + SERVER_START_TIMEOUT;
         let name = self.server_name();
@@ -960,15 +1008,21 @@ impl Service {
                 let Some(r) = running.as_mut() else {
                     return Err(EnatsError("NATS server is not started".into()));
                 };
-                if let Ok(Some(status)) = r.child.try_wait() {
-                    let out = lock(&r.output).text(OUTPUT_LIMIT);
-                    let note = r.in_use_note(in_use);
-                    return Err(EnatsError(format!("failed to start NATS server{note}: exited with {status}\n{out}")));
-                }
-                match listener(&r.host, r.port, &name) {
-                    Listener::Ours => return Ok(()),
-                    Listener::Foreign => in_use = true,
-                    Listener::None => {}
+                let exited = r.child.try_wait().ok().flatten();
+                // After the exit too, so that what answers then is known.
+                let answer = listener(&r.host, r.port, &name);
+                match exited {
+                    // The server is gone: anything that answers is another process.
+                    Some(status) => {
+                        in_use |= answer != Listener::None;
+                        let out = lock(&r.output).text(OUTPUT_LIMIT);
+                        let note = r.in_use_note(in_use);
+                        return Err(EnatsError(format!(
+                            "failed to start NATS server{note}: exited with {status}\n{out}"
+                        )));
+                    }
+                    None if answer == Listener::Ours && ports_file_written(&r.dir, r.child.id()) => return Ok(()),
+                    None => in_use |= answer == Listener::Foreign,
                 }
                 if Instant::now() >= deadline {
                     let secs = SERVER_START_TIMEOUT.as_secs();
@@ -1031,7 +1085,7 @@ impl Service {
         // Before the server: once the server is reaped, its pid may be reused.
         stop_watchdog(&mut r.watchdog);
         stop_child(&mut r.child);
-        let _ = std::fs::remove_file(&r.conf_path);
+        remove_run_files(&r.dir);
         Ok(())
     }
 }
@@ -1137,16 +1191,16 @@ pub fn watchdog_main(args: &[OsString], exe: Option<PathBuf>) -> Option<ExitCode
         }
         return None;
     }
-    let [_, pid, conf_path] = args else { return Some(ExitCode::FAILURE) };
+    let [_, pid, run_dir] = args else { return Some(ExitCode::FAILURE) };
     let Some(server) = pid.to_str().and_then(|pid| pid.parse().ok()) else { return Some(ExitCode::FAILURE) };
-    watchdog(std::io::stdin().lock(), server, Path::new(conf_path), SHUTDOWN_TIMEOUT);
+    watchdog(std::io::stdin().lock(), server, Path::new(run_dir), SHUTDOWN_TIMEOUT);
     Some(ExitCode::SUCCESS)
 }
 
 /// Starts a process that stops the server (as [`Service::shutdown`] does: SIGINT,
 /// then SIGKILL if it has not exited after [`SHUTDOWN_TIMEOUT`]) when this
 /// process ends without stopping it, for example when it is killed with
-/// SIGKILL, and removes its configuration file. Upstream's server runs
+/// SIGKILL, and removes its run directory. Upstream's server runs
 /// in-process and ends with it.
 ///
 /// The watchdog is the `cabby` executable again, started under the name
@@ -1157,13 +1211,13 @@ pub fn watchdog_main(args: &[OsString], exe: Option<PathBuf>) -> Option<ExitCode
 /// exits. This process never writes to it. `None` when it cannot be started
 /// (outside the `cabby` executable, or on a system without Unix signals): the
 /// server then keeps running after a SIGKILL.
-fn spawn_watchdog(server: u32, conf_path: &Path) -> Option<Child> {
+fn spawn_watchdog(server: u32, run_dir: &Path) -> Option<Child> {
     #[cfg(unix)]
     {
         let mut command = Command::new(WATCHDOG_PROGRAM.get()?);
         std::os::unix::process::CommandExt::arg0(&mut command, WATCHDOG_ARG0)
             .arg(server.to_string())
-            .arg(conf_path)
+            .arg(run_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1172,22 +1226,22 @@ fn spawn_watchdog(server: u32, conf_path: &Path) -> Option<Child> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (server, conf_path);
+        let _ = (server, run_dir);
         None
     }
 }
 
 /// The watchdog process's work: once `input` ends, stops `server` (SIGINT, then
-/// SIGKILL after `grace`) and removes `conf_path`. The server is not this
-/// process's child, so it is gone once no process has its ID; a reused ID is
-/// seen within [`PROBE_INTERVAL`] of the server's end only if the system hands
-/// out every other ID meanwhile.
-fn watchdog(mut input: impl Read, server: u32, conf_path: &Path, grace: Duration) {
+/// SIGKILL after `grace`) and removes `run_dir` ([`remove_run_files`]). The
+/// server is not this process's child, so it is gone once no process has its
+/// ID; a reused ID is seen within [`PROBE_INTERVAL`] of the server's end only if
+/// the system hands out every other ID meanwhile.
+fn watchdog(mut input: impl Read, server: u32, run_dir: &Path, grace: Duration) {
     let _ = std::io::copy(&mut input, &mut std::io::sink());
     if !interrupt(server, grace, || !signals::exists(server)) {
         let _ = signals::send(server, signals::Signal::KILL);
     }
-    let _ = std::fs::remove_file(conf_path);
+    remove_run_files(run_dir);
 }
 
 /// Asks process `pid` to stop gracefully (SIGINT: JetStream is flushed,
@@ -1404,6 +1458,36 @@ mod tests {
         assert_eq!(Listener::None, listener("127.0.0.1", free_port(), "mine"));
     }
 
+    /// Pins D-217: another server of the configured name on the address (one
+    /// still stopping, another copy of the configuration) is not taken for
+    /// the server started, which cannot listen there: the start fails,
+    /// saying the address is in use, and the run directory goes.
+    #[test]
+    fn deviation_d217_a_server_of_the_same_name_is_not_the_one_started() {
+        let Some((bin, _turn)) = real_server() else { return };
+        let port = answering("INFO {\"server_name\":\"enats-same\"}\r\n".into());
+        let service = Service::new(&Config {
+            name: "enats-same".into(),
+            service_addr: format!("nats://s3cr3t@127.0.0.1:{port}"),
+            ..Config::new()
+        });
+        let err = service.start_with(&bin).expect_err("the address is in use").to_string();
+        assert!(err.contains(&format!("127.0.0.1:{port} is in use by another process")), "{err}");
+        assert!(err.contains("address already in use"), "{err}");
+        assert_eq!(0, run_files_left(port), "no run directory is left");
+    }
+
+    /// The run directories of servers of this process on `port` left in the
+    /// temp dir.
+    fn run_files_left(port: u16) -> usize {
+        let prefix = format!("cabby-enats-{}-{port}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    }
+
     /// Pins D-217: a start on an address another process listens on fails
     /// with an error that says so, and with the server's own (the address in
     /// use); the configuration file the server could not use goes too.
@@ -1417,13 +1501,7 @@ mod tests {
         let err = service.start_with(&bin).expect_err("the address is in use").to_string();
         assert!(err.contains(&format!("127.0.0.1:{port} is in use by another process")), "{err}");
         assert!(err.contains("address already in use"), "{err}");
-        let prefix = format!("cabby-enats-{}-{port}-", std::process::id());
-        let left = std::fs::read_dir(std::env::temp_dir())
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-            .count();
-        assert_eq!(0, left, "no configuration file is left");
+        assert_eq!(0, run_files_left(port), "no run directory is left");
         drop(taken);
     }
 
@@ -1627,17 +1705,28 @@ mod tests {
             ("nats://$2a$10$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
             ("nats://alice:$2y$11$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
             ("nats://$2x$04$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
-            ("nats://Qx7m,Zp9Lw@0.0.0.0:4222", "cannot be read"),
-            ("nats://alice:Qx7m,Zp9Lw@0.0.0.0:4222", "cannot be read"),
-            ("nats://Qx7m Zp9Lw@0.0.0.0:4222", "cannot be read"),
-            ("nats://alice:Qx7m Zp9Lw@0.0.0.0:4222", "cannot be read"),
+            ("nats://Qx7m,Zp9Lw@0.0.0.0:4222", "can't be read"),
+            ("nats://alice:Qx7m,Zp9Lw@0.0.0.0:4222", "can't be read"),
+            ("nats://Qx7m Zp9Lw@0.0.0.0:4222", "can't be read"),
+            ("nats://alice:Qx7m Zp9Lw@0.0.0.0:4222", "can't be read"),
+            // A single URL: a comma would make clients read the first one only.
+            ("nats://a@Qx7mZp9Lw,more@0.0.0.0:4222", "can't be read"),
+            ("nats://Qx7m%zzZp9Lw@0.0.0.0:4222", "can't be read"),
+            ("nats://Qx7m\u{e9}Zp9Lw@0.0.0.0:4222", "can't be read"),
+            ("nats://0.0.0.0:4222/Qx7m@Zp9Lw", "can't be read"),
+            ("nats://[Qx7mZp9Lw@0.0.0.0:4222", "can't be read"),
         ] {
             let err = conf(addr).expect_err(addr).to_string();
             let named = err.contains("Qx7m") || err.contains("Zp9");
-            assert!(err.contains(why) && err.contains("0.0.0.0:4222") && !named, "{addr}: {err}");
+            let address = if why == "can't be read" { "(--enats_addr)" } else { "0.0.0.0:4222" };
+            assert!(err.contains(why) && err.contains(address) && !named, "{addr}: {err}");
         }
         let text = conf("nats://Qx7m%2CZp9%20Lw@127.0.0.1:4222").unwrap();
         assert!(text.contains(r#"token: "Qx7m,Zp9 Lw""#), "escaped, they are read: {text}");
+        for addr in ["Qx7mZp9Lw@0.0.0.0:4222", "nats://Qx7mZp9Lw@0.0.0.0:4222,nats://0.0.0.0:4223"] {
+            let err = conf(addr).expect_err(addr).to_string();
+            assert!(!err.contains("Qx7m") && !err.contains("Zp9"), "{addr}: {err}");
+        }
         for secret in ["$2$04$abc", "$2a$1x$", "$2c$10$", "$2a$10", "x$2a$10$", "$3a$10$"] {
             assert!(!is_bcrypt_hash(secret), "{secret}");
         }
@@ -1760,7 +1849,7 @@ mod tests {
             let r = running.as_ref().expect("running");
             (
                 std::iter::once(r.child.id()).chain(r.watchdog.as_ref().map(Child::id)).collect::<Vec<_>>(),
-                r.conf_path.clone(),
+                r.dir.join(CONF_FILE),
             )
         };
         for pid in pids {
@@ -2005,7 +2094,7 @@ mod tests {
             child,
             watchdog: None,
             output: Arc::default(),
-            conf_path: scratch("conf"),
+            dir: scratch("conf"),
             host: "127.0.0.1".into(),
             port: 1,
         };
@@ -2054,8 +2143,8 @@ mod tests {
 
     #[cfg(unix)]
     fn my_uid() -> u32 {
-        let (path, owner) = write_private_config(1, "").expect("a config file");
-        let _ = std::fs::remove_file(path);
+        let (dir, owner) = create_run_dir(1).expect("a run directory");
+        remove_run_files(&dir);
         owner
     }
 
@@ -2064,11 +2153,15 @@ mod tests {
     fn config_file_and_store_dir_are_private() {
         use std::os::unix::fs::MetadataExt;
 
-        let (path, owner) = write_private_config(4222, "port: 4222\n").expect("write private config");
+        let (run, owner) = create_run_dir(4222).expect("a run directory");
+        assert_eq!(0o700, mode(&run));
+        assert_eq!(owner, std::fs::metadata(&run).unwrap().uid());
+        let path = run.join(CONF_FILE);
+        create_private_file(&path, |f| std::io::Write::write_all(f, b"port: 4222\n")).expect("write private config");
         assert_eq!(0o600, mode(&path));
-        assert_eq!(owner, std::fs::metadata(&path).unwrap().uid());
         assert_eq!("port: 4222\n", std::fs::read_to_string(&path).expect("read"));
-        let _ = std::fs::remove_file(&path);
+        remove_run_files(&run);
+        assert!(!run.exists());
 
         let dir = scratch("dir").join("store");
         std::fs::create_dir(dir.parent().unwrap()).unwrap();
@@ -2271,7 +2364,8 @@ mod tests {
         let dir = scratch("concurrent-starts");
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("nats-server");
-        std::fs::write(&bin, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        // It writes its ports file next to its configuration, as nats-server does.
+        std::fs::write(&bin, "#!/bin/sh\n: > \"$(dirname \"$2\")/nats-server_$$.ports\"\nexec sleep 10\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let service = Service::new(&Config {
             name: "enats-concurrent".into(),
