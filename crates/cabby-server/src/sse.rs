@@ -45,7 +45,7 @@ use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, DisconnectReason,
 use crate::server::{
     self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
     SharedResponseWriter, StopWaits, WritableHandler, lock_writer, query_param, query_param_utf8, shared_writer,
-    write_cors_headers,
+    write_cors_headers_with,
 };
 
 /// Default ping interval in seconds (upstream `DefaultPingInterval`).
@@ -860,6 +860,14 @@ fn new_sse_session(
 
 pub use crate::server::SharedHeadersExtractor;
 
+/// The CORS headers of the endpoint's responses (D-204): `GET` and `POST`,
+/// with the `Last-Event-ID` of a reconnection and the default token header.
+const CORS: server::Cors = server::Cors {
+    allow_methods: "GET, POST, OPTIONS",
+    allow_headers: concat!(server::cors_allow_headers!(), ", Last-Event-ID, X-JID"),
+    expose_headers: None,
+};
+
 /// The SSE endpoint (upstream `SSEHandler`).
 pub struct Handler {
     node: Arc<Node>,
@@ -1123,7 +1131,7 @@ impl Handler {
         {
             let mut w = lock_writer(w);
             let origin = header(req, "Origin");
-            write_cors_headers(w.headers_mut(), &origin, &self.allowed_hosts);
+            write_cors_headers_with(w.headers_mut(), &origin, &self.allowed_hosts, &CORS);
 
             // Respond to preflight requests.
             if method == http::Method::OPTIONS {
@@ -1877,6 +1885,20 @@ mod tests {
             read_until(&mut r, "event: confirm_subscription");
         }
         assert_eq!(2, sign_ins());
+    }
+
+    /// Pins D-204 on SSE: a preflight lets a page on an allowed origin send a
+    /// GET with `Last-Event-ID` and the token header, and a POST with a JSON
+    /// body.
+    #[test]
+    fn deviation_d204_a_preflight_allows_what_a_page_sends() {
+        use crate::server::tests::support::assert_preflight_allows;
+        let mut config = Config::new();
+        config.allowed_origins = "https://a.example".into();
+        let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
+        let origin = "https://a.example";
+        assert_preflight_allows(endpoint.addr, "/events", origin, "GET", &["Last-Event-ID", "X-JID"]);
+        assert_preflight_allows(endpoint.addr, "/events", origin, "POST", &["Content-Type", "X-JID"]);
     }
 
     /// Sign-in needs no body: a failed one is answered 401 without waiting for

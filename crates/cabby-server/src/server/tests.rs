@@ -528,6 +528,36 @@ pub(crate) mod support {
         }
     }
 
+    /// Whether a comma-separated header value lists `item` (case-insensitively).
+    pub(crate) fn lists(value: Option<&str>, item: &str) -> bool {
+        value.is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(item)))
+    }
+
+    /// Sends a browser's preflight for a request to `path` from `origin` with
+    /// `method` and the request `headers`, and checks that the answer lets the
+    /// request be sent: `200`, the origin allowed, the method listed in
+    /// `Access-Control-Allow-Methods` (even one a browser does not need listed)
+    /// and every header in `Access-Control-Allow-Headers` (D-204).
+    pub(crate) fn assert_preflight_allows(addr: SocketAddr, path: &str, origin: &str, method: &str, headers: &[&str]) {
+        let resp = request(
+            addr,
+            &format!(
+                "OPTIONS {path} HTTP/1.1\r\nHost: x\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: {method}\r\n\
+                 Access-Control-Request-Headers: {}",
+                headers.join(",")
+            ),
+            b"",
+        );
+        assert_eq!(200, resp.status, "{path} {method}");
+        assert_eq!(Some(origin), resp.header("access-control-allow-origin"), "{path} {method}");
+        let methods = resp.header("access-control-allow-methods");
+        assert!(lists(methods, method), "{path}: {method} not in {methods:?}");
+        let allowed = resp.header("access-control-allow-headers");
+        for header in headers {
+            assert!(lists(allowed, header), "{path} {method}: {header} not in {allowed:?}");
+        }
+    }
+
     /// Shuts a server down when dropped.
     pub(crate) struct ServerGuard(pub Arc<HttpServer>);
 
@@ -1486,6 +1516,25 @@ fn deviation_d186_api_cors_credentials_only_for_listed_origins() {
         });
         (addr, ServerGuard(server))
     });
+}
+
+/// Pins D-204 on the API: with `cors_headers`, the presence endpoint answers
+/// a preflight before authorization, and its responses carry the CORS
+/// headers, as the publish endpoint's do.
+#[test]
+fn deviation_d204_api_presence_has_cors_headers() {
+    let (server, addr, _) = api_support::api_server_with(BODY_READ_TIMEOUT, |conf| {
+        conf.secret = "sekret".into();
+        conf.add_cors_headers = true;
+        conf.cors_hosts = "https://a.example".into();
+    });
+    let _running = ServerGuard(server);
+    let path = "/api/presence/s/users";
+    support::assert_preflight_allows(addr, path, "https://a.example", "GET", &["Authorization"]);
+    let resp = request(addr, &format!("GET {path} HTTP/1.1\r\nHost: x\r\nOrigin: https://a.example"), b"");
+    assert_eq!(401, resp.status);
+    assert_eq!(Some("https://a.example"), resp.header("access-control-allow-origin"));
+    assert_eq!(Some("true"), resp.header("access-control-allow-credentials"));
 }
 
 /// Pins D-119 for the API: a publish body that stops arriving is answered 422

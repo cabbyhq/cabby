@@ -105,6 +105,11 @@ Differences from the AnyCable Go server are listed by ID in
   `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
   are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
   subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-204).
+- CORS responses of SSE now allow `GET` and `POST` with `Last-Event-ID` and `X-JID`, and those of
+  Durable Streams allow `GET` and `HEAD` with `X-Signed`, `Last-Event-ID`, `If-None-Match` and
+  `X-JID`, and expose `Stream-Next-Offset`, `Stream-Cursor`, `Stream-Up-To-Date` and `ETag` to
+  scripts. With `cors_headers`, the API's presence endpoint now answers preflights and sends CORS
+  headers, as the publish endpoint does (D-204).
 - SSE requests (`GET`, and `POST` with any body type) and Durable Streams reads with an `Origin`
   that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do, before the
   application is called; they count as `disconnects_total{reason="origin"}`. Requests without

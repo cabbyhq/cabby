@@ -388,21 +388,53 @@ fn valid_request_id(val: &str) -> bool {
 /// `Access-Control-Allow-Methods` of [`write_cors_headers`].
 pub const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
 
-/// `Access-Control-Allow-Headers` of [`write_cors_headers`].
-pub const CORS_ALLOW_HEADERS: &str =
-    "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization";
+/// The headers of [`CORS_ALLOW_HEADERS`], as a literal that endpoints which
+/// allow more extend with `concat!`.
+macro_rules! cors_allow_headers {
+    () => {
+        "Origin, X-Requested-With, X-Request-ID, Content-Type, Accept, X-CSRF-Token, Authorization"
+    };
+}
+pub(crate) use cors_allow_headers;
 
-/// Upstream `WriteCORSHeaders`: an empty setting allows any origin.
-/// Credentials are allowed only for an origin an entry names (D-186): an
-/// origin allowed through `*` (or an empty setting) is answered as for
-/// requests without cookies or authorization. Headers the map already had
-/// are replaced: a denied origin gets no `Access-Control-Allow-Origin`, an
-/// origin no entry names no credentials header.
+/// `Access-Control-Allow-Headers` of [`write_cors_headers`].
+pub const CORS_ALLOW_HEADERS: &str = cors_allow_headers!();
+
+/// What an endpoint's CORS responses allow besides the origin: the methods
+/// and request headers, and the response headers a page's script may read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cors {
+    pub allow_methods: &'static str,
+    pub allow_headers: &'static str,
+    /// `Access-Control-Expose-Headers`; `None` sends none.
+    pub expose_headers: Option<&'static str>,
+}
+
+impl Cors {
+    /// Of the HTTP broadcast endpoint, the API's publish endpoint and the
+    /// Pusher REST API (upstream `WriteCORSHeaders`).
+    pub const DEFAULT: Self =
+        Self { allow_methods: CORS_ALLOW_METHODS, allow_headers: CORS_ALLOW_HEADERS, expose_headers: None };
+}
+
+/// Upstream `WriteCORSHeaders`: [`write_cors_headers_with`] and [`Cors::DEFAULT`].
 pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins) {
+    write_cors_headers_with(headers, origin, origins, &Cors::DEFAULT);
+}
+
+/// The CORS headers of a response to `origin`: an empty setting allows any
+/// origin. Credentials are allowed only for an origin an entry names (D-186):
+/// an origin allowed through `*` (or an empty setting) is answered as for
+/// requests without cookies or authorization. Headers the map already had are
+/// replaced: a denied origin gets no `Access-Control-Allow-Origin`, an origin
+/// no entry names no credentials header. The methods, request headers and
+/// exposed headers are `cors`'s (D-204 for SSE, Durable Streams and the API's
+/// presence endpoint).
+pub fn write_cors_headers_with(headers: &mut http::HeaderMap, origin: &str, origins: &AllowedOrigins, cors: &Cors) {
     use http::HeaderValue;
     use http::header::{
         ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-        ACCESS_CONTROL_ALLOW_ORIGIN, VARY,
+        ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, VARY,
     };
 
     let allowed = origins.allowed(origin);
@@ -419,13 +451,16 @@ pub fn write_cors_headers(headers: &mut http::HeaderMap, origin: &str, origins: 
             }
         }
     }
-    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(CORS_ALLOW_METHODS));
+    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static(cors.allow_methods));
     if allowed == OriginMatch::Listed {
         headers.insert(ACCESS_CONTROL_ALLOW_CREDENTIALS, HeaderValue::from_static("true"));
     } else {
         headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
     }
-    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(CORS_ALLOW_HEADERS));
+    headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static(cors.allow_headers));
+    if let Some(expose) = cors.expose_headers {
+        headers.insert(ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(expose));
+    }
 }
 
 #[cfg(test)]

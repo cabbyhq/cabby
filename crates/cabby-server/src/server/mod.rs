@@ -27,11 +27,11 @@ pub use http_server::{
     not_found, read_body, read_body_within, runtime_handle, set_defaults, status_response,
 };
 pub use request::{
-    CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, DefaultHeadersExtractor, HEALTH_MESSAGE, HeadersExtractor, HttpRequest,
-    HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, SharedHeadersExtractor, fetch_uid,
-    health_handler, query_param, query_param_utf8, write_cors_headers,
+    CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, Cors, DefaultHeadersExtractor, HEALTH_MESSAGE, HeadersExtractor,
+    HttpRequest, HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, SharedHeadersExtractor,
+    fetch_uid, health_handler, query_param, query_param_utf8, write_cors_headers, write_cors_headers_with,
 };
-pub(crate) use request::{logged_protocols, percent_decode};
+pub(crate) use request::{cors_allow_headers, logged_protocols, percent_decode};
 #[cfg(test)]
 pub(crate) use response_writer::channel_response_with_limits;
 pub use response_writer::{

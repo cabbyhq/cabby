@@ -49,7 +49,7 @@ use crate::node::{
 };
 use crate::server::{
     self, AllowedOrigins, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
-    SharedResponseWriter, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers,
+    SharedResponseWriter, lock_writer, query_param, query_param_utf8, shared_writer, write_cors_headers_with,
 };
 use crate::sse;
 
@@ -74,6 +74,16 @@ pub const CURSOR_QUERY_PARAM: &str = "cursor";
 pub const SIGNED_STREAM_PARAM: &str = "signed";
 /// Signed stream name header (stream authorization).
 pub const SIGNED_STREAM_HEADER: &str = "x-signed";
+
+/// The CORS headers of the endpoint's responses (D-204): reads (`GET`,
+/// `HEAD`) with the headers a client sends (the signed stream name, the
+/// `Last-Event-ID` of an SSE reconnection, `If-None-Match`, the default token
+/// header), and the cursor headers and `ETag` readable by a page's script.
+const CORS: server::Cors = server::Cors {
+    allow_methods: "GET, HEAD, OPTIONS",
+    allow_headers: concat!(server::cors_allow_headers!(), ", X-Signed, Last-Event-ID, If-None-Match, X-JID"),
+    expose_headers: Some("Stream-Next-Offset, Stream-Cursor, Stream-Up-To-Date, ETag"),
+};
 
 pub const LONG_POLL_MODE: &str = "long-poll";
 pub const SSE_MODE: &str = "sse";
@@ -1513,7 +1523,7 @@ impl Handler {
     fn prepare(&self, req: &HttpRequest, w: &SharedResponseWriter) -> Option<Active> {
         {
             let mut w = lock_writer(w);
-            write_cors_headers(w.headers_mut(), req.header("Origin"), &self.allowed_hosts);
+            write_cors_headers_with(w.headers_mut(), req.header("Origin"), &self.allowed_hosts, &CORS);
 
             // Respond to preflight requests.
             if req.method == "OPTIONS" {
@@ -2222,6 +2232,26 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
             assert!(resp.starts_with("http/1.1 200") && resp.contains(r#"[{"n":1}]"#), "{headers:?}: {resp}");
         }
         assert_eq!(2, app.1.lock().unwrap().len());
+    }
+
+    /// Pins D-204 on Durable Streams: a preflight lets a page on an allowed
+    /// origin send a read with the headers a client sends (`X-Signed`,
+    /// `Last-Event-ID`, `If-None-Match`, the token header), and the page's
+    /// script can read the cursor headers of the response.
+    #[test]
+    fn deviation_d204_a_page_can_read_across_origins() {
+        use crate::server::tests::support::{assert_preflight_allows, lists};
+        let endpoint = Served::with_config(None, |conf| conf.allowed_origins = "https://a.example".into());
+        let headers = ["X-Signed", "Last-Event-ID", "If-None-Match", "X-JID"];
+        for method in ["GET", "HEAD"] {
+            assert_preflight_allows(endpoint.addr, "/ds/s", "https://a.example", method, &headers);
+        }
+        let resp = request_with(endpoint.addr, "GET", "/ds/s?offset=-1", "Origin: https://a.example\r\n");
+        assert!(resp.starts_with("http/1.1 200"), "{resp}");
+        let exposed = resp.lines().find_map(|l| l.strip_prefix("access-control-expose-headers: "));
+        for header in [STREAM_OFFSET_HEADER, STREAM_CURSOR_HEADER, STREAM_UP_TO_DATE_HEADER, "ETag"] {
+            assert!(lists(exposed.map(str::trim), header), "{header} not in {exposed:?}");
+        }
     }
 
     /// Pins D-145: a read from an offset is a history request, counted with

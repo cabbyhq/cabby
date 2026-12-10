@@ -257,6 +257,13 @@ Durable Streams, the HTTP broadcast endpoint, the API or the Pusher REST API wit
 put its origin in the list (`cors_hosts` for the API). A named entry counts even when the list
 also has `*` (deviation D-186).
 
+Preflights let a page send SSE requests (`GET`, `POST`) with `Last-Event-ID` and `X-JID`, and
+Durable Streams reads (`GET`, `HEAD`) with `X-Signed`, `Last-Event-ID`, `If-None-Match` and
+`X-JID`; a page's script can read the Durable Streams headers `Stream-Next-Offset`,
+`Stream-Cursor`, `Stream-Up-To-Date` and `ETag`. With `cors_headers`, the API's presence endpoint
+gets the CORS headers too. A token header named by another `--jwt_param` is not in the list: pass
+the token in the query string instead (deviation D-204).
+
 An entry that can never match is ignored, and Cabby logs one warning for it at startup:
 
 ```text

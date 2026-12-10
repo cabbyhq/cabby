@@ -12,7 +12,7 @@ use cabby_core::logger::Logger;
 use cabby_core::toml_config::toml_quote;
 use cabby_core::{log_debug, log_error};
 
-use crate::server::{AllowedOrigins, percent_decode, write_cors_headers};
+use crate::server::{AllowedOrigins, Cors, percent_decode, write_cors_headers_with};
 
 /// Upstream `defaultAPIPath`.
 pub const DEFAULT_API_PATH: &str = "/api";
@@ -306,16 +306,8 @@ impl Server {
     /// Upstream `PublishHandler` up to reading the body.
     fn publish_check(&self, req: &HttpRequest) -> Check {
         let mut resp = HttpResponse::default();
-        if let Some(hosts) = &self.cors_hosts {
-            let mut cors = http::HeaderMap::new();
-            write_cors_headers(&mut cors, req.header("Origin").unwrap_or_default(), hosts);
-            resp.headers.extend(cors.iter().map(|(name, value)| {
-                (name.as_str().to_owned(), String::from_utf8_lossy(value.as_bytes()).into_owned())
-            }));
-            if req.method == "OPTIONS" {
-                resp.status = 200;
-                return Check::Done(resp);
-            }
+        if self.cors(req, &mut resp, &Cors::DEFAULT) {
+            return Check::Done(resp);
         }
         if req.method != "POST" {
             log_debug!(self.log, "invalid request method", "method" => &req.method);
@@ -353,8 +345,39 @@ impl Server {
         resp
     }
 
-    /// Upstream `PresenceHandler`: `GET <path>/presence/<stream>/users`.
+    /// With `cors_headers`, adds the CORS headers of `cors` to `resp`; `true`
+    /// when the request is a preflight, which `resp` then answers (200).
+    fn cors(&self, req: &HttpRequest, resp: &mut HttpResponse, cors: &Cors) -> bool {
+        let Some(hosts) = &self.cors_hosts else { return false };
+        let mut headers = http::HeaderMap::new();
+        write_cors_headers_with(&mut headers, req.header("Origin").unwrap_or_default(), hosts, cors);
+        resp.headers.extend(
+            headers.iter().map(|(name, value)| {
+                (name.as_str().to_owned(), String::from_utf8_lossy(value.as_bytes()).into_owned())
+            }),
+        );
+        if req.method != "OPTIONS" {
+            return false;
+        }
+        resp.status = 200;
+        true
+    }
+
+    /// [`Server::presence_users`] with the CORS headers of `GET` requests, and
+    /// preflights answered, with `cors_headers` (D-204).
     fn presence(&self, req: &HttpRequest, path: &str) -> HttpResponse {
+        const CORS: Cors = Cors { allow_methods: "GET, OPTIONS", ..Cors::DEFAULT };
+        let mut cors = HttpResponse::default();
+        if self.cors(req, &mut cors, &CORS) {
+            return cors;
+        }
+        let mut resp = self.presence_users(req, path);
+        resp.headers.extend(cors.headers);
+        resp
+    }
+
+    /// Upstream `PresenceHandler`: `GET <path>/presence/<stream>/users`.
+    fn presence_users(&self, req: &HttpRequest, path: &str) -> HttpResponse {
         if req.method != "GET" {
             log_debug!(self.log, "invalid request method", "method" => &req.method);
             return HttpResponse::with_status(422);
