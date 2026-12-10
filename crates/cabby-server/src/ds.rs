@@ -1553,7 +1553,7 @@ impl Handler {
         }
 
         // A page on an origin that is not allowed, as a WebSocket upgrade (D-203).
-        if self.allowed_hosts.refuses(req.header("Origin")) {
+        if self.allowed_hosts.refuses(req.header("Origin"), req.header("Sec-Fetch-Site")) {
             log(Level::Debug, "request origin not allowed", &[]);
             DisconnectReason::Origin.count(self.node.instrumenter().as_ref());
             status(403);
@@ -2210,28 +2210,34 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     }
 
     /// Pins D-203 on Durable Streams: reads from an origin `allowed_origins`
-    /// does not allow are answered 403 before sign-in, and counted as origin
-    /// refusals (D-199). Reads from an allowed
-    /// origin, or with no `Origin`, are served as before.
+    /// does not allow, or without `Origin` but marked `Sec-Fetch-Site:
+    /// cross-site`, are answered 403 before sign-in, and counted as origin
+    /// refusals (D-199). Reads from an allowed origin, or with no `Origin`
+    /// otherwise, are served as before.
     #[test]
     fn deviation_d203_a_read_from_a_disallowed_origin_is_refused() {
         let app = Arc::new(Answering::new(Status::Success));
         let endpoint = Served::with_config(Some(app.clone()), |conf| conf.allowed_origins = "https://a.example".into());
-        let refused = "Origin: https://evil.example\r\nCookie: session=1\r\n";
-        for (method, target) in [("GET", "/ds/s?offset=-1"), ("HEAD", "/ds/s"), ("GET", "/ds/s?offset=-1&live=sse")] {
-            let resp = request_with(endpoint.addr, method, target, refused);
-            assert!(resp.starts_with("http/1.1 403"), "{method} {target}: {resp}");
+        let (other, cross_site) = ("Origin: https://other.example\r\n", "Sec-Fetch-Site: cross-site\r\n");
+        for (method, target, refused) in [
+            ("GET", "/ds/s?offset=-1", other),
+            ("HEAD", "/ds/s", other),
+            ("GET", "/ds/s?offset=-1&live=sse", other),
+            ("GET", "/ds/s?offset=-1", cross_site),
+        ] {
+            let resp = request_with(endpoint.addr, method, target, &format!("{refused}Cookie: session=1\r\n"));
+            assert!(resp.starts_with("http/1.1 403"), "{method} {target} {refused:?}: {resp}");
             assert!(!resp.contains("access-control-allow-origin"), "{method} {target}: {resp}");
         }
         assert!(app.1.lock().unwrap().is_empty(), "no sign-in");
         let (series, rejected) = crate::node::test_support::counts(&endpoint.metrics);
-        assert!(series.contains(&("origin", 3)) && rejected == 3, "counted as origin refusals (D-199): {series:?}");
+        assert!(series.contains(&("origin", 4)) && rejected == 4, "counted as origin refusals (D-199): {series:?}");
 
-        for headers in ["Origin: https://a.example\r\n", ""] {
+        for headers in ["Origin: https://a.example\r\n", "", "Sec-Fetch-Site: same-site\r\n"] {
             let resp = request_with(endpoint.addr, "GET", "/ds/s?offset=-1", headers);
             assert!(resp.starts_with("http/1.1 200") && resp.contains(r#"[{"n":1}]"#), "{headers:?}: {resp}");
         }
-        assert_eq!(2, app.1.lock().unwrap().len());
+        assert_eq!(3, app.1.lock().unwrap().len());
     }
 
     /// Pins D-204 on Durable Streams: a preflight lets a page on an allowed

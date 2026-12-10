@@ -169,9 +169,14 @@ fn log(level: Level, msg: &str, ids: &LogIds, attrs: &[Attr]) {
     if !ids.request_id.is_empty() {
         all.push(Attr::new("request_id", LogValue::String(ids.request_id.clone())));
     }
-    all.push(Attr::new("transport", LogValue::String("sse".into())));
+    all.push(transport_attr());
     all.extend_from_slice(attrs);
     crate::metrics::log(level, msg, &all);
+}
+
+/// `transport=sse`.
+fn transport_attr() -> Attr {
+    Attr::new("transport", LogValue::String("sse".into()))
 }
 
 fn error_attr(e: impl std::fmt::Display) -> Attr {
@@ -1146,7 +1151,8 @@ impl Handler {
             }
 
             // A page on an origin that is not allowed, as a WebSocket upgrade (D-203).
-            if self.allowed_hosts.refuses(&origin) {
+            if self.allowed_hosts.refuses(&origin, &header(req, "Sec-Fetch-Site")) {
+                crate::metrics::log(Level::Debug, "request origin not allowed", &[transport_attr()]);
                 DisconnectReason::Origin.count(self.node.instrumenter().as_ref());
                 w.write_header(403);
                 return None;
@@ -1739,6 +1745,7 @@ mod tests {
     /// bodies may take `body_timeout`.
     struct Served {
         node: Arc<Node>,
+        metrics: Arc<crate::metrics::Metrics>,
         app: Arc<App>,
         srv: Arc<server::HttpServer>,
         addr: std::net::SocketAddr,
@@ -1747,7 +1754,11 @@ mod tests {
     impl Served {
         fn new(app: App, config: &Config, body_timeout: Duration) -> Self {
             let app = Arc::new(app);
-            let node = Node::new(node::Config::new(), vec![node::NodeOption::Controller(app.clone())]);
+            let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+            let node = Node::new(
+                node::Config::new(),
+                vec![node::NodeOption::Controller(app.clone()), node::NodeOption::Instrumenter(metrics.clone())],
+            );
             let subscriber = Arc::new(node::LegacySubscriber::new(node.clone()));
             node.set_broker(Arc::new(cabby_core::broker::Legacy::new(subscriber)));
             node.start().unwrap();
@@ -1756,7 +1767,7 @@ mod tests {
             h.body_timeout = body_timeout;
             srv.setup_handler("/events", Endpoint(Arc::new(h)));
             let addr = crate::server::tests::support::start(&srv);
-            Self { node, app, srv, addr }
+            Self { node, metrics, app, srv, addr }
         }
 
         fn signing_in(sign_in: bool) -> Self {
@@ -1855,28 +1866,33 @@ mod tests {
 
     /// Pins D-203 on SSE: a GET, and a POST with a `text/plain` body (which a
     /// page sends without a preflight), from an origin `allowed_origins` does
-    /// not allow are answered 403 before sign-in, without waiting for the body.
-    /// Requests from an allowed origin, or with no `Origin`, stream as before.
+    /// not allow, or without `Origin` but marked `Sec-Fetch-Site: cross-site`,
+    /// are answered 403 before sign-in, without waiting for the body, and
+    /// counted as `origin`. Requests from an allowed origin, or with no
+    /// `Origin` otherwise, stream as before.
     #[test]
     fn deviation_d203_a_request_from_a_disallowed_origin_is_refused() {
         let mut config = Config::new();
         config.allowed_origins = "https://a.example".into();
         let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
         let sign_ins = || endpoint.app.sign_ins.load(std::sync::atomic::Ordering::SeqCst);
-        for head in [
-            "GET /events?stream=s1 HTTP/1.1",
-            "POST /events HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nExpect: 100-continue",
+        let post = "POST /events HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nExpect: 100-continue";
+        for (head, refused) in [
+            ("GET /events?stream=s1 HTTP/1.1", "Origin: https://other.example"),
+            (post, "Origin: https://other.example"),
+            ("GET /events?stream=s1 HTTP/1.1", "Sec-Fetch-Site: cross-site"),
         ] {
-            let (mut stream, sent) =
-                endpoint.send(&format!("{head}\r\nOrigin: https://evil.example\r\nCookie: session=1"));
+            let (mut stream, sent) = endpoint.send(&format!("{head}\r\n{refused}\r\nCookie: session=1"));
             let resp = answered_without_the_body(&mut stream, sent);
-            assert_eq!(403, resp.status, "{head}");
+            assert_eq!(403, resp.status, "{head} {refused}");
             assert_eq!(None, resp.header("access-control-allow-origin"), "{head}");
         }
         assert_eq!(0, sign_ins());
         assert_eq!(0, endpoint.node.size());
+        let (series, rejected) = crate::node::test_support::counts(&endpoint.metrics);
+        assert!(series.contains(&("origin", 3)) && rejected == 3, "{series:?} {rejected}");
 
-        for origin in ["Origin: https://a.example\r\n", ""] {
+        for origin in ["Origin: https://a.example\r\n", "", "Sec-Fetch-Site: same-origin\r\n"] {
             let (stream, _) = endpoint.send(&format!("GET /events?stream=s1 HTTP/1.1\r\n{origin}Cookie: session=1"));
             let mut r = std::io::BufReader::new(stream);
             let mut status = String::new();
@@ -1884,7 +1900,7 @@ mod tests {
             assert!(status.starts_with("HTTP/1.1 200"), "{origin:?}: {status}");
             read_until(&mut r, "event: confirm_subscription");
         }
-        assert_eq!(2, sign_ins());
+        assert_eq!(3, sign_ins());
     }
 
     /// Pins D-204 on SSE: a preflight lets a page on an allowed origin send a

@@ -116,10 +116,14 @@ Differences from the AnyCable Go server are listed by ID in
   `X-JID`, and expose `Stream-Next-Offset`, `Stream-Cursor`, `Stream-Up-To-Date` and `ETag` to
   scripts. With `cors_headers`, the API's presence endpoint now answers preflights and sends CORS
   headers, as the publish endpoint does (D-204).
-- SSE requests (`GET`, and `POST` with any body type) and Durable Streams reads with an `Origin`
-  that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do, before the
-  application is called; they count as `disconnects_total{reason="origin"}`. Requests without
-  `Origin` and preflight requests are answered as before (D-203).
+- **Breaking:** SSE requests (`GET`, and `POST` with any body type) and Durable Streams reads with
+  an `Origin` that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do, before
+  the application is called; they count as `disconnects_total{reason="origin"}`. With
+  `--allowed_origins` set, so are those without `Origin` that a browser marks
+  `Sec-Fetch-Site: cross-site`. Other requests without `Origin` and preflight requests are answered
+  as before. Affected: a site's own pages that `POST` to the SSE path when the list names only other
+  origins; requests with `Origin: null`, also with `*`; other clients that set `Origin`. Add the
+  origin to `--allowed_origins` (D-203).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener

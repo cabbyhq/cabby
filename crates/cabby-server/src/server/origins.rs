@@ -96,12 +96,19 @@ impl AllowedOrigins {
         self.allowed(origin) != OriginMatch::Denied
     }
 
-    /// Whether SSE and Durable Streams refuse a request with this `Origin`
-    /// header value (empty when absent) (D-203): one a page sends from an
-    /// origin the setting does not allow. A request without `Origin` is not
-    /// refused (clients other than browsers send none).
-    pub fn refuses(&self, origin: &str) -> bool {
-        !origin.is_empty() && !self.allows(origin)
+    /// Whether SSE and Durable Streams refuse a request with these `Origin`
+    /// and `Sec-Fetch-Site` header values (empty when absent) (D-203): one a
+    /// page sends from an origin the setting does not allow, or, when the
+    /// setting is not empty, one without `Origin` that a browser marks
+    /// `cross-site` (a request in `no-cors` mode, such as an image's). Other
+    /// requests without `Origin` are not refused (clients other than browsers
+    /// send neither header).
+    pub fn refuses(&self, origin: &str, sec_fetch_site: &str) -> bool {
+        if origin.is_empty() {
+            !self.allows_any() && sec_fetch_site.eq_ignore_ascii_case("cross-site")
+        } else {
+            !self.allows(origin)
+        }
     }
 
     /// How an `Origin` header value (empty when absent) is allowed: an entry
@@ -568,16 +575,25 @@ mod tests {
     }
 
     /// Pins D-203: SSE and Durable Streams refuse an `Origin` the setting does
-    /// not allow (an opaque `null` origin too), and no request without one.
+    /// not allow (an opaque `null` origin too, also with `*`), and a request
+    /// without one only when a browser marks it `cross-site` and the setting
+    /// is not empty.
     #[test]
     fn deviation_d203_refuses_only_origins_not_allowed() {
         let listed = AllowedOrigins::new("https://a.example");
-        assert!(!listed.refuses(""));
-        assert!(!listed.refuses("https://a.example"));
-        for origin in ["https://evil.example", "http://a.example", "null"] {
-            assert!(listed.refuses(origin), "{origin:?}");
+        for (origin, site) in [("", ""), ("", "same-origin"), ("", "none"), ("https://a.example", "cross-site")] {
+            assert!(!listed.refuses(origin, site), "{origin:?} {site:?}");
         }
-        assert!(!AllowedOrigins::new("").refuses("https://evil.example"));
+        for origin in ["https://other.example", "http://a.example", "null"] {
+            assert!(listed.refuses(origin, ""), "{origin:?}");
+        }
+        assert!(listed.refuses("", "cross-site"));
+        assert!(listed.refuses("", "Cross-Site"));
+        let every_site = AllowedOrigins::new("*");
+        assert!(every_site.refuses("null", "") && every_site.refuses("", "cross-site"));
+        assert!(!every_site.refuses("https://other.example", "cross-site"));
+        let empty = AllowedOrigins::new("");
+        assert!(!empty.refuses("https://other.example", "") && !empty.refuses("", "cross-site"));
     }
 
     /// Pins D-128: an entry with a scheme is a full origin, compared with the

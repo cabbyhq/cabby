@@ -195,9 +195,13 @@ and the Pusher REST API. Empty, the default, allows every origin. `cors_hosts` u
 same entries for the API's CORS headers.
 
 A WebSocket upgrade, an SSE request or a Durable Streams read whose `Origin` the list does not
-allow gets `403 Forbidden`, before the application is called (deviation D-203). SSE and Durable
-Streams requests without `Origin`, as clients other than browsers send them, are served whatever
-the list says.
+allow gets `403 Forbidden`, before the application is called (deviation D-203). `Origin: null`
+is refused whenever the list is set, `*` included. A page's `POST` to the SSE path carries its
+`Origin` even from the site's own pages, so when the list names only other origins, add your
+site's origin too. SSE and Durable Streams requests without `Origin`, as clients other than
+browsers send them, are served whatever the list says, except that with the list set, one a
+browser marks `Sec-Fetch-Site: cross-site` (an image or another `no-cors` request from another
+site) is refused too. Refusals count as `disconnects_total{reason="origin"}`.
 
 A browser sends the user's cookies with a WebSocket connection whatever page opens it. If your
 application authenticates connections with cookies, as Rails applications usually do, a page on any
