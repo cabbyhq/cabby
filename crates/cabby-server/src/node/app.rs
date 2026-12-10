@@ -1079,6 +1079,7 @@ impl Node {
             PubSubMessage::RemoteCommand(c) if c.command == "disconnect" => c
                 .to_remote_disconnect_message()
                 .ok()
+                .filter(|d| !d.identifier.is_empty())
                 .and_then(|d| self.broker().record_revocation(&d.identifier, self.clock.unix_micros()).err()),
             _ => None,
         };
@@ -2647,9 +2648,12 @@ impl Node {
     pub fn remote_disconnect(&self, msg: &RemoteDisconnectMessage) {
         self.metrics.counter_increment(METRICS_BROADCAST_MSG);
         log_debug!(self.log, "incoming pubsub command", "data" => msg.log_value());
-        let at = self.clock.unix_micros();
-        self.revocations.revoke(&msg.identifier, at, self.clock.now(), self.sessions_ttl());
-        self.record_revocation_later(&msg.identifier, at);
+        // A command that names no identifiers revokes nothing.
+        if !msg.identifier.is_empty() {
+            let at = self.clock.unix_micros();
+            self.revocations.revoke(&msg.identifier, at, self.clock.now(), self.sessions_ttl());
+            self.record_revocation_later(&msg.identifier, at);
+        }
         self.hub.remote_disconnect(msg.clone());
     }
 

@@ -108,7 +108,8 @@ Differences from the AnyCable Go server are listed by ID in
   HTTP broadcast endpoint and the API write a remote disconnect to the broker before answering
   201. When the write fails they still disconnect the sessions and answer **503**: disconnected
   now, not kept across restarts. Remote disconnects that arrive through a broadcast adapter are
-  written, best effort, by every server that handles them. The brokers keep them for
+  written, best effort, by every server that handles them; one that names no identifiers writes
+  nothing. The brokers keep them for
   `--sessions_ttl` and 30 s under the SHA-256 of the identifiers: Redis in `<prefix>:rev:<sha256>`,
   Postgres in the new table `cabby_revocations`, SQLite in a new table of the file (which keeps
   schema version 1, so 0.6 still opens it), NATS in the KV bucket `_cabby_revocations_`. See
