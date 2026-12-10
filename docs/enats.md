@@ -88,6 +88,13 @@ Credentials in the address are required of every client (D-217):
 
 - `--enats_addr=nats://<token>@0.0.0.0:4222` requires the token; `nats://<user>:<password>@...` a
   user and a password. Percent-escape `@`, `:` and `/` in them (`%40`, `%3A`, `%2F`).
+- Credentials the server would not require stop the start: an empty token (`nats://@host:port`),
+  or a password with an empty user (`nats://:<password>@host:port`). So does a token or password
+  that starts as a bcrypt hash does (`$2a$10$`, `$2y$11$`), which the server would compare clients'
+  credentials with as with a hash. The error names the address without its credentials.
+- If Cabby's own clients are refused (`authorization violation`, for example a `--nats_servers`
+  without the address's credentials), they keep trying and log a warning at most once a minute
+  ([`docs/nats.md`](nats.md#embedded-nats)).
 - Cabby's own NATS clients (the pub/sub, the broadcaster, the broker) connect with `--nats_servers`,
   which is the service address, credentials included, unless it is set. A `--nats_servers` that is
   set must carry them itself.
@@ -99,12 +106,13 @@ Credentials in the address are required of every client (D-217):
   reach; put a token in --enats_addr (nats://<token>@host:port) for clients to present`
   (`context=enats`). The Fly preset listens on `0.0.0.0:4222`.
 - Where the credentials show:
-  - The started line, `Embedded NATS server started: <address>`, masks them as other URLs in
-    logs; error texts leave them out.
-  - The default server name (the address plus a random suffix) leaves them out.
+  - The started line, `Embedded NATS server started: <address>`, leaves them out, as error texts
+    and the default server name (the address plus a random suffix) do.
   - They reach `nats-server` in its configuration file, which only Cabby's user can read (`0600`)
-    and which goes when the server stops. The server's command line, which other users of the
-    machine can list, names only that file.
+    and which goes once the server has read it (or when a start fails). The server's command
+    line, which other users of the machine can list, names only that file. The server reads the
+    file again only to reload it, which Cabby never asks for: a `SIGHUP` sent to it by hand finds
+    no file, and the server keeps its configuration.
   - `--print-config` prints them as written, as it prints `--secret`, so that the printed file
     loads back.
 

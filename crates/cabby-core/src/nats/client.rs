@@ -39,7 +39,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_nats::{Client, ConnectOptions, ServerAddr};
 use tokio::runtime::Runtime;
@@ -244,13 +244,26 @@ async fn connect_watched(
     Ok(client)
 }
 
+/// How often a client that servers refuse for its credentials logs it.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a connection attempt failed with `error` because the server
+/// refused the client's credentials (or their absence).
+fn refused_credentials(error: &str) -> bool {
+    use async_nats::ConnectErrorKind::{Authentication, AuthorizationViolation};
+    [AuthorizationViolation, Authentication].iter().any(|kind| kind.to_string() == error)
+}
+
 /// The reconnect policy's events, next to [`ConnectionEvents`]: a first
 /// connection that fails is logged once (until a connection is made), and a
-/// client that has used up its attempts calls `gave_up`.
+/// client that has used up its attempts calls `gave_up`. Attempts the server
+/// refuses for the client's credentials are logged at warn level, at most
+/// once every [`REFUSAL_LOG_INTERVAL`] (D-217).
 struct Attempts {
     log: Logger,
     connected: AtomicBool,
     failure_logged: AtomicBool,
+    refusal_logged: Mutex<Option<Instant>>,
     gave_up: Mutex<Option<GaveUp>>,
 }
 
@@ -260,8 +273,20 @@ impl Attempts {
             log,
             connected: AtomicBool::new(false),
             failure_logged: AtomicBool::new(false),
+            refusal_logged: Mutex::new(None),
             gave_up: Mutex::new(Some(gave_up)),
         }
+    }
+
+    /// Whether a refusal at `now` is to be logged: the first one, and then
+    /// one every [`REFUSAL_LOG_INTERVAL`].
+    fn refusal_due(&self, now: Instant) -> bool {
+        let mut logged = self.refusal_logged.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = logged.is_none_or(|at| now.saturating_duration_since(at) >= REFUSAL_LOG_INTERVAL);
+        if due {
+            *logged = Some(now);
+        }
+        due
     }
 
     fn on_event(&self, event: &async_nats::Event) {
@@ -272,6 +297,13 @@ impl Attempts {
                 let gave_up = self.gave_up.lock().unwrap_or_else(PoisonError::into_inner).take();
                 if let Some(gave_up) = gave_up {
                     gave_up(NatsError(ATTEMPTS_EXCEEDED.to_owned()));
+                }
+            }
+            Event::ClientError(ClientError::Other(e)) if refused_credentials(e) => {
+                self.failure_logged.store(true, Ordering::SeqCst);
+                if self.refusal_due(Instant::now()) {
+                    log_warn!(self.log, "connection refused: the NATS server does not accept the client's credentials \
+                        (those of its server URL); retrying", "error" => e.as_str());
                 }
             }
             // The reconnection's attempts fail after a `connection failed` already.
@@ -704,6 +736,21 @@ async fn stop_subscription(mut task: SubscriptionTask) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins D-217: attempts that servers refuse for the client's credentials
+    /// are told apart from other failures, and logged at most once a minute.
+    #[test]
+    fn refusals_for_credentials_are_logged_once_a_minute() {
+        assert!(refused_credentials("authorization violation"));
+        assert!(refused_credentials("failed signing nonce"));
+        assert!(!refused_credentials("IO error"));
+        let attempts = Attempts::new(Logger::root(), Box::new(|_| {}));
+        let now = Instant::now();
+        assert!(attempts.refusal_due(now), "the first one");
+        assert!(!attempts.refusal_due(now + Duration::from_secs(59)));
+        assert!(attempts.refusal_due(now + REFUSAL_LOG_INTERVAL));
+        assert!(!attempts.refusal_due(now + REFUSAL_LOG_INTERVAL + Duration::from_secs(1)));
+    }
 
     /// A client presents the credentials of the first server URL that has
     /// any: a token, or a user and a password, escapes decoded.

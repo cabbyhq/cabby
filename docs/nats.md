@@ -157,5 +157,9 @@ is, and the server keeps running.
 
 With `--embed_nats`, the connections go to the `nats-server` that Cabby runs as a child process,
 and they follow the same rules. Credentials in `--enats_addr` are required of that server's
-clients, Cabby's own among them ([`docs/enats.md`](enats.md#client-credentials)). If that process exits, Cabby exits too (deviation D-044): there is
-nothing to wait for.
+clients, Cabby's own among them ([`docs/enats.md`](enats.md#client-credentials)). If that
+process exits, Cabby exits too (deviation D-044): there is nothing to wait for.
+
+A client whose credentials the server refuses (`authorization violation`) keeps trying, and logs
+`WRN connection refused: the NATS server does not accept the client's credentials (those of its
+server URL); retrying` at most once a minute.

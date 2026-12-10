@@ -12,12 +12,6 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
-- Embedded NATS requires the credentials in `--enats_addr` of its clients
-  (`nats://<token>@host:port`, or `<user>:<password>@`), Cabby's own among them; routes and gateways
-  are unaffected. A service address other hosts may reach without credentials is logged at start-up.
-  The credentials reach `nats-server` in its private configuration file, never its command line;
-  logs, error texts, the default server name and `Debug` output of NATS settings leave them out
-  (D-217, [`docs/enats.md`](docs/enats.md#client-credentials)).
 - [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
   `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
   gets no reply; unsubscribing leaves a presence channel at once, disconnecting after
@@ -92,6 +86,18 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- **Breaking:** embedded NATS requires the credentials in `--enats_addr` of its clients
+  (`nats://<token>@host:port`, or `<user>:<password>@`), Cabby's own among them; routes and gateways
+  are unaffected. Before, credentials in the address were ignored. Affected: anyone with credentials
+  in `--enats_addr` whose other NATS clients connect without them: the application's broadcaster,
+  other Cabby nodes, or a `--nats_servers` set without them. Give those clients the same
+  credentials, or remove them from the address. Cabby's clients that are refused log a warning at
+  most once a minute. An empty token, a password with an empty user, or a token or password that
+  starts as a bcrypt hash does stop the start. A service address other hosts may reach without
+  credentials is logged at start-up. The credentials reach `nats-server` in a private configuration
+  file, removed once read, never its command line; logs, error texts, the default server name and
+  `Debug` output of NATS settings leave them out (D-217,
+  [`docs/enats.md`](docs/enats.md#client-credentials)).
 - With `--client_command_rate`, a client message that needs a decode deeper than 128 levels (a
   ping whose `data` nests that deep, say) takes a command token before it is decoded on a
   deep-nesting thread, whatever its command; its command uses that token, so a deep perform still

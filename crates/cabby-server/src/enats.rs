@@ -99,11 +99,50 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// The line that logs a started server: its address, credentials masked as
-/// in other URLs in logs (D-217).
+/// The line that logs a started server: its address without credentials
+/// (D-217).
 pub fn started_message(service_addr: &str) -> String {
-    let addr = cabby_core::nats::NatsConfig { servers: service_addr.to_owned(), ..cabby_core::nats::NatsConfig::new() };
-    format!("Embedded NATS server started: {}", addr.filtered_servers())
+    format!("Embedded NATS server started: {}", servers_without_credentials(service_addr))
+}
+
+/// The credentials of the service address `addr`, which the server requires
+/// of clients (D-217); none without. Credentials the server would not
+/// require (an empty token, a password with an empty user) or would read as
+/// a bcrypt hash are an error, which names no secret.
+fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
+    let refused = |why: &str| {
+        EnatsError(format!(
+            "invalid credentials in the embedded NATS service address {}: {why}",
+            servers_without_credentials(addr)
+        ))
+    };
+    let credentials = url_credentials(addr);
+    let secret = match &credentials {
+        None => return Ok(None),
+        Some(Credentials::Token(token)) if token.is_empty() => {
+            return Err(refused("the token is empty, and the server would take clients without one"));
+        }
+        Some(Credentials::UserPassword(user, _)) if user.is_empty() => {
+            return Err(refused("the user is empty, and the server would take clients without credentials"));
+        }
+        Some(Credentials::Token(secret) | Credentials::UserPassword(_, secret)) => secret,
+    };
+    if is_bcrypt_hash(secret) {
+        return Err(refused(
+            "it starts as a bcrypt hash does ($2a$10$...), and the server would compare clients' credentials \
+             with it as with a hash",
+        ));
+    }
+    Ok(credentials)
+}
+
+/// Whether nats-server reads `secret` as a bcrypt hash: `$2`, an optional
+/// `a`, `b`, `x` or `y`, `$`, two digits and `$` (its `^\$2[abxy]?\$\d{2}\$`).
+fn is_bcrypt_hash(secret: &str) -> bool {
+    let Some(rest) = secret.strip_prefix("$2") else { return false };
+    let rest = rest.strip_prefix(['a', 'b', 'x', 'y']).unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    bytes.len() >= 4 && bytes[0] == b'$' && bytes[1..3].iter().all(u8::is_ascii_digit) && bytes[3] == b'$'
 }
 
 cabby_core::toml_section!(Config, "enats.Config" {
@@ -139,7 +178,7 @@ impl Config {
     /// Whether the server takes clients without credentials on an address
     /// that other hosts may reach (not a loopback one).
     fn takes_anonymous_clients_from_other_hosts(&self) -> bool {
-        url_credentials(&self.service_addr).is_none()
+        !matches!(required_credentials(&self.service_addr), Ok(Some(_)))
             && parse_host_port(&self.service_addr).is_ok_and(|(host, _)| {
                 !(host.eq_ignore_ascii_case("localhost")
                     || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
@@ -283,9 +322,25 @@ fn address_with_port(addr: &str, what: &str) -> Result<(String, u16), EnatsError
     }
 }
 
-/// A quoted string in the nats-server configuration format (JSON-compatible).
+/// A quoted string in the nats-server configuration format, whose escapes
+/// are `\"`, `\\`, `\t`, `\n`, `\r` and `\xXX` (none of JSON's `\uXXXX`,
+/// `\b` or `\f`): other control characters are written as `\xXX`.
 fn quote(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn quote_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
@@ -641,7 +696,7 @@ impl Service {
         out.push_str(&format!("server_name: {}\n", quote(&name)));
         out.push_str(&format!("host: {}\nport: {port}\n", quote(&host)));
         // Credentials in the service address are required of clients (D-217).
-        match url_credentials(&c.service_addr) {
+        match required_credentials(&c.service_addr)? {
             Some(Credentials::Token(token)) => {
                 out.push_str(&format!("authorization: {{\n  token: {}\n}}\n", quote(&token)));
             }
@@ -779,6 +834,12 @@ impl Service {
             // runs), its watchdog and its config file go.
             let _ = self.shutdown();
             return Err(e);
+        }
+        // The server has read its configuration, and reads it again only to
+        // reload it, which Cabby never asks for: the file, which may hold
+        // credentials, goes now (D-217).
+        if let Some(r) = lock(&self.running).as_ref() {
+            let _ = std::fs::remove_file(&r.conf_path);
         }
         self.watch();
         if self.config.takes_anonymous_clients_from_other_hosts() {
@@ -1421,6 +1482,33 @@ mod tests {
         let text = conf("nats://alice:pa%3Ass@127.0.0.1:4222").unwrap();
         assert!(text.contains("authorization: {\n  user: \"alice\"\n  password: \"pa:ss\"\n}\n"), "{text}");
         assert!(!conf("nats://127.0.0.1:4222").unwrap().contains("authorization"));
+        // The started line shows no character of them.
+        for addr in ["nats://Qx7mZp9Lw@0.0.0.0:4222", "nats://alice:Qx7mZp9Lw@0.0.0.0:4222"] {
+            assert_eq!("Embedded NATS server started: nats://0.0.0.0:4222", started_message(addr), "{addr}");
+        }
+        // Control characters as nats-server reads them (`\xXX`, not JSON's `\u0001`).
+        let text = conf("nats://a%01b%22c%5Cd%09e%7F@127.0.0.1:4222").unwrap();
+        assert!(text.contains(r#"token: "a\x01b\"c\\d\te\x7f""#), "{text}");
+
+        // Credentials the server would not require, or would read as a hash,
+        // stop the start, with an error that names no secret.
+        for (addr, why) in [
+            ("nats://@0.0.0.0:4222", "the token is empty"),
+            ("nats://:Qx7mZp9@0.0.0.0:4222", "the user is empty"),
+            ("nats://$2a$10$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
+            ("nats://alice:$2y$11$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
+            ("nats://alice:$2$04$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
+        ] {
+            let err = conf(addr).expect_err(addr).to_string();
+            assert!(err.contains(why) && err.contains("0.0.0.0:4222") && !err.contains("Qx7m"), "{addr}: {err}");
+        }
+        for secret in ["$2a$1x$", "$2c$10$", "$2a$10", "x$2a$10$", "$3a$10$"] {
+            assert!(!is_bcrypt_hash(secret), "{secret}");
+        }
+        assert!(
+            conf("nats://alice:@127.0.0.1:4222").unwrap().contains("password: \"\""),
+            "an empty password is required"
+        );
 
         let open = |addr: &str| {
             Config { service_addr: addr.into(), ..Config::new() }.takes_anonymous_clients_from_other_hosts()
@@ -1431,6 +1519,8 @@ mod tests {
             "nats://[::]:4222",
             "nats://10.0.0.5:4222",
             "nats://fly-local-6pn:4222",
+            "nats://@0.0.0.0:4222",
+            "nats://:pw@0.0.0.0:4222",
         ] {
             assert!(open(addr), "{addr}");
         }
@@ -1468,7 +1558,13 @@ mod tests {
     fn deviation_d217_the_credentials_of_the_service_address_are_required() {
         let Some(bin) = test_server_binary() else { return };
         assert_eq!("nats://127.0.0.1:4222", Config::new().service_addr, "loopback by default");
-        for (addr, anonymous_taken) in [("nats://s3cr3t@127.0.0.1", false), ("nats://127.0.0.1", true)] {
+        for (addr, anonymous_taken) in [
+            ("nats://s3cr3t@127.0.0.1", false),
+            // Control characters, a quote and a backslash, as the server reads them.
+            ("nats://a%01b%22c%5Cd%09e@127.0.0.1", false),
+            ("nats://alice:pa%01ss@127.0.0.1", false),
+            ("nats://127.0.0.1", true),
+        ] {
             let port = free_port();
             let service_addr = format!("{addr}:{port}");
             let service = Service::new(&Config { service_addr: service_addr.clone(), ..Config::new() });
@@ -1480,12 +1576,43 @@ mod tests {
             assert!(client_publishes(&service_addr), "a client with the address's credentials, {addr}");
             service.shutdown().expect("shutdown");
         }
+        // Credentials the server would not require: no server starts.
+        for addr in ["nats://@127.0.0.1", "nats://:Qx7mZp9@127.0.0.1"] {
+            let port = free_port();
+            let service = Service::new(&Config { service_addr: format!("{addr}:{port}"), ..Config::new() });
+            let err = service.start_with(&bin).expect_err(addr).to_string();
+            assert!(!err.contains("Qx7m"), "{addr}: {err}");
+            assert!(lock(&service.running).is_none(), "{addr}: no server");
+            assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "{addr}: nothing listens");
+        }
+    }
+
+    /// Pins D-217: the wait for JetStream presents the credentials of the
+    /// service address: a server with a token and JetStream reports it ready.
+    #[test]
+    fn deviation_d217_the_jetstream_wait_presents_the_credentials() {
+        let Some(bin) = test_server_binary() else { return };
+        let port = free_port();
+        let store = std::env::temp_dir().join(format!("cabby-enats-test-{port}"));
+        let config = Config {
+            service_addr: format!("nats://s3cr3t@127.0.0.1:{port}"),
+            jetstream: true,
+            store_dir: store.display().to_string(),
+            ..Config::new()
+        };
+        let service = Service::new(&config);
+        start_or_retry(&service, &bin).expect("start");
+        let ready = service.wait_jetstream_ready(5);
+        service.shutdown().expect("shutdown");
+        let _ = std::fs::remove_dir_all(store);
+        ready.expect("JetStream ready");
     }
 
     /// Pins D-217: the credentials of the service address reach the server
-    /// in its configuration file only, which is the owner's alone (`0600`)
-    /// and goes with the server: not in the arguments of the server or of its
-    /// watchdog, which other users of the machine can list.
+    /// in its configuration file only, which is the owner's alone (`0600`,
+    /// pinned by `config_file_and_store_dir_are_private`) and goes once the server has
+    /// read it: not in the arguments of the server or of its watchdog, which
+    /// other users of the machine can list.
     #[test]
     fn deviation_d217_the_credentials_stay_out_of_process_arguments() {
         let Some(bin) = test_server_binary() else { return };
@@ -1506,14 +1633,9 @@ mod tests {
             assert!(!args.trim().is_empty(), "process {pid} is listed");
             assert!(!args.contains("Qx7m") && !args.contains("Zp9"), "process {pid}: {args}");
         }
-        assert!(std::fs::read_to_string(&conf).expect("the configuration").contains("token: \"Qx7m@Zp9:Lw\""));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(0o600, std::fs::metadata(&conf).expect("the configuration").permissions().mode() & 0o777);
-        }
+        assert!(!conf.exists(), "the configuration goes once the server has read it");
+        assert!(client_publishes(&service.config.service_addr), "the server requires the token it read");
         service.shutdown().expect("shutdown");
-        assert!(!conf.exists(), "the configuration goes with the server");
     }
 
     /// Pins D-217: the errors of a client the server refuses (wrong token,
@@ -1565,26 +1687,29 @@ mod tests {
         let two = node(b, cb, vec![format!("nats://127.0.0.1:{ca}")]);
         start_or_retry(&two, &bin).expect("start two");
 
+        // Bounded as a whole: a client that never connects, or a flush that
+        // never ends, fails the test, and the servers still stop.
         let relayed = cabby_core::nats::client::block_on(async move {
             use futures_util::StreamExt as _;
             let connect = |port: u16| {
                 let servers = format!("nats://s3cr3t@127.0.0.1:{port}");
                 async move {
                     let config = crate::nats::NatsConfig { servers, ..crate::nats::NatsConfig::new() };
-                    cabby_core::nats::client::connect(&config, Logger::root(), |_| {}).await.expect("a client")
+                    cabby_core::nats::client::connect(&config, Logger::root(), |_| {}).await.ok()
                 }
             };
-            let (sender, receiver) = (connect(a).await, connect(b).await);
-            let mut sub = receiver.subscribe("relay").await.expect("subscribed");
-            receiver.flush().await.expect("flushed");
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
-                sender.publish("relay", "hello".into()).await.expect("published");
-                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), sub.next()).await {
-                    return msg.payload == "hello";
+            let relay = async {
+                let (sender, receiver) = (connect(a).await?, connect(b).await?);
+                let mut sub = receiver.subscribe("relay").await.ok()?;
+                receiver.flush().await.ok()?;
+                loop {
+                    sender.publish("relay", "hello".into()).await.ok()?;
+                    if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), sub.next()).await {
+                        return Some(msg.payload == "hello");
+                    }
                 }
-            }
-            false
+            };
+            tokio::time::timeout(Duration::from_secs(30), relay).await.ok().flatten().unwrap_or(false)
         });
         assert!(relayed, "the cluster relays a message");
         two.shutdown().expect("shutdown two");
