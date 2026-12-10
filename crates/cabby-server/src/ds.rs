@@ -1072,7 +1072,8 @@ struct PollState {
     /// The most bytes the gate holds before the poll is answered `204` (0: no
     /// limit).
     hold_limit: u64,
-    /// The session is being authenticated: a normal close then refuses it.
+    /// The session is being authenticated, or was and is not accepted yet
+    /// ([`PollConnection::accepted`]): a normal close then refuses it.
     authenticating: bool,
 }
 
@@ -1116,12 +1117,19 @@ impl PollConnection {
         }
     }
 
-    /// Runs `authenticate`, the session's authentication ([`PollState::authenticating`]).
+    /// Runs `authenticate`, the session's authentication: until the session
+    /// is [accepted](PollConnection::accepted), a normal close refuses it
+    /// ([`PollState::authenticating`]), also one that the session's writer
+    /// delivers after `authenticate` returned.
     fn authenticating<T>(&self, authenticate: impl FnOnce() -> T) -> T {
         lock(&self.state).authenticating = true;
-        let result = authenticate();
+        authenticate()
+    }
+
+    /// The authenticated session is accepted: a normal close is answered as
+    /// such again.
+    fn accepted(&self) {
         lock(&self.state).authenticating = false;
-        result
     }
 
     /// Cancelled once a response was written or the connection closed.
@@ -1511,7 +1519,7 @@ impl Handler {
                 }
                 // Accepted, unless a remote disconnect closed it meanwhile
                 // (D-213): it then reads nothing.
-                Ok(Some(res)) if res.status == Status::Success && !session.is_closed() => {}
+                Ok(Some(res)) if res.status == Status::Success && !session.is_closed() => poll.accepted(),
                 // Rejected, or closed while authenticating (Go would get a nil result).
                 Ok(_) => return (poll, Err(DsError("authentication rejected".to_owned()))),
             }
@@ -2758,6 +2766,26 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert!(resp.starts_with("http/1.1 200"), "{resp}");
         assert!(resp.contains("\r\nx-anycable-version: 1.6.22\r\n"), "{resp}");
         assert!(resp.contains(&format!("\r\nx-cabby-version: {}\r\n", env!("CARGO_PKG_VERSION"))), "{resp}");
+    }
+
+    /// Pins D-213: a session closed by a remote disconnect while it was
+    /// authenticated, whose close reaches the connection only after the
+    /// authentication returned (from the thread that closed it), is refused;
+    /// once accepted, a normal close answers `200`.
+    #[test]
+    fn deviation_d213_a_close_delivered_after_the_authentication_refuses_the_session() {
+        let status = |accept: bool| {
+            let rec = Arc::new(Rec::default());
+            let poll = PollConnection::new(Box::new(RecWriter { rec: rec.clone(), headers: http::HeaderMap::new() }));
+            poll.authenticating(|| ());
+            if accept {
+                poll.accepted();
+            }
+            poll.close(CLOSE_NORMAL_CLOSURE, "");
+            let status = lock(&rec.state).status;
+            status
+        };
+        assert_eq!([Some(401), Some(200)], [status(false), status(true)]);
     }
 
     #[test]

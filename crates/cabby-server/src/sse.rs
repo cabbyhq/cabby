@@ -27,7 +27,7 @@
 //! queued by the session's writer on the producer's thread without waiting for
 //! the client, as over a WebSocket ([`Connection`], D-141).
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -64,6 +64,10 @@ pub const DEFAULT_MAX_BODY_SIZE: usize = 65_536;
 /// How long reading a POST body may take, from when the session is signed in
 /// (the server's [`server::BODY_READ_TIMEOUT`], D-097).
 const BODY_READ_TIMEOUT: Duration = server::BODY_READ_TIMEOUT;
+
+/// How long the response of a session closed while it was authenticated
+/// waits for the session's close to reach its connection (D-213).
+const CLOSED_SESSION_WAIT: Duration = Duration::from_secs(1);
 
 /// Gauge of open SSE responses (upstream `metricsClientsNum`).
 pub const METRICS_CLIENTS_NUM: &str = "sse_clients_num";
@@ -355,6 +359,9 @@ struct ConnState {
     /// gone): later writes fail the same way, also once closed, so the
     /// session's writer sees the failure.
     failed: Option<ConnectionError>,
+    /// Threads in [`Connection::wait_closed`].
+    #[cfg(test)]
+    waiting: usize,
 }
 
 /// A server-to-client event stream over an HTTP response (upstream `sse.Connection`).
@@ -383,6 +390,8 @@ struct ConnState {
 pub struct Connection {
     writer: SharedResponseWriter,
     state: Mutex<ConnState>,
+    /// Notified when the connection is closed.
+    closed: Condvar,
     ctx: CancellationToken,
     stop_waits: Option<StopWaits>,
     /// The writer queues without waiting ([`ResponseWriter::nonblocking`]).
@@ -401,7 +410,14 @@ impl Connection {
             let w = lock_writer(&writer);
             (w.stop_waits_handle(), w.nonblocking())
         };
-        Self { writer, state: Mutex::new(ConnState::default()), ctx: CancellationToken::new(), stop_waits, nonblocking }
+        Self {
+            writer,
+            state: Mutex::new(ConnState::default()),
+            closed: Condvar::new(),
+            ctx: CancellationToken::new(),
+            stop_waits,
+            nonblocking,
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, ConnState> {
@@ -538,10 +554,26 @@ impl Connection {
             }
             state.done = true;
         }
+        self.closed.notify_all();
         if let Some(stop) = &self.stop_waits {
             stop.stop();
         }
         self.ctx.cancel();
+    }
+
+    /// Waits, up to `limit`, until the connection is closed.
+    fn wait_closed(&self, limit: Duration) {
+        let mut state = self.state();
+        #[cfg(test)]
+        {
+            state.waiting += 1;
+        }
+        state = self.closed.wait_timeout_while(state, limit, |s| !s.done).unwrap_or_else(PoisonError::into_inner).0;
+        #[cfg(test)]
+        {
+            state.waiting -= 1;
+        }
+        drop(state);
     }
 
     /// Whether the connection was closed (upstream unexported `done` field).
@@ -1220,8 +1252,7 @@ impl Handler {
         // the remote disconnect, and ends, without subscriptions.
         if session.is_closed() {
             log(Level::Debug, "session closed while authenticating", &ids, &[]);
-            lock_writer(w).write_header(200);
-            conn.established();
+            respond_closed(&conn, w, CLOSED_SESSION_WAIT);
             return None;
         }
 
@@ -1322,6 +1353,16 @@ impl Handler {
     }
 }
 
+/// The response of a session closed while it was authenticated: `200`, with
+/// what the session sent. The remote disconnect's event comes before its
+/// close, but a session closed from another thread (the hub's) may not have
+/// it yet: the response waits, up to `limit`, for the close to reach `conn`.
+fn respond_closed(conn: &Connection, w: &SharedResponseWriter, limit: Duration) {
+    lock_writer(w).write_header(200);
+    conn.wait_closed(limit);
+    conn.established();
+}
+
 /// [`Handler`] on the HTTP server: the body of a POST (its commands) is read once
 /// the request is signed in, up to [`DEFAULT_MAX_BODY_SIZE`] and within the body
 /// timeout (a larger, unreadable or late body is answered 400, as upstream's
@@ -1347,6 +1388,52 @@ impl server::Handler for Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records the body writes of a response, one entry per write.
+    struct Writes {
+        headers: http::HeaderMap,
+        writes: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl server::ResponseWriter for Writes {
+        fn headers_mut(&mut self) -> &mut http::HeaderMap {
+            &mut self.headers
+        }
+        fn write_header(&mut self, _status: u16) {}
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.writes.lock().unwrap().push(String::from_utf8_lossy(data).into_owned());
+            Ok(data.len())
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// Pins D-213: a session closed from another thread (the hub's) while
+    /// it was authenticated has not sent its remote disconnect yet when the
+    /// handler sees it closed. The response waits for the session's close,
+    /// and so carries the welcome and the disconnect.
+    #[test]
+    fn deviation_d213_a_session_closed_from_another_thread_ends_with_its_disconnect() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let w = shared_writer(Box::new(Writes { headers: http::HeaderMap::new(), writes: writes.clone() }));
+        let conn = Arc::new(Connection::with_writer(w.clone()));
+        conn.write(b"welcome", Instant::now()).unwrap();
+        let responded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hub = {
+            let (conn, responded) = (conn.clone(), responded.clone());
+            std::thread::spawn(move || {
+                crate::node::test_support::wait_until("the response waits, or ends", || {
+                    conn.state().waiting == 1 || responded.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                conn.write(b"disconnect", Instant::now()).unwrap();
+                conn.close(CLOSE_NORMAL_CLOSURE, "Closed remotely");
+            })
+        };
+        respond_closed(&conn, &w, Duration::from_secs(5));
+        let sent = writes.lock().unwrap().clone();
+        responded.store(true, std::sync::atomic::Ordering::SeqCst);
+        hub.join().unwrap();
+        assert_eq!(vec!["welcome\n\ndisconnect\n\n".to_owned()], sent, "one write, once closed");
+    }
 
     #[test]
     fn data_lines_split_on_every_terminator() {
