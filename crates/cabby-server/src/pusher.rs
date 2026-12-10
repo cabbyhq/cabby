@@ -256,6 +256,7 @@ pub const CACHE_CHANNEL_PREFIXES: [&str; 4] =
 fn is_cache_channel(channel: &str) -> bool {
     CACHE_CHANNEL_PREFIXES.iter().any(|p| channel.starts_with(p))
 }
+
 pub const PING_TYPE: &str = "pusher:ping";
 pub const PONG_TYPE: &str = "pusher:pong";
 pub const MEMBER_ADDED_TYPE: &str = "pusher_internal:member_added";
@@ -1264,6 +1265,41 @@ pub fn websocket_handler(
 /// in seconds (upstream `authTimestampGracePeriod`).
 const AUTH_TIMESTAMP_GRACE_PERIOD: i64 = 600;
 
+/// The `auth_version` Pusher defines (D-204).
+const AUTH_VERSION: &str = "1.0";
+
+/// The decoded key and value pairs of a REST query, as bytes, which need
+/// not be UTF-8; `None` when a pair has a `;` or an invalid escape, since
+/// every pair is signed (D-204).
+fn query_pairs(query: &str) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    match cabby_core::gourl::parse_query(query) {
+        (pairs, None) => Some(pairs),
+        (_, Some(_)) => None,
+    }
+}
+
+/// The string a REST request's signature covers: the method, the decoded
+/// path and every query parameter but `auth_signature`, keys lowercased and
+/// sorted, as `key=value` joined by `&`, unescaped (D-204).
+fn string_to_sign(method: &http::Method, path: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut params: Vec<(Vec<u8>, &[u8])> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_slice()))
+        .filter(|(k, _)| k != b"auth_signature")
+        .collect();
+    params.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = [method.as_str().as_bytes(), b"\n", path, b"\n"].concat();
+    for (i, (k, v)) in params.iter().enumerate() {
+        if i > 0 {
+            out.push(b'&');
+        }
+        out.extend_from_slice(k);
+        out.push(b'=');
+        out.extend_from_slice(v);
+    }
+    out
+}
+
 /// A REST API request; the body is streamed so oversized or unauthenticated bodies
 /// need not be read.
 pub type ApiRequest = http::Request<Box<dyn Read + Send>>;
@@ -1314,10 +1350,28 @@ impl PusherEvent {
             info: go_string_field(obj, "info", TY)?,
         })
     }
+
+    /// The channels the event goes to: `channel`, or else `channels`.
+    fn targets(&self) -> &[String] {
+        if self.channel.is_empty() { &self.channels } else { std::slice::from_ref(&self.channel) }
+    }
+
+    /// A 400 for an event with more than [`MAX_EVENT_CHANNELS`] channels (D-204).
+    fn check_channels(&self) -> Result<(), ApiResponse> {
+        let n = self.targets().len();
+        if n <= MAX_EVENT_CHANNELS {
+            return Ok(());
+        }
+        log(Level::Debug, "Pusher event has too many channels", &[Attr::new("size", LogValue::Int(n as i64))]);
+        Err(ApiResponse::bad_request(format!("Too many channels ({n} > {MAX_EVENT_CHANNELS})")))
+    }
 }
 
 /// Pusher's limit on events per `batch_events` request.
 pub const MAX_BATCH_EVENTS: usize = 10;
+
+/// Pusher's limit on the channels of one event (D-204).
+pub const MAX_EVENT_CHANNELS: usize = 100;
 
 /// Upstream `PusherBroadcast`.
 #[derive(Serialize)]
@@ -1336,18 +1390,34 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// The channel of `.../channels/<channel>/users` (upstream `channelUsersPathPattern`).
-fn channel_users_path(path: &[u8]) -> Option<&[u8]> {
-    let rest = path.strip_suffix(b"/users")?;
-    let at = rest.iter().rposition(|b| *b == b'/')?;
-    let (prefix, channel) = (&rest[..at], &rest[at + 1..]);
-    (!channel.is_empty() && prefix.ends_with(b"/channels")).then_some(channel)
+/// The channel of `/channels/<channel>/users`, the path after `/apps/<app_id>`.
+fn channel_users_path(rest: &[u8]) -> Option<&[u8]> {
+    let channel = rest.strip_prefix(b"/channels/")?.strip_suffix(b"/users")?;
+    (!channel.is_empty() && !channel.contains(&b'/')).then_some(channel)
+}
+
+/// The endpoints of the REST API (D-204).
+enum Endpoint {
+    /// `POST /apps/<app_id>/events`.
+    Events,
+    /// `POST /apps/<app_id>/batch_events`.
+    BatchEvents,
+    /// `GET /apps/<app_id>/channels/<channel>/users`, with the decoded channel.
+    Users(Vec<u8>),
+}
+
+impl Endpoint {
+    /// Whether the endpoint's requests have a body (the `POST` endpoints).
+    fn has_body(&self) -> bool {
+        !matches!(self, Self::Users(_))
+    }
 }
 
 /// An authorized request, before the body is read.
-enum Authorized {
-    Get,
-    Post { body_md5: Vec<u8> },
+struct Authorized {
+    endpoint: Endpoint,
+    /// The `body_md5` parameter, signed, that the body must match.
+    body_md5: Vec<u8>,
 }
 
 /// A request body as read: the bytes, or the status a failed read answers.
@@ -1363,6 +1433,16 @@ struct ApiResponse {
 impl ApiResponse {
     fn status(status: u16) -> Self {
         Self { status, content_type: None, body: Vec::new() }
+    }
+
+    /// A 400 explained in a plain-text body.
+    fn bad_request(text: String) -> Self {
+        Self { status: 400, content_type: Some("text/plain; charset=utf-8"), body: text.into_bytes() }
+    }
+
+    /// The `{}` body of a broadcast (Go's server sniffs its content type).
+    fn broadcast() -> Self {
+        Self { status: 200, content_type: Some("text/plain; charset=utf-8"), body: b"{}".to_vec() }
     }
 }
 
@@ -1418,21 +1498,43 @@ impl RestApi {
             return Err(422);
         }
 
+        let path = request_path(uri);
+        let Some(endpoint) = self.route(method, &path) else {
+            log(Level::Debug, "no such endpoint", &[Attr::new("path", LogValue::String(text(&path)))]);
+            return Err(404);
+        };
+
         // See https://pusher.com/docs/channels/library_auth_reference/rest-api/#worked-authentication-example
         if self.conf.secret.is_empty() {
             log(Level::Debug, "pusher secret is empty", &[]);
             return Err(401);
         }
 
-        let path = request_path(uri);
-        // The decoded values, as bytes; pairs with a `;` or an invalid escape are
-        // skipped, as Go's `ParseQuery` does.
-        let query = uri.query().unwrap_or_default();
-        let param = |key: &str| server::query_get(query, key).unwrap_or_default();
+        // The decoded keys and values, as bytes.
+        let Some(pairs) = query_pairs(uri.query().unwrap_or_default()) else {
+            log(Level::Debug, "invalid query", &[]);
+            return Err(401);
+        };
+        let param =
+            |key: &str| pairs.iter().find(|(k, _)| k == key.as_bytes()).map(|(_, v)| v.clone()).unwrap_or_default();
         let key = param("auth_key");
         let auth_timestamp = param("auth_timestamp");
         let auth_version = param("auth_version");
         let signature = param("auth_signature");
+
+        // D-204: the application's key, and the one version Pusher defines.
+        if key != self.conf.app_key.as_bytes() {
+            log(Level::Debug, "invalid auth_key", &[Attr::new("key", LogValue::String(text(&key)))]);
+            return Err(401);
+        }
+        if auth_version != AUTH_VERSION.as_bytes() {
+            log(
+                Level::Debug,
+                "unsupported auth_version",
+                &[Attr::new("version", LogValue::String(text(&auth_version)))],
+            );
+            return Err(401);
+        }
 
         let Some(ts) = std::str::from_utf8(&auth_timestamp).ok().and_then(|t| t.parse::<i64>().ok()) else {
             log(
@@ -1460,30 +1562,34 @@ impl RestApi {
             return Err(401);
         }
 
-        let body_md5 = param("body_md5");
-
-        // The decoded path and values, as bytes (Go's strings need not be UTF-8).
-        let mut string_to_sign = Vec::with_capacity(160);
-        let mut push = |parts: &[&[u8]]| parts.iter().for_each(|p| string_to_sign.extend_from_slice(p));
-        push(&[method.as_str().as_bytes(), b"\n", &path, b"\nauth_key=", &key, b"&auth_timestamp=", &auth_timestamp]);
-        push(&[b"&auth_version=", &auth_version]);
-        if method == http::Method::POST {
-            push(&[b"&body_md5=", &body_md5]);
-        }
-
         // Verify the signature before reading the body: body_md5 is a part of the signed
         // string, so the request is authenticated without materializing the body.
-        if !self.verifier.verify_bytes(&string_to_sign, &signature) {
+        if !self.verifier.verify_bytes(&string_to_sign(method, &path, &pairs), &signature) {
             return Err(401);
         }
 
-        Ok(if method == http::Method::POST { Authorized::Post { body_md5 } } else { Authorized::Get })
+        Ok(Authorized { endpoint, body_md5: param("body_md5") })
+    }
+
+    /// The endpoint `method` and the decoded `path` name (D-204).
+    fn route(&self, method: &http::Method, path: &[u8]) -> Option<Endpoint> {
+        let rest = path.strip_prefix(b"/apps/")?.strip_prefix(self.conf.app_id.as_bytes())?;
+        if method == http::Method::GET {
+            return channel_users_path(rest).map(|channel| Endpoint::Users(channel.to_vec()));
+        }
+        match rest {
+            b"/events" => Some(Endpoint::Events),
+            b"/batch_events" => Some(Endpoint::BatchEvents),
+            _ => None,
+        }
     }
 
     /// Body checks and the endpoint itself.
-    fn complete(&self, auth: Authorized, uri: &http::Uri, body: impl FnOnce(u64) -> BodyResult) -> ApiResponse {
-        match auth {
-            Authorized::Post { body_md5 } => {
+    fn complete(&self, auth: Authorized, body: impl FnOnce(u64) -> BodyResult) -> ApiResponse {
+        let Authorized { endpoint, body_md5 } = auth;
+        match endpoint {
+            Endpoint::Users(channel) => self.handle_get_users(&channel),
+            Endpoint::Events | Endpoint::BatchEvents => {
                 let body = match body(self.body_limit()) {
                     Ok(body) => body,
                     Err(status) => {
@@ -1514,12 +1620,11 @@ impl RestApi {
                     return ApiResponse::status(401);
                 }
 
-                if request_path(uri).ends_with(b"/batch_events") {
+                if matches!(endpoint, Endpoint::BatchEvents) {
                     return self.handle_batch_events(&body);
                 }
                 self.handle_events(&body)
             }
-            Authorized::Get => self.handle_get_users(&request_path(uri)),
         }
     }
 
@@ -1531,10 +1636,11 @@ impl RestApi {
                 return ApiResponse::status(422);
             }
         };
+        if let Err(res) = event.check_channels() {
+            return res;
+        }
         self.broadcast_event(&event);
-
-        // Go's server sniffs the content type of the `{}` body.
-        ApiResponse { status: 200, content_type: Some("text/plain; charset=utf-8"), body: b"{}".to_vec() }
+        ApiResponse::broadcast()
     }
 
     /// Pusher's `POST /apps/<id>/batch_events`: `{"batch": [event, ...]}`, at most
@@ -1557,11 +1663,7 @@ impl RestApi {
         };
         if events.len() > MAX_BATCH_EVENTS {
             log(Level::Debug, "Pusher batch too large", &[Attr::new("size", LogValue::Int(events.len() as i64))]);
-            return ApiResponse {
-                status: 400,
-                content_type: Some("text/plain; charset=utf-8"),
-                body: format!("Batch too large ({} > {MAX_BATCH_EVENTS})", events.len()).into_bytes(),
-            };
+            return ApiResponse::bad_request(format!("Batch too large ({} > {MAX_BATCH_EVENTS})", events.len()));
         }
         let mut decoded = Vec::with_capacity(events.len());
         for item in &events {
@@ -1573,16 +1675,18 @@ impl RestApi {
                 }
             }
         }
+        if let Err(res) = decoded.iter().try_for_each(PusherEvent::check_channels) {
+            return res;
+        }
         for event in &decoded {
             self.broadcast_event(event);
         }
-        ApiResponse { status: 200, content_type: Some("text/plain; charset=utf-8"), body: b"{}".to_vec() }
+        ApiResponse::broadcast()
     }
 
     /// Broadcasts one decoded event to its channels (upstream `handleEvents` body).
     fn broadcast_event(&self, event: &PusherEvent) {
-        let channels =
-            if event.channel.is_empty() { &event.channels[..] } else { std::slice::from_ref(&event.channel) };
+        let channels = event.targets();
 
         if cabby_core::logger::enabled(Level::Debug) {
             log(
@@ -1612,12 +1716,7 @@ impl RestApi {
         }
     }
 
-    fn handle_get_users(&self, path: &[u8]) -> ApiResponse {
-        let Some(channel) = channel_users_path(path) else {
-            log(Level::Debug, "invalid path for get users", &[Attr::new("path", LogValue::String(text(path)))]);
-            return ApiResponse::status(404);
-        };
-
+    fn handle_get_users(&self, channel: &[u8]) -> ApiResponse {
         if !channel.starts_with(b"presence-") {
             log(
                 Level::Debug,
@@ -1680,7 +1779,7 @@ impl RestApi {
         let mut headers = http::HeaderMap::new();
         let res = match self.authorize(&parts.method, &parts.uri, &parts.headers, &mut headers) {
             Err(status) => ApiResponse::status(status),
-            Ok(auth) => self.complete(auth, &parts.uri, |limit| {
+            Ok(auth) => self.complete(auth, |limit| {
                 let mut buf = Vec::new();
                 match (&mut body).take(limit.saturating_add(1)).read_to_end(&mut buf) {
                     Ok(_) if buf.len() as u64 > limit => Err(413),
@@ -1701,21 +1800,20 @@ impl RestApi {
         let res = match self.authorize(&parts.method, &parts.uri, &parts.headers, &mut headers) {
             Err(status) => ApiResponse::status(status),
             Ok(auth) => {
-                let read = match auth {
-                    Authorized::Post { .. } => {
-                        Some(match server::read_body_within(body, Some(self.body_limit()), self.body_timeout).await {
-                            Ok(bytes) => Ok(bytes.to_vec()),
-                            Err(server::BodyError::TooLarge(_)) => Err(413),
-                            Err(server::BodyError::Read(_)) => {
-                                // Go closes a connection whose request body failed.
-                                headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
-                                Err(422)
-                            }
-                        })
-                    }
-                    Authorized::Get => None,
+                let read = if auth.endpoint.has_body() {
+                    Some(match server::read_body_within(body, Some(self.body_limit()), self.body_timeout).await {
+                        Ok(bytes) => Ok(bytes.to_vec()),
+                        Err(server::BodyError::TooLarge(_)) => Err(413),
+                        Err(server::BodyError::Read(_)) => {
+                            // Go closes a connection whose request body failed.
+                            headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                            Err(422)
+                        }
+                    })
+                } else {
+                    None
                 };
-                self.complete(auth, &parts.uri, move |_| read.unwrap_or_else(|| Ok(Vec::new())))
+                self.complete(auth, move |_| read.unwrap_or_else(|| Ok(Vec::new())))
             }
         };
         build_response(res, headers, server::full)

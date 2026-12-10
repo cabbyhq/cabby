@@ -16,6 +16,10 @@ const PAYLOAD: &[u8] = br#"{"name":"test-event","channel":"test-channel","data":
 const BROADCAST_PAYLOAD: &[u8] =
     br#"{"stream":"test-channel","data":"{\"event\":\"test-event\",\"data\":\"{\\\"message\\\":\\\"hello world\\\"}\"}"}"#;
 
+/// The events endpoint of [`http_config`]'s application (Cabby serves only the
+/// endpoints' paths, D-204; upstream calls the handler with `/events`).
+const EVENTS_PATH: &str = "/apps/my-app-id/events";
+
 fn http_config() -> Config {
     let mut config = new_config();
     config.app_id = "my-app-id".into();
@@ -43,21 +47,22 @@ fn assert_nothing_broadcast(api: &RestApi) {
     assert_eq!(Vec::<String>::new(), api.unexpected_calls());
 }
 
-/// A signed `POST /events` target for `body` with this `auth_timestamp`.
+/// A signed `POST <EVENTS_PATH>` target for `body` with this `auth_timestamp`.
 fn signed_events_target(config: &Config, auth_timestamp: &str, body: &[u8]) -> String {
     let auth_params = format!(
         "auth_key={}&auth_timestamp={auth_timestamp}&auth_version=1.0&body_md5={}",
         config.app_key,
         md5_hex(body)
     );
-    let auth_signature = verifier(config).sign(&format!("POST\n/events\n{auth_params}"));
-    format!("/events?{auth_params}&auth_signature={auth_signature}")
+    let auth_signature = verifier(config).sign(&format!("POST\n{EVENTS_PATH}\n{auth_params}"));
+    format!("{EVENTS_PATH}?{auth_params}&auth_signature={auth_signature}")
 }
 
 mod test_http_handler {
     use super::*;
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Handles_broadcasts
+    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn handles_broadcasts() {
         let config = http_config();
@@ -70,10 +75,11 @@ mod test_http_handler {
             md5_hex(PAYLOAD)
         );
 
-        let string_to_sign = format!("POST\n/events\n{auth_params}");
+        let string_to_sign = format!("POST\n{EVENTS_PATH}\n{auth_params}");
         let auth_signature = verifier(&config).sign(&string_to_sign);
 
-        let rr = rest_api.serve("POST", &format!("/events?{auth_params}&auth_signature={auth_signature}"), PAYLOAD);
+        let rr =
+            rest_api.serve("POST", &format!("{EVENTS_PATH}?{auth_params}&auth_signature={auth_signature}"), PAYLOAD);
 
         assert_eq!(200, rr.status);
         assert_broadcasts_match_expectation(&rest_api);
@@ -92,9 +98,10 @@ mod test_http_handler {
             now_timestamp(),
             md5_hex(PAYLOAD)
         );
-        let auth_signature = verifier(&config).sign(&format!("POST\n/events\n{auth_params}"));
+        let auth_signature = verifier(&config).sign(&format!("POST\n{EVENTS_PATH}\n{auth_params}"));
 
-        let rr = rest_api.serve("POST", &format!("/events?{auth_params}&auth_signature={auth_signature}"), PAYLOAD);
+        let rr =
+            rest_api.serve("POST", &format!("{EVENTS_PATH}?{auth_params}&auth_signature={auth_signature}"), PAYLOAD);
 
         assert_eq!(200, rr.status);
         assert_eq!(b"{}".to_vec(), rr.body);
@@ -114,6 +121,7 @@ mod test_http_handler {
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_when_authorization_data_is_incorrect
+    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_when_authorization_data_is_incorrect() {
         let config = http_config();
@@ -126,14 +134,18 @@ mod test_http_handler {
             now_timestamp()
         );
 
-        let rr =
-            rest_api.serve("POST", &format!("/events?{auth_params}&auth_signature=qwewe123wqee1eqweqweqwe"), PAYLOAD);
+        let rr = rest_api.serve(
+            "POST",
+            &format!("{EVENTS_PATH}?{auth_params}&auth_signature=qwewe123wqee1eqweqweqwe"),
+            PAYLOAD,
+        );
 
         assert_eq!(401, rr.status);
         assert_broadcasts_match_expectation(&rest_api);
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_when_auth_timestamp_is_too_far_from_current_time
+    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_when_auth_timestamp_is_too_far_from_current_time() {
         let config = http_config();
@@ -146,16 +158,18 @@ mod test_http_handler {
             md5_hex(PAYLOAD)
         );
 
-        let string_to_sign = format!("POST\n/events\n{auth_params}");
+        let string_to_sign = format!("POST\n{EVENTS_PATH}\n{auth_params}");
         let auth_signature = verifier(&config).sign(&string_to_sign);
 
-        let rr = rest_api.serve("POST", &format!("/events?{auth_params}&auth_signature={auth_signature}"), PAYLOAD);
+        let rr =
+            rest_api.serve("POST", &format!("{EVENTS_PATH}?{auth_params}&auth_signature={auth_signature}"), PAYLOAD);
 
         assert_eq!(401, rr.status);
         assert_broadcasts_match_expectation(&rest_api);
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_when_body_does_not_match_signature
+    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_when_body_does_not_match_signature() {
         let config = http_config();
@@ -168,19 +182,23 @@ mod test_http_handler {
             md5_hex(PAYLOAD)
         );
 
-        let string_to_sign = format!("POST\n/events\n{auth_params}");
+        let string_to_sign = format!("POST\n{EVENTS_PATH}\n{auth_params}");
         let auth_signature = verifier(&config).sign(&string_to_sign);
 
         let another_payload = br#"{"name":"test-event","channel":"test-channel","data":"{\"message\":\"hola!\"}"}"#;
 
-        let rr =
-            rest_api.serve("POST", &format!("/events?{auth_params}&auth_signature={auth_signature}"), another_payload);
+        let rr = rest_api.serve(
+            "POST",
+            &format!("{EVENTS_PATH}?{auth_params}&auth_signature={auth_signature}"),
+            another_payload,
+        );
 
         assert_eq!(401, rr.status);
         assert_broadcasts_match_expectation(&rest_api);
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_large_body_with_invalid_signature_without_reading_it
+    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_large_body_with_invalid_signature_without_reading_it() {
         let config = http_config();
@@ -197,7 +215,8 @@ mod test_http_handler {
 
         let body = "x".repeat(1024);
 
-        let rr = small_api.serve("POST", &format!("/events?{auth_params}&auth_signature=deadbeef"), body.as_bytes());
+        let rr =
+            small_api.serve("POST", &format!("{EVENTS_PATH}?{auth_params}&auth_signature=deadbeef"), body.as_bytes());
 
         assert_eq!(401, rr.status);
         assert_eq!(0, rr.body_read);
@@ -241,8 +260,11 @@ mod rejected_requests {
             now_timestamp()
         );
 
-        let rr =
-            rest_api.serve("POST", &format!("/events?{auth_params}&auth_signature=qwewe123wqee1eqweqweqwe"), PAYLOAD);
+        let rr = rest_api.serve(
+            "POST",
+            &format!("{EVENTS_PATH}?{auth_params}&auth_signature=qwewe123wqee1eqweqweqwe"),
+            PAYLOAD,
+        );
 
         assert_eq!(401, rr.status);
         assert_nothing_broadcast(&rest_api);
@@ -306,7 +328,7 @@ mod rejected_requests {
         config.max_body_size = 16;
         let rest_api = api(&config);
         let target = format!(
-            "/events?auth_key={}&auth_timestamp={}&auth_version=1.0&body_md5=deadbeef&auth_signature=deadbeef",
+            "{EVENTS_PATH}?auth_key={}&auth_timestamp={}&auth_version=1.0&body_md5=deadbeef&auth_signature=deadbeef",
             config.app_key,
             now_timestamp()
         );

@@ -134,6 +134,20 @@ fn deviation_d030_null_event_body_is_unprocessable() {
     assert_eq!(422, api.handle(req).status().as_u16());
 }
 
+/// A REST API (no server) on a memory broker, with a handler recording
+/// broadcasts, for the settings `configure` gives.
+fn rest_api(configure: impl FnOnce(&mut Config)) -> (Config, RestApi, Arc<RecordedBroadcasts>) {
+    let mut conf = Config::new();
+    conf.app_id = "app".into();
+    conf.app_key = "key".into();
+    conf.secret = "secret".into();
+    configure(&mut conf);
+    let broker =
+        Arc::new(core_broker::Memory::new(None, None, &core_broker::Config::new(), Arc::new(core_broker::SystemClock)));
+    let recorded = Arc::new(RecordedBroadcasts::default());
+    (conf.clone(), RestApi::new(recorded.clone(), broker, conf), recorded)
+}
+
 /// The REST API on a server bound to port 0, with a handler recording
 /// broadcasts, whose body reads may take `body_timeout`.
 fn served_api(body_timeout: std::time::Duration) -> (Config, Arc<HttpServer>, SocketAddr, Arc<RecordedBroadcasts>) {
@@ -145,15 +159,7 @@ fn served_api_with(
     body_timeout: std::time::Duration,
     configure: impl FnOnce(&mut Config),
 ) -> (Config, Arc<HttpServer>, SocketAddr, Arc<RecordedBroadcasts>) {
-    let mut conf = Config::new();
-    conf.app_id = "app".into();
-    conf.app_key = "key".into();
-    conf.secret = "secret".into();
-    configure(&mut conf);
-    let broker =
-        Arc::new(core_broker::Memory::new(None, None, &core_broker::Config::new(), Arc::new(core_broker::SystemClock)));
-    let recorded = Arc::new(RecordedBroadcasts::default());
-    let mut api = RestApi::new(recorded.clone(), broker, conf.clone());
+    let (conf, mut api, recorded) = rest_api(configure);
     api.body_timeout = body_timeout;
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler(&conf.api_path(), Arc::new(api).into_handler());
@@ -261,15 +267,30 @@ fn generated_socket_ids_differ() {
 
 /// Signs a REST request as Pusher clients do (`auth_version=1.0`).
 fn signed_target(conf: &Config, method: &str, path: &str, body: Option<&[u8]>) -> String {
+    signed_target_with(conf, method, path, body, &[])
+}
+
+/// Signs a REST request as the official Pusher server libraries do
+/// (pusher-http-node's `createSignedQueryString`): `auth_key`,
+/// `auth_timestamp`, `auth_version` (`1.0`), `body_md5` with a body, and
+/// `params` (which here may also replace those), sorted by key and written
+/// unescaped, then `auth_signature`.
+fn signed_target_with(conf: &Config, method: &str, path: &str, body: Option<&[u8]>, params: &[(&str, &str)]) -> String {
     use md5::Digest as _;
 
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let mut params = format!("auth_key={}&auth_timestamp={ts}&auth_version=1.0", conf.app_key);
+    let mut all = std::collections::BTreeMap::from([
+        ("auth_key".to_owned(), conf.app_key.clone()),
+        ("auth_timestamp".to_owned(), ts.to_string()),
+        ("auth_version".to_owned(), "1.0".to_owned()),
+    ]);
     if let Some(body) = body {
-        params.push_str(&format!("&body_md5={}", hex(&md5::Md5::digest(body))));
+        all.insert("body_md5".to_owned(), hex(&md5::Md5::digest(body)));
     }
-    let signature = Verifier::new(&conf.app_key, &conf.secret).sign(&format!("{method}\n{path}\n{params}"));
-    format!("{path}?{params}&auth_signature={signature}")
+    all.extend(params.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+    let query = all.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+    let signature = Verifier::new(&conf.app_key, &conf.secret).sign(&format!("{method}\n{path}\n{query}"));
+    format!("{path}?{query}&auth_signature={signature}")
 }
 
 /// Hands broadcasts straight back to the node (a single-node pub/sub).
@@ -1189,6 +1210,105 @@ fn deviation_d203_cache_channels_are_refused() {
     app.trigger("public-cache", "marker");
     assert_eq!(r#"{"event":"marker","data":"{}","channel":"public-cache"}"#, recv(&mut a));
     assert_eq!(Vec::<String>::new(), app.users("presence-cache-x"));
+}
+
+// --- D-204: REST API requests ---
+
+/// Serves one request with [`RestApi::handle`]: the status and the body.
+fn call(api: &RestApi, method: &str, target: &str, body: &[u8]) -> (u16, String) {
+    let req = http::Request::builder()
+        .method(method)
+        .uri(target)
+        .body(Box::new(Cursor::new(body.to_vec())) as Box<dyn Read + Send>)
+        .unwrap();
+    let res = api.handle(req);
+    (res.status().as_u16(), String::from_utf8(res.into_body()).unwrap())
+}
+
+/// Pins D-204: a REST request is served only when `auth_key` is the
+/// application key, `auth_version` is `1.0`, every query parameter is signed
+/// (keys sorted) and the query parses, and only at `POST .../events`,
+/// `POST .../batch_events` and `GET .../channels/<channel>/users`; other
+/// paths are 404.
+#[test]
+fn deviation_d204_rest_requests_are_checked_as_pusher_defines() {
+    let (conf, api, recorded) = rest_api(|_| {});
+    let event = br#"{"name":"e","channel":"chat","data":"{}"}"#;
+    let post = |path: &str, params: &[(&str, &str)]| {
+        call(&api, "POST", &signed_target_with(&conf, "POST", path, Some(event), params), event).0
+    };
+    let get = |path: &str, params: &[(&str, &str)]| {
+        call(&api, "GET", &signed_target_with(&conf, "GET", path, None, params), b"").0
+    };
+    let users = "/apps/app/channels/presence-room/users";
+
+    assert_eq!(200, post("/apps/app/events", &[]));
+    assert_eq!(200, get(users, &[]));
+    assert_eq!(200, get(users, &[("info", "user_count")]));
+    assert_eq!(200, get(users, &[("filter_by_prefix", "presence-"), ("info", "user_count,subscription_count")]));
+
+    assert_eq!(401, post("/apps/app/events", &[("auth_key", "another-key")]), "another key");
+    assert_eq!(401, post("/apps/app/events", &[("auth_version", "2.0")]), "another version");
+    let unsigned = format!("{}&info=user_count", signed_target(&conf, "POST", "/apps/app/events", Some(event)));
+    assert_eq!(401, call(&api, "POST", &unsigned, event).0, "a parameter left out of the signature");
+    let unsigned = format!("{}&info=user_count", signed_target(&conf, "GET", users, None));
+    assert_eq!(401, call(&api, "GET", &unsigned, b"").0, "a parameter left out of the signature");
+    let signed = signed_target(&conf, "POST", "/apps/app/events", Some(event));
+    for pair in ["a;b=1", "x=%zz"] {
+        assert_eq!(401, call(&api, "POST", &format!("{signed}&{pair}"), event).0, "the query pair {pair}");
+    }
+
+    for path in ["/apps/app/anything", "/apps/app/channels/batch_events", "/apps/app/events/more", "/apps/app/"] {
+        assert_eq!(404, post(path, &[]), "POST {path}");
+    }
+    for path in ["/apps/app/more/channels/presence-room/users", "/apps/app/channels", "/apps/app/events"] {
+        assert_eq!(404, get(path, &[]), "GET {path}");
+    }
+    assert_eq!(1, recorded.0.lock().unwrap().len(), "only the first event is broadcast");
+}
+
+/// Pins D-204: an event names at most 100 channels (`channels`), in
+/// `POST .../events` and in each event of a batch; more is a 400 and nothing
+/// of the request is broadcast.
+#[test]
+fn deviation_d204_an_event_names_at_most_100_channels() {
+    let (conf, api, recorded) = rest_api(|_| {});
+    let channels = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    let post = |path: &str, body: Value| {
+        let body = body.to_string();
+        call(&api, "POST", &signed_target(&conf, "POST", path, Some(body.as_bytes())), body.as_bytes())
+    };
+
+    let event = |n: usize| json!({"name": "e", "channels": channels(n), "data": "{}"});
+    assert_eq!(200, post("/apps/app/events", event(100)).0);
+    assert_eq!(100, recorded.0.lock().unwrap().len());
+
+    let too_many = (400, "Too many channels (101 > 100)".to_owned());
+    assert_eq!(too_many, post("/apps/app/events", event(101)));
+    let batch = json!({"batch": [{"name": "e", "channel": "chat", "data": "{}"}, event(101)]});
+    assert_eq!(too_many, post("/apps/app/batch_events", batch));
+    assert_eq!(100, recorded.0.lock().unwrap().len());
+}
+
+/// With `max_body_size` 0 or below, every request body is too large: a
+/// signed event is answered 413 and not broadcast, on the server as through
+/// [`RestApi::handle`].
+#[test]
+fn a_max_body_size_of_zero_or_less_refuses_every_body() {
+    let body = br#"{"name":"e","channel":"chat","data":"{}"}"#;
+    for max in [0, -1, i64::MIN] {
+        let (conf, api, recorded) = rest_api(|conf| conf.max_body_size = max);
+        let target = signed_target(&conf, "POST", "/apps/app/events", Some(body));
+        assert_eq!(413, call(&api, "POST", &target, body).0, "{max}");
+        assert!(recorded.0.lock().unwrap().is_empty());
+
+        let (conf, server, addr, recorded) =
+            served_api_with(crate::server::BODY_READ_TIMEOUT, |conf| conf.max_body_size = max);
+        let target = signed_target(&conf, "POST", "/apps/app/events", Some(body));
+        assert_eq!(413, request(addr, &format!("POST {target} HTTP/1.1\r\nHost: x"), body).status, "{max}");
+        assert!(recorded.0.lock().unwrap().is_empty());
+        server.shutdown();
+    }
 }
 
 // --- D-205: the socket id is the server's ---

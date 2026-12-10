@@ -86,6 +86,14 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- **Breaking:** The Pusher REST API serves only `POST /apps/<app_id>/events`,
+  `POST /apps/<app_id>/batch_events` and `GET /apps/<app_id>/channels/<channel>/users`; other paths
+  answer `404`. A request answers `401` unless `auth_key` is the application key, `auth_version`
+  is `1.0` and every query parameter is signed, as the Pusher HTTP API defines. An event names at
+  most 100 channels (`400` above). Affected: REST clients that post to other paths (now `404`), or
+  that sign with another key or version or leave a query parameter unsigned (now `401`); sign with
+  the application key as `auth_key`, `auth_version=1.0` and every query parameter, and post events
+  to `/events` or `/batch_events`. The official Pusher server libraries need no change (D-204).
 - **Breaking:** `--request_id_as_session_id` no longer applies to Pusher connections: their socket
   id is always one the server generates, and a valid `X-Request-ID` is logged as the session's
   `request_id`. Affected: setups that chose Pusher socket ids through `X-Request-ID`; read the

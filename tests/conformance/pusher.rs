@@ -210,7 +210,7 @@ fn signed_bytes_target(method: &str, path: (&str, &[u8]), params: &[(&str, &str,
 }
 
 /// regression-for: pusher/http_test.go#TestHttpHandler/Handles_broadcasts
-/// note: A REST request whose query values are not valid UTF-8 once decoded (`auth_version=%FF`) is signed over the decoded bytes, as Go reads them: the event is broadcast. Cabby 0.5.9 took such a value as missing, so the signature did not match (401).
+/// note: A REST request whose query values are not valid UTF-8 once decoded (`%FF`) is signed over the decoded bytes, as Go reads them: the event is broadcast. Cabby 0.5.9 took such a value as missing, so the signature did not match (401). Deviation D-204: on Cabby the test sends the value as `info` (every query parameter is signed, and `auth_version=%FF` is answered 401); on the reference it sends it as `auth_version`.
 #[test]
 fn rest_api_query_values_that_are_not_utf8_are_signed_as_bytes() {
     let sut = start(&[]);
@@ -221,14 +221,24 @@ fn rest_api_query_values_that_are_not_utf8_are_signed_as_bytes() {
     let payload = events_payload();
     let (ts, md5) = (now_timestamp(), md5_hex(&payload));
     let path = events_path();
-    let params: [(&str, &str, &[u8]); 4] = [
-        ("auth_key", KEY, KEY.as_bytes()),
-        ("auth_timestamp", &ts, ts.as_bytes()),
-        ("auth_version", "%FF", b"\xff"),
-        ("body_md5", &md5, md5.as_bytes()),
-    ];
-    let target = signed_bytes_target("POST", (&path, path.as_bytes()), &params);
-    let res = api(&sut, "POST", &target, &payload);
+    let target = |version: (&str, &[u8]), info: Option<(&str, &[u8])>| {
+        let mut params: Vec<(&str, &str, &[u8])> = vec![
+            ("auth_key", KEY, KEY.as_bytes()),
+            ("auth_timestamp", &ts, ts.as_bytes()),
+            ("auth_version", version.0, version.1),
+            ("body_md5", &md5, md5.as_bytes()),
+        ];
+        params.extend(info.map(|(encoded, decoded)| ("info", encoded, decoded)));
+        signed_bytes_target("POST", (&path, path.as_bytes()), &params)
+    };
+    let not_utf8: (&str, &[u8]) = ("%FF", b"\xff");
+    let signed = if cabby() {
+        assert_eq!(401, api(&sut, "POST", &target(not_utf8, None), &payload).status);
+        target(("1.0", b"1.0"), Some(not_utf8))
+    } else {
+        target(not_utf8, None)
+    };
+    let res = api(&sut, "POST", &signed, &payload);
     assert_eq!(200, res.status, "{}", res.text());
     assert!(recv(&mut ws).contains("hello world"));
 }

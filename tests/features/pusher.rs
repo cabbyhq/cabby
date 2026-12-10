@@ -113,6 +113,7 @@ fn pusher_private() {
 /// note: wait_all barriers become sequential steps; channel users polled once per second, at most 6 times (inherent polling)
 /// note: --pusher_api_port gets a reserved port with the server start, which waits until it listens and is retried on new ports if one is taken (upstream: the fixed port 8087)
 /// note: Deviation D-205: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)
+/// note: Deviation D-204: the channel users request carries the application key as `auth_key`
 /// The two `wait_all` barriers order the clients: the second connects after
 /// the first has joined. The channel users are then polled over the REST API
 /// once per second, at most 6 times (upstream: `sleep 1` per poll until both
@@ -172,7 +173,7 @@ fn pusher_presence() {
         if attempt > 0 {
             std::thread::sleep(Duration::from_secs(1));
         }
-        let users = get_channel_users("my-test-id", "detox", "oaugc1", "presence-test", |method, target| {
+        let users = get_channel_users("my-test-id", "ballard", "oaugc1", "presence-test", |method, target| {
             let res = raw_http::request(local(api_port), method, target, &[], None).expect("channel users request");
             (res.status, res.body)
         });

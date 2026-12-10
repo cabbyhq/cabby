@@ -62,25 +62,35 @@ export async function startAuthEndpoint() {
 
 /**
  * A request to the Pusher REST API of `cabby`, signed as the Pusher server
- * libraries sign it (`auth_version=1.0`). Returns the response's JSON body.
+ * libraries sign it (pusher-http-node's `createSignedQueryString`):
+ * `auth_key`, `auth_timestamp`, `auth_version=1.0`, `body_md5` with a body and
+ * the query `params`, sorted by key and written unescaped. `unsigned` query
+ * parameters are added after the signature. Returns the response.
  */
-async function rest(cabby, method, path, body) {
-  const params = {
+export function signedRequest(cabby, method, path, { body, params = {}, unsigned = {} } = {}) {
+  const signed = {
     auth_key: APP_KEY,
     auth_timestamp: Math.floor(Date.now() / 1000),
     auth_version: '1.0',
     ...(body && { body_md5: createHash('md5').update(body).digest('hex') }),
+    ...params,
   };
-  const query = Object.keys(params)
+  const query = Object.keys(signed)
     .sort()
-    .map((key) => `${key}=${params[key]}`)
+    .map((key) => `${key}=${signed[key]}`)
     .join('&');
   const signature = hmac(APP_SECRET, `${method}\n${path}\n${query}`);
-  const res = await fetch(`${cabby.url}${path}?${query}&auth_signature=${signature}`, {
+  const extra = Object.entries(unsigned).map(([key, value]) => `&${key}=${value}`).join('');
+  return fetch(`${cabby.url}${path}?${query}&auth_signature=${signature}${extra}`, {
     method,
     body,
     headers: body ? { 'content-type': 'application/json' } : {},
   });
+}
+
+/** {@link signedRequest} that expects a 2xx answer; returns the response's JSON body. */
+async function rest(cabby, method, path, body, params) {
+  const res = await signedRequest(cabby, method, path, { body, params });
   if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${await res.text()}`);
   return res.json();
 }
@@ -94,8 +104,11 @@ export function trigger(cabby, channel, name, data = {}, socketId = undefined) {
   return rest(cabby, 'POST', `/apps/${APP_ID}/events`, JSON.stringify(event));
 }
 
-/** The sorted user ids of the presence `channel`, from the REST API. */
-export async function presenceUserIds(cabby, channel) {
-  const { users } = await rest(cabby, 'GET', `/apps/${APP_ID}/channels/${channel}/users`);
+/**
+ * The sorted user ids of the presence `channel`, from the REST API, with the
+ * query `params` if given.
+ */
+export async function presenceUserIds(cabby, channel, params) {
+  const { users } = await rest(cabby, 'GET', `/apps/${APP_ID}/channels/${channel}/users`, undefined, params);
   return users.map((user) => user.id).sort();
 }

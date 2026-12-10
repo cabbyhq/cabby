@@ -31,7 +31,7 @@ pub use request::{
     HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, SharedHeadersExtractor, fetch_uid,
     health_handler, query_param, query_param_utf8, write_cors_headers,
 };
-pub(crate) use request::{logged_protocols, percent_decode, query_get};
+pub(crate) use request::{logged_protocols, percent_decode};
 #[cfg(test)]
 pub(crate) use response_writer::channel_response_with_limits;
 pub use response_writer::{
