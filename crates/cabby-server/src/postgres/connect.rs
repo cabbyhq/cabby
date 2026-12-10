@@ -271,12 +271,13 @@ fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
         // tokio-postgres reads the user info up to the first `@`: one left
         // before the query means the hosts or database it reads may be part of
         // the password; so may they when the user info read holds a query
-        // with a `password=` (an `@` in its value), and when user info was
-        // read and the query holds an `@` (`?host=` or `?dbname=` may be part
-        // of the password then).
+        // with a `password=` (an `@` in its value), and when the query holds
+        // an `@` (`?host=` or `?dbname=` may be part of the password then,
+        // also when no user info was read: `alice:4821?host=Zp9L@db` reads as
+        // host `alice`, port `4821`).
         hidden = base.contains('@')
             || (lenient && userinfo.is_some_and(|u| u.contains("password=")))
-            || (userinfo.is_some() && query.is_some_and(|q| q.contains('@')));
+            || query.is_some_and(|q| q.contains('@'));
         let mut kept = Vec::new();
         for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1554,7 +1555,8 @@ mod tests {
     #[test]
     fn credentials_in_the_query_stay_out_of_the_host() {
         let s = spec("postgres://db/app?user=u&password=s3cret@x").unwrap();
-        assert_eq!("db:5432/app", s.description);
+        // An `@` in the query: what it names may be part of a password (D-206).
+        assert_eq!("***", s.description);
         assert_eq!(Some(&b"s3cret@x"[..]), s.config.get_password());
         assert_eq!(Some("u"), s.config.get_user());
     }

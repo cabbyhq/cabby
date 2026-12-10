@@ -581,6 +581,9 @@ fn deviation_d206_postgres_and_rpc_cases_written_out() {
     assert_eq!("***", description("postgres://db/app?user=alice&password=Qx7m@Zp9L&a=wK4j"));
     assert_eq!("db:5432/app", description("postgres://alice:4821/6@s3cret@db:5432/app"));
     assert_eq!("db:5432/app", description("postgres://alice:pw@db:5432/app"));
+    // No user info read (`alice`, port 4821), but the query names a host
+    // that may hold the rest of the password.
+    assert_eq!("***", description("postgres://alice:4821?host=Zp9LwK4j@db:5432/app"));
     // Without an `@`, the URL reads as host `alice`, port 4821 and database
     // `s3cret`, as `postgres://db:5432/app` reads: it is shown as such.
     assert_eq!("alice:4821/s3cret", description("postgres://alice:4821/s3cret"));
