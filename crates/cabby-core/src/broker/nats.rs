@@ -1655,6 +1655,22 @@ async fn fetch_bucket_with_ttl(
     ttl: Duration,
     new_ttl: NewTtl,
 ) -> Result<kv::Store, BrokerError> {
+    fetch_bucket_updating(js, key, ttl, new_ttl, update_bucket_ttl).await
+}
+
+/// [`fetch_bucket_with_ttl`], whose TTL updates `update` makes (as
+/// [`update_bucket_ttl`]).
+async fn fetch_bucket_updating(
+    js: &jetstream::Context,
+    key: &str,
+    ttl: Duration,
+    new_ttl: NewTtl,
+    update: impl AsyncFn(
+        &jetstream::Context,
+        &kv::bucket::Status,
+        Duration,
+    ) -> Result<(), jetstream::context::UpdateStreamError>,
+) -> Result<kv::Store, BrokerError> {
     loop {
         if let Some(store) = create_bucket(js, key, ttl).await? {
             return Ok(store);
@@ -1670,7 +1686,7 @@ async fn fetch_bucket_with_ttl(
             let old_ttl = go_duration(status.max_age());
             log_info!(log(), "bucket TTL has been changed, updating the bucket", "bucket" => key,
                 "old_ttl" => old_ttl.as_str(), "ttl" => go_duration(ttl));
-            let Err(e) = update_bucket_ttl(js, &status, ttl).await else { return Ok(bucket) };
+            let Err(e) = update(js, &status, ttl).await else { return Ok(bucket) };
             match after_failed_update(&e.kind(), status.max_age(), ttl) {
                 AfterFailedUpdate::CreateAgain => continue,
                 AfterFailedUpdate::Keep => {
@@ -2661,21 +2677,29 @@ mod tests {
 
     /// Pins D-214 on the NATS server at `CABBY_TEST_NATS_URL` (skipped
     /// without it): a bucket deleted between the read of its status and its
-    /// update is reported missing, and created again.
+    /// update is reported missing, and the fetch creates it again and hands
+    /// out the new bucket.
     #[test]
     fn deviation_d214_a_bucket_deleted_meanwhile_is_created_again() {
         let Some(buckets) = TestBuckets::new(&["gone"]) else { return };
-        let (gone, created) = buckets.rt.block_on(async {
-            let name = &buckets.names[0];
-            let kv = fetch_bucket_with_ttl(&buckets.js, name, Duration::from_secs(330), NewTtl::Update).await.unwrap();
-            let status = kv.status().await.expect("its status");
-            buckets.js.delete_key_value(name).await.expect("deleted");
-            let gone = update_bucket_ttl(&buckets.js, &status, Duration::from_secs(90)).await.map_err(|e| e.kind());
-            fetch_bucket_with_ttl(&buckets.js, name, Duration::from_secs(90), NewTtl::Update).await.unwrap();
-            (gone, buckets.config(name).await.max_age)
+        let (gone, fetched, created) = buckets.rt.block_on(async {
+            let (js, name) = (&buckets.js, buckets.names[0].as_str());
+            fetch_bucket_with_ttl(js, name, Duration::from_secs(330), NewTtl::Update).await.unwrap();
+            let gone = Mutex::new(Vec::new());
+            let delete_first = async |js: &jetstream::Context, status: &kv::bucket::Status, ttl| {
+                js.delete_key_value(name).await.expect("deleted");
+                let updated = update_bucket_ttl(js, status, ttl).await;
+                lock(&gone).push(updated.as_ref().map_err(|e| e.kind()).copied());
+                updated
+            };
+            let kv = fetch_bucket_updating(js, name, Duration::from_secs(90), NewTtl::Update, delete_first).await;
+            let kv = kv.expect("a bucket");
+            kv.put("k", "1".into()).await.expect("put");
+            let fetched = kv.get("k").await.expect("get");
+            (gone.into_inner().unwrap(), fetched, buckets.config(name).await.max_age)
         });
-        assert_eq!(Err(jetstream::context::CreateStreamErrorKind::NotFound), gone);
-        assert_eq!(Duration::from_secs(90), created);
+        assert_eq!(vec![Err(jetstream::context::CreateStreamErrorKind::NotFound)], gone, "updated once");
+        assert_eq!((Some("1".into()), Duration::from_secs(90)), (fetched, created));
     }
 
     /// Pins D-214 through the broker's start: a server that starts with a
