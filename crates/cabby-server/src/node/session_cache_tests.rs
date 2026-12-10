@@ -3075,6 +3075,19 @@ fn deviation_d084_an_acknowledged_remote_disconnect_is_kept_before_it_is_deliver
     assert!(frames.contains(&r#"{"type":"disconnect","reason":"remote","reconnect":true}"#.to_owned()), "{frames:?}");
 }
 
+/// D-084 covers remote disconnects that name identifiers: a payload that is
+/// not a broadcast, and a `disconnect` whose payload is not a remote
+/// disconnect, are answered with success (the node logs and counts the
+/// first; each server logs the second), and write nothing to the broker.
+#[test]
+fn deviation_d084_a_payload_that_is_not_a_remote_disconnect_keeps_nothing() {
+    let rig = rig();
+    for payload in [&br#""not a broadcast""#[..], br#"{"command":"disconnect","payload":"garbage"}"#] {
+        assert_eq!(Ok(()), rig.node.handle_acknowledged_broadcast(payload), "{}", String::from_utf8_lossy(payload));
+    }
+    assert!(lock(&rig.broker.revocations).is_empty());
+}
+
 /// Pins D-084: a remote disconnect that an endpoint answers for and the
 /// broker cannot keep is delivered all the same (its sessions are
 /// disconnected now, and the server records it), and the endpoint is told
