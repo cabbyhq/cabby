@@ -48,8 +48,10 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   Address parsing and error texts follow upstream. IPv6 addresses are given in brackets
   (`nats://[::1]:4222`); the file holds the bare host, and routes and gateway URLs as given.
 - **Startup:** `start` spawns `nats-server -c <file>` and waits up to 5 s
-  (upstream `serverStartTimeout`) for the port to accept TCP connections (on `127.0.0.1` when
-  the host is empty, which listens on every interface). The NATS broker and pub/sub connect to
+  (upstream `serverStartTimeout`) for the port to answer with the server's `INFO` line, which
+  names the server started (on `127.0.0.1` when the host is empty, which listens on every
+  interface). Another process answering there fails the start: the error says the address is in
+  use, with the server's output. The NATS broker and pub/sub connect to
   such an address (`--enats_addr=nats://:4222`) on `127.0.0.1` too: a NATS server URL without a
   host, in `--nats_servers` as well, names this machine. If the process
   exits early, the error includes its output. As upstream does, `start` doesn't wait for
@@ -87,11 +89,16 @@ same host can connect to it and publish, as to the HTTP broadcast endpoint witho
 Credentials in the address are required of every client (D-217):
 
 - `--enats_addr=nats://<token>@0.0.0.0:4222` requires the token; `nats://<user>:<password>@...` a
-  user and a password. Percent-escape `@`, `:` and `/` in them (`%40`, `%3A`, `%2F`).
-- Credentials the server would not require stop the start: an empty token (`nats://@host:port`),
-  or a password with an empty user (`nats://:<password>@host:port`). So does a token or password
-  that starts as a bcrypt hash does (`$2a$10$`, `$2y$11$`), which the server would compare clients'
-  credentials with as with a hash. The error names the address without its credentials.
+  user and a password. Percent-escape `@`, `:`, `/`, `,` and spaces in them (`%40`, `%3A`, `%2F`,
+  `%2C`, `%20`).
+- These stop the start, with an error that names the address without its credentials:
+  - credentials that cannot be read: an `@` in the address, but an unescaped `,` or space before it;
+  - credentials the server would not require: an empty token (`nats://@host:port`), or a password
+    with an empty user (`nats://:<password>@host:port`);
+  - a token or password that begins like a bcrypt hash (`$2a$10$…`, `$2y$11$…`), which the server
+    would compare clients' credentials with as with a hash.
+
+  Escape the character, or choose another token or password.
 - If Cabby's own clients are refused (`authorization violation`, for example a `--nats_servers`
   without the address's credentials), they keep trying and log a warning at most once a minute
   ([`docs/nats.md`](nats.md#embedded-nats)).

@@ -106,9 +106,10 @@ pub fn started_message(service_addr: &str) -> String {
 }
 
 /// The credentials of the service address `addr`, which the server requires
-/// of clients (D-217); none without. Credentials the server would not
-/// require (an empty token, a password with an empty user) or would read as
-/// a bcrypt hash are an error, which names no secret.
+/// of clients (D-217); none without. Credentials that cannot be read (an `@`
+/// in the address, but a `,` or a space not escaped before it), that the
+/// server would not require (an empty token, a password with an empty user)
+/// or would read as a bcrypt hash are an error, which names no secret.
 fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
     let refused = |why: &str| {
         EnatsError(format!(
@@ -118,6 +119,11 @@ fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
     };
     let credentials = url_credentials(addr);
     let secret = match &credentials {
+        None if addr.contains('@') => {
+            return Err(refused(
+                "they cannot be read; percent-escape `@`, `:`, `/`, `,` and spaces in them (%40, %3A, %2F, %2C, %20)",
+            ));
+        }
         None => return Ok(None),
         Some(Credentials::Token(token)) if token.is_empty() => {
             return Err(refused("the token is empty, and the server would take clients without one"));
@@ -129,18 +135,20 @@ fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
     };
     if is_bcrypt_hash(secret) {
         return Err(refused(
-            "it starts as a bcrypt hash does ($2a$10$...), and the server would compare clients' credentials \
+            "it begins like a bcrypt hash ($2a$10$...), and the server would compare clients' credentials \
              with it as with a hash",
         ));
     }
     Ok(credentials)
 }
 
-/// Whether nats-server reads `secret` as a bcrypt hash: `$2`, an optional
-/// `a`, `b`, `x` or `y`, `$`, two digits and `$` (its `^\$2[abxy]?\$\d{2}\$`).
+/// Whether nats-server reads `secret` as a bcrypt hash: `$2`, then `a`, `b`,
+/// `x` or `y`, `$`, two digits and `$` (`$2a$10$...`). nats-server 2.15
+/// reads `$2$04$...`, without the letter, as a plain secret.
 fn is_bcrypt_hash(secret: &str) -> bool {
-    let Some(rest) = secret.strip_prefix("$2") else { return false };
-    let rest = rest.strip_prefix(['a', 'b', 'x', 'y']).unwrap_or(rest);
+    let Some(rest) = secret.strip_prefix("$2").and_then(|r| r.strip_prefix(['a', 'b', 'x', 'y'])) else {
+        return false;
+    };
     let bytes = rest.as_bytes();
     bytes.len() >= 4 && bytes[0] == b'$' && bytes[1..3].iter().all(u8::is_ascii_digit) && bytes[3] == b'$'
 }
@@ -295,13 +303,48 @@ fn connect_host(host: &str) -> &str {
     }
 }
 
-/// Whether a server listening on `host` and `port` accepts connections, on
-/// any address `host` resolves to: nats-server given a host name listens on
-/// one of them (`localhost`: its IPv4 address), not always the first.
-fn accepts_connections(host: &str, port: u16) -> bool {
-    (connect_host(host), port)
-        .to_socket_addrs()
-        .is_ok_and(|mut addrs| addrs.any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()))
+/// Who answers on `host` and `port`, on any address `host` resolves to
+/// (nats-server given a host name listens on one of them, `localhost` its
+/// IPv4 address, not always the first): the server named `name`, which has
+/// read its configuration since the name comes from it; another process; or
+/// nothing.
+fn listener(host: &str, port: u16, name: &str) -> Listener {
+    let Ok(addrs) = (connect_host(host), port).to_socket_addrs() else { return Listener::None };
+    let mut found = Listener::None;
+    for addr in addrs {
+        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else { continue };
+        if info_names(&stream, name) {
+            return Listener::Ours;
+        }
+        found = Listener::Foreign;
+    }
+    found
+}
+
+/// Who answers on a server's client address ([`listener`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    None,
+    /// The server started: its `INFO` line names it.
+    Ours,
+    /// Another process, NATS server or not.
+    Foreign,
+}
+
+/// How long a readiness probe waits for the `INFO` line a NATS server
+/// sends to every client as it connects.
+const INFO_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Whether the first line read from `stream` is a NATS `INFO` line whose
+/// `server_name` is `name`.
+fn info_names(stream: &TcpStream, name: &str) -> bool {
+    let _ = stream.set_read_timeout(Some(INFO_TIMEOUT));
+    let mut line = String::new();
+    BufReader::new(stream.take(64 * 1024)).read_line(&mut line).is_ok()
+        && line
+            .strip_prefix("INFO ")
+            .and_then(|info| serde_json::from_str::<serde_json::Value>(info.trim()).ok())
+            .is_some_and(|info| info["server_name"] == name)
 }
 
 /// `host:port`, with an IPv6 host in brackets (Go `net.JoinHostPort`).
@@ -615,6 +658,18 @@ impl OutputTail {
     }
 }
 
+impl Running {
+    /// What a failed start says when another process answered on the
+    /// server's address.
+    fn in_use_note(&self, in_use: bool) -> String {
+        if in_use {
+            format!(" ({} is in use by another process)", join_host_port(&self.host, self.port))
+        } else {
+            String::new()
+        }
+    }
+}
+
 type ExitHandler = Box<dyn Fn(EnatsError) + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -835,9 +890,9 @@ impl Service {
             let _ = self.shutdown();
             return Err(e);
         }
-        // The server has read its configuration, and reads it again only to
-        // reload it, which Cabby never asks for: the file, which may hold
-        // credentials, goes now (D-217).
+        // The server answered with the name from its configuration, so it has
+        // read it, and reads it again only to reload it, which Cabby never
+        // asks for: the file, which may hold credentials, goes now (D-217).
         if let Some(r) = lock(&self.running).as_ref() {
             let _ = std::fs::remove_file(&r.conf_path);
         }
@@ -890,9 +945,15 @@ impl Service {
         drop(spawned);
     }
 
-    /// Waits until the server accepts connections (upstream `WaitReady`).
+    /// Waits until the server answers on its address (upstream `WaitReady`):
+    /// until a client gets its `INFO` line, which names the server started
+    /// (so it has read its configuration), not another process.
     pub fn wait_ready(&self) -> Result<(), EnatsError> {
         let deadline = Instant::now() + SERVER_START_TIMEOUT;
+        let name = self.server_name();
+        // Whether another process answered on the address: the server cannot
+        // listen there, and exits (or is never reached there).
+        let mut in_use = false;
         loop {
             {
                 let mut running = lock(&self.running);
@@ -901,17 +962,21 @@ impl Service {
                 };
                 if let Ok(Some(status)) = r.child.try_wait() {
                     let out = lock(&r.output).text(OUTPUT_LIMIT);
-                    return Err(EnatsError(format!("failed to start NATS server: exited with {status}\n{out}")));
+                    let note = r.in_use_note(in_use);
+                    return Err(EnatsError(format!("failed to start NATS server{note}: exited with {status}\n{out}")));
                 }
-                if accepts_connections(&r.host, r.port) {
-                    return Ok(());
+                match listener(&r.host, r.port, &name) {
+                    Listener::Ours => return Ok(()),
+                    Listener::Foreign => in_use = true,
+                    Listener::None => {}
                 }
-            }
-            if Instant::now() >= deadline {
-                return Err(EnatsError(format!(
-                    "failed to start NATS server within {} seconds",
-                    SERVER_START_TIMEOUT.as_secs()
-                )));
+                if Instant::now() >= deadline {
+                    let secs = SERVER_START_TIMEOUT.as_secs();
+                    return Err(EnatsError(format!(
+                        "failed to start NATS server within {secs} seconds{}",
+                        r.in_use_note(in_use)
+                    )));
+                }
             }
             std::thread::sleep(PROBE_INTERVAL);
         }
@@ -1298,6 +1363,19 @@ mod tests {
         assert!(!e.contains("s3cr"), "{e}");
     }
 
+    /// A listener on `127.0.0.1` that sends each client `first`, as a NATS
+    /// server sends its `INFO` line; its port.
+    fn answering(first: String) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let _ = std::io::Write::write_all(&mut &client, first.as_bytes());
+            }
+        });
+        port
+    }
+
     /// The server is found ready on any address its host resolves to:
     /// nats-server given `localhost` listens on its IPv4 address only, which
     /// may come after `::1`. Only the first address used to be probed, and
@@ -1305,11 +1383,48 @@ mod tests {
     /// is reached on the loopback address.
     #[test]
     fn readiness_is_probed_on_every_address_of_the_host() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = answering("INFO {\"server_name\":\"enats-a1b\",\"port\":4222}\r\n".into());
         for host in ["localhost", "127.0.0.1", "0.0.0.0", ""] {
-            assert!(accepts_connections(host, port), "{host:?}");
+            assert_eq!(Listener::Ours, listener(host, port, "enats-a1b"), "{host:?}");
         }
+    }
+
+    /// Pins D-217: a server is ready once its `INFO` line names it; a NATS
+    /// server of another name, or a process that sends something else or
+    /// nothing, is another process on the address.
+    #[test]
+    fn deviation_d217_readiness_tells_the_server_from_another_process() {
+        assert_eq!(
+            Listener::Foreign,
+            listener("127.0.0.1", answering("INFO {\"server_name\":\"other\"}\r\n".into()), "mine")
+        );
+        assert_eq!(Listener::Foreign, listener("127.0.0.1", answering("HTTP/1.1 400 Bad Request\r\n".into()), "mine"));
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        assert_eq!(Listener::Foreign, listener("127.0.0.1", silent.local_addr().unwrap().port(), "mine"));
+        assert_eq!(Listener::None, listener("127.0.0.1", free_port(), "mine"));
+    }
+
+    /// Pins D-217: a start on an address another process listens on fails
+    /// with an error that says so, and with the server's own (the address in
+    /// use); the configuration file the server could not use goes too.
+    #[test]
+    fn deviation_d217_a_start_on_an_address_in_use_says_so() {
+        let Some((bin, _turn)) = real_server() else { return };
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let service =
+            Service::new(&Config { service_addr: format!("nats://s3cr3t@127.0.0.1:{port}"), ..Config::new() });
+        let err = service.start_with(&bin).expect_err("the address is in use").to_string();
+        assert!(err.contains(&format!("127.0.0.1:{port} is in use by another process")), "{err}");
+        assert!(err.contains("address already in use"), "{err}");
+        let prefix = format!("cabby-enats-{}-{port}-", std::process::id());
+        let left = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .count();
+        assert_eq!(0, left, "no configuration file is left");
+        drop(taken);
     }
 
     /// The URL this process connects to (JetStream readiness): an IPv6 host
@@ -1401,9 +1516,12 @@ mod tests {
         assert_eq!(name, service.server_name());
     }
 
-    /// Real servers started at once slow each other past the bounds of these
-    /// tests (JetStream readiness, a client's 1 s connection timeout) on a
-    /// busy machine: the tests that run one take turns ([`real_server`]).
+    /// The tests that run a real server take turns ([`real_server`]). Each
+    /// picks a port with [`free_port`], which is free again until its server
+    /// binds it: tests run at once could be given the same port, and one of
+    /// their servers would fail to start, its address in use. (Before
+    /// readiness checked the server's name, such a server was taken for
+    /// ready, and its configuration file removed before it was read.)
     static REAL_SERVER_TURN: Mutex<()> = Mutex::new(());
 
     /// [`test_server_binary`], and the turn to run it, held until the test ends.
@@ -1508,12 +1626,19 @@ mod tests {
             ("nats://:Qx7mZp9@0.0.0.0:4222", "the user is empty"),
             ("nats://$2a$10$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
             ("nats://alice:$2y$11$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
-            ("nats://alice:$2$04$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
+            ("nats://$2x$04$Qx7mZp9@0.0.0.0:4222", "bcrypt"),
+            ("nats://Qx7m,Zp9Lw@0.0.0.0:4222", "cannot be read"),
+            ("nats://alice:Qx7m,Zp9Lw@0.0.0.0:4222", "cannot be read"),
+            ("nats://Qx7m Zp9Lw@0.0.0.0:4222", "cannot be read"),
+            ("nats://alice:Qx7m Zp9Lw@0.0.0.0:4222", "cannot be read"),
         ] {
             let err = conf(addr).expect_err(addr).to_string();
-            assert!(err.contains(why) && err.contains("0.0.0.0:4222") && !err.contains("Qx7m"), "{addr}: {err}");
+            let named = err.contains("Qx7m") || err.contains("Zp9");
+            assert!(err.contains(why) && err.contains("0.0.0.0:4222") && !named, "{addr}: {err}");
         }
-        for secret in ["$2a$1x$", "$2c$10$", "$2a$10", "x$2a$10$", "$3a$10$"] {
+        let text = conf("nats://Qx7m%2CZp9%20Lw@127.0.0.1:4222").unwrap();
+        assert!(text.contains(r#"token: "Qx7m,Zp9 Lw""#), "escaped, they are read: {text}");
+        for secret in ["$2$04$abc", "$2a$1x$", "$2c$10$", "$2a$10", "x$2a$10$", "$3a$10$"] {
             assert!(!is_bcrypt_hash(secret), "{secret}");
         }
         assert!(
@@ -2141,16 +2266,18 @@ mod tests {
     fn concurrent_starts_run_one_server() {
         use std::os::unix::fs::PermissionsExt;
 
-        // The fake server is ready at once: the test accepts its connections.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || listener.incoming().for_each(drop));
+        // The fake server is ready at once: the test answers for it.
+        let port = answering("INFO {\"server_name\":\"enats-concurrent\"}\r\n".into());
         let dir = scratch("concurrent-starts");
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("nats-server");
         std::fs::write(&bin, "#!/bin/sh\nexec sleep 10\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let service = Service::new(&Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() });
+        let service = Service::new(&Config {
+            name: "enats-concurrent".into(),
+            service_addr: format!("nats://127.0.0.1:{port}"),
+            ..Config::new()
+        });
 
         for _ in 0..10 {
             let both = std::sync::Barrier::new(2);
