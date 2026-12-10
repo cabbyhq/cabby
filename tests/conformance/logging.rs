@@ -187,25 +187,30 @@ const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 /// Go's lines that Cabby writes differently, each with Cabby's: in the public
 /// mode with every origin allowed, the public mode warning says so; the
 /// broadcast endpoint and the API without authorization are announced at
-/// warn level, with what they accept.
-const CABBY_LINES: &[(&str, &str)] = &[
+/// warn level, with what they accept, and the broadcast endpoint without a
+/// secret says it listens on the loopback address only (D-207).
+const CABBY_LINES: &[(&str, &[&str])] = &[
     (
         "WRN Server is running in the public mode",
-        "WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
-open WebSocket connections too (set allowed_origins to limit them)",
+        &["WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
+open WebSocket connections too (set allowed_origins to limit them)"],
     ),
     (
         "INF Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization) context=broadcast \
 provider=http",
-        "WRN Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization): anyone who can reach \
-it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization \
+        &[
+            "WRN Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization): anyone who can \
+reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization \
 context=broadcast provider=http",
+            "INF The HTTP broadcast endpoint has no secret, so it accepts requests from this host only; set \
+--broadcast_key or --secret, or --http_broadcast_host to listen on other addresses context=broadcast provider=http",
+        ],
     ),
     (
         "INF Handle API requests at http://127.0.0.1:PORT1/api (no authorization) context=api",
-        "WRN Handle API requests at http://127.0.0.1:PORT1/api (no authorization): anyone who can reach it can \
+        &["WRN Handle API requests at http://127.0.0.1:PORT1/api (no authorization): anyone who can reach it can \
 broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization \
-context=api",
+context=api"],
     ),
 ];
 
@@ -219,7 +224,9 @@ fn for_backend<'a>(expected: &[&'a str], rust_only: &[&'a str]) -> Vec<&'a str> 
             .iter()
             .copied()
             .filter(|l| !l.starts_with(NO_PRESENCE_TO_REMOVE))
-            .map(|l| CABBY_LINES.iter().find(|(go, _)| *go == l).map_or(l, |(_, cabby)| *cabby))
+            .flat_map(|l| {
+                CABBY_LINES.iter().find(|(go, _)| *go == l).map_or_else(|| vec![l], |(_, cabby)| cabby.to_vec())
+            })
             .chain(rust_only.iter().copied())
             .collect(),
     }
