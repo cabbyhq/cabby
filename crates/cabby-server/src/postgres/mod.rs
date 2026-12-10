@@ -48,7 +48,8 @@ const LONGEST_CHANNEL_SUFFIX: usize = "_cmd".len();
 pub const SHARDS: usize = 16;
 
 /// `[postgres]`: the PostgreSQL connection and the names Cabby uses in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` shows the URL as records do (D-206).
+#[derive(Clone, PartialEq, Eq)]
 pub struct PostgresConfig {
     /// Connection URI (`postgres://user:password@host:5432/db?sslmode=require`)
     /// or libpq key/value string. Required by every Postgres adapter.
@@ -89,6 +90,33 @@ cabby_core::toml_section!(PostgresConfig, "postgres.Config" {
     "tls_ca_cert_path" => tls_ca_cert_path,
     "unlogged" => unlogged,
 });
+
+impl std::fmt::Debug for PostgresConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            url,
+            schema,
+            table_prefix,
+            channel,
+            auto_migrate,
+            keepalive_interval,
+            tls_verify,
+            tls_ca_cert_path,
+            unlogged,
+        } = self;
+        f.debug_struct("PostgresConfig")
+            .field("url", &connect::shown_url(url))
+            .field("schema", schema)
+            .field("table_prefix", table_prefix)
+            .field("channel", channel)
+            .field("auto_migrate", auto_migrate)
+            .field("keepalive_interval", keepalive_interval)
+            .field("tls_verify", tls_verify)
+            .field("tls_ca_cert_path", tls_ca_cert_path)
+            .field("unlogged", unlogged)
+            .finish()
+    }
+}
 
 impl PostgresConfig {
     pub fn new() -> Self {

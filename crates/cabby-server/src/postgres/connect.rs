@@ -138,7 +138,8 @@ pub(crate) enum Verify {
 
 /// The TLS-related parameters taken out of a connection string, and the
 /// string tokio-postgres parses (with `sslmode` mapped to what it knows).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` leaves the connection string out (D-206).
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ParsedUrl {
     pub conninfo: String,
     pub sslmode: SslMode,
@@ -148,6 +149,27 @@ pub(crate) struct ParsedUrl {
     /// are read after an `@` that may be in the password (a `/` in it ended
     /// the user info early), or after an `@` in a `password=` value.
     pub hidden: bool,
+}
+
+impl std::fmt::Debug for ParsedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { conninfo: _, sslmode, sslrootcert, hidden } = self;
+        f.debug_struct("ParsedUrl")
+            .field("conninfo", &"***")
+            .field("sslmode", sslmode)
+            .field("sslrootcert", sslrootcert)
+            .field("hidden", hidden)
+            .finish()
+    }
+}
+
+/// What texts show of a connection string: its [`description`], `***` when it
+/// does not parse, nothing when it is empty.
+pub(crate) fn shown_url(url: &str) -> String {
+    if url.trim().is_empty() {
+        return String::new();
+    }
+    parse(url.trim()).map_or_else(|_| "***".to_owned(), |(parsed, config)| description(&parsed, &config))
 }
 
 fn parse_sslmode(v: &str) -> Result<SslMode, String> {
@@ -220,26 +242,17 @@ pub(crate) fn parse(url: &str) -> Result<(ParsedUrl, tokio_postgres::Config), St
     Err(invalid(first_error.unwrap_or_default()))
 }
 
-/// Replaces what an error quotes (`...` or "...") with an ellipsis.
+/// Replaces what an error quotes (`...` or "...") with an ellipsis: all from
+/// the first quote character to the last, as a quoted value may hold quote
+/// characters itself (D-206); to the end when there is only one.
 fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut quote: Option<char> = None;
-    for c in text.chars() {
-        match quote {
-            Some(q) if c == q => {
-                out.push(c);
-                quote = None;
-            }
-            Some(_) => {}
-            None if c == '`' || c == '"' => {
-                out.push(c);
-                out.push('\u{2026}');
-                quote = Some(c);
-            }
-            None => out.push(c),
-        }
+    let is_quote = |c: char| c == '`' || c == '"';
+    let Some(first) = text.find(is_quote) else { return text.to_owned() };
+    let quote = &text[first..=first];
+    match text.rfind(is_quote).filter(|&last| last > first) {
+        Some(last) => format!("{}{quote}\u{2026}{}", &text[..first], &text[last..]),
+        None => format!("{}{quote}\u{2026}", &text[..first]),
     }
-    out
 }
 
 fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
@@ -258,8 +271,12 @@ fn parse_url_with(url: &str, lenient: bool) -> Result<ParsedUrl, String> {
         // tokio-postgres reads the user info up to the first `@`: one left
         // before the query means the hosts or database it reads may be part of
         // the password; so may they when the user info read holds a query
-        // with a `password=` (an `@` in its value).
-        hidden = base.contains('@') || (lenient && userinfo.is_some_and(|u| u.contains("password=")));
+        // with a `password=` (an `@` in its value), and when user info was
+        // read and the query holds an `@` (`?host=` or `?dbname=` may be part
+        // of the password then).
+        hidden = base.contains('@')
+            || (lenient && userinfo.is_some_and(|u| u.contains("password=")))
+            || (userinfo.is_some() && query.is_some_and(|q| q.contains('@')));
         let mut kept = Vec::new();
         for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1482,6 +1499,56 @@ mod tests {
         assert_eq!("db:5432/app", s.description);
         let s = spec("PostgreSQL://u:s3cret@db/app").unwrap();
         assert_eq!("db:5432/app", s.description);
+    }
+
+    /// D-206: everything from the first quote character to the last is left
+    /// out, so a quote inside a quoted value does not end it early.
+    #[test]
+    fn sanitize_leaves_out_all_that_is_quoted() {
+        assert_eq!("invalid value for `\u{2026}`: x", sanitize("invalid value for `port`: x"));
+        assert_eq!("database \"\u{2026}\" does not exist", sanitize("database \"Qx7m\"Zp9L`wK4j\" does not exist"));
+        assert_eq!("unterminated `\u{2026}", sanitize("unterminated `Qx7m Zp9L"));
+        assert_eq!("nothing quoted", sanitize("nothing quoted"));
+    }
+
+    /// Pins D-206: when the description is hidden, what the server's error
+    /// quotes (here the database name, part of the password) is left out of
+    /// the connection error. A server that answers the startup message with
+    /// an error stands in for Postgres.
+    #[tokio::test]
+    async fn deviation_d206_a_hidden_url_leaves_the_server_error_quotes_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            sock.read_exact(&mut len).await.unwrap();
+            let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+            sock.read_exact(&mut startup).await.unwrap();
+            let mut fields = Vec::new();
+            for (code, value) in [
+                (b'S', "FATAL"),
+                (b'V', "FATAL"),
+                (b'C', "3D000"),
+                (b'M', "database \"Qx7m@Zp9L\"wK4j\" does not exist"),
+            ] {
+                fields.push(code);
+                fields.extend_from_slice(value.as_bytes());
+                fields.push(0);
+            }
+            fields.push(0);
+            let mut reply = vec![b'E'];
+            reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+            reply.extend_from_slice(&fields);
+            sock.write_all(&reply).await.unwrap();
+        });
+
+        let s = spec(&format!("postgres://u:pw@127.0.0.1:{port}/Qx7m@Zp9L?sslmode=disable")).unwrap();
+        assert_eq!("***", s.description);
+        let Err(PgError(err)) = s.connect("cabby").await else { panic!("the server refuses") };
+        assert_eq!("failed to connect to ***: FATAL: database \"\u{2026}\" does not exist", err);
     }
 
     #[test]

@@ -227,11 +227,11 @@ Differences from the AnyCable Go server are listed by ID in
   disconnect that finds that queue empty waits, to try again 100 ms after the failed start. Before,
   those broadcasts waited until the pool had room.
 - Postgres records and errors name the server as `***` when the hosts read from `--postgres_url`
-  may be part of its password (an `@` in the password after a `/`, or in a `password=` value);
-  before, `postgres://alice:Qx7m@Zp9L/wK4j@db:5432/app` was described as
-  `Zp9L:5432/wK4j@db:5432/app`. `Debug` output of the RPC settings and controller no longer shows
-  the RPC host's password or the RPC secrets, and an RPC host that names no implementation is no
-  longer quoted (D-206).
+  may be part of its password (an `@` in the password followed by a `/` or `?`, or an `@` in a
+  `password=` value); before, `postgres://alice:Qx7m@Zp9L/wK4j@db:5432/app` was described as
+  `Zp9L:5432/wK4j@db:5432/app`. `Debug` output of the RPC and Postgres settings and of the RPC
+  controller no longer shows the passwords or the RPC secrets, and an RPC host that names no
+  implementation is no longer quoted (D-206).
 - A gRPC `--rpc_host` with a user name or password (`grpc://user:password@host:50051`) now stops
   the server at startup with an error that leaves them out; before, it started and kept trying to
   resolve a host name made of them (D-206).

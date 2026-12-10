@@ -535,8 +535,8 @@ cabby --redis_sentinels='redis://:pw@h1:26379,redis://:pw@h2:26379' ...
 Escape such characters in a password (`%40` for `@`, `%2C` for a comma) and the URL reads as
 meant; Cabby then shows every host.
 
-The same holds for `--postgres_url`: when an `@` in the password comes after a `/` or `?`, or sits
-in a `password=` value, Postgres records and errors name the server as `***` (deviation D-206).
+The same holds for `--postgres_url`: when an `@` in the password is followed by a `/` or `?`, or
+sits in a `password=` value, Postgres records and errors name the server as `***` (deviation D-206).
 `--rpc_host` is shown as the RPC start record shows it in `Debug` output and errors too, and a gRPC
 address with a user name or password (`grpc://user:password@host:50051`) stops the server at
 startup: gRPC RPC takes none.

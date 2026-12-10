@@ -451,7 +451,8 @@ const D206_TEMPLATES: &[(&str, &str)] = &[
 
 /// Every text made from an RPC host or a Postgres URL: errors, start log
 /// values and `Debug` output. `clients` adds the texts of the RPC clients,
-/// which take longer to build (an `https://` client loads the system's CAs).
+/// which take longer to build (an `https://` client loads the system's CAs),
+/// and the `Debug` output of the Postgres settings (which parse the URL again).
 fn d206_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if kind == "postgres" {
@@ -459,7 +460,13 @@ fn d206_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String
             Err(e) => out.push(("postgres", e)),
             Ok((parsed, config)) => {
                 out.push(("postgres description", crate::postgres::connect::description(&parsed, &config)));
+                out.push(("postgres parsed debug", format!("{parsed:?}")));
             }
+        }
+        if clients {
+            let config =
+                crate::postgres::PostgresConfig { url: raw.to_owned(), ..crate::postgres::PostgresConfig::new() };
+            out.push(("postgres config debug", format!("{config:?}")));
         }
         return out;
     }
@@ -493,10 +500,11 @@ fn d206_texts(kind: &str, raw: &str, clients: bool) -> Vec<(&'static str, String
 }
 
 /// The generated passwords: three distinctive parts joined and framed by the
-/// characters that end, split or escape parts of a URL (12,100 in all).
+/// characters that end, split, escape or quote parts of a URL or a text
+/// (14,400 in all).
 fn d206_generated_passwords() -> Vec<String> {
-    const OUTER: &[&str] = &["", "@", "/", "?", "#", ":", ",", "&", "=", "%"];
-    const INNER: &[&str] = &["", "@", "/", "?", "#", ":", ",", "&", "=", "%", "@/"];
+    const OUTER: &[&str] = &["", "@", "/", "?", "#", ":", "&", "`", "\"", " "];
+    const INNER: &[&str] = &["", "@", "/", "?", "#", ",", "=", "%", "@/", "`", "\"", "'"];
     let mut out = Vec::with_capacity(OUTER.len() * INNER.len() * INNER.len() * OUTER.len());
     for pre in OUTER {
         for a in INNER {
@@ -519,13 +527,13 @@ fn d093_still_shown(kind: &str, raw: &str) -> bool {
         && crate::http_client::query_values_masked(raw)
 }
 
-/// The leaks among the texts of `template` for `passwords`: 3 or more
-/// consecutive characters of a password that the same texts do not hold
-/// for another password.
-fn d206_leaks(kind: &str, template: &str, passwords: &[String], clients: bool) -> Vec<String> {
+/// The texts of `template` for `passwords` that show part of a password: 3 or
+/// more consecutive characters of it that the same texts do not hold for
+/// another password.
+fn d206_shown_pieces(kind: &str, template: &str, passwords: &[String], clients: bool) -> Vec<String> {
     let baseline: String =
         d206_texts(kind, &template.replace("{p}", "Ab"), clients).into_iter().map(|(_, t)| t).collect();
-    let mut leaks = Vec::new();
+    let mut shown = Vec::new();
     for password in passwords {
         let raw = template.replace("{p}", password);
         if d093_still_shown(kind, &raw) {
@@ -534,11 +542,11 @@ fn d206_leaks(kind: &str, template: &str, passwords: &[String], clients: bool) -
         let pieces = pieces_of_three(password);
         for (what, text) in d206_texts(kind, &raw, clients) {
             if let Some(piece) = pieces.iter().find(|p| text.contains(p.as_str()) && !baseline.contains(p.as_str())) {
-                leaks.push(format!("{what}: {raw:?} -> {text:?} (contains {piece:?})"));
+                shown.push(format!("{what}: {raw:?} -> {text:?} (contains {piece:?})"));
             }
         }
     }
-    leaks
+    shown
 }
 
 /// Pins D-206: no text made from an RPC host or a Postgres URL (errors, the
@@ -550,16 +558,16 @@ fn d206_leaks(kind: &str, template: &str, passwords: &[String], clients: bool) -
 #[test]
 fn deviation_d206_no_part_of_a_password_in_rpc_and_postgres_texts() {
     let generated = d206_generated_passwords();
-    assert_eq!(12_100, generated.len());
+    assert_eq!(14_400, generated.len());
     let mut written: Vec<String> = PASSWORDS.iter().map(|p| (*p).to_owned()).collect();
     written.extend(["s3cret", "4821/s3cret", "Qx7m@Zp9L/wK4j"].map(str::to_owned));
-    let mut leaks = Vec::new();
+    let mut shown = Vec::new();
     for (kind, template) in D206_TEMPLATES {
-        leaks.extend(d206_leaks(kind, template, &generated, false));
-        leaks.extend(d206_leaks(kind, template, &written, true));
+        shown.extend(d206_shown_pieces(kind, template, &generated, false));
+        shown.extend(d206_shown_pieces(kind, template, &written, true));
     }
-    let shown: Vec<&String> = leaks.iter().take(40).collect();
-    assert!(leaks.is_empty(), "{} texts contain part of a password:\n{shown:#?}", leaks.len());
+    let first: Vec<&String> = shown.iter().take(40).collect();
+    assert!(shown.is_empty(), "{} texts show part of a password:\n{first:#?}", shown.len());
 }
 
 /// D-206: the Postgres URL of the follow-up, and RPC hosts, written out.
@@ -589,12 +597,13 @@ fn deviation_d206_postgres_and_rpc_cases_written_out() {
     let http = crate::rpc::Config {
         host: "http://u:s3cret@host:3000/rpc".into(),
         secret: "Rt5vYh2n".into(),
+        secret_base: "Lw8kTq3z".into(),
         ..crate::rpc::Config::new()
     };
     let metrics: std::sync::Arc<dyn crate::metrics::Instrumenter> =
         std::sync::Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
     let controller = crate::rpc::Controller::new(metrics, http.clone()).unwrap();
     for debug in [format!("{controller:?}"), format!("{http:?}")] {
-        assert!(!debug.contains("s3cret") && !debug.contains("Rt5v"), "{debug}");
+        assert!(!debug.contains("s3cret") && !debug.contains("Rt5v") && !debug.contains("Lw8k"), "{debug}");
     }
 }
