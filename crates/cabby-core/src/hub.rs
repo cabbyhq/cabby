@@ -40,7 +40,7 @@
 //! session (`Hub<Session>`, static dispatch, `find_by_identifier` returning the
 //! concrete type); the default is `dyn HubSession`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +56,7 @@ use crate::common::{self, DisconnectMessage, RemoteDisconnectMessage, Reply, Str
 pub use crate::encoders::CachedEncodedMessage as EncodedMessage;
 pub use crate::encoders::{CachedEncodedMessage, SharedFrame};
 use crate::logger::{LogValuer, Logger};
-use crate::utils::{GoPool, blocking};
+use crate::utils::{GoPool, SPAWN_RETRY, blocking};
 use crate::{log_debug, log_error, log_warn};
 
 /// Capacity of each gate's broadcast queue (upstream `make(chan ..., 256)`).
@@ -513,6 +513,41 @@ struct Lifecycle {
     running: usize,
 }
 
+/// Remote disconnects waiting for the remote-commands pool, in arrival
+/// order, each command once: the queue holds at most two per identifier
+/// (`reconnect` true and false).
+#[derive(Default)]
+struct DisconnectQueue {
+    order: VecDeque<RemoteDisconnectMessage>,
+    queued: HashSet<RemoteDisconnectMessage>,
+}
+
+impl DisconnectQueue {
+    /// How many commands an empty queue keeps room for.
+    const KEPT_CAPACITY: usize = 64;
+
+    /// Queues `msg`; false when the same command waits already.
+    fn push(&mut self, msg: RemoteDisconnectMessage) -> bool {
+        let added = self.queued.insert(msg.clone());
+        if added {
+            self.order.push_back(msg);
+        }
+        added
+    }
+
+    /// The next command; the queue gives back the memory of a backlog once
+    /// it is empty.
+    fn pop(&mut self) -> Option<RemoteDisconnectMessage> {
+        let msg = self.order.pop_front()?;
+        self.queued.remove(&msg);
+        if self.order.is_empty() && self.order.capacity() > Self::KEPT_CAPACITY {
+            self.order.shrink_to(Self::KEPT_CAPACITY);
+            self.queued.shrink_to(Self::KEPT_CAPACITY);
+        }
+        Some(msg)
+    }
+}
+
 struct HubInner<S: ?Sized> {
     gates: Box<[Gate<S>]>,
     /// Upstream `l.With("component", "hub")`.
@@ -520,6 +555,9 @@ struct HubInner<S: ?Sized> {
     ctx: GateContext,
     state: RwLock<HubState<S>>,
     pool: GoPool,
+    /// Remote disconnects waiting for the pool's workers
+    /// ([`Hub::remote_disconnect`]).
+    disconnects: Mutex<DisconnectQueue>,
     lifecycle: Mutex<Lifecycle>,
     lifecycle_changed: Condvar,
 }
@@ -534,6 +572,16 @@ impl<S: ?Sized + HubSession> HubInner<S> {
         #[cfg(test)]
         tests::AFTER_LOOKUP.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         info
+    }
+
+    /// A remote-commands pool task: runs the queued remote disconnects until
+    /// none is left ([`Hub::remote_disconnect`]).
+    fn disconnect_queued(&self) {
+        // Not `while let`: the queue's lock must not be held while sessions disconnect.
+        loop {
+            let Some(msg) = lock(&self.disconnects).pop() else { return };
+            self.disconnect_sessions(&msg.identifier, msg.reconnect);
+        }
     }
 
     /// Upstream `disconnectSessions`' scheduled task: disconnects every session
@@ -594,6 +642,7 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
                 // Created eagerly, as upstream: it is listed by `utils::all_pools()`
                 // (the runner's "Go pools initialized" log line).
                 pool: GoPool::new("remote commands", REMOTE_COMMANDS_POOL_SIZE),
+                disconnects: Mutex::new(DisconnectQueue::default()),
                 lifecycle: Mutex::new(Lifecycle::default()),
                 lifecycle_changed: Condvar::new(),
             }),
@@ -603,14 +652,34 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
     /// Enqueues a remote disconnect command: every session registered with
     /// `msg.identifier` receives a `remote` disconnect message, on the
     /// remote-commands pool.
+    ///
+    /// The caller (a pub/sub reader, which hands over the broadcasts after
+    /// it) does not wait for the pool: the command joins the hub's queue of
+    /// remote disconnects (unless the same command waits there already),
+    /// and a pool task takes the commands from it until it is empty. A task
+    /// is started for each command while the pool has room; a full pool has
+    /// tasks waiting in its own queue, which its workers start after the
+    /// command joined. Only a pool left without a worker, as no thread could
+    /// be started, has none to run its queue: then the command that finds
+    /// the queue empty tries to start one for up to [`SPAWN_RETRY`], and
+    /// every other call (one that finds the same command queued included)
+    /// tries once, without waiting, so a backlog does not hold the caller.
     pub fn remote_disconnect(&self, msg: RemoteDisconnectMessage) {
         if !read(&self.inner.state).identifiers.contains_key(msg.identifier.as_str()) {
             log_debug!(self.inner.log, "cannot disconnect session",
                 "identifier" => &msg.identifier, "reason" => "not found");
             return;
         }
-        let inner = Arc::clone(&self.inner);
-        self.inner.pool.schedule(Box::new(move || inner.disconnect_sessions(&msg.identifier, msg.reconnect)));
+        let (first, added) = {
+            let mut queue = lock(&self.inner.disconnects);
+            (queue.order.is_empty(), queue.push(msg))
+        };
+        if added {
+            let inner = Arc::clone(&self.inner);
+            // Refused by a full pool: the tasks in its queue take the command.
+            let _full = self.inner.pool.try_schedule(Box::new(move || inner.disconnect_queued()));
+        }
+        self.inner.pool.ensure_worker(if first { SPAWN_RETRY } else { std::time::Duration::ZERO });
     }
 }
 
@@ -1448,6 +1517,157 @@ mod tests {
         assert!(a.closed.load(Ordering::SeqCst) && b.closed.load(Ordering::SeqCst));
         assert!(!failing.closed.load(Ordering::SeqCst));
         assert_eq!(1, hub.size(), "the failing session is still registered");
+        hub.shutdown();
+    }
+
+    /// A remote disconnect whose pool task got no worker, as its thread
+    /// could not be started, is run once a retry starts one: it does not
+    /// wait for the next remote disconnect.
+    #[test]
+    fn deviation_d203_a_remote_disconnect_left_without_a_worker_is_run_on_a_retry() {
+        let (hub, tx, frames) = remote_hub();
+        let a = connection(&hub, &tx, "a", "1", "user-1", false);
+        hub.inner.pool.fail_spawns(1);
+
+        hub.remote_disconnect(RemoteDisconnectMessage { identifier: "user-1".into(), reconnect: true });
+
+        assert_eq!(vec!["a"], disconnected(&frames, 1, true));
+        assert!(a.closed.load(Ordering::SeqCst));
+        hub.shutdown();
+    }
+
+    /// While no pool thread can start, only the command that finds the
+    /// queue empty waits for a retry: later ones, and a command already
+    /// queued, try once without waiting. A repeated command that finds a
+    /// thread can start again runs the queue.
+    #[test]
+    fn deviation_d203_only_the_first_queued_remote_disconnect_waits_for_a_retry() {
+        let (hub, tx, frames) = remote_hub();
+        let a = connection(&hub, &tx, "a", "1", "user-1", false);
+        let b = connection(&hub, &tx, "b", "2", "user-2", false);
+        hub.inner.pool.fail_spawns(usize::MAX);
+        let disconnect = |identifier: &str| {
+            hub.remote_disconnect(RemoteDisconnectMessage { identifier: identifier.into(), reconnect: true })
+        };
+
+        disconnect("user-1");
+        let started = std::time::Instant::now();
+        (0..30).for_each(|_| disconnect("user-2"));
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "30 later calls took {took:?}");
+        assert!(!a.closed.load(Ordering::SeqCst) && !b.closed.load(Ordering::SeqCst), "no thread started");
+
+        hub.inner.pool.fail_spawns(0);
+        disconnect("user-1");
+        assert_eq!(vec!["a", "b"], disconnected(&frames, 2, true));
+        hub.shutdown();
+    }
+
+    /// The queue of remote disconnects holds each command once while it
+    /// waits, in arrival order, and gives back a backlog's memory once it
+    /// is empty.
+    #[test]
+    fn deviation_d203_queued_remote_disconnects_are_kept_once() {
+        let msg = |identifier: &str, reconnect| RemoteDisconnectMessage { identifier: identifier.into(), reconnect };
+        let mut queue = DisconnectQueue::default();
+        assert!(queue.push(msg("a", true)));
+        assert!(!queue.push(msg("a", true)), "already waiting");
+        assert!(queue.push(msg("a", false)));
+        assert!(queue.push(msg("b", true)));
+        assert_eq!(Some(msg("a", true)), queue.pop());
+        assert!(queue.push(msg("a", true)), "taken already, so waiting again");
+        let rest: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert_eq!(vec![msg("a", false), msg("b", true), msg("a", true)], rest);
+
+        (0..1000).for_each(|i| assert!(queue.push(msg(&i.to_string(), true))));
+        while queue.pop().is_some() {}
+        assert!(queue.order.capacity() <= 2 * DisconnectQueue::KEPT_CAPACITY, "{}", queue.order.capacity());
+        assert!(queue.queued.capacity() <= 2 * DisconnectQueue::KEPT_CAPACITY, "{}", queue.queued.capacity());
+    }
+
+    /// Sessions whose disconnects wait until the test lets them go, as a
+    /// node's sessions do while the broker does not answer; it counts the
+    /// disconnects that returned.
+    #[derive(Default)]
+    struct Stalled {
+        /// Whether disconnects may return, and how many have.
+        state: Mutex<(bool, usize)>,
+        changed: Condvar,
+    }
+
+    impl Stalled {
+        fn open(&self) {
+            lock(&self.state).0 = true;
+            self.changed.notify_all();
+        }
+
+        /// Whether `n` disconnects have returned within 10 s.
+        fn wait_disconnected(&self, n: usize) -> bool {
+            let st = lock(&self.state);
+            let deadline = std::time::Duration::from_secs(10);
+            let (st, _) = self.changed.wait_timeout_while(st, deadline, |(_, done)| *done < n).unwrap();
+            st.1 >= n
+        }
+    }
+
+    struct StalledSession {
+        identifiers: String,
+        stalled: Arc<Stalled>,
+    }
+
+    impl HubSession for StalledSession {
+        fn get_id(&self) -> String {
+            self.identifiers.clone()
+        }
+
+        fn get_identifiers(&self) -> String {
+            self.identifiers.clone()
+        }
+
+        fn send(&self, _msg: &EncodedMessage) {}
+
+        fn disconnect_with_message(&self, _msg: &EncodedMessage, _code: &str) {
+            let st = lock(&self.stalled.state);
+            let limit = std::time::Duration::from_secs(30);
+            let (mut st, _) = self.stalled.changed.wait_timeout_while(st, limit, |(open, _)| !*open).unwrap();
+            st.1 += 1;
+            self.stalled.changed.notify_all();
+        }
+    }
+
+    /// Remote disconnects whose sessions take long to disconnect hold up
+    /// neither their caller (a pub/sub reader) nor the broadcasts it hands
+    /// over next: with more of them than the remote-commands pool has
+    /// workers and queue room, every call returns while the disconnects
+    /// wait, and a broadcast after them is delivered meanwhile. Every session
+    /// is disconnected once the disconnects can go on (D-203).
+    #[test]
+    fn deviation_d203_remote_disconnects_past_the_pool_hold_up_neither_the_caller_nor_broadcasts() {
+        let n = REMOTE_COMMANDS_POOL_SIZE + REMOTE_COMMANDS_POOL_SIZE / 2 + 16;
+        let (hub, tx, frames) = remote_hub();
+        let stalled = Arc::new(Stalled::default());
+        for i in 0..n {
+            let session: SessionRef =
+                Arc::new(StalledSession { identifiers: format!("user-{i}"), stalled: stalled.clone() });
+            hub.add_session(session);
+        }
+        let _listener = connection(&hub, &tx, "listener", "l", "listener", false);
+
+        let (returned, calls) = std::sync::mpsc::channel();
+        let caller = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            for i in 0..n {
+                caller.remote_disconnect(RemoteDisconnectMessage { identifier: format!("user-{i}"), reconnect: true });
+            }
+            caller.broadcast("stream-listener", "1");
+            let _ = returned.send(());
+        });
+        let deadline = std::time::Duration::from_secs(5);
+        let (calls, delivery) = (calls.recv_timeout(deadline), frames.recv_timeout(deadline));
+        stalled.open();
+        assert!(calls.is_ok(), "the caller waited for the disconnects");
+        assert_eq!(Ok(("listener", br#"{"identifier":"c","message":1}"#.to_vec())), delivery);
+        assert!(stalled.wait_disconnected(n), "every session is disconnected");
         hub.shutdown();
     }
 

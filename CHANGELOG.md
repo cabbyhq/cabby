@@ -180,6 +180,12 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- A pub/sub reader no longer waits for room in the remote-commands pool (D-203): when 256 remote
+  disconnects are in progress and 128 more wait, as when sessions wait for a broker that does not
+  answer while they disconnect, further remote disconnects join a queue that holds one of each
+  identifier and `reconnect` value, and the reader goes on with the broadcasts after them. While no
+  pool thread can be started, only the remote disconnect that finds that queue empty waits, for up
+  to 100 ms, to start one. Before, those broadcasts waited until the pool had room.
 - SSE and Durable Streams: a live stream (an SSE read or a Durable Streams SSE read) has no time
   limit for a client that takes no bytes, so a client that keeps reading keeps its stream, also
   with its 1 MiB queue full (D-202); one that reads more slowly than its stream sends still falls

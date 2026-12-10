@@ -14,7 +14,8 @@ mod redact;
 
 pub use duration::go_duration;
 pub use gopool::{
-    GoPool, PoolInfo, ScheduleTimeoutError, Task, WORKER_IDLE_TIMEOUT, WORKER_RESPAWN_THRESHOLD, WorkerId, all_pools,
+    GoPool, PoolInfo, SPAWN_RETRY, ScheduleTimeoutError, Task, WORKER_IDLE_TIMEOUT, WORKER_RESPAWN_THRESHOLD, WorkerId,
+    all_pools,
 };
 pub use localtime::LocalTime;
 pub use message_verifier::{MessageVerifier, VerifierError};

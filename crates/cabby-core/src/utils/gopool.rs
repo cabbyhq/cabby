@@ -8,8 +8,9 @@
 //! `Schedule` picks at random between handing the task to the buffer and spawning
 //! a worker, and blocks while both are full.
 //!
-//! Cabby keeps the same limits and the same blocking contract, with one mutex-guarded
-//! state and two condition variables instead of channels:
+//! Cabby's pool runs at most `size` workers and buffers at most `size / 2` tasks, and
+//! its `schedule` waits while both are full; it keeps one mutex-guarded state and two
+//! condition variables:
 //!
 //! * Workers start **on demand** and an idle worker exits after [`WORKER_IDLE_TIMEOUT`].
 //!   Upstream starts `size / 5` goroutines eagerly, which costs nothing in Go; as OS
@@ -37,10 +38,10 @@
 //!   past that, a schedule tries a worker for the queued tasks first and keeps its
 //!   own task, so the pool refuses it or blocks as when saturated, and a blocked
 //!   scheduler tries again every [`SPAWN_RETRY`] while no worker can start.
-//! * [`GoPool::schedule`] blocks the calling thread while the pool is saturated, which
-//!   is the upstream back-pressure contract. On an async runtime's worker it waits
-//!   through [`blocking::wait`], so the runtime's other tasks move to another thread
-//!   meanwhile; [`GoPool::try_schedule`] never blocks.
+//! * [`GoPool::schedule`] blocks the calling thread while the pool is saturated, so a
+//!   caller that schedules faster than the tasks run slows down. On an async runtime's
+//!   worker it waits through [`blocking::wait`], so the runtime's other tasks move to
+//!   another thread meanwhile; [`GoPool::try_schedule`] never blocks.
 //! * A panicking task is caught and its worker keeps going (a Go panic would end the
 //!   process). Dropping the pool lets workers finish the buffered tasks, then exit.
 
@@ -230,6 +231,39 @@ impl GoPool {
 
     pub fn size(&self) -> usize {
         self.shared.size
+    }
+
+    /// Makes sure that queued tasks have a worker to run them: when every
+    /// worker start failed and none is left, starts one, trying again every
+    /// [`SPAWN_RETRY`] until `within` has passed (waiting through
+    /// [`blocking::wait`]). Whether the pool has a worker or nothing queued.
+    pub fn ensure_worker(&self, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            {
+                let mut st = lock(&self.shared.state);
+                if st.workers > 0 || st.queue.is_empty() {
+                    return true;
+                }
+                st.workers += 1;
+            }
+            if start_worker(&self.shared) {
+                return true;
+            }
+            // The slot taken for the start is free again.
+            self.shared.give_up_after_failed_start();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            blocking::wait(|| std::thread::sleep(SPAWN_RETRY.min(left)));
+        }
+    }
+
+    /// Makes the next `n` thread starts fail (tests of callers).
+    #[cfg(test)]
+    pub(crate) fn fail_spawns(&self, n: usize) {
+        self.shared.failing_spawns.store(n, Ordering::SeqCst);
     }
 
     /// Schedules a task on the pool's workers, blocking while the pool is
@@ -632,12 +666,30 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_some());
     }
 
+    /// `ensure_worker` starts a worker for tasks queued while no worker
+    /// could start, trying again after `SPAWN_RETRY`; it gives up once its
+    /// time has passed, and does nothing for a pool with a worker or an
+    /// empty queue.
+    #[test]
+    fn ensure_worker_starts_one_for_tasks_left_without_a_worker() {
+        let pool = GoPool::new("t", 1);
+        assert!(pool.ensure_worker(Duration::ZERO), "nothing queued");
+        pool.fail_spawns(usize::MAX);
+        let (tx, rx) = mpsc::channel();
+        assert!(pool.try_schedule(Box::new(move || tx.send(()).unwrap())).is_ok(), "queued");
+        assert!(!pool.ensure_worker(Duration::ZERO), "no thread starts");
+        pool.fail_spawns(1);
+        assert!(pool.ensure_worker(Duration::from_secs(5)), "the start after one retry");
+        rx.recv_timeout(Duration::from_secs(5)).expect("the queued task runs");
+        assert!(pool.ensure_worker(Duration::ZERO), "a worker is left");
+    }
+
     /// A worker thread that cannot be started gives its slot back, and its
     /// task waits for the worker a later task starts.
     #[test]
     fn a_worker_that_cannot_start_gives_its_slot_back() {
         let pool = GoPool::new("t", 1);
-        pool.shared.failing_spawns.store(1, Ordering::SeqCst);
+        pool.fail_spawns(1);
         let (tx, rx) = mpsc::channel();
         let first = tx.clone();
         pool.schedule(Box::new(move || first.send(1).unwrap()));
@@ -655,7 +707,7 @@ mod tests {
     #[test]
     fn workers_that_cannot_start_leave_the_queue_bounded() {
         let pool = GoPool::new("t", 2);
-        pool.shared.failing_spawns.store(usize::MAX, Ordering::SeqCst);
+        pool.fail_spawns(usize::MAX);
         let (tx, rx) = mpsc::channel();
         let accepted: Vec<usize> = (0..10)
             .filter(|&i| {
@@ -666,7 +718,7 @@ mod tests {
         assert_eq!(vec![0], accepted, "the buffer holds one task");
         assert_eq!(1, lock(&pool.shared.state).queue.len());
 
-        pool.shared.failing_spawns.store(0, Ordering::SeqCst);
+        pool.fail_spawns(0);
         pool.schedule(Box::new(move || tx.send(10).unwrap()));
         let mut ran: Vec<usize> =
             (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
@@ -681,7 +733,7 @@ mod tests {
     fn a_scheduler_waiting_for_a_worker_that_cannot_start_tries_again() {
         const ATTEMPTS: usize = 1000;
         let pool = Arc::new(GoPool::new("t", 1));
-        pool.shared.failing_spawns.store(ATTEMPTS, Ordering::SeqCst);
+        pool.fail_spawns(ATTEMPTS);
         let (tx, rx) = mpsc::channel();
         let first = tx.clone();
         assert!(pool.try_schedule(Box::new(move || first.send(1).unwrap())).is_ok(), "the first task is queued");
@@ -694,7 +746,7 @@ mod tests {
         let tried = ATTEMPTS - pool.shared.failing_spawns.load(Ordering::SeqCst);
         assert!((2..=10).contains(&tried), "{tried} attempts to start a worker in 300 ms");
 
-        pool.shared.failing_spawns.store(0, Ordering::SeqCst);
+        pool.fail_spawns(0);
         scheduler.join().expect("no panic");
         let ran: Vec<i32> = (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("a task runs")).collect();
         assert_eq!(vec![1, 2], ran);
@@ -704,7 +756,7 @@ mod tests {
     /// task queued, and the channel its tasks report on (the first sends 1).
     fn pool_without_worker() -> (Arc<GoPool>, mpsc::Sender<i32>, mpsc::Receiver<i32>) {
         let pool = Arc::new(GoPool::new("t", 1));
-        pool.shared.failing_spawns.store(usize::MAX, Ordering::SeqCst);
+        pool.fail_spawns(usize::MAX);
         let (tx, rx) = mpsc::channel();
         let first = tx.clone();
         assert!(pool.try_schedule(Box::new(move || first.send(1).unwrap())).is_ok(), "the first task is queued");
@@ -752,7 +804,7 @@ mod tests {
         held.wait();
         assert!(giving_up.join().expect("no panic"), "the first scheduler gives up");
 
-        pool.shared.failing_spawns.store(0, Ordering::SeqCst);
+        pool.fail_spawns(0);
         let ran: Vec<i32> =
             (0..2).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("the waiting task runs")).collect();
         assert_eq!(vec![1, 2], ran);
@@ -780,7 +832,7 @@ mod tests {
         let first = tx.clone();
         pool.schedule(Box::new(move || first.send(GoPool::current_worker_id()).unwrap()));
         let worker = rx.recv_timeout(Duration::from_secs(5)).expect("the first task runs");
-        pool.shared.failing_spawns.store(1, Ordering::SeqCst);
+        pool.fail_spawns(1);
         for _ in 1..WORKER_RESPAWN_THRESHOLD {
             pool.schedule(Box::new(|| {}));
         }

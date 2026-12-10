@@ -375,7 +375,7 @@ pub fn rejection_message(identifier: &str) -> String {
 // `RemoteCommandMessage` is defined above (shared with identity/streams/broker).
 
 /// Payload of a remote disconnect command.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RemoteDisconnectMessage {
     pub identifier: String,
     pub reconnect: bool,
