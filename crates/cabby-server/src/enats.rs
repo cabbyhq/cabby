@@ -407,18 +407,22 @@ fn default_store_parent() -> PathBuf {
 /// its parent must exist. Never follows a symlink at `dir`. Errors name
 /// `dir`.
 fn make_dir(dir: &Path) -> std::io::Result<()> {
+    match create_new_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        created => created,
+    }
+}
+
+/// Creates `dir` (mode 0700 on Unix); fails when anything is there already,
+/// a symlink included, or when its parent is missing. Errors name `dir`.
+fn create_new_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    match builder.create(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
-            Err(std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
-        }
-        _ => Ok(()),
-    }
+    builder.create(dir).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
 }
 
 /// Whether `name` names one entry of a directory: not empty, no path
@@ -549,14 +553,7 @@ const CONF_FILE: &str = "nats.conf";
 /// owner (this process's user, on Unix).
 fn create_run_dir(port: u16) -> std::io::Result<(PathBuf, u32)> {
     let dir = std::env::temp_dir().join(format!("cabby-enats-{}-{}-{}", std::process::id(), port, nanoid(12)));
-    let named = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir).map_err(named)?;
+    create_new_dir(&dir)?;
     #[cfg(unix)]
     let owner = {
         use std::os::unix::fs::MetadataExt;
@@ -568,25 +565,24 @@ fn create_run_dir(port: u16) -> std::io::Result<(PathBuf, u32)> {
         Ok(owner) => Ok((dir, owner)),
         Err(e) => {
             remove_run_files(&dir);
-            Err(named(e))
+            Err(std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))
         }
     }
 }
 
-/// Removes a server's run directory, or a file (the watchdog's tests give it
-/// one).
-fn remove_run_files(path: &Path) {
-    if std::fs::remove_dir_all(path).is_err() {
-        let _ = std::fs::remove_file(path);
-    }
+/// Removes a server's run directory.
+fn remove_run_files(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Whether the server with process ID `pid` has written its ports file in
-/// `dir` (`<executable>_<pid>.ports`), which it does once it listens.
-fn ports_file_written(dir: &Path, pid: u32) -> bool {
-    let suffix = format!("_{pid}.ports");
-    std::fs::read_dir(dir)
-        .is_ok_and(|entries| entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(&suffix))))
+/// Whether a server has written its ports file (`<executable>_<pid>.ports`)
+/// in its run directory `dir`, which it does once it listens. The directory
+/// is new and private: only a server given its configuration writes there,
+/// whichever process that is (a wrapper's child included).
+fn ports_file_written(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| Path::new(&e.file_name()).extension().is_some_and(|x| x == "ports"))
+    })
 }
 
 /// The variables naming the `nats-server` executable, in precedence order:
@@ -978,6 +974,8 @@ impl Service {
                 drop(guard);
                 // First, so that it never signals the server's pid once reused.
                 stop_watchdog(&mut r.watchdog);
+                // What the server started (a wrapper's child) goes too.
+                stop_child(&mut r.child);
                 remove_run_files(&r.dir);
                 let output = lock(&r.output).text(EXIT_OUTPUT_LIMIT);
                 let err = EnatsError(format!("embedded NATS server exited unexpectedly: {status}"));
@@ -995,7 +993,7 @@ impl Service {
     /// has written its ports file, which it does once it has read its
     /// configuration and listens, and a client of its address gets its
     /// `INFO` line, which names it. A server of the same name that another
-    /// process runs writes no ports file of this one's process ID.
+    /// process runs writes no ports file in this one's run directory.
     pub fn wait_ready(&self) -> Result<(), EnatsError> {
         let deadline = Instant::now() + SERVER_START_TIMEOUT;
         let name = self.server_name();
@@ -1021,13 +1019,19 @@ impl Service {
                             "failed to start NATS server{note}: exited with {status}\n{out}"
                         )));
                     }
-                    None if answer == Listener::Ours && ports_file_written(&r.dir, r.child.id()) => return Ok(()),
+                    None if answer == Listener::Ours && ports_file_written(&r.dir) => return Ok(()),
                     None => in_use |= answer == Listener::Foreign,
                 }
                 if Instant::now() >= deadline {
                     let secs = SERVER_START_TIMEOUT.as_secs();
+                    let why = if ports_file_written(&r.dir) {
+                        ""
+                    } else {
+                        ": it wrote no ports file, so no server started with this configuration"
+                    };
+                    let out = lock(&r.output).text(OUTPUT_LIMIT);
                     return Err(EnatsError(format!(
-                        "failed to start NATS server within {secs} seconds{}",
+                        "failed to start NATS server within {secs} seconds{}{why}\n{out}",
                         r.in_use_note(in_use)
                     )));
                 }
@@ -1231,11 +1235,12 @@ fn spawn_watchdog(server: u32, run_dir: &Path) -> Option<Child> {
     }
 }
 
-/// The watchdog process's work: once `input` ends, stops `server` (SIGINT, then
-/// SIGKILL after `grace`) and removes `run_dir` ([`remove_run_files`]). The
-/// server is not this process's child, so it is gone once no process has its
-/// ID; a reused ID is seen within [`PROBE_INTERVAL`] of the server's end only if
-/// the system hands out every other ID meanwhile.
+/// The watchdog process's work: once `input` ends, stops `server` and what it
+/// started, its process group (SIGINT, then SIGKILL after `grace`), and
+/// removes `run_dir` ([`remove_run_files`]). The server is not this process's
+/// child, so its group is gone once no process is in it; a reused ID is seen
+/// within [`PROBE_INTERVAL`] of the group's end only if the system hands out
+/// every other ID meanwhile.
 fn watchdog(mut input: impl Read, server: u32, run_dir: &Path, grace: Duration) {
     let _ = std::io::copy(&mut input, &mut std::io::sink());
     if !interrupt(server, grace, || !signals::exists(server)) {
@@ -1244,12 +1249,12 @@ fn watchdog(mut input: impl Read, server: u32, run_dir: &Path, grace: Duration) 
     remove_run_files(run_dir);
 }
 
-/// Asks process `pid` to stop gracefully (SIGINT: JetStream is flushed,
-/// lame-duck clients are told) and waits up to `grace` for `exited`. `false`
-/// when it has not exited by then (or cannot be signalled), so the caller kills
-/// it.
-fn interrupt(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) -> bool {
-    if signals::send(pid, signals::Signal::INT).is_ok() {
+/// Asks the process group `group` to stop gracefully (SIGINT: JetStream is
+/// flushed, lame-duck clients are told) and waits up to `grace` for `exited`.
+/// `false` when it has not exited by then (or cannot be signalled), so the
+/// caller kills it.
+fn interrupt(group: u32, grace: Duration, mut exited: impl FnMut() -> bool) -> bool {
+    if signals::send(group, signals::Signal::INT).is_ok() {
         let deadline = Instant::now() + grace;
         while Instant::now() < deadline {
             if exited() {
@@ -1261,23 +1266,27 @@ fn interrupt(pid: u32, grace: Duration, mut exited: impl FnMut() -> bool) -> boo
     exited()
 }
 
-/// Signals to processes by ID (`kill(2)`).
+/// Signals to process groups by the ID of their leader (`kill(2)` with a
+/// negative ID). The server leads a group of its own ([`own_process_group`]),
+/// so what it starts (the server, when it is a wrapper that does not `exec`
+/// it) gets the signal too. No ID is reused while its group has a member.
 #[cfg(unix)]
 mod signals {
     pub(super) use rustix::process::Signal;
-    use rustix::process::{Pid, kill_process, test_kill_process};
+    use rustix::process::{Pid, kill_process_group, test_kill_process_group};
 
     fn pid(id: u32) -> std::io::Result<Pid> {
         i32::try_from(id).ok().and_then(Pid::from_raw).ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
     }
 
-    pub(super) fn send(id: u32, signal: Signal) -> std::io::Result<()> {
-        Ok(kill_process(pid(id)?, signal)?)
+    pub(super) fn send(group: u32, signal: Signal) -> std::io::Result<()> {
+        Ok(kill_process_group(pid(group)?, signal)?)
     }
 
-    /// Whether a process with this ID exists and this process may signal it.
-    pub(super) fn exists(id: u32) -> bool {
-        pid(id).is_ok_and(|p| test_kill_process(p).is_ok())
+    /// Whether the group has a member (an exited child not yet waited for
+    /// included) and this process may signal it.
+    pub(super) fn exists(group: u32) -> bool {
+        pid(group).is_ok_and(|p| test_kill_process_group(p).is_ok())
     }
 }
 
@@ -1319,14 +1328,17 @@ fn stop_watchdog(watchdog: &mut Option<Child>) {
     }
 }
 
-/// Stops the server: SIGINT, then SIGKILL if it has not exited after
-/// [`SHUTDOWN_TIMEOUT`].
+/// Stops the server and what it started, its process group
+/// ([`own_process_group`]): SIGINT, then SIGKILL if the group still has a
+/// member after [`SHUTDOWN_TIMEOUT`].
 fn stop_child(child: &mut Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
+    let group = child.id();
+    let mut gone = || matches!(child.try_wait(), Ok(Some(_))) && !signals::exists(group);
+    if gone() {
         return;
     }
-    let pid = child.id();
-    if !interrupt(pid, SHUTDOWN_TIMEOUT, || matches!(child.try_wait(), Ok(Some(_)))) {
+    if !interrupt(group, SHUTDOWN_TIMEOUT, gone) {
+        let _ = signals::send(group, signals::Signal::KILL);
         let _ = child.kill();
     }
     let _ = child.wait();
@@ -1689,6 +1701,8 @@ mod tests {
         let text = conf("nats://alice:pa%3Ass@127.0.0.1:4222").unwrap();
         assert!(text.contains("authorization: {\n  user: \"alice\"\n  password: \"pa:ss\"\n}\n"), "{text}");
         assert!(!conf("nats://127.0.0.1:4222").unwrap().contains("authorization"));
+        // The ports file is the started server's concern, not the printed configuration's.
+        assert!(!conf("nats://127.0.0.1:4222").unwrap().contains("ports_file_dir"));
         // The started line shows no character of them.
         for addr in ["nats://Qx7mZp9Lw@0.0.0.0:4222", "nats://alice:Qx7mZp9Lw@0.0.0.0:4222"] {
             assert_eq!("Embedded NATS server started: nats://0.0.0.0:4222", started_message(addr), "{addr}");
@@ -1941,11 +1955,13 @@ mod tests {
         one.shutdown().expect("shutdown one");
     }
 
-    /// A configuration file of the watchdog's own, to see it removed.
-    fn watchdog_conf(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("cabby-enats-test-{name}-{}.conf", std::process::id()));
-        std::fs::write(&path, "").unwrap();
-        path
+    /// A run directory of the watchdog's own, with a file in it, to see it
+    /// removed.
+    fn watchdog_run_dir(name: &str) -> PathBuf {
+        let dir = scratch(&format!("watchdog-{name}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(CONF_FILE), "").unwrap();
+        dir
     }
 
     /// Waits up to `within` for `child` to exit.
@@ -1978,7 +1994,7 @@ mod tests {
         start_or_retry(&service, &bin).expect("start");
         let server = lock(&service.running).as_ref().map(|r| r.child.id()).expect("running");
 
-        let conf = watchdog_conf("stops");
+        let conf = watchdog_run_dir("stops");
         let (input, end) = std::io::pipe().unwrap();
         let watching = std::thread::spawn({
             let conf = conf.clone();
@@ -1990,7 +2006,7 @@ mod tests {
         assert!(err.0.starts_with("embedded NATS server exited unexpectedly: "), "{err}");
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port is free");
         watching.join().unwrap();
-        assert!(!conf.exists(), "the configuration file is removed");
+        assert!(!conf.exists(), "the run directory is removed");
     }
 
     /// A server that does not exit on SIGINT is killed once the grace period
@@ -2001,17 +2017,15 @@ mod tests {
     fn the_watchdog_kills_a_server_that_ignores_sigint() {
         use std::os::unix::process::ExitStatusExt;
 
-        let mut server = Command::new("/bin/sh")
-            .arg("-c")
-            .arg("trap '' INT; echo ready; while :; do sleep 1; done")
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("trap '' INT; echo ready; while :; do sleep 1; done").stdout(Stdio::piped());
+        own_process_group(&mut command);
+        let mut server = command.spawn().unwrap();
         let mut ready = String::new();
         BufReader::new(server.stdout.take().unwrap()).read_line(&mut ready).unwrap();
         assert_eq!("ready\n", ready, "SIGINT is ignored from here");
 
-        let conf = watchdog_conf("kills");
+        let conf = watchdog_run_dir("kills");
         let (input, end) = std::io::pipe().unwrap();
         let watching = std::thread::spawn({
             let (conf, pid) = (conf.clone(), server.id());
@@ -2025,7 +2039,7 @@ mod tests {
         }
         assert_eq!(Some(signals::Signal::KILL.as_raw()), status.and_then(|s| s.signal()), "{status:?}");
         watching.join().unwrap();
-        assert!(!conf.exists(), "the configuration file is removed");
+        assert!(!conf.exists(), "the run directory is removed");
     }
 
     /// A shutdown stops the watchdog without a signal from it. The unit tests
@@ -2039,7 +2053,9 @@ mod tests {
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
         start_or_retry(&service, &bin).expect("start");
-        let stand_in = Command::new("sleep").arg("30").spawn().expect("a stand-in watchdog");
+        let mut command = Command::new("sleep");
+        own_process_group(command.arg("30"));
+        let stand_in = command.spawn().expect("a stand-in watchdog");
         let watchdog = stand_in.id();
         lock(&service.running).as_mut().expect("running").watchdog = Some(stand_in);
 
@@ -2127,6 +2143,7 @@ mod tests {
         let err = rx.recv_timeout(Duration::from_secs(5)).expect("the exit is reported");
         assert!(err.0.starts_with("embedded NATS server exited unexpectedly: "), "{err}");
         assert!(lock(&service.running).is_none());
+        assert_eq!(0, run_files_left(port), "the run directory is removed");
         service.shutdown().expect("shutdown after the exit is a no-op");
     }
 
@@ -2160,6 +2177,12 @@ mod tests {
         create_private_file(&path, |f| std::io::Write::write_all(f, b"port: 4222\n")).expect("write private config");
         assert_eq!(0o600, mode(&path));
         assert_eq!("port: 4222\n", std::fs::read_to_string(&path).expect("read"));
+        // Never through a path that is there already, a symlink included.
+        assert_eq!(std::io::ErrorKind::AlreadyExists, create_new_dir(&run).expect_err("an existing directory").kind());
+        let link = scratch("run-link");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        assert_eq!(std::io::ErrorKind::AlreadyExists, create_new_dir(&link).expect_err("a symlink").kind());
+        let _ = std::fs::remove_file(&link);
         remove_run_files(&run);
         assert!(!run.exists());
 
@@ -2354,19 +2377,112 @@ mod tests {
     /// Two starts of one service at once run one server: the other start is
     /// told that it runs already. Before, both could start a server, and the
     /// service kept only one of them.
+    /// The line of a [`fake_server`] that writes its ports file next to its
+    /// configuration (`-c <file>`), as nats-server does once it listens.
+    #[cfg(unix)]
+    const WRITES_PORTS_FILE: &str = ": > \"$(dirname \"$2\")/nats-server_$$.ports\"\n";
+
+    /// A stand-in for `nats-server`: a shell script running `body`, in a new
+    /// scratch directory; returns the directory and the script.
+    #[cfg(unix)]
+    fn fake_server(tag: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("nats-server");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, bin)
+    }
+
+    /// Whether a process with ID `pid` is left, within `within`.
+    #[cfg(unix)]
+    fn process_left(pid: u32, within: Duration) -> bool {
+        let alive = || {
+            i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+                .is_some_and(|p| rustix::process::test_kill_process(p).is_ok())
+        };
+        let deadline = Instant::now() + within;
+        while alive() {
+            if Instant::now() >= deadline {
+                return true;
+            }
+            std::thread::sleep(PROBE_INTERVAL);
+        }
+        false
+    }
+
+    /// A ports file is not enough: a server whose address answers with
+    /// another name is not ready, and the start fails once the time is up,
+    /// saying the address is in use.
+    #[cfg(unix)]
+    #[test]
+    fn a_ports_file_without_the_servers_answer_is_not_ready() {
+        let port = answering("INFO {\"server_name\":\"someone-else\"}\r\n".into());
+        let (dir, bin) = fake_server("ports-only", &format!("{WRITES_PORTS_FILE}exec sleep 30\n"));
+        let service = Service::new(&Config {
+            name: "enats-ports-only".into(),
+            service_addr: format!("nats://127.0.0.1:{port}"),
+            ..Config::new()
+        });
+        let err = service.start_with(&bin).expect_err("not ready").to_string();
+        assert!(err.contains("within 5 seconds"), "{err}");
+        assert!(err.contains(&format!("127.0.0.1:{port} is in use by another process")), "{err}");
+        assert!(!err.contains("no ports file"), "{err}");
+        assert_eq!(0, run_files_left(port), "no run directory is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start that times out because no server started with the
+    /// configuration says so, and stops what it started: a wrapper that runs
+    /// its program without `exec` and that program, in its process group.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_that_times_out_stops_what_it_started() {
+        let pid_file = scratch("timeout-pid");
+        let (dir, bin) =
+            fake_server("timeout", &format!("/bin/sh -c 'echo $$ > {}; exec sleep 30'\n", pid_file.display()));
+        let port = free_port();
+        let service = Service::new(&Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() });
+        let err = service.start_with(&bin).expect_err("no server starts").to_string();
+        assert!(err.contains("within 5 seconds: it wrote no ports file"), "{err}");
+        let program: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(!process_left(program, Duration::from_secs(2)), "the wrapper's program is stopped");
+        assert_eq!(0, run_files_left(port), "no run directory is left");
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wrapper that runs nats-server as its child, without `exec`: the
+    /// server's ports file in the run directory makes it ready, and a
+    /// shutdown stops the server with the wrapper.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapper_that_runs_the_server_as_its_child() {
+        let Some((real, _turn)) = real_server() else { return };
+        let (dir, bin) = fake_server("wrapper", &format!("'{}' \"$@\"\n", real.display()));
+        let port = free_port();
+        let service = Service::new(&Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() });
+        start_or_retry(&service, &bin).expect("the server behind the wrapper starts");
+        let wrapper = lock(&service.running).as_ref().map(|r| r.child.id()).expect("running");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok(), "the server listens");
+
+        service.shutdown().expect("shutdown");
+        assert!(!signals::exists(wrapper), "nothing is left of the wrapper's process group");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port is free");
+        assert_eq!(0, run_files_left(port), "no run directory is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn concurrent_starts_run_one_server() {
-        use std::os::unix::fs::PermissionsExt;
-
         // The fake server is ready at once: the test answers for it.
         let port = answering("INFO {\"server_name\":\"enats-concurrent\"}\r\n".into());
-        let dir = scratch("concurrent-starts");
-        std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("nats-server");
-        // It writes its ports file next to its configuration, as nats-server does.
-        std::fs::write(&bin, "#!/bin/sh\n: > \"$(dirname \"$2\")/nats-server_$$.ports\"\nexec sleep 10\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (dir, bin) = fake_server("concurrent-starts", &format!("{WRITES_PORTS_FILE}exec sleep 10\n"));
         let service = Service::new(&Config {
             name: "enats-concurrent".into(),
             service_addr: format!("nats://127.0.0.1:{port}"),

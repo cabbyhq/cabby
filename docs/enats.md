@@ -50,7 +50,8 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   (`nats://[::1]:4222`); the file holds the bare host, and routes and gateway URLs as given.
 - **Startup:** `start` spawns `nats-server -c <file>` and waits up to 5 s
   (upstream `serverStartTimeout`) for the server to write its ports file (`ports_file_dir`, the
-  run directory) under its own process ID, which it does once it listens, and for the port to
+  run directory, which only a server given this configuration writes in, a wrapper script's
+  child included), which it does once it listens, and for the port to
   answer with the server's `INFO` line, which names it (on `127.0.0.1` when the host is empty,
   which listens on every interface). Another process answering there, a server of the same name
   included, fails the start: the error says the address is in use, with the server's output.
@@ -67,7 +68,10 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   exit status and the end of its output) and the runner exits 1 with that error (D-044):
   upstream's in-process server can't die and leave AnyCable running.
 - **Shutdown:** `shutdown` (and `Drop`) sends SIGINT for a graceful stop (JetStream
-  flushed) and kills the process (SIGKILL) if it hasn't exited after 10 s. Cabby sends the
+  flushed) and kills the process (SIGKILL) if it hasn't exited after 10 s. The signals go to the
+  child's process group, so a server that a wrapper script runs without `exec` stops with it; a
+  start that fails or times out stops it the same way, and a timeout with no ports file written
+  says that no server started with the configuration. Cabby sends the
   signals itself, with no `kill` program. Upstream disables JetStream, then shuts the
   in-process server down.
 - **Signals:** the child runs in a process group of its own, so Ctrl-C in a terminal (SIGINT
