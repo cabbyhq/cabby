@@ -205,8 +205,9 @@ pub trait Executor: Send + Sync {
 
     /// Whether a client message of `session` that needs a deeper decode than
     /// the default decoder makes may have it, on a deep-nesting thread: the
-    /// node charges it a command token when it limits commands (D-216).
-    /// `false` drops it before the decode.
+    /// node charges it a command token when it limits commands, which the
+    /// message's command then uses (D-216). `false` drops it before the
+    /// decode.
     fn admits_deep_message(&self, _session: &Arc<Session>) -> bool {
         true
     }
@@ -1790,7 +1791,7 @@ impl Session {
                 // seat is given up meanwhile (D-036; deep threads have their own
                 // bound, D-056).
                 let deep = || cabby_core::gojson::deep::with_deep_nesting(|| self.read_deep_message(message));
-                return match super::tasks::blocking(deep) {
+                let res = match super::tasks::blocking(deep) {
                     Ok(res) => res,
                     Err(DeepNestingError::Busy) => {
                         // Deviation D-056: too many deep messages at once; this
@@ -1806,6 +1807,9 @@ impl Session {
                         Err(NodeError(e.0))
                     }
                 };
+                // A token its command did not use (a ping's) is not kept.
+                self.limits().take_prepaid();
+                return res;
             }
             Err(e) => {
                 metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);

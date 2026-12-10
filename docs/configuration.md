@@ -753,7 +753,7 @@ subscription is never refused, and still ends the presence. Each operation costs
 | `unsubscribe` (`pusher:unsubscribe`) of a subscription the connection holds, `leave` of a presence its client joined over this connection | a command token when there is one: they free what the connection holds, and are never refused |
 | `whisper`, a Pusher `client-*` event | a whisper token |
 | `ping`, `pong`, `pusher:ping`, `pusher:pong`, `pusher:signin` | nothing |
-| a message that needs a decode deeper than 128 levels (a value nested that deep in its `data`, say), whatever its command | a command token before it is decoded, on top of what its command costs; without one it is dropped before the decode (D-216) |
+| a message that needs a decode deeper than 128 levels (a value nested that deep in its `data`, say), whatever its command | a command token before it is decoded, which its command uses: a deep `message` or `subscribe` costs one token in all, a deep `ping` one, a deep `whisper` one with its whisper token; without one it is dropped before the decode (D-216) |
 
 What a client gets when a limit refuses an operation:
 

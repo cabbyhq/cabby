@@ -8,6 +8,7 @@
 //! [`OVERRUN_WINDOW`] of its first refusal is disconnected.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,9 @@ impl BucketState {
 pub(crate) struct SessionLimits {
     buckets: Mutex<[BucketState; 2]>,
     joined: Mutex<HashSet<String>>,
+    /// A command token taken before the decode of the message being
+    /// handled, which its command uses instead of taking one (D-216).
+    prepaid: AtomicBool,
 }
 
 impl SessionLimits {
@@ -177,6 +181,18 @@ impl SessionLimits {
     /// Takes a token of `bucket` if it has one; no refusal is counted.
     pub(crate) fn take(&self, bucket: Bucket, rate: Rate, now: Instant) {
         self.with(bucket, |b| b.take(rate, now));
+    }
+
+    /// Keeps a command token taken for the message being handled, for its
+    /// command to use.
+    pub(crate) fn prepay(&self) {
+        self.prepaid.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a command token was taken for the message being handled and
+    /// not used yet; it is used up.
+    pub(crate) fn take_prepaid(&self) -> bool {
+        self.prepaid.swap(false, Ordering::Relaxed)
     }
 
     /// The client joined the presence of the subscription `id`.

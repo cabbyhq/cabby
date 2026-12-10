@@ -92,8 +92,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 - With `--client_command_rate`, a client message that needs a decode deeper than 128 levels (a
   ping whose `data` nests that deep, say) takes a command token before it is decoded on a
-  deep-nesting thread, whatever its command and on top of what its command costs; without a token
-  it is dropped before the decode, counted in `failed_client_msg_total`. Other pings stay free
+  deep-nesting thread, whatever its command; its command uses that token, so a deep perform still
+  costs one, and a deep ping costs one. Without a token it is dropped before the decode, counted in
+  `failed_client_msg_total`. Other pings stay free
   (D-216, [`docs/configuration.md`](docs/configuration.md#per-connection-limits)).
 - **Breaking:** a connection whose `connect` call is in flight when a remote disconnect of its
   identifiers arrives is closed once the application accepts it: the client gets its welcome, then
@@ -257,7 +258,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
-  list that has any. Before, they connected without them ([`docs/nats.md`](docs/nats.md)).
+  list that has any. Before, they connected without them ([`docs/nats.md`](docs/nats.md)). Anyone
+  with credentials in those URLs notices: they are now sent. Nothing needs to change unless the
+  server refuses them; then correct or remove them.
 - A restore on a session's own server that stops (its client left, or its time ran out) while
   restores on other servers wait for the same probe of the session no longer ends their wait: the
   probe goes on for them, and a session whose connection does not answer is disconnected and

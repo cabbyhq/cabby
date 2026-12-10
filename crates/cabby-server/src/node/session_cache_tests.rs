@@ -1020,9 +1020,11 @@ fn deviation_d200_restored_subscriptions_are_not_charged() {
 /// Pins D-216 with D-200 and D-056: a ping costs nothing, also with a deep
 /// value in a field it does not take (skipped without a deep-nesting
 /// thread); a client message whose fields need a deeper decode than the
-/// default decoder makes (here a ping's `data`) takes a command token
-/// before it is decoded on a deep-nesting thread, and without one it is
-/// dropped before: no thread is started for it.
+/// default decoder makes takes a command token before it is decoded on a
+/// deep-nesting thread, which its command uses: a deep perform costs one
+/// token, a deep ping one, and the ping's unused token does not pay for the
+/// next command. Without a token a deep message is dropped before its
+/// decode: no thread is started for it.
 #[test]
 fn deviation_d216_a_deep_message_takes_a_command_token_first() {
     const BURST: u32 = 3;
@@ -1035,8 +1037,12 @@ fn deviation_d216_a_deep_message_takes_a_command_token_first() {
     let (alice, _) = rig.connect("alice-1", Some("alice"), None);
     let rate = limits.commands.expect("a command rate");
     let taken = || alice.session.limits().taken(Bucket::Command, rate, rig.clock.now());
-    let nested = |field: &str| format!(r#"{{"command":"ping","{field}":{}{}}}"#, "[".repeat(5000), "]".repeat(5000));
+    let deep_value = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
+    let nested = |field: &str| format!(r#"{{"command":"ping","{field}":{deep_value}}}"#);
     let threads = cabby_core::gojson::deep::threads_started_here;
+    let read = |message: &str| {
+        let _ = alice.session.read_message(message.as_bytes());
+    };
 
     let started = threads();
     for ping in [r#"{"command":"ping"}"#.to_owned(), nested("x")].iter().cycle().take(100) {
@@ -1044,13 +1050,18 @@ fn deviation_d216_a_deep_message_takes_a_command_token_first() {
     }
     assert_eq!((0, 0), (taken(), threads() - started), "pings are free");
 
+    read(&format!(r#"{{"command":"message","identifier":"chat","data":{deep_value}}}"#));
+    assert_eq!((1, 1), (taken(), threads() - started), "a deep perform costs one token");
     let deep = nested("data");
+    read(&deep);
+    assert_eq!((2, 2), (taken(), threads() - started), "a deep ping costs one token");
+    read(r#"{"command":"message","identifier":"chat","data":"{}"}"#);
+    assert_eq!(3, taken(), "a perform after a deep ping costs its own token");
+
     for _ in 0..200 {
-        let _ = alice.session.read_message(deep.as_bytes());
+        read(&deep);
     }
-    let spawned = threads() - started;
-    assert!(spawned <= u64::from(BURST), "{spawned} deep-nesting threads for {BURST} tokens");
-    assert_eq!(BURST, taken());
+    assert_eq!((BURST, 2), (taken(), threads() - started), "deep messages without a token start no thread");
 }
 
 /// Pins D-145: a restored session counts as restored; a restore asked for

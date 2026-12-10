@@ -1986,6 +1986,9 @@ impl Node {
         let Some(rate) = self.limits.rate(bucket) else {
             return Ok(());
         };
+        if bucket == Bucket::Command && s.limits().take_prepaid() {
+            return Ok(());
+        }
         match s.limits().charge(bucket, rate, self.clock.now()) {
             Charge::Taken => Ok(()),
             Charge::Refused => Err(Refusal::RateLimited),
@@ -2018,7 +2021,9 @@ impl Node {
         if !frees {
             return self.refuses(s, Bucket::Command, msg);
         }
-        if let Some(rate) = self.limits.commands {
+        if let Some(rate) = self.limits.commands
+            && !s.limits().take_prepaid()
+        {
             s.limits().take(Bucket::Command, rate, self.clock.now());
         }
         false
@@ -3051,12 +3056,17 @@ impl Executor for Node {
         Node::disconnect(self, session)
     }
 
-    /// A refusal is logged at debug level; the session counts it as a
-    /// failed command.
+    /// The token taken is the one the message's command uses. A refusal
+    /// is logged at debug level; the session counts it as a failed command.
     fn admits_deep_message(&self, session: &Arc<Session>) -> bool {
-        self.charge(session, Bucket::Command)
-            .inspect_err(|why| log_debug!(session.logger(), "deeply nested message refused", "reason" => why.text()))
-            .is_ok()
+        let Err(why) = self.charge(session, Bucket::Command) else {
+            if self.limits.commands.is_some() {
+                session.limits().prepay();
+            }
+            return true;
+        };
+        log_debug!(session.logger(), "deeply nested message refused", "reason" => why.text());
+        false
     }
 
     fn clock(&self) -> Option<Arc<dyn Clock>> {
