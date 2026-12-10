@@ -398,9 +398,12 @@ impl Probe {
             let checking = Checking(self);
             first_asked.get_or_insert_with(|| checks.clock.now());
             let waits = checks.ask(&askers, broker.as_ref());
+            // Settled before the check ends: a restore here that stops in
+            // between would find the probe awaited by none and settle it.
+            let gone = waits && self.settle(ProbeState::Gone);
             drop(checking);
             if waits {
-                return self.settle(ProbeState::Gone);
+                return gone;
             }
         }
     }
@@ -803,9 +806,7 @@ mod tests {
     /// Pins D-218: a restore here that joins a probe while the restores on
     /// other servers that asked for it are asked, and then stops, leaves the
     /// probe to them: it is not settled as staying meanwhile, and their
-    /// answer decides. Before, the restore here found no other restore (they
-    /// were out being asked) and settled the probe as staying, which told
-    /// the waiting restores the session stays.
+    /// answer decides.
     #[test]
     fn deviation_d218_a_restore_here_that_stops_while_others_are_asked_leaves_it_to_them() {
         for (gives_up, answers) in [(true, true), (false, true), (true, false), (false, false)] {
@@ -834,11 +835,71 @@ mod tests {
         }
     }
 
+    /// The server a probe asks through: the asked restore answers at once
+    /// that it waits.
+    struct AnswersAtOnce(Arc<ProbeChecks>);
+
+    impl cabby_core::broker::Broadcaster for AnswersAtOnce {
+        fn broadcast(&self, _: &cabby_core::common::StreamMessage) {}
+        fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
+            let request: ProbeRequest = decode(cmd).expect("a check");
+            self.0.answered(&request.attempt_key());
+        }
+        fn subscribe(&self, _: &str) {}
+        fn unsubscribe(&self, _: &str) {}
+    }
+
+    /// Pins D-218: once a restore on another server answers that it waits,
+    /// the probe is settled as gone, whatever a restore here that ends does
+    /// meanwhile: the end of the check and the settling leave it no moment
+    /// in which the probe looks awaited by none. Many probes, each with a
+    /// thread ending a restore here all along (bounded in time).
+    #[test]
+    fn deviation_d218_an_answer_that_waits_settles_the_probe_whatever_ends_here() {
+        let checks = Arc::new(ProbeChecks::new(Arc::new(LateClock(Mutex::new(Instant::now())))));
+        let broker = memory_broker(Some(Arc::new(AnswersAtOnce(checks.clone()))));
+        let current: Arc<Mutex<Option<Arc<Probe>>>> = Arc::default();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ending = {
+            let (current, done) = (current.clone(), done.clone());
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let probe = current.lock().unwrap().clone();
+                    if let Some(probe) = probe {
+                        probe.leave_here();
+                        probe.release();
+                    }
+                }
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut probes = 0;
+        while probes < 20_000 && Instant::now() < deadline {
+            probes += 1;
+            let probe = Arc::new(Probe::new(ProbeState::Pending));
+            let request = ProbeRequest {
+                sid: "s1".into(),
+                identifiers: "{}".into(),
+                run: "r1".into(),
+                from: "r2".into(),
+                attempt: probes,
+            };
+            probe.awaited_by(Awaiting::Remote(request, checks.clone(), broker.clone()));
+            *current.lock().unwrap() = Some(probe.clone());
+            let gone = probe.confirm_gone();
+            if !gone || probe.state() != ProbeState::Gone {
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                panic!("probe {probes}: confirmed {gone}, {:?}, though the other restore waits", probe.state());
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        ending.join().unwrap();
+        assert!(probes >= 1_000, "{probes} probes in time");
+    }
+
     /// Pins D-218: a restore here that stops before the disconnect is decided
     /// leaves a probe a restore on another server asked for to that one,
-    /// which is asked before the session is disconnected. Before, the
-    /// decision could see the restore here, which then stopped, and the
-    /// session was disconnected without asking the other restore.
+    /// which is asked before the session is disconnected.
     #[test]
     fn deviation_d218_the_decision_asks_other_servers_once_the_restore_here_stopped() {
         let clock = Arc::new(LateClock(Mutex::new(Instant::now())));
