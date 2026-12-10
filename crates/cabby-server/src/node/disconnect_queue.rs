@@ -132,6 +132,12 @@ impl InFlight {
         }
         *left == 0
     }
+
+    /// The calls in progress.
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        *lock(&self.0.0)
+    }
 }
 
 /// A rate-limited, bounded queue of Disconnect calls run by a fixed number of
@@ -787,6 +793,7 @@ mod tests {
         }
 
         assert_eq!(Ok(()), queue.shutdown(&Context::default().with_timeout(Duration::from_secs(10))));
+        assert_eq!(0, queue.running.count(), "the shutdown returns once the workers end");
         assert_eq!(Ok(Ok(())), run.recv_timeout(Duration::from_secs(2)), "the workers outlive the shutdown");
     }
 
