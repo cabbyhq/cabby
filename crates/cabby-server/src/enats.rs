@@ -547,12 +547,16 @@ fn create_private_file(
 /// The name of the configuration file in a server's run directory.
 const CONF_FILE: &str = "nats.conf";
 
+/// How the name of a server's run directory begins.
+const RUN_DIR_PREFIX: &str = "cabby-enats-";
+
 /// Creates a new private run directory (mode 0700 on Unix, never through an
 /// existing path or symlink) with a random suffix in the temp dir, for the
 /// server's configuration file and its ports file; returns its path and its
 /// owner (this process's user, on Unix).
 fn create_run_dir(port: u16) -> std::io::Result<(PathBuf, u32)> {
-    let dir = std::env::temp_dir().join(format!("cabby-enats-{}-{}-{}", std::process::id(), port, nanoid(12)));
+    let name = format!("{RUN_DIR_PREFIX}{}-{}-{}", std::process::id(), port, nanoid(12));
+    let dir = std::env::temp_dir().join(name);
     create_new_dir(&dir)?;
     #[cfg(unix)]
     let owner = {
@@ -975,7 +979,7 @@ impl Service {
                 // First, so that it never signals the server's pid once reused.
                 stop_watchdog(&mut r.watchdog);
                 // What the server started (a wrapper's child) goes too.
-                stop_child(&mut r.child);
+                stop_child(&mut r.child, SHUTDOWN_TIMEOUT);
                 remove_run_files(&r.dir);
                 let output = lock(&r.output).text(EXIT_OUTPUT_LIMIT);
                 let err = EnatsError(format!("embedded NATS server exited unexpectedly: {status}"));
@@ -1088,7 +1092,7 @@ impl Service {
         };
         // Before the server: once the server is reaped, its pid may be reused.
         stop_watchdog(&mut r.watchdog);
-        stop_child(&mut r.child);
+        stop_child(&mut r.child, SHUTDOWN_TIMEOUT);
         remove_run_files(&r.dir);
         Ok(())
     }
@@ -1196,8 +1200,16 @@ pub fn watchdog_main(args: &[OsString], exe: Option<PathBuf>) -> Option<ExitCode
         return None;
     }
     let [_, pid, run_dir] = args else { return Some(ExitCode::FAILURE) };
-    let Some(server) = pid.to_str().and_then(|pid| pid.parse().ok()) else { return Some(ExitCode::FAILURE) };
-    watchdog(std::io::stdin().lock(), server, Path::new(run_dir), SHUTDOWN_TIMEOUT);
+    // A server's process group (never 0 or 1, which would reach every
+    // process) and a server's run directory, nothing else.
+    let Some(server) = pid.to_str().and_then(|pid| pid.parse().ok()).filter(|&id| signals::is_group(id)) else {
+        return Some(ExitCode::FAILURE);
+    };
+    let run_dir = Path::new(run_dir);
+    if !run_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(RUN_DIR_PREFIX)) {
+        return Some(ExitCode::FAILURE);
+    }
+    watchdog(std::io::stdin().lock(), server, run_dir, SHUTDOWN_TIMEOUT);
     Some(ExitCode::SUCCESS)
 }
 
@@ -1275,18 +1287,29 @@ mod signals {
     pub(super) use rustix::process::Signal;
     use rustix::process::{Pid, kill_process_group, test_kill_process_group};
 
-    fn pid(id: u32) -> std::io::Result<Pid> {
-        i32::try_from(id).ok().and_then(Pid::from_raw).ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
+    /// Whether `id` can name one process group: above 1 (`kill(2)` reads
+    /// -1 as every process the caller may signal) and a valid process ID.
+    pub(super) fn is_group(id: u32) -> bool {
+        group(id).is_ok()
     }
 
-    pub(super) fn send(group: u32, signal: Signal) -> std::io::Result<()> {
-        Ok(kill_process_group(pid(group)?, signal)?)
+    fn group(id: u32) -> std::io::Result<Pid> {
+        i32::try_from(id)
+            .ok()
+            .filter(|&id| id > 1)
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| std::io::ErrorKind::InvalidInput.into())
     }
 
-    /// Whether the group has a member (an exited child not yet waited for
-    /// included) and this process may signal it.
-    pub(super) fn exists(group: u32) -> bool {
-        pid(group).is_ok_and(|p| test_kill_process_group(p).is_ok())
+    pub(super) fn send(group_id: u32, signal: Signal) -> std::io::Result<()> {
+        Ok(kill_process_group(group(group_id)?, signal)?)
+    }
+
+    /// Whether the group has a member this process may signal. An exited
+    /// member not yet waited for counts on Linux; on macOS the probe of a
+    /// group of such members only fails (EPERM), which reads as gone.
+    pub(super) fn exists(group_id: u32) -> bool {
+        group(group_id).is_ok_and(|p| test_kill_process_group(p).is_ok())
     }
 }
 
@@ -1298,6 +1321,10 @@ mod signals {
     impl Signal {
         pub(super) const INT: Self = Signal;
         pub(super) const KILL: Self = Signal;
+    }
+
+    pub(super) fn is_group(id: u32) -> bool {
+        id > 1
     }
 
     pub(super) fn send(_id: u32, _signal: Signal) -> std::io::Result<()> {
@@ -1330,14 +1357,14 @@ fn stop_watchdog(watchdog: &mut Option<Child>) {
 
 /// Stops the server and what it started, its process group
 /// ([`own_process_group`]): SIGINT, then SIGKILL if the group still has a
-/// member after [`SHUTDOWN_TIMEOUT`].
-fn stop_child(child: &mut Child) {
+/// member after `grace` ([`SHUTDOWN_TIMEOUT`] but in tests).
+fn stop_child(child: &mut Child, grace: Duration) {
     let group = child.id();
     let mut gone = || matches!(child.try_wait(), Ok(Some(_))) && !signals::exists(group);
     if gone() {
         return;
     }
-    if !interrupt(group, SHUTDOWN_TIMEOUT, gone) {
+    if !interrupt(group, grace, gone) {
         let _ = signals::send(group, signals::Signal::KILL);
         let _ = child.kill();
     }
@@ -2064,6 +2091,79 @@ mod tests {
         assert!(!signals::exists(watchdog), "the watchdog has ended");
     }
 
+    /// The watchdog takes only a server's process group, never 0, 1 (which
+    /// `kill(2)` reads as every process) or what is no process ID, and only a
+    /// server's run directory; signals go to no such group either.
+    #[cfg(unix)]
+    #[test]
+    fn the_watchdog_takes_only_a_servers_group_and_run_directory() {
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        let run_dir = "/nonexistent/cabby-enats-1-4222-x";
+        for pid in ["0", "1", "-1", "-12345", "4294967295", "2147483648"] {
+            assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, pid, run_dir]), None), "{pid}");
+        }
+        // A group that is gone, so that nothing is signalled if the check fails.
+        let mut command = Command::new("true");
+        own_process_group(&mut command);
+        let mut ended = command.spawn().unwrap();
+        ended.wait().unwrap();
+        let group = ended.id().to_string();
+        // Paths that do not exist, so that nothing is removed if the check fails.
+        for dir in ["/nonexistent/tmp", "/nonexistent/other-1-4222-x", "/nonexistent/cabby-enats-x/.."] {
+            assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, &group, dir]), None), "{dir}");
+        }
+        for id in [0, 1, u32::MAX] {
+            assert!(!signals::is_group(id) && !signals::exists(id), "{id}");
+        }
+    }
+
+    /// A stop ends what a server started, even once the server (a wrapper)
+    /// has exited: SIGINT to its process group, then SIGKILL to the members
+    /// left after the grace period.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_ends_the_group_of_a_wrapper_that_has_exited() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("trap '' INT; sleep 30 & echo $!").stdout(Stdio::piped());
+        own_process_group(&mut command);
+        let mut wrapper = command.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(wrapper.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let program: u32 = line.trim().parse().unwrap();
+        assert!(exit_of(&mut wrapper, Duration::from_secs(5)).is_some(), "the wrapper exits");
+        assert!(process_left(program, Duration::ZERO), "its program, which ignores SIGINT, stays");
+
+        stop_child(&mut wrapper, Duration::from_millis(200));
+        assert!(!process_left(program, Duration::from_secs(2)), "the program is stopped");
+    }
+
+    /// When a wrapper that ran the server in the background exits, the
+    /// supervision reports the exit and stops the server it left.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_of_a_wrapper_stops_the_server_it_left() {
+        let Some((real, _turn)) = real_server() else { return };
+        let body = format!(
+            "'{}' \"$@\" &\nwhile ! ls \"$(dirname \"$2\")\"/*.ports >/dev/null 2>&1; do sleep 0.05; done\nsleep 1\n",
+            real.display()
+        );
+        let (dir, bin) = fake_server("wrapper-exits", &body);
+        let port = free_port();
+        let service = Service::new(&Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        service.on_exit(move |e| {
+            let _ = lock(&tx).send(e);
+        });
+        start_or_retry(&service, &bin).expect("the server behind the wrapper starts");
+
+        let err = rx.recv_timeout(Duration::from_secs(15)).expect("the wrapper's exit is reported");
+        assert!(err.0.starts_with("embedded NATS server exited unexpectedly: "), "{err}");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the server it left is stopped");
+        assert_eq!(0, run_files_left(port), "no run directory is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Only a process started under the watchdog's name runs the watchdog.
     #[test]
     fn the_watchdog_runs_only_under_its_name() {
@@ -2374,9 +2474,6 @@ mod tests {
         assert_eq!(0, configs(), "the config file is removed");
     }
 
-    /// Two starts of one service at once run one server: the other start is
-    /// told that it runs already. Before, both could start a server, and the
-    /// service kept only one of them.
     /// The line of a [`fake_server`] that writes its ports file next to its
     /// configuration (`-c <file>`), as nats-server does once it listens.
     #[cfg(unix)]
@@ -2477,6 +2574,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two starts of one service at once run one server: the other start is
+    /// told that it runs already. Before, both could start a server, and the
+    /// service kept only one of them.
     #[cfg(unix)]
     #[test]
     fn concurrent_starts_run_one_server() {
