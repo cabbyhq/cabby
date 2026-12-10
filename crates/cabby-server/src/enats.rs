@@ -1744,7 +1744,7 @@ mod tests {
     #[test]
     fn starts_and_stops_nats_server() {
         let Some((bin, _turn)) = real_server() else { return };
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let store = std::env::temp_dir().join(format!("cabby-enats-test-{port}"));
         let config = Config {
             service_addr: format!("nats://127.0.0.1:{port}"),
@@ -1769,7 +1769,7 @@ mod tests {
     fn starts_on_ipv6_and_on_every_interface() {
         let Some((bin, _turn)) = real_server() else { return };
         let v6 = std::net::TcpListener::bind("[::1]:0").ok().map(|l| ("[::1]", l.local_addr().unwrap().port()));
-        let any = Some(("", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()));
+        let any = Some(("", free_port()));
         for (host, port) in [v6, any].into_iter().flatten() {
             let store = std::env::temp_dir().join(format!("cabby-enats-test-{port}"));
             let config = Config {
@@ -1866,9 +1866,18 @@ mod tests {
         }
     }
 
-    /// A port no one listens on now.
+    /// A port no one listens on now, below the ranges systems hand out for
+    /// port 0 (from 32768 on Linux, 49152 on macOS): a listener a test binds
+    /// to port 0 meanwhile ([`answering`]) never takes it before the server.
     fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+        use std::hash::{BuildHasher, Hasher};
+        loop {
+            let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            let port = 20_000 + u16::try_from(random % 12_000).expect("below 12000");
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
     }
 
     /// Whether a client connecting to `url` (credentials in it, if any)
@@ -2079,7 +2088,7 @@ mod tests {
     #[test]
     fn the_watchdog_stops_the_server_when_its_input_ends() {
         let Some((bin, _turn)) = real_server() else { return };
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2145,7 +2154,7 @@ mod tests {
     #[test]
     fn a_shutdown_stops_the_watchdog() {
         let Some((bin, _turn)) = real_server() else { return };
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
         start_or_retry(&service, &bin).expect("start");
@@ -2341,7 +2350,7 @@ mod tests {
     #[test]
     fn deviation_d044_unexpected_server_exit_is_reported() {
         let Some((bin, _turn)) = real_server() else { return };
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2566,7 +2575,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_server_that_does_not_start_leaves_nothing_behind() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
         let prefix = format!("cabby-enats-{}-{port}-", std::process::id());
