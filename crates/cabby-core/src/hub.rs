@@ -1833,6 +1833,36 @@ mod tests {
         }
     }
 
+    /// The retry that session registrations and removals make for a queued
+    /// remote disconnect left without a worker never waits: while no thread
+    /// can start, they return at once.
+    #[test]
+    fn deviation_d203_hub_calls_do_not_wait_for_a_retry() {
+        let hub: Hub = Hub::new(1);
+        hub.inner.pool.fail_spawns(usize::MAX);
+        let session = |identifiers: &str| -> SessionRef {
+            Arc::new(StalledSession { identifiers: identifiers.into(), stalled: Default::default() })
+        };
+        hub.add_session(session("queued"));
+        hub.remote_disconnect(RemoteDisconnectMessage { identifier: "queued".into(), reconnect: true });
+        assert_eq!(1, queued_disconnects(&hub).0, "left without a worker");
+
+        // The quickest of several, so that one pause of the thread does not count.
+        let quickest = (0..10)
+            .map(|_| {
+                let other = session("other");
+                let started = std::time::Instant::now();
+                hub.add_session(Arc::clone(&other));
+                hub.remove_session(&other);
+                started.elapsed()
+            })
+            .min()
+            .expect("timed calls");
+        assert!(quickest < std::time::Duration::from_millis(20), "a registration and removal took {quickest:?}");
+        assert_eq!(1, queued_disconnects(&hub).0, "still without a worker");
+        hub.shutdown();
+    }
+
     /// A session registered again under other identifiers takes the queued
     /// remote disconnects of its old ones with it, once no session has them.
     #[test]
