@@ -60,8 +60,9 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   machine. If the process exits early, the error includes its output. As upstream does, `start`
   doesn't wait for JetStream: `wait_jetstream_ready(max_seconds)` polls JetStream's account info
   over a regular client connection.
-- **Logs:** the server's output is always drained. It is echoed to stderr when `debug` or
-  `trace` is set. Upstream routes server logs to its logger only in debug mode. Only the last
+- **Logs:** the server's output is always drained. It is echoed to Cabby's log
+  (`service=nats`) when `debug` is set, as upstream routes server logs to its logger only in debug
+  mode; `trace` alone makes the server trace, without echoing its output. Only the last
   64 KiB are kept, for start-up and exit errors.
 - **Supervision:** once started, the child is checked every 200 ms. If it exits before
   `shutdown`, `embedded NATS server exited unexpectedly` is logged (`context=enats`, with the

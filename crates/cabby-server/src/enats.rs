@@ -311,12 +311,14 @@ pub(crate) fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), Enats
 }
 
 /// The host this process connects to for a server listening on `host`: a
-/// server listening on every interface (an empty host, nats-server's default
-/// `0.0.0.0`, or `::`) is reached on the loopback address.
+/// server listening on every interface (an empty host, nats-server's default,
+/// or an unspecified address: `0.0.0.0`, `::`, `0:0::0`) is reached on the
+/// loopback address.
 fn connect_host(host: &str) -> &str {
-    match host {
-        "" | "0.0.0.0" => "127.0.0.1",
-        "::" => "::1",
+    match host.parse::<std::net::IpAddr>() {
+        _ if host.is_empty() => "127.0.0.1",
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1",
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => "::1",
         _ => host,
     }
 }
@@ -777,7 +779,6 @@ impl Service {
         self.config_text(self.default_store_dir().as_deref(), None)
     }
 
-    /// [`Service::server_config`] with the default store directory, if any.
     /// [`Service::server_config`] with the default store directory, if any,
     /// and the run directory the server writes its ports file in, if any.
     fn config_text(&self, default_store: Option<&Path>, run_dir: Option<&Path>) -> Result<String, EnatsError> {
@@ -1256,6 +1257,9 @@ fn spawn_watchdog(server: u32, run_dir: &Path) -> Option<Child> {
         std::os::unix::process::CommandExt::arg0(&mut command, WATCHDOG_ARG0)
             .arg(server.to_string())
             .arg(run_dir)
+            // It reads nothing from the environment: its work comes in
+            // its arguments ([`watchdog_main`]).
+            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1526,6 +1530,24 @@ mod tests {
         let port = answering("INFO {\"server_name\":\"enats-a1b\",\"port\":4222}\r\n".into());
         for host in ["localhost", "127.0.0.1", "0.0.0.0", ""] {
             assert_eq!(Listener::Ours, listener(host, port, "enats-a1b"), "{host:?}");
+        }
+    }
+
+    /// A server listening on every interface is reached on the loopback
+    /// address, however its unspecified address is written.
+    #[test]
+    fn unspecified_hosts_are_reached_on_the_loopback_address() {
+        for (host, connect) in [
+            ("", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "::1"),
+            ("0:0::0", "::1"),
+            ("0:0:0:0:0:0:0:0", "::1"),
+            ("::1", "::1"),
+            ("10.0.0.1", "10.0.0.1"),
+            ("localhost", "localhost"),
+        ] {
+            assert_eq!(connect, connect_host(host), "{host:?}");
         }
     }
 
