@@ -386,9 +386,11 @@ impl Names {
     /// The shard whose channel is `channel` ([`Names::shard_channel`]), if
     /// it is one (spelled as that names it).
     pub fn shard_of(&self, channel: &str) -> Option<usize> {
-        self.suffix_of(channel)
-            .and_then(|i| i.parse().ok())
-            .filter(|i| *i < SHARDS && self.shard_channel(*i) == channel)
+        let digits = self.suffix_of(channel)?;
+        let canonical = (digits == "0" || !digits.starts_with('0'))
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit());
+        canonical.then(|| digits.parse().ok()).flatten().filter(|i| *i < SHARDS)
     }
 
     /// What follows `<channel>_` in `channel`.

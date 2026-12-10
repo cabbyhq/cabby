@@ -1373,7 +1373,8 @@ impl Node {
                 self.revocations.revoked_since(&res.identifier, revocations_seen, self.clock.now())
             })
             .flatten();
-        // A session closed by a remote disconnect writes no entry (D-084).
+        // A session closed by a remote disconnect writes no entry (D-084):
+        // stated here, though the cache write's own check refuses it too.
         if revoked.is_none() {
             self.commit_session(s);
         }

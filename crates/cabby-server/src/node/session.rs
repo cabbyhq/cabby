@@ -2043,8 +2043,7 @@ impl Session {
     }
 
     /// Closes for the disconnect message reason `code`, recording its
-    /// [`DisconnectReason`] if it has one.
-    /// Closes for the disconnect reason `code`: whether this closed it.
+    /// [`DisconnectReason`] if it has one: whether this call closed it.
     fn close_for_message(&self, code: &str) -> bool {
         if let Some(why) = DisconnectReason::of_message(code) {
             self.note_disconnect_reason(why);

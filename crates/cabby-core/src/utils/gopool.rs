@@ -277,9 +277,11 @@ impl GoPool {
             }
             // Nothing to start now and no time to wait: the thread is not
             // handed over to the runtime for nothing.
-            let now = Instant::now();
-            if within.is_zero() && (st.starting > 0 || st.retry_at(now) > now) {
-                return false;
+            if within.is_zero() {
+                let now = Instant::now();
+                if st.starting > 0 || st.retry_at(now) > now {
+                    return false;
+                }
             }
         }
         let deadline = Instant::now() + within;
