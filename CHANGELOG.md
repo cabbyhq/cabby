@@ -94,16 +94,16 @@ Differences from the AnyCable Go server are listed by ID in
   most 100 channels (`400` above). Affected: REST clients that post to other paths (now `404`), or
   that sign with another key or version or leave a query parameter unsigned (now `401`); sign with
   the application key as `auth_key`, `auth_version=1.0` and every query parameter, and post events
-  to `/events` or `/batch_events`. The official Pusher server libraries need no change (D-204).
+  to `/events` or `/batch_events`. The official Pusher server libraries need no change (D-205).
 - **Breaking:** `--request_id_as_session_id` no longer applies to Pusher connections: their socket
   id is always one the server generates, and a valid `X-Request-ID` is logged as the session's
   `request_id`. Affected: setups that chose Pusher socket ids through `X-Request-ID`; read the
-  socket id from `pusher:connection_established` instead (D-205).
+  socket id from `pusher:connection_established` instead (D-206).
 - **Breaking:** Pusher subscriptions to cache channels (names starting with `cache-`,
   `private-cache-`, `private-encrypted-cache-` or `presence-cache-`) are refused with
   `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
   are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
-  subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-203).
+  subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-204).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener

@@ -26,7 +26,7 @@ pub use cabby_bench::server_env::{KEPT_VARS, scrub_env, scrubbed};
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The variable that makes Cabby use a valid `X-Request-ID` as the session id
-/// (D-137; not a Pusher socket id, D-205): for tests that choose a session's
+/// (D-137; not a Pusher socket id, D-206): for tests that choose a session's
 /// id through the header. AnyCable reads no `CABBY_*` variable.
 pub const REQUEST_ID_AS_SESSION_ID: (&str, &str) = ("CABBY_REQUEST_ID_AS_SESSION_ID", "true");
 

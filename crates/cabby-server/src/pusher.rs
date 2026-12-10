@@ -139,10 +139,10 @@ cabby_core::toml_section!(Config, "pusher.Config" {
 
 /// A new Pusher socket ID (upstream `GenerateSocketID`): two random 64-bit
 /// numbers as `<digits>.<digits>`, so ids generated at the same time differ
-/// (D-167). The server always chooses the socket id (D-205).
+/// (D-167). The server always chooses the socket id (D-206).
 pub fn generate_socket_id() -> String {
     let mut bytes = [0u8; 16];
-    // Socket ids must be unique (D-205), so a failing OS generator is fatal.
+    // Socket ids must be unique (D-206), so a failing OS generator is fatal.
     getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     let random = u128::from_ne_bytes(bytes);
     format!("{}.{}", random >> 64, random as u64)
@@ -248,7 +248,7 @@ pub fn requires_authorization(channel: &str) -> bool {
 
 /// Prefixes of Pusher cache channels, which send their last event to new
 /// subscribers. Cabby keeps no such event: subscriptions to them are refused
-/// (D-203).
+/// (D-204).
 pub const CACHE_CHANNEL_PREFIXES: [&str; 4] =
     ["cache-", "private-cache-", "private-encrypted-cache-", "presence-cache-"];
 
@@ -273,7 +273,7 @@ pub const ERROR_GENERIC: i64 = 4200;
 pub const ERROR_CLIENT_EVENT_RATE_LIMITED: i64 = 4301;
 
 /// The event a subscription refused by a per-connection limit (D-200) or for
-/// a cache channel (D-203) gets.
+/// a cache channel (D-204) gets.
 pub const SUBSCRIPTION_LIMIT_ERROR_TYPE: &str = "pusher:subscription_error";
 /// The HTTP-like status of [`SUBSCRIPTION_LIMIT_ERROR_TYPE`] for a limit.
 pub const SUBSCRIPTION_LIMIT_STATUS: u16 = 429;
@@ -347,7 +347,7 @@ struct PusherErrorData<'a> {
     code: i64,
 }
 
-/// The data of a `pusher:subscription_error` (D-200, D-203), as the JSON
+/// The data of a `pusher:subscription_error` (D-200, D-204), as the JSON
 /// string Pusher frames carry.
 #[derive(Serialize)]
 struct PusherSubscriptionErrorData<'a> {
@@ -397,7 +397,7 @@ pub(crate) fn refused_subscription_frame(identifier: &str, error: &str) -> Optio
     Some(frame(SUBSCRIPTION_LIMIT_ERROR_TYPE, Some(data.to_data()), &channel))
 }
 
-/// The transmission refusing a subscription to a cache channel (D-203): the
+/// The transmission refusing a subscription to a cache channel (D-204): the
 /// encoder sends it as `pusher:subscription_error` on the channel, with
 /// status 400.
 fn cache_channel_refusal(identifier: &str) -> String {
@@ -1092,7 +1092,7 @@ impl Executor {
     fn verify_private_channel(&self, s: &Session, msg: &Message) -> Result<Option<StringMap>, String> {
         let channel = identifier_to_channel(&msg.identifier).map_err(|e| e.0)?;
 
-        // The controller refuses cache channels, signed or not (D-203).
+        // The controller refuses cache channels, signed or not (D-204).
         if !requires_authorization(&channel) || is_cache_channel(&channel) {
             return Ok(None);
         }
@@ -1183,7 +1183,7 @@ impl NodeExecutor for Executor {
 /// `pusherWebsocketHandler`'s session callback): the Pusher encoder and executor,
 /// the write timeout and pending size limit of `ws_config` (as for Action Cable
 /// sessions), no server pings (Pusher clients ping), presence keepalives every
-/// half `presence_ttl` seconds, a generated socket ID (D-205), an immediate
+/// half `presence_ttl` seconds, a generated socket ID (D-206), an immediate
 /// `Authenticated` with `{"sid":"<socket id>"}` and the
 /// `pusher:connection_established` welcome.
 pub fn session_handler(
@@ -1215,7 +1215,7 @@ pub fn session_handler(
         opts.extend(ws_config.session_options());
         opts.extend(info.request_id_option());
 
-        // The socket id is the server's, whatever the request carries (D-205).
+        // The socket id is the server's, whatever the request carries (D-206).
         let socket_id = generate_socket_id();
         let session = Session::new(&node, Arc::new(conn.clone()), &info.url, info.headers, &socket_id, opts);
 
@@ -1240,7 +1240,7 @@ pub fn session_handler(
 /// (upstream `ws.WebsocketHandler(nil, extractor, &c.WS, ...)` with
 /// [`session_handler`]). `request_id_as_session_id` does not apply: a valid
 /// `X-Request-ID` is logged as the session's request id, and the socket id
-/// is generated (D-205).
+/// is generated (D-206).
 pub fn websocket_handler(
     node: Arc<Node>,
     conf: &Config,
@@ -1265,12 +1265,12 @@ pub fn websocket_handler(
 /// in seconds (upstream `authTimestampGracePeriod`).
 const AUTH_TIMESTAMP_GRACE_PERIOD: i64 = 600;
 
-/// The `auth_version` Pusher defines (D-204).
+/// The `auth_version` Pusher defines (D-205).
 const AUTH_VERSION: &str = "1.0";
 
 /// The decoded key and value pairs of a REST query, as bytes, which need
 /// not be UTF-8; `None` when a pair has a `;` or an invalid escape, since
-/// every pair is signed (D-204).
+/// every pair is signed (D-205).
 fn query_pairs(query: &str) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     match cabby_core::gourl::parse_query(query) {
         (pairs, None) => Some(pairs),
@@ -1280,7 +1280,7 @@ fn query_pairs(query: &str) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 
 /// The string a REST request's signature covers: the method, the decoded
 /// path and every query parameter but `auth_signature`, keys lowercased and
-/// sorted, as `key=value` joined by `&`, unescaped (D-204).
+/// sorted, as `key=value` joined by `&`, unescaped (D-205).
 fn string_to_sign(method: &http::Method, path: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut params: Vec<(Vec<u8>, &[u8])> = pairs
         .iter()
@@ -1356,7 +1356,7 @@ impl PusherEvent {
         if self.channel.is_empty() { &self.channels } else { std::slice::from_ref(&self.channel) }
     }
 
-    /// A 400 for an event with more than [`MAX_EVENT_CHANNELS`] channels (D-204).
+    /// A 400 for an event with more than [`MAX_EVENT_CHANNELS`] channels (D-205).
     fn check_channels(&self) -> Result<(), ApiResponse> {
         let n = self.targets().len();
         if n <= MAX_EVENT_CHANNELS {
@@ -1370,7 +1370,7 @@ impl PusherEvent {
 /// Pusher's limit on events per `batch_events` request.
 pub const MAX_BATCH_EVENTS: usize = 10;
 
-/// Pusher's limit on the channels of one event (D-204).
+/// Pusher's limit on the channels of one event (D-205).
 pub const MAX_EVENT_CHANNELS: usize = 100;
 
 /// Upstream `PusherBroadcast`.
@@ -1396,7 +1396,7 @@ fn channel_users_path(rest: &[u8]) -> Option<&[u8]> {
     (!channel.is_empty() && !channel.contains(&b'/')).then_some(channel)
 }
 
-/// The endpoints of the REST API (D-204).
+/// The endpoints of the REST API (D-205).
 enum Endpoint {
     /// `POST /apps/<app_id>/events`.
     Events,
@@ -1522,7 +1522,7 @@ impl RestApi {
         let auth_version = param("auth_version");
         let signature = param("auth_signature");
 
-        // D-204: the application's key, and the one version Pusher defines.
+        // D-205: the application's key, and the one version Pusher defines.
         if key != self.conf.app_key.as_bytes() {
             log(Level::Debug, "invalid auth_key", &[Attr::new("key", LogValue::String(text(&key)))]);
             return Err(401);
@@ -1571,7 +1571,7 @@ impl RestApi {
         Ok(Authorized { endpoint, body_md5: param("body_md5") })
     }
 
-    /// The endpoint `method` and the decoded `path` name (D-204).
+    /// The endpoint `method` and the decoded `path` name (D-205).
     fn route(&self, method: &http::Method, path: &[u8]) -> Option<Endpoint> {
         let rest = path.strip_prefix(b"/apps/")?.strip_prefix(self.conf.app_id.as_bytes())?;
         if method == http::Method::GET {

@@ -42,7 +42,7 @@ as `--http_rpc_secret=none` (D-086, [`docs/configuration.md`](configuration.md#s
 match in AnyCable, and Cabby warns at startup about entries that can never match (D-128,
 [`docs/configuration.md`](configuration.md#allowed-origins)). Cabby generates every session id
 (and Pusher socket id) and logs a valid `X-Request-ID` as `request_id=`;
-`--request_id_as_session_id` makes the header the session id, never a Pusher socket id (D-137, D-205,
+`--request_id_as_session_id` makes the header the session id, never a Pusher socket id (D-137, D-206,
 [`docs/configuration.md`](configuration.md#session-ids)).
 Cabby verifies the certificate of a Redis server reached over TLS (`rediss://`) by default, where
 AnyCable checks it only with `--redis_tls_verify`; with a self-signed certificate, a private CA or

@@ -17,7 +17,7 @@ const BROADCAST_PAYLOAD: &[u8] =
     br#"{"stream":"test-channel","data":"{\"event\":\"test-event\",\"data\":\"{\\\"message\\\":\\\"hello world\\\"}\"}"}"#;
 
 /// The events endpoint of [`http_config`]'s application (Cabby serves only the
-/// endpoints' paths, D-204; upstream calls the handler with `/events`).
+/// endpoints' paths, D-205; upstream calls the handler with `/events`).
 const EVENTS_PATH: &str = "/apps/my-app-id/events";
 
 fn http_config() -> Config {
@@ -62,7 +62,7 @@ mod test_http_handler {
     use super::*;
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Handles_broadcasts
-    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
+    /// note: Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn handles_broadcasts() {
         let config = http_config();
@@ -121,7 +121,7 @@ mod test_http_handler {
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_when_authorization_data_is_incorrect
-    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
+    /// note: Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_when_authorization_data_is_incorrect() {
         let config = http_config();
@@ -145,7 +145,7 @@ mod test_http_handler {
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_when_auth_timestamp_is_too_far_from_current_time
-    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
+    /// note: Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_when_auth_timestamp_is_too_far_from_current_time() {
         let config = http_config();
@@ -169,7 +169,7 @@ mod test_http_handler {
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_when_body_does_not_match_signature
-    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
+    /// note: Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_when_body_does_not_match_signature() {
         let config = http_config();
@@ -198,7 +198,7 @@ mod test_http_handler {
     }
 
     /// upstream: pusher/http_test.go#TestHttpHandler/Rejects_large_body_with_invalid_signature_without_reading_it
-    /// note: Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
+    /// note: Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)
     #[test]
     fn rejects_large_body_with_invalid_signature_without_reading_it() {
         let config = http_config();

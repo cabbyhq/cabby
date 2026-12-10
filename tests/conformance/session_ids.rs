@@ -2,7 +2,7 @@
 //! session id and keeps a valid `X-Request-ID` (printable ASCII without spaces,
 //! at most 128 bytes) for its log lines (`request_id=`), unless
 //! `CABBY_REQUEST_ID_AS_SESSION_ID=true` (`--request_id_as_session_id`) makes it
-//! the session id (not a Pusher socket id, D-205). Observed on the WebSocket,
+//! the session id (not a Pusher socket id, D-206). Observed on the WebSocket,
 //! SSE, Durable Streams and Pusher endpoints, through the id the application sees (and welcomes the
 //! client with), the Pusher socket id, session restore and the debug log.
 
@@ -189,7 +189,7 @@ fn deviation_d137_durable_streams_session_id_is_chosen_by_the_server() {
 
 /// regression-for: features/pusher-private.testfile#scenario
 /// regression-for: pusher/controller_test.go#TestPusherController/Subscribe_private_(success)
-/// note: Deviation D-137: a Pusher connection with `X-Request-ID` in Pusher's socket id format (`1234.5678`) gets a socket id the server generates in that format on Cabby. Deviation D-205: on Cabby also with the opt-out, which does not apply to the Pusher endpoint. `pusher:connection_established` carries it.
+/// note: Deviation D-137: a Pusher connection with `X-Request-ID` in Pusher's socket id format (`1234.5678`) gets a socket id the server generates in that format on Cabby. Deviation D-206: on Cabby also with the opt-out, which does not apply to the Pusher endpoint. `pusher:connection_established` carries it.
 #[test]
 fn deviation_d137_pusher_socket_id_is_chosen_by_the_server() {
     for opt_out in [false, true] {

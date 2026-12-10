@@ -1176,15 +1176,15 @@ fn deviation_d199_origin() {
     crate::node::test_support::assert_counted(&app.metrics, Some(DisconnectReason::Origin));
 }
 
-// --- D-203: cache channels ---
+// --- D-204: cache channels ---
 
-/// Pins D-203: Cabby keeps no last event for Pusher cache channels, so a
+/// Pins D-204: Cabby keeps no last event for Pusher cache channels, so a
 /// subscription to one (`cache-`, `private-cache-`,
 /// `private-encrypted-cache-`, `presence-cache-`), signed or not, gets
 /// `pusher:subscription_error` on its channel and receives nothing; other
 /// channels whose names merely contain `cache` are served as before.
 #[test]
-fn deviation_d203_cache_channels_are_refused() {
+fn deviation_d204_cache_channels_are_refused() {
     let app = app();
     let (mut a, socket_id) = app.connect();
     let refused = |channel: &str| {
@@ -1212,7 +1212,7 @@ fn deviation_d203_cache_channels_are_refused() {
     assert_eq!(Vec::<String>::new(), app.users("presence-cache-x"));
 }
 
-// --- D-204: REST API requests ---
+// --- D-205: REST API requests ---
 
 /// Serves one request with [`RestApi::handle`]: the status and the body.
 fn call(api: &RestApi, method: &str, target: &str, body: &[u8]) -> (u16, String) {
@@ -1225,13 +1225,13 @@ fn call(api: &RestApi, method: &str, target: &str, body: &[u8]) -> (u16, String)
     (res.status().as_u16(), String::from_utf8(res.into_body()).unwrap())
 }
 
-/// Pins D-204: a REST request is served only when `auth_key` is the
+/// Pins D-205: a REST request is served only when `auth_key` is the
 /// application key, `auth_version` is `1.0`, every query parameter is signed
 /// (keys sorted) and the query parses, and only at `POST .../events`,
 /// `POST .../batch_events` and `GET .../channels/<channel>/users`; other
 /// paths are 404.
 #[test]
-fn deviation_d204_rest_requests_are_checked_as_pusher_defines() {
+fn deviation_d205_rest_requests_are_checked_as_pusher_defines() {
     let (conf, api, recorded) = rest_api(|_| {});
     let event = br#"{"name":"e","channel":"chat","data":"{}"}"#;
     let post = |path: &str, params: &[(&str, &str)]| {
@@ -1273,11 +1273,11 @@ fn deviation_d204_rest_requests_are_checked_as_pusher_defines() {
     assert_eq!(1, recorded.0.lock().unwrap().len(), "only the first event is broadcast");
 }
 
-/// Pins D-204: an event names at most 100 channels (`channels`), in
+/// Pins D-205: an event names at most 100 channels (`channels`), in
 /// `POST .../events` and in each event of a batch; more is a 400 and nothing
 /// of the request is broadcast.
 #[test]
-fn deviation_d204_an_event_names_at_most_100_channels() {
+fn deviation_d205_an_event_names_at_most_100_channels() {
     let (conf, api, recorded) = rest_api(|_| {});
     let channels = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
     let post = |path: &str, body: Value| {
@@ -1317,14 +1317,14 @@ fn a_max_body_size_of_zero_or_less_refuses_every_body() {
     }
 }
 
-// --- D-205: the socket id is the server's ---
+// --- D-206: the socket id is the server's ---
 
-/// Pins D-205: with `request_id_as_session_id`, a Pusher connection still
+/// Pins D-206: with `request_id_as_session_id`, a Pusher connection still
 /// gets a socket id the server generates (in Pusher's format), also when
 /// `X-Request-ID` holds a valid socket id; two connections with the same
 /// header get two ids, and the header is logged as the request id.
 #[test]
-fn deviation_d205_the_socket_id_is_generated_with_request_id_as_session_id() {
+fn deviation_d206_the_socket_id_is_generated_with_request_id_as_session_id() {
     let app = app_with(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() });
     let (mut ws, socket_id) = app.connect_with_request_id("1234.5678");
     assert_ne!("1234.5678", socket_id);

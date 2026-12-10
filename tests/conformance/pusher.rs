@@ -3,7 +3,7 @@
 //! API at `/apps/<app_id>/...` on the main port. Signatures are computed client-side
 //! (`cabby_testkit::pusher_auth`), as Pusher client libraries do, for the socket
 //! id each connection gets in `pusher:connection_established` (the server
-//! chooses it, D-205).
+//! chooses it, D-206).
 
 use std::time::{Duration, Instant};
 
@@ -210,7 +210,7 @@ fn signed_bytes_target(method: &str, path: (&str, &[u8]), params: &[(&str, &str,
 }
 
 /// regression-for: pusher/http_test.go#TestHttpHandler/Handles_broadcasts
-/// note: A REST request whose query values are not valid UTF-8 once decoded (`%FF`) is signed over the decoded bytes, as Go reads them: the event is broadcast. Cabby 0.5.9 took such a value as missing, so the signature did not match (401). Deviation D-204: on Cabby the test sends the value as `info` (every query parameter is signed, and `auth_version=%FF` is answered 401).
+/// note: A REST request whose query values are not valid UTF-8 once decoded (`%FF`) is signed over the decoded bytes, as Go reads them: the event is broadcast. Cabby 0.5.9 took such a value as missing, so the signature did not match (401). Deviation D-205: on Cabby the test sends the value as `info` (every query parameter is signed, and `auth_version=%FF` is answered 401).
 #[test]
 fn rest_api_query_values_that_are_not_utf8_are_signed_as_bytes() {
     let sut = start(&[]);

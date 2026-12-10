@@ -11490,8 +11490,8 @@
       "notes": [
         "[src] wait_all barriers become sequential steps; channel users polled once per second, at most 6 times (inherent polling)",
         "[src] --pusher_api_port gets a reserved port with the server start, which waits until it listens and is retried on new ports if one is taken (upstream: the fixed port 8087)",
-        "[src] Deviation D-205: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)",
-        "[src] Deviation D-204: the channel users request carries the application key as `auth_key`"
+        "[src] Deviation D-206: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)",
+        "[src] Deviation D-205: the channel users request carries the application key as `auth_key`"
       ],
       "rust_cases": [
         "features::pusher::pusher_presence"
@@ -11520,7 +11520,7 @@
       "description": "",
       "notes": [
         "[src] wait_all barriers become sequential steps",
-        "[src] Deviation D-205: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)"
+        "[src] Deviation D-206: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)"
       ],
       "rust_cases": [
         "features::pusher::pusher_private"
@@ -20083,7 +20083,7 @@
       "upstream_result": "pass",
       "description": "",
       "notes": [
-        "[src] Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
+        "[src] Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
       ],
       "rust_cases": [
         "pusher::http_test::test_http_handler::handles_broadcasts"
@@ -20112,7 +20112,7 @@
       "upstream_result": "pass",
       "description": "",
       "notes": [
-        "[src] Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
+        "[src] Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
       ],
       "rust_cases": [
         "pusher::http_test::test_http_handler::rejects_large_body_with_invalid_signature_without_reading_it"
@@ -20168,7 +20168,7 @@
       "upstream_result": "pass",
       "description": "",
       "notes": [
-        "[src] Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
+        "[src] Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
       ],
       "rust_cases": [
         "pusher::http_test::test_http_handler::rejects_when_auth_timestamp_is_too_far_from_current_time"
@@ -20197,7 +20197,7 @@
       "upstream_result": "pass",
       "description": "",
       "notes": [
-        "[src] Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
+        "[src] Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
       ],
       "rust_cases": [
         "pusher::http_test::test_http_handler::rejects_when_authorization_data_is_incorrect"
@@ -20226,7 +20226,7 @@
       "upstream_result": "pass",
       "description": "",
       "notes": [
-        "[src] Deviation D-204: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
+        "[src] Deviation D-205: requests go to the endpoint's path, `/apps/my-app-id/events` (upstream calls the handler with `/events`, a path Cabby answers 404)"
       ],
       "rust_cases": [
         "pusher::http_test::test_http_handler::rejects_when_body_does_not_match_signature"
