@@ -1401,6 +1401,17 @@ mod tests {
         assert_eq!(name, service.server_name());
     }
 
+    /// Real servers started at once slow each other past the bounds of these
+    /// tests (JetStream readiness, a client's 1 s connection timeout) on a
+    /// busy machine: the tests that run one take turns ([`real_server`]).
+    static REAL_SERVER_TURN: Mutex<()> = Mutex::new(());
+
+    /// [`test_server_binary`], and the turn to run it, held until the test ends.
+    fn real_server() -> Option<(PathBuf, MutexGuard<'static, ()>)> {
+        let bin = test_server_binary()?;
+        Some((bin, lock(&REAL_SERVER_TURN)))
+    }
+
     /// The `nats-server` for tests that run the real server: the configured one
     /// (`CABBY_NATS_SERVER_BIN`, then `CABBY_NATS_SERVER`), else the test services
     /// binary (`target/test-services/nats-server`, built by the test kit), if it exists.
@@ -1428,7 +1439,7 @@ mod tests {
     /// Runs the real server when [`test_server_binary`] finds one.
     #[test]
     fn starts_and_stops_nats_server() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let store = std::env::temp_dir().join(format!("cabby-enats-test-{port}"));
         let config = Config {
@@ -1452,7 +1463,7 @@ mod tests {
     /// never reported for the first.
     #[test]
     fn starts_on_ipv6_and_on_every_interface() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let v6 = std::net::TcpListener::bind("[::1]:0").ok().map(|l| ("[::1]", l.local_addr().unwrap().port()));
         let any = Some(("", std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()));
         for (host, port) in [v6, any].into_iter().flatten() {
@@ -1556,7 +1567,7 @@ mod tests {
     /// it, on the loopback address by default.
     #[test]
     fn deviation_d217_the_credentials_of_the_service_address_are_required() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         assert_eq!("nats://127.0.0.1:4222", Config::new().service_addr, "loopback by default");
         for (addr, anonymous_taken) in [
             ("nats://s3cr3t@127.0.0.1", false),
@@ -1591,7 +1602,7 @@ mod tests {
     /// service address: a server with a token and JetStream reports it ready.
     #[test]
     fn deviation_d217_the_jetstream_wait_presents_the_credentials() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let port = free_port();
         let store = std::env::temp_dir().join(format!("cabby-enats-test-{port}"));
         let config = Config {
@@ -1615,7 +1626,7 @@ mod tests {
     /// other users of the machine can list.
     #[test]
     fn deviation_d217_the_credentials_stay_out_of_process_arguments() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let service_addr = format!("nats://Qx7m%40Zp9%3ALw@127.0.0.1:{}", free_port());
         let service = Service::new(&Config { service_addr, ..Config::new() });
         start_or_retry(&service, &bin).expect("start");
@@ -1643,7 +1654,7 @@ mod tests {
     /// credentials, the client's or the server's.
     #[test]
     fn deviation_d217_connection_errors_name_no_credentials() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let port = free_port();
         let service =
             Service::new(&Config { service_addr: format!("nats://Rt5vYh2n@127.0.0.1:{port}"), ..Config::new() });
@@ -1671,7 +1682,7 @@ mod tests {
     /// messages: the routes need no client credentials.
     #[test]
     fn deviation_d217_servers_with_tokens_cluster_over_routes() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let [a, b, ca, cb] = [(); 4].map(|()| free_port());
         let node = |port: u16, cluster: u16, routes: Vec<String>| {
             Service::new(&Config {
@@ -1741,7 +1752,7 @@ mod tests {
     /// exit is reported as any other (D-044).
     #[test]
     fn the_watchdog_stops_the_server_when_its_input_ends() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
@@ -1809,7 +1820,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shutdown_stops_the_watchdog() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
@@ -1886,7 +1897,7 @@ mod tests {
     /// error). Pins D-044.
     #[test]
     fn deviation_d044_unexpected_server_exit_is_reported() {
-        let Some(bin) = test_server_binary() else { return };
+        let Some((bin, _turn)) = real_server() else { return };
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = Config { service_addr: format!("nats://127.0.0.1:{port}"), ..Config::new() };
         let service = Service::new(&config);
