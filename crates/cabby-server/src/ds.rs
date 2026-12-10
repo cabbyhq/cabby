@@ -2544,6 +2544,27 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         assert!(got.starts_with("http/1.1 200") && got.contains(r#"[{"n":2}]"#), "{got}");
     }
 
+    /// Pins D-213's limit: a long poll whose session was accepted, then
+    /// closed normally before any data (here by a remote disconnect that
+    /// arrived later), is answered `200`, not refused.
+    #[test]
+    fn deviation_d213_an_accepted_long_poll_closed_normally_is_answered_200() {
+        let mut sconf = cabby_core::streams::Config::new();
+        sconf.public = true;
+        let mut router = cabby_core::router::RouterController::new(Arc::new(Answering::new(Status::Success)));
+        router.route("streams", Arc::new(StreamsController::for_config(&sconf))).unwrap();
+        let endpoint = Served::with_config(Some(Arc::new(router)), |conf| conf.pubsub_channel = "streams".into());
+        let (node, addr) = (endpoint.node.clone(), endpoint.addr);
+        let pending = std::thread::spawn(move || request(addr, "GET", "/ds/s?offset=now&live=long-poll"));
+        crate::node::test_support::wait_until("the long poll subscribed", || node.hub().streams_size() == 1);
+        node.remote_disconnect(&cabby_core::common::RemoteDisconnectMessage {
+            identifier: "ids".into(),
+            reconnect: false,
+        });
+        let got = pending.join().unwrap();
+        assert!(got.starts_with("http/1.1 200"), "{got}");
+    }
+
     /// A live read whose subscription is rejected fails at once, as one whose
     /// subscription fails with an error: a long-poll is answered `500`, an SSE
     /// read ends after the history.

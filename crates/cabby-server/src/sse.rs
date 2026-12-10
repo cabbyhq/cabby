@@ -1428,11 +1428,14 @@ mod tests {
                 conn.close(CLOSE_NORMAL_CLOSURE, "Closed remotely");
             })
         };
+        let started = Instant::now();
         respond_closed(&conn, &w, Duration::from_secs(5));
+        let waited = started.elapsed();
         let sent = writes.lock().unwrap().clone();
         responded.store(true, std::sync::atomic::Ordering::SeqCst);
         hub.join().unwrap();
         assert_eq!(vec!["welcome\n\ndisconnect\n\n".to_owned()], sent, "one write, once closed");
+        assert!(waited < Duration::from_millis(500), "woken by the close, not the limit: {waited:?}");
     }
 
     #[test]
