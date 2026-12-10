@@ -1199,18 +1199,19 @@ pub fn watchdog_main(args: &[OsString], exe: Option<PathBuf>) -> Option<ExitCode
         }
         return None;
     }
-    let [_, pid, run_dir] = args else { return Some(ExitCode::FAILURE) };
-    // A server's process group (never 0 or 1, which would reach every
-    // process) and a server's run directory, nothing else.
-    let Some(server) = pid.to_str().and_then(|pid| pid.parse().ok()).filter(|&id| signals::is_group(id)) else {
-        return Some(ExitCode::FAILURE);
-    };
-    let run_dir = Path::new(run_dir);
-    if !run_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(RUN_DIR_PREFIX)) {
-        return Some(ExitCode::FAILURE);
-    }
+    let Some((server, run_dir)) = watchdog_args(&args[1..]) else { return Some(ExitCode::FAILURE) };
     watchdog(std::io::stdin().lock(), server, run_dir, SHUTDOWN_TIMEOUT);
     Some(ExitCode::SUCCESS)
+}
+
+/// The watchdog's arguments after its name: the server's process group
+/// (never 0 or 1, which would reach every process; [`signals::is_group`]) and
+/// its run directory (named [`RUN_DIR_PREFIX`]...); `None` for anything else.
+fn watchdog_args(args: &[OsString]) -> Option<(u32, &Path)> {
+    let [pid, run_dir] = args else { return None };
+    let server = pid.to_str()?.parse().ok().filter(|&id| signals::is_group(id))?;
+    let run_dir = Path::new(run_dir);
+    run_dir.file_name()?.to_str()?.starts_with(RUN_DIR_PREFIX).then_some((server, run_dir))
 }
 
 /// Starts a process that stops the server (as [`Service::shutdown`] does: SIGINT,
@@ -2093,28 +2094,27 @@ mod tests {
 
     /// The watchdog takes only a server's process group, never 0, 1 (which
     /// `kill(2)` reads as every process) or what is no process ID, and only a
-    /// server's run directory; signals go to no such group either.
+    /// server's run directory. Checked without running the watchdog or
+    /// sending a signal: nothing here may hand 0 or 1 to a call that can reach
+    /// `kill(2)`.
     #[cfg(unix)]
     #[test]
     fn the_watchdog_takes_only_a_servers_group_and_run_directory() {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
         let run_dir = "/nonexistent/cabby-enats-1-4222-x";
-        for pid in ["0", "1", "-1", "-12345", "4294967295", "2147483648"] {
-            assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, pid, run_dir]), None), "{pid}");
+        assert_eq!(Some((4242, Path::new(run_dir))), watchdog_args(&args(&["4242", run_dir])));
+        for pid in ["0", "1", "-1", "-12345", "4294967295", "2147483648", "x", ""] {
+            assert_eq!(None, watchdog_args(&args(&[pid, run_dir])), "{pid}");
         }
-        // A group that is gone, so that nothing is signalled if the check fails.
-        let mut command = Command::new("true");
-        own_process_group(&mut command);
-        let mut ended = command.spawn().unwrap();
-        ended.wait().unwrap();
-        let group = ended.id().to_string();
-        // Paths that do not exist, so that nothing is removed if the check fails.
-        for dir in ["/nonexistent/tmp", "/nonexistent/other-1-4222-x", "/nonexistent/cabby-enats-x/.."] {
-            assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, &group, dir]), None), "{dir}");
+        for dir in ["/tmp", "/tmp/c.conf", "/nonexistent/other-1-4222-x", "/nonexistent/cabby-enats-x/..", "/", ""] {
+            assert_eq!(None, watchdog_args(&args(&["4242", dir])), "{dir}");
         }
-        for id in [0, 1, u32::MAX] {
-            assert!(!signals::is_group(id) && !signals::exists(id), "{id}");
+        assert_eq!(None, watchdog_args(&args(&["4242"])));
+        assert_eq!(None, watchdog_args(&args(&["4242", run_dir, "more"])));
+        for id in [0, 1, u32::MAX, 1 << 31] {
+            assert!(!signals::is_group(id), "{id}");
         }
+        assert!(signals::is_group(2) && signals::is_group(i32::MAX as u32));
     }
 
     /// A stop ends what a server started, even once the server (a wrapper)
@@ -2170,8 +2170,8 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(None, watchdog_main(&args(&["cabby", "--embed_nats"]), None));
         assert_eq!(None, watchdog_main(&[], None));
+        // Arguments it refuses ([`watchdog_args`]) end it at once.
         assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0]), None));
-        assert_eq!(Some(ExitCode::FAILURE), watchdog_main(&args(&[WATCHDOG_ARG0, "x", "/tmp/c.conf"]), None));
     }
 
     /// The server's output is read to its end, also past a line that is not
