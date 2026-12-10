@@ -1873,6 +1873,8 @@ mod tests {
     /// A port no one listens on now, below the ranges systems hand out for
     /// port 0 (from 32768 on Linux, 49152 on macOS): a listener a test binds
     /// to port 0 meanwhile ([`answering`]) never takes it before the server.
+    /// Each port is handed out once per test run, so tests that run at once
+    /// never get the same one.
     fn free_port() -> u16 {
         free_port_on(std::net::Ipv4Addr::LOCALHOST.into()).expect("the IPv4 loopback address")
     }
@@ -1880,10 +1882,17 @@ mod tests {
     /// [`free_port`] on `ip`; `None` when this machine has no such address.
     fn free_port_on(ip: std::net::IpAddr) -> Option<u16> {
         use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const FIRST: u64 = 20_000;
+        const PORTS: u64 = 12_000;
+        // From a random start, so that test runs at once take other ports.
+        static START: OnceLock<u64> = OnceLock::new();
+        static HANDED_OUT: AtomicU64 = AtomicU64::new(0);
+        let start = *START.get_or_init(|| std::collections::hash_map::RandomState::new().build_hasher().finish());
         std::net::TcpListener::bind((ip, 0)).ok()?;
         loop {
-            let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
-            let port = 20_000 + u16::try_from(random % 12_000).expect("below 12000");
+            let n = start.wrapping_add(HANDED_OUT.fetch_add(1, Ordering::Relaxed));
+            let port = u16::try_from(FIRST + n % PORTS).expect("below 32000");
             if std::net::TcpListener::bind((ip, port)).is_ok() {
                 return Some(port);
             }
