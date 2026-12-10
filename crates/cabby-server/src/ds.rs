@@ -2782,8 +2782,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
                 poll.accepted();
             }
             poll.close(CLOSE_NORMAL_CLOSURE, "");
-            let status = lock(&rec.state).status;
-            status
+            rec.wait("the status", |st| st.status.is_some()).status
         };
         assert_eq!([Some(401), Some(200)], [status(false), status(true)]);
     }
