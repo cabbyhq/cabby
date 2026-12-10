@@ -246,6 +246,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- The disconnect queue's workers now end before its shutdown returns, also a worker waiting for
+  its turn under `--disconnect_rate`: before, such a worker stayed until its next turn, up to a
+  second at the lowest rate.
 - With the NATS broker, a new `--sessions_ttl` changes the TTL of the revocation bucket
   `_cabby_revocations_` in place: the remote disconnects it keeps stay, and so do settings changed
   with the NATS tools, such as more replicas on a cluster. The update needs the NATS permission

@@ -214,17 +214,19 @@ impl Ticker for ManualTicker {
         self.inner.state.update(|s| s.tickers[self.index].waiting += 1);
         // The tick is taken under the same lock that observed it, so one tick
         // wakes exactly one receiver (as a Go ticker channel delivers it once).
+        // A stopped ticker lets its receivers go without one.
         let ticked = self
             .inner
             .state
             .wait_and_update(
                 RECV_DEADLINE,
-                |s| s.tickers[self.index].buffered,
+                |s| s.tickers[self.index].buffered || s.tickers[self.index].stopped,
                 |s| {
                     let t = &mut s.tickers[self.index];
                     t.waiting -= 1;
-                    t.buffered = false;
-                    t.received += 1;
+                    if std::mem::take(&mut t.buffered) {
+                        t.received += 1;
+                    }
                 },
             )
             .is_some();

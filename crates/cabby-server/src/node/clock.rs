@@ -219,12 +219,13 @@ impl SystemTickerInner {
 impl Ticker for SystemTicker {
     fn recv(&self) {
         let mut state = lock(&self.inner.state);
-        while !state.buffered {
+        while !state.buffered && !state.stopped {
             state = self.inner.ticked.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
-        state.buffered = false;
-        drop(state);
-        self.inner.taken.notify_one();
+        if std::mem::take(&mut state.buffered) {
+            drop(state);
+            self.inner.taken.notify_one();
+        }
     }
 
     fn stop(&self) {
@@ -301,6 +302,22 @@ mod tests {
         t.recv();
         assert!(start.elapsed() >= Duration::from_millis(4));
         t.stop();
+    }
+
+    /// A receiver waiting for a tick returns once the ticker stops.
+    #[test]
+    fn a_stop_ends_the_wait_for_a_tick() {
+        let t = ticker(Duration::from_secs(3600));
+        let (tx, rx) = mpsc::channel();
+        let receiver = t.clone();
+        let waiting = std::thread::spawn(move || {
+            receiver.recv();
+            tx.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        t.stop();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "the receiver still waits for a tick");
+        waiting.join().unwrap();
     }
 
     /// A clock that is `step` later at each reading.

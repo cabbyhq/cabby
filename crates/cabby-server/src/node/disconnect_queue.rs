@@ -10,7 +10,7 @@ use cabby_core::utils::{Item, Queue, go_duration};
 use cabby_core::{log_debug, log_info};
 
 use super::{
-    Clock, DisconnectQueueConfig, MAX_DISCONNECT_RATE, METRICS_DISCONNECT_DISCARDED, Node, NodeError, Session,
+    Clock, DisconnectQueueConfig, MAX_DISCONNECT_RATE, METRICS_DISCONNECT_DISCARDED, Node, NodeError, Session, Ticker,
 };
 use crate::metrics::Instrumenter;
 use crate::rpc::Context;
@@ -159,6 +159,12 @@ pub struct DisconnectQueue {
     /// same lock: a session the shutdown does not find there is one this
     /// count includes. A worker waiting for a tick is not counted.
     in_flight: InFlight,
+    /// The workers' throttle ticker while they run: the shutdown stops it,
+    /// which lets a worker waiting for a tick go.
+    throttle: Mutex<Option<Arc<dyn Ticker>>>,
+    /// The workers running ([`Disconnector::run`]), which the shutdown
+    /// waits for once it has stopped them.
+    running: InFlight,
     limit: usize,
     stopped: Mutex<bool>,
     /// Upstream `l.With("context", "disconnector")`.
@@ -193,6 +199,8 @@ impl DisconnectQueue {
             queue: Queue::lazy(capacity),
             held: Mutex::new(vec![None; workers]),
             in_flight: InFlight::default(),
+            throttle: Mutex::new(None),
+            running: InFlight::default(),
             limit: config.max_backlog.max(0) as usize,
             stopped: Mutex::new(false),
             log,
@@ -270,9 +278,21 @@ impl DisconnectQueue {
 
 impl Disconnector for DisconnectQueue {
     /// Starts the workers; they share the throttle ticker, so the total rate of
-    /// calls stays within the limit.
+    /// calls stays within the limit. Returns once they have ended (after the
+    /// shutdown), at once after a shutdown.
     fn run(&self) -> Result<(), NodeError> {
+        let _running = self.running.enter();
         let throttle = self.clock.ticker(self.rate);
+        {
+            // Under the shutdown's lock: either the shutdown finds the
+            // ticker to stop, or the workers are not started.
+            let stopped = self.stopped();
+            if *stopped {
+                throttle.stop();
+                return Ok(());
+            }
+            *lock(&self.throttle) = Some(throttle.clone());
+        }
 
         std::thread::scope(|scope| {
             for worker in 0..self.workers {
@@ -289,7 +309,8 @@ impl Disconnector for DisconnectQueue {
                             held[worker] = Some(item.data);
                         }
                         throttle.recv();
-                        // The shutdown took the session back meanwhile, and calls it.
+                        // The shutdown took the session back meanwhile (and
+                        // stopped the ticker), and calls it.
                         let Some((session, _call)) =
                             lock(&self.held)[worker].take().map(|s| (s, self.in_flight.enter()))
                         else {
@@ -307,13 +328,18 @@ impl Disconnector for DisconnectQueue {
 
     /// Stops throttling and makes the remaining calls one by one (also those
     /// of the sessions workers hold while they wait for a tick), then waits
-    /// for the workers' calls in progress, until `ctx` ends: a call that does
-    /// not return holds the shutdown until its deadline, or 30 s without one.
+    /// for the workers' calls in progress and for the workers to end, until
+    /// `ctx` ends: a call that does not return holds the shutdown until its
+    /// deadline, or 30 s without one.
     fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
         let res = self.call_remaining(ctx);
+        if let Some(throttle) = lock(&self.throttle).take() {
+            throttle.stop();
+        }
         if !self.in_flight.wait(ctx) && res.is_ok() {
             return Err(NodeError("had no time to finish Disconnect calls in progress".into()));
         }
+        self.running.wait(ctx);
         res
     }
 
@@ -690,20 +716,10 @@ mod tests {
         assert!(matches!(run.join(), Ok(Ok(()))));
     }
 
-    /// The system clock, but with a ticker that ticks only when its sender is
-    /// dropped (each receiver then returns at once).
-    struct Stalled(Mutex<Option<mpsc::Receiver<()>>>);
+    /// The system clock, with a throttle ticker that ticks once an hour.
+    struct Hourly;
 
-    struct StalledTicker(Mutex<mpsc::Receiver<()>>);
-
-    impl crate::node::Ticker for StalledTicker {
-        fn recv(&self) {
-            let _ = self.0.lock().unwrap().recv();
-        }
-        fn stop(&self) {}
-    }
-
-    impl Clock for Stalled {
+    impl Clock for Hourly {
         fn now(&self) -> Instant {
             crate::node::SystemClock.now()
         }
@@ -711,7 +727,7 @@ mod tests {
             crate::node::SystemClock.after(delay, f)
         }
         fn ticker(&self, _: Duration) -> Arc<dyn crate::node::Ticker> {
-            Arc::new(StalledTicker(Mutex::new(self.0.lock().unwrap().take().expect("one ticker"))))
+            crate::node::SystemClock.ticker(Duration::from_secs(3600))
         }
     }
 
@@ -721,15 +737,12 @@ mod tests {
     /// context without a deadline.
     #[test]
     fn the_shutdown_makes_the_call_of_a_worker_waiting_for_its_tick() {
-        let (tick, ticks) = mpsc::channel::<()>();
         let (started_tx, started) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
         release.send(()).expect("the call returns at once");
-        let node = Node::new(
-            Config::new(),
-            vec![NodeOption::Controller(Arc::new(held)), NodeOption::Clock(Arc::new(Stalled(Mutex::new(Some(ticks)))))],
-        );
+        let node =
+            Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(held)), NodeOption::Clock(Arc::new(Hourly))]);
         let mut config = DisconnectQueueConfig::new();
         config.workers_num = 1;
         let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
@@ -749,9 +762,32 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
         started.try_recv().expect("the shutdown made the call");
 
-        drop(tick);
         assert!(matches!(run.join(), Ok(Ok(()))));
         assert!(started.try_recv().is_err(), "the worker made no second call");
+    }
+
+    /// The workers end with the shutdown, also those waiting for a throttle
+    /// tick (one with the session it took, one with none): `run` returns.
+    #[test]
+    fn the_workers_end_with_the_shutdown() {
+        let node = Node::new(Config::new(), vec![NodeOption::Clock(Arc::new(Hourly))]);
+        let mut config = DisconnectQueueConfig::new();
+        config.workers_num = 2;
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
+        let (ran, run) = mpsc::channel();
+        {
+            let queue = queue.clone();
+            std::thread::spawn(move || ran.send(queue.run()));
+        }
+        queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, "s", Vec::new())).expect("queued");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.size() > 0 {
+            assert!(Instant::now() < deadline, "a worker takes the session");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(Ok(()), queue.shutdown(&Context::default().with_timeout(Duration::from_secs(10))));
+        assert_eq!(Ok(Ok(())), run.recv_timeout(Duration::from_secs(2)), "the workers outlive the shutdown");
     }
 
     /// With a context without a deadline, the wait for calls in progress

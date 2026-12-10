@@ -61,7 +61,8 @@ pub trait Timer: Send + Sync {
 /// A periodic tick source shared by several receivers (upstream `*time.Ticker`:
 /// one tick is buffered, further ticks are dropped while nobody receives).
 pub trait Ticker: Send + Sync {
-    /// Blocks until the next tick.
+    /// Blocks until the next tick, or until the ticker stops (returns at
+    /// once on a stopped ticker).
     fn recv(&self);
     fn stop(&self);
 }
