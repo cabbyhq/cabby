@@ -136,6 +136,12 @@ impl State {
         self.workers > self.starting || self.queue.is_empty()
     }
 
+    /// When a worker start may be tried again: [`SPAWN_RETRY`] after the
+    /// last failed start, or `now`.
+    fn retry_at(&self, now: Instant) -> Instant {
+        self.failed_start.map_or(now, |at| at + SPAWN_RETRY)
+    }
+
     /// Counts a worker about to be started with [`start_worker`].
     fn count_start(&mut self) {
         self.workers += 1;
@@ -264,8 +270,17 @@ impl GoPool {
     /// under way is waited for. Whether the pool has a worker or nothing
     /// queued.
     pub fn ensure_worker(&self, within: Duration) -> bool {
-        if lock(&self.shared.state).runs_queue() {
-            return true;
+        {
+            let st = lock(&self.shared.state);
+            if st.runs_queue() {
+                return true;
+            }
+            // Nothing to start now and no time to wait: the thread is not
+            // handed over to the runtime for nothing.
+            let now = Instant::now();
+            if within.is_zero() && (st.starting > 0 || st.retry_at(now) > now) {
+                return false;
+            }
         }
         let deadline = Instant::now() + within;
         blocking::wait(|| self.ensure_worker_until(deadline))
@@ -282,7 +297,7 @@ impl GoPool {
                 return true;
             }
             let now = Instant::now();
-            let retry_at = st.failed_start.map_or(now, |at| at + SPAWN_RETRY);
+            let retry_at = st.retry_at(now);
             if st.starting == 0 && retry_at <= now {
                 st.count_start();
                 drop(st);

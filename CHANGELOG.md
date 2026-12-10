@@ -235,7 +235,9 @@ Differences from the AnyCable Go server are listed by ID in
   identifier and `reconnect` value, for identifiers that still have a session, and the reader goes
   on with the broadcasts after them. While no pool thread can be started, only a remote disconnect
   that finds that queue empty, with no failed start in the last 100 ms, waits, to try again 100 ms
-  after its failed start. Before, those broadcasts waited until the pool had room.
+  after its failed start; while commands wait without a worker, the next session that connects or
+  leaves, and the next remote disconnect, try again, at most every 100 ms. Before, those broadcasts
+  waited until the pool had room.
 - Postgres records and errors name the server as `***` when the hosts read from `--postgres_url`
   may be part of its password (an `@` in the password followed by a `/` or `?`, or an `@` in a
   `password=` value); before, `postgres://alice:Qx7m@Zp9L/wK4j@db:5432/app` was described as

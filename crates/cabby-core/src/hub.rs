@@ -663,6 +663,17 @@ impl<S: ?Sized + HubSession> HubInner<S> {
         }
     }
 
+    /// Tries again to start a pool worker for queued remote disconnects left
+    /// without one, as no thread could be started: at most every
+    /// [`SPAWN_RETRY`], without waiting, and only while a command waits.
+    /// Called by every session registration, removal and remote
+    /// disconnect, outside the state's lock.
+    fn retry_queued(&self) {
+        if self.disconnects.waiting.load(Ordering::Relaxed) {
+            self.pool.ensure_worker(std::time::Duration::ZERO);
+        }
+    }
+
     /// A remote-commands pool task: runs the queued remote disconnects until
     /// none is left ([`Hub::remote_disconnect`]).
     fn disconnect_queued(&self) {
@@ -755,7 +766,9 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
     /// and every other call does not wait, so a backlog does not hold the
     /// caller: one that queues a command tries once, and one that finds the
     /// same command queued tries only when no start failed within the last
-    /// [`SPAWN_RETRY`]. The queue drops an identifier's commands once its
+    /// [`SPAWN_RETRY`]. While commands wait without a worker, every session
+    /// registration, removal and remote disconnect tries too, at most every
+    /// [`SPAWN_RETRY`] ([`HubInner::retry_queued`]). The queue drops an identifier's commands once its
     /// last session leaves the hub.
     pub fn remote_disconnect(&self, msg: RemoteDisconnectMessage) {
         // Queued under the state's lock: a command whose identifier's last
@@ -770,6 +783,7 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
         let Some((first, added)) = queued else {
             log_debug!(self.inner.log, "cannot disconnect session",
                 "identifier" => &msg.identifier, "reason" => "not found");
+            self.inner.retry_queued();
             return;
         };
         // Read before this command's own start can fail: a queue emptied by
@@ -878,6 +892,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
         drop(state);
         // Dropped outside the lock.
         drop(replaced);
+        self.inner.retry_queued();
 
         log_debug!(self.inner.log, "registered", "sid" => uid, "ids" => &*identifiers);
     }
@@ -893,6 +908,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
             }
             removed
         };
+        self.inner.retry_queued();
         let Some(info) = removed else {
             log_warn!(self.inner.log, "session hasn't been registered", "sid" => uid);
             return;
@@ -1735,7 +1751,86 @@ mod tests {
         let (queued, entries) = queued_disconnects(&hub);
         assert_eq!(1, queued, "only the identifier with a session");
         assert!(entries <= 2 * queued + DisconnectQueue::KEPT_CAPACITY, "{entries} entries for {queued} queued");
+        hub.remove_session(&kept);
+        assert_eq!(0, queued_disconnects(&hub).0, "no identifier has a session");
         hub.shutdown();
+    }
+
+    /// The queue's commands leave with their identifiers' last sessions
+    /// after a worker took another one, and after another identifier's
+    /// commands left.
+    #[test]
+    fn deviation_d203_queued_remote_disconnects_leave_after_others_were_taken_or_dropped() {
+        let hub: Hub = Hub::new(1);
+        hub.inner.pool.fail_spawns(usize::MAX);
+        let sessions: Vec<SessionRef> = ["x", "y", "z"]
+            .into_iter()
+            .map(|identifiers| -> SessionRef {
+                Arc::new(StalledSession { identifiers: identifiers.into(), stalled: Default::default() })
+            })
+            .collect();
+        for session in &sessions {
+            hub.add_session(Arc::clone(session));
+            hub.remote_disconnect(RemoteDisconnectMessage { identifier: session.get_identifiers(), reconnect: true });
+        }
+        assert_eq!(Some((Arc::from("x"), true)), hub.inner.disconnects.pop(), "as a worker takes it");
+        hub.remove_session(&sessions[1]);
+        assert_eq!(1, queued_disconnects(&hub).0, "z's command waits");
+        hub.remove_session(&sessions[2]);
+        assert_eq!(0, queued_disconnects(&hub).0);
+        hub.shutdown();
+    }
+
+    /// A queued remote disconnect whose own start failed, a moment after
+    /// another failed start, so that it did not wait for a retry, is run
+    /// once the next session registration, removal or remote disconnect
+    /// finds that a worker can start, [`SPAWN_RETRY`] after the failed start.
+    #[test]
+    fn deviation_d203_a_queued_remote_disconnect_left_without_a_worker_is_run_on_later_hub_calls() {
+        let stalled = |identifiers: &str| -> SessionRef {
+            Arc::new(StalledSession { identifiers: identifiers.into(), stalled: Default::default() })
+        };
+        // Each call takes a session registered before the commands queued.
+        type Trigger = fn(&Hub, &mut Vec<SessionRef>, &dyn Fn(&str) -> SessionRef);
+        let triggers: [(&str, Trigger); 3] = [
+            ("a registration", |hub, _, stalled| hub.add_session(stalled("user-3"))),
+            ("a removal", |hub, spare, _| hub.remove_session(&spare.pop().expect("a spare session"))),
+            ("a remote disconnect", |hub, _, _| {
+                hub.remote_disconnect(RemoteDisconnectMessage { identifier: "nobody".into(), reconnect: true })
+            }),
+        ];
+        for (trigger, call) in triggers {
+            // A pause past `SPAWN_RETRY` before `b`'s command makes it wait for
+            // a retry, which starts a worker: then the scenario is set up again.
+            let (hub, mut spare, frames) = (1..=5)
+                .find_map(|_| {
+                    let (hub, tx, frames) = remote_hub();
+                    let spare: Vec<SessionRef> = (0..1000).map(|_| stalled("spare")).collect();
+                    spare.iter().for_each(|s| hub.add_session(Arc::clone(s)));
+                    hub.inner.pool.fail_spawns(3);
+                    let a: SessionRef = connection(&hub, &tx, "a", "1", "user-1", false);
+                    // Waits for a retry, which fails too (two failed starts).
+                    hub.remote_disconnect(RemoteDisconnectMessage { identifier: "user-1".into(), reconnect: true });
+                    hub.remove_session(&a);
+                    let _b = connection(&hub, &tx, "b", "2", "user-2", false);
+                    // Its own start fails (the third), and it does not wait.
+                    hub.remote_disconnect(RemoteDisconnectMessage { identifier: "user-2".into(), reconnect: true });
+                    let left_without_worker = queued_disconnects(&hub).0 == 1;
+                    left_without_worker.then_some((hub, spare, frames))
+                })
+                .expect("a command left without a worker");
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                call(&hub, &mut spare, &stalled);
+                if let Ok((name, _)) = frames.recv_timeout(SPAWN_RETRY / 10) {
+                    assert_eq!("b", name, "{trigger}");
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "not run on {trigger}");
+            }
+            hub.shutdown();
+        }
     }
 
     /// A session registered again under other identifiers takes the queued
