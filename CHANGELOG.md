@@ -12,6 +12,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- Embedded NATS requires the credentials in `--enats_addr` of its clients
+  (`nats://<token>@host:port`, or `<user>:<password>@`), Cabby's own among them; routes and gateways
+  are unaffected. A service address other hosts may reach without credentials is logged at start-up,
+  and the started line masks credentials (D-217, [`docs/enats.md`](docs/enats.md#client-credentials)).
 - [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
   `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
   gets no reply; unsubscribing leaves a presence channel at once, disconnecting after
@@ -251,6 +255,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
+  password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
+  list that has any. Before, they connected without them ([`docs/nats.md`](docs/nats.md)).
 - A restore on a session's own server that stops (its client left, or its time ran out) while
   restores on other servers wait for the same probe of the session no longer ends their wait: the
   probe goes on for them, and a session whose connection does not answer is disconnected and

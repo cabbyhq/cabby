@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
 use cabby_core::nats::SERVER_SCHEMES;
+use cabby_core::nats::client::{Credentials, url_credentials, with_url_credentials};
 use cabby_core::toml_config::{string_list, toml_quote};
 use cabby_core::utils::{nanoid, redact_refused_listed_url};
-use cabby_core::{log_at, log_debug, log_error};
+use cabby_core::{log_at, log_debug, log_error, log_warn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnatsError(pub String);
@@ -83,6 +84,16 @@ impl Config {
             jetstream_ready_timeout: 30,
             ..Default::default()
         }
+    }
+
+    /// Whether the server takes clients without credentials on an address
+    /// that other hosts may reach (not a loopback one).
+    fn takes_anonymous_clients_from_other_hosts(&self) -> bool {
+        url_credentials(&self.service_addr).is_none()
+            && parse_host_port(&self.service_addr).is_ok_and(|(host, _)| {
+                !(host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+            })
     }
 
     pub fn to_toml(&self) -> String {
@@ -577,6 +588,18 @@ impl Service {
         let mut out = String::new();
         out.push_str(&format!("server_name: {}\n", quote(&name)));
         out.push_str(&format!("host: {}\nport: {port}\n", quote(&host)));
+        // Credentials in the service address are required of clients (D-217).
+        match url_credentials(&c.service_addr) {
+            Some(Credentials::Token(token)) => {
+                out.push_str(&format!("authorization: {{\n  token: {}\n}}\n", quote(&token)));
+            }
+            Some(Credentials::UserPassword(user, password)) => out.push_str(&format!(
+                "authorization: {{\n  user: {}\n  password: {}\n}}\n",
+                quote(&user),
+                quote(&password)
+            )),
+            None => {}
+        }
         out.push_str(&format!("debug: {}\ntrace: {}\n", c.debug, c.trace));
         if c.max_payload > 0 {
             out.push_str(&format!("max_payload: {}\n", c.max_payload));
@@ -706,14 +729,22 @@ impl Service {
             return Err(e);
         }
         self.watch();
+        if self.config.takes_anonymous_clients_from_other_hosts() {
+            log_warn!(
+                self.log,
+                "the embedded NATS server takes clients without credentials on an address other hosts may reach; \
+                 put a token in --enats_addr (nats://<token>@host:port) for clients to present"
+            );
+        }
         // Upstream waits for JetStream in the background (`go WaitJetStreamReady`),
         // only logging the outcome.
         if self.config.jetstream {
             let max = Duration::from_secs(u64::try_from(self.config.jetstream_ready_timeout).unwrap_or(0));
             let (leader, log) = (self.is_jetstream_leader(), self.log.clone());
+            let addr = self.config.service_addr.clone();
             let _ = std::thread::Builder::new()
                 .name("cabby-enats-jetstream".into())
-                .spawn(move || wait_jetstream(url, max, leader, log));
+                .spawn(move || wait_jetstream(url, &addr, max, leader, log));
         }
         Ok(())
     }
@@ -785,7 +816,7 @@ impl Service {
             client_url(&r.host, r.port)
         };
         let max = Duration::from_secs(u64::try_from(max_seconds).unwrap_or(0));
-        wait_jetstream(url, max, self.is_jetstream_leader(), self.log.clone())
+        wait_jetstream(url, &self.config.service_addr, max, self.is_jetstream_leader(), self.log.clone())
     }
 
     /// Upstream's `JetStreamIsLeader()` is true for a server outside a cluster;
@@ -872,15 +903,17 @@ fn server_log_record(line: &str) -> (Level, &str) {
 }
 
 /// Upstream `WaitJetStreamReady`'s loop: waits up to `max` for JetStream to
-/// answer API requests at `url`.
-fn wait_jetstream(url: String, max: Duration, leader: bool, log: Logger) -> Result<(), EnatsError> {
+/// answer API requests at `url`, presenting the credentials of the service
+/// address `addr`.
+fn wait_jetstream(url: String, addr: &str, max: Duration, leader: bool, log: Logger) -> Result<(), EnatsError> {
+    let addr = addr.to_owned();
     cabby_core::nats::client::block_on(async move {
         let start = Instant::now();
         loop {
             if start.elapsed() > max {
                 return Err(EnatsError(format!("JetStream is not ready after {} seconds", max.as_secs())));
             }
-            match async_connect(&url).await {
+            match async_connect(&url, &addr).await {
                 Err(e) => {
                     log_debug!(log, "NATS server not accepting connections", "error" => e.to_string());
                     // Upstream retries at once (in-process connections fail fast).
@@ -901,8 +934,11 @@ fn wait_jetstream(url: String, max: Duration, leader: bool, log: Logger) -> Resu
     })
 }
 
-async fn async_connect(url: &str) -> Result<async_nats::Client, async_nats::ConnectError> {
-    async_nats::ConnectOptions::new().connection_timeout(Duration::from_secs(1)).connect(url).await
+/// A client of the server at `url`, with the credentials of the service
+/// address `addr`, if it has any.
+async fn async_connect(url: &str, addr: &str) -> Result<async_nats::Client, async_nats::ConnectError> {
+    let options = async_nats::ConnectOptions::new().connection_timeout(Duration::from_secs(1));
+    with_url_credentials(options, addr).connect(url).await
 }
 
 /// `argv[0]` of the watchdog process (see [`spawn_watchdog`]).
@@ -1320,6 +1356,125 @@ mod tests {
             service.shutdown().expect("shutdown");
             let _ = std::fs::remove_dir_all(store);
         }
+    }
+
+    /// Pins D-217: credentials in the service address go to the server's
+    /// configuration, which requires them of clients; a server without
+    /// them on an address other hosts may reach is told of at start-up.
+    #[test]
+    fn deviation_d217_credentials_in_the_service_address() {
+        let conf = |addr: &str| Service::new(&Config { service_addr: addr.into(), ..Config::new() }).server_config();
+        let text = conf("nats://s%40cret@0.0.0.0:4222").unwrap();
+        assert!(text.contains("host: \"0.0.0.0\"\nport: 4222\nauthorization: {\n  token: \"s@cret\"\n}\n"), "{text}");
+        let text = conf("nats://alice:pa%3Ass@127.0.0.1:4222").unwrap();
+        assert!(text.contains("authorization: {\n  user: \"alice\"\n  password: \"pa:ss\"\n}\n"), "{text}");
+        assert!(!conf("nats://127.0.0.1:4222").unwrap().contains("authorization"));
+
+        let open = |addr: &str| {
+            Config { service_addr: addr.into(), ..Config::new() }.takes_anonymous_clients_from_other_hosts()
+        };
+        for addr in [
+            "nats://0.0.0.0:4222",
+            "nats://:4222",
+            "nats://[::]:4222",
+            "nats://10.0.0.5:4222",
+            "nats://fly-local-6pn:4222",
+        ] {
+            assert!(open(addr), "{addr}");
+        }
+        for addr in
+            ["nats://127.0.0.1:4222", "nats://localhost:4222", "nats://[::1]:4222", "nats://s3cr3t@0.0.0.0:4222"]
+        {
+            assert!(!open(addr), "{addr}");
+        }
+    }
+
+    /// A port no one listens on now.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Whether a client connecting to `url` (credentials in it, if any)
+    /// gets a connection and can publish within 5 s.
+    fn client_publishes(url: &str) -> bool {
+        let config = crate::nats::NatsConfig { servers: url.to_owned(), ..crate::nats::NatsConfig::new() };
+        cabby_core::nats::client::block_on(async move {
+            let Ok(client) = cabby_core::nats::client::connect(&config, Logger::root(), |_| {}).await else {
+                return false;
+            };
+            client.publish("cabby.d217", "{}".into()).await.is_ok()
+                && tokio::time::timeout(Duration::from_secs(5), client.flush()).await.is_ok_and(|r| r.is_ok())
+        })
+    }
+
+    /// Pins D-217: credentials in the service address (here a token) are
+    /// required of the server's clients: a client without them is refused,
+    /// one with them (Cabby's own, whose server URL is that address) is
+    /// taken. Without credentials the server takes any client that reaches
+    /// it, on the loopback address by default.
+    #[test]
+    fn deviation_d217_the_credentials_of_the_service_address_are_required() {
+        let Some(bin) = test_server_binary() else { return };
+        assert_eq!("nats://127.0.0.1:4222", Config::new().service_addr, "loopback by default");
+        for (addr, anonymous_taken) in [("nats://s3cr3t@127.0.0.1", false), ("nats://127.0.0.1", true)] {
+            let port = free_port();
+            let service_addr = format!("{addr}:{port}");
+            let service = Service::new(&Config { service_addr: service_addr.clone(), ..Config::new() });
+            start_or_retry(&service, &bin).expect("start");
+            let anonymous = format!("nats://127.0.0.1:{port}");
+            let taken =
+                cabby_core::nats::client::block_on(async move { async_connect(&anonymous, &anonymous).await.is_ok() });
+            assert_eq!(anonymous_taken, taken, "a client without credentials, {addr}");
+            assert!(client_publishes(&service_addr), "a client with the address's credentials, {addr}");
+            service.shutdown().expect("shutdown");
+        }
+    }
+
+    /// Pins D-217: two servers clustered with routes, each with a token in
+    /// its service address (the documented settings), relay their clients'
+    /// messages: the routes need no client credentials.
+    #[test]
+    fn deviation_d217_servers_with_tokens_cluster_over_routes() {
+        let Some(bin) = test_server_binary() else { return };
+        let [a, b, ca, cb] = [(); 4].map(|()| free_port());
+        let node = |port: u16, cluster: u16, routes: Vec<String>| {
+            Service::new(&Config {
+                name: format!("enats-test-{port}"),
+                service_addr: format!("nats://s3cr3t@127.0.0.1:{port}"),
+                cluster_addr: format!("nats://127.0.0.1:{cluster}"),
+                routes,
+                ..Config::new()
+            })
+        };
+        let one = node(a, ca, Vec::new());
+        start_or_retry(&one, &bin).expect("start one");
+        let two = node(b, cb, vec![format!("nats://127.0.0.1:{ca}")]);
+        start_or_retry(&two, &bin).expect("start two");
+
+        let relayed = cabby_core::nats::client::block_on(async move {
+            use futures_util::StreamExt as _;
+            let connect = |port: u16| {
+                let servers = format!("nats://s3cr3t@127.0.0.1:{port}");
+                async move {
+                    let config = crate::nats::NatsConfig { servers, ..crate::nats::NatsConfig::new() };
+                    cabby_core::nats::client::connect(&config, Logger::root(), |_| {}).await.expect("a client")
+                }
+            };
+            let (sender, receiver) = (connect(a).await, connect(b).await);
+            let mut sub = receiver.subscribe("relay").await.expect("subscribed");
+            receiver.flush().await.expect("flushed");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                sender.publish("relay", "hello".into()).await.expect("published");
+                if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), sub.next()).await {
+                    return msg.payload == "hello";
+                }
+            }
+            false
+        });
+        assert!(relayed, "the cluster relays a message");
+        two.shutdown().expect("shutdown two");
+        one.shutdown().expect("shutdown one");
     }
 
     /// A configuration file of the watchdog's own, to see it removed.

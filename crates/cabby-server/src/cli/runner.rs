@@ -542,7 +542,12 @@ impl Runner {
                 let _ = events.send(Err(CliError(e.0)));
             });
             service.start().map_err(|e| decorate(e, "failed to start embedded NATS server"))?;
-            log_info(&format!("Embedded NATS server started: {}", self.config.embedded_nats.service_addr));
+            // Credentials in the address are masked (D-217).
+            let addr = crate::nats::NatsConfig {
+                servers: self.config.embedded_nats.service_addr.clone(),
+                ..crate::nats::NatsConfig::new()
+            };
+            log_info(&format!("Embedded NATS server started: {}", addr.filtered_servers()));
             self.shutdownables.push(Arc::new(ShutdownFn(move || service.shutdown().map_err(|e| CliError(e.0)))));
         }
 

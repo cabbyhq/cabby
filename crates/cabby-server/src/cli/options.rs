@@ -2731,6 +2731,16 @@ mod tests {
         );
     }
 
+    /// Pins D-217: with embedded NATS, Cabby's own NATS clients (the pub/sub,
+    /// the broadcaster, the broker) connect to the service address with its
+    /// credentials, which they present.
+    #[test]
+    fn deviation_d217_cabbys_clients_get_the_credentials_of_the_service_address() {
+        let addr = "nats://s3cr3t@127.0.0.1:4333";
+        let (config, _) = run(&["--embed_nats", &format!("--enats_addr={addr}")], &[]).0.unwrap();
+        assert_eq!(addr, config.nats.servers);
+    }
+
     /// Pins D-200: the per-connection limits are Cabby-only (`CABBY_<NAME>`,
     /// no `ANYCABLE_*` alias, `[app]` keys in a configuration file), off (0)
     /// by default, and listed under `CONNECTION LIMITS:` in help.

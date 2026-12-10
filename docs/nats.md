@@ -5,6 +5,9 @@ Cabby talks to NATS for the NATS broker (`--broker=nats`, JetStream), NATS pub/s
 NATS server itself with embedded NATS (`--embed_nats`, [`docs/enats.md`](enats.md)). Each of these
 holds its own connection, set by `--nats_servers` and the `[nats]` section of the configuration
 file. A list without a URL (empty, or only blanks and commas) connects to `nats://127.0.0.1:4222`.
+Credentials in a URL are presented to the servers: a user and a password (`nats://user:pass@host`)
+or a token (`nats://token@host`), percent-escapes decoded; those of the first URL in the list that
+has any go to every server.
 
 Logs and error texts leave out the credentials of the servers. In a list, a server with
 credentials but no scheme after another server with credentials may be the end of the first one's
@@ -153,5 +156,6 @@ is, and the server keeps running.
 ## Embedded NATS
 
 With `--embed_nats`, the connections go to the `nats-server` that Cabby runs as a child process,
-and they follow the same rules. If that process exits, Cabby exits too (deviation D-044): there is
+and they follow the same rules. Credentials in `--enats_addr` are required of that server's
+clients, Cabby's own among them ([`docs/enats.md`](enats.md#client-credentials)). If that process exits, Cabby exits too (deviation D-044): there is
 nothing to wait for.

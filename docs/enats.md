@@ -34,7 +34,7 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
 - **Configuration:** `Service::server_config` writes a nats-server configuration file that
   mirrors upstream's `server.Options`:
   - server name: the configured name, or the service address plus a random suffix, as upstream;
-  - host and port from `service_addr`;
+  - host and port from `service_addr`, and its credentials, if any (see "Client credentials");
   - `debug`, `trace` and `max_payload`;
   - JetStream with `store_dir`, defaulting to `$TMPDIR/nats-data/<server name>`: `nats-data`
     is made (mode 0700) when missing and must be a directory, not a symlink, owned by the user
@@ -79,6 +79,35 @@ This document is the packaging strategy. The Go runtime dependency it keeps is d
   Cabby as a library has this watchdog only if its `main` calls
   `cabby_server::enats::watchdog_main` first, as the `cabby` executable does; without that call
   the child outlives a killed parent.
+
+## Client credentials
+
+The service address listens on `127.0.0.1` by default (`nats://127.0.0.1:4222`): processes on the
+same host can connect to it and publish, as to the HTTP broadcast endpoint without a secret (D-211).
+Credentials in the address are required of every client (D-217):
+
+- `--enats_addr=nats://<token>@0.0.0.0:4222` requires the token; `nats://<user>:<password>@...` a
+  user and a password. Percent-escape `@`, `:` and `/` in them (`%40`, `%3A`, `%2F`).
+- Cabby's own NATS clients (the pub/sub, the broadcaster, the broker) connect with `--nats_servers`,
+  which is the service address, credentials included, unless it is set. A `--nats_servers` that is
+  set must carry them itself.
+- Other clients present them in their URL, as an application that broadcasts through the embedded
+  server does: `nats://<token>@cabby-host:4222`.
+- An address other hosts may reach (`0.0.0.0`, an empty host, a non-loopback IP or a host name),
+  without credentials, is logged at start-up:
+  `WRN the embedded NATS server takes clients without credentials on an address other hosts may
+  reach; put a token in --enats_addr (nats://<token>@host:port) for clients to present`
+  (`context=enats`). The Fly preset listens on `0.0.0.0:4222`.
+- The started line, `Embedded NATS server started: <address>`, masks the credentials as other
+  URLs in logs.
+
+Routes (`--enats_cluster`, `--enats_cluster_routes`) and gateways (`--enats_gateway`,
+`--enats_gateways`) connect servers to each other, not clients: the client credentials don't apply
+to them, and a cluster whose servers each have a token in their service address forms as one
+without. The configuration Cabby writes gives the route and gateway ports neither credentials nor
+TLS, so keep them on a private network that only the cluster's servers reach (the Fly preset's
+`.internal` addresses are on the organization's private network), or run a NATS deployment of
+your own with TLS and authentication on its routes and point `--nats_servers` at it.
 
 ## Differences from upstream (disclosure)
 

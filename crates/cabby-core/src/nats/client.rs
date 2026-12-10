@@ -126,6 +126,35 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
         .collect()
 }
 
+/// Credentials in a NATS server URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credentials {
+    /// `nats://user:pass@host`.
+    UserPassword(String, String),
+    /// `nats://token@host`.
+    Token(String),
+}
+
+/// The credentials of the first URL of the comma-separated server list
+/// that has any (escapes decoded), which a client presents to every server.
+pub fn url_credentials(servers: &str) -> Option<Credentials> {
+    let user = configured_servers(servers).into_iter().find_map(|(s, _)| crate::gourl::GoUrl::parse(s).ok()?.user)?;
+    Some(match user.password {
+        Some(password) => Credentials::UserPassword(user.username, password),
+        None => Credentials::Token(user.username),
+    })
+}
+
+/// `options` with [`url_credentials`] of `servers`: the client does not take
+/// them from the URLs itself.
+pub fn with_url_credentials(options: ConnectOptions, servers: &str) -> ConnectOptions {
+    match url_credentials(servers) {
+        Some(Credentials::UserPassword(user, password)) => options.user_and_password(user, password),
+        Some(Credentials::Token(token)) => options.token(token),
+        None => options,
+    }
+}
+
 /// `url` with the loopback address as its host when it has none
 /// (`nats://:4222`, `:4222`): an empty host names this machine, as it does for
 /// a TCP dial in Go. Other URLs are returned as they are, a malformed one too.
@@ -200,6 +229,7 @@ async fn connect_watched(
     if config.dont_randomize_servers {
         options = options.retain_servers_order();
     }
+    options = with_url_credentials(options, &config.servers);
     let client = Arc::new(options.connect(addrs).await.map_err(|e| NatsError(e.to_string()))?);
     let _ = client_slot.set(Arc::downgrade(&client));
     Ok(client)
@@ -665,6 +695,21 @@ async fn stop_subscription(mut task: SubscriptionTask) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client presents the credentials of the first server URL that has
+    /// any: a token, or a user and a password, escapes decoded.
+    #[test]
+    fn credentials_come_from_the_first_server_url_with_any() {
+        assert_eq!(None, url_credentials("nats://127.0.0.1:4222, nats://127.0.0.1:4223"));
+        assert_eq!(
+            Some(Credentials::Token("s3cr3t".into())),
+            url_credentials("nats://127.0.0.1:4222, nats://s3cr3t@127.0.0.1:4223, nats://other@127.0.0.1:4224")
+        );
+        assert_eq!(
+            Some(Credentials::UserPassword("al ice".into(), "p@ss:w".into())),
+            url_credentials("nats://al%20ice:p%40ss%3Aw@127.0.0.1:4222")
+        );
+    }
 
     #[test]
     fn server_addrs_split_on_commas() {
