@@ -1544,7 +1544,13 @@ mod tests {
     fn deviation_d203_only_the_first_queued_remote_disconnect_waits_for_a_retry() {
         let (hub, tx, frames) = remote_hub();
         let a = connection(&hub, &tx, "a", "1", "user-1", false);
-        let b = connection(&hub, &tx, "b", "2", "user-2", false);
+        // Distinct identifiers, so each later call queues a new command.
+        let others: Vec<_> = (2..32)
+            .map(|i| {
+                let leak = |s: String| -> &'static str { s.leak() };
+                connection(&hub, &tx, leak(format!("s{i}")), leak(i.to_string()), leak(format!("user-{i}")), false)
+            })
+            .collect();
         hub.inner.pool.fail_spawns(usize::MAX);
         let disconnect = |identifier: &str| {
             hub.remote_disconnect(RemoteDisconnectMessage { identifier: identifier.into(), reconnect: true })
@@ -1552,14 +1558,15 @@ mod tests {
 
         disconnect("user-1");
         let started = std::time::Instant::now();
-        (0..30).for_each(|_| disconnect("user-2"));
+        (2..32).for_each(|i| disconnect(&format!("user-{i}")));
         let took = started.elapsed();
         assert!(took < std::time::Duration::from_secs(2), "30 later calls took {took:?}");
-        assert!(!a.closed.load(Ordering::SeqCst) && !b.closed.load(Ordering::SeqCst), "no thread started");
+        assert!(!a.closed.load(Ordering::SeqCst), "no thread started");
+        assert!(others.iter().all(|s| !s.closed.load(Ordering::SeqCst)), "no thread started");
 
         hub.inner.pool.fail_spawns(0);
         disconnect("user-1");
-        assert_eq!(vec!["a", "b"], disconnected(&frames, 2, true));
+        assert_eq!(31, disconnected(&frames, 31, true).len());
         hub.shutdown();
     }
 
