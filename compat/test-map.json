@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 447
+      "cases": 448
     },
     "translation": {
       "reviewed": 919,
@@ -29149,6 +29149,15 @@
         "ef995afb:config/presets_test.go#TestHerokuPresets"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::http_broadcast_host::deviation_d211_a_shared_port_keeps_the_host_of_its_server",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broadcast/http_test.go#TestHttpHandler"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {

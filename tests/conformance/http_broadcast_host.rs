@@ -84,3 +84,37 @@ fn deviation_d211_the_main_port_keeps_the_main_host() {
         assert!(warnings[0].contains(" WRN "), "{}", warnings[0]);
     }
 }
+
+/// Pins D-211 on a port another endpoint has: without a secret, a broadcast
+/// endpoint on the port of the API, the Pusher API or the metrics endpoint
+/// shares that endpoint's server on `--host`, also with every interface
+/// (`--host=""`, D-197), and is not confined to `127.0.0.1`. It does not say
+/// that it accepts requests from this host only, which
+/// `--http_broadcast_host` could not change there.
+/// regression-for: broadcast/http_test.go#TestHttpHandler
+#[test]
+fn deviation_d211_a_shared_port_keeps_the_host_of_its_server() {
+    cabby_only();
+    let pusher = "--pusher_app_id=a --pusher_app_key=k --pusher_secret=s --pusher_api_port={port}";
+    for host in ["", "127.0.0.1"] {
+        for (endpoint, flags) in [
+            ("Handle API requests", "--api_port={port}"),
+            ("Handle Pusher API requests", pusher),
+            ("Serve metrics", "--metrics_port={port} --metrics_http=/metrics"),
+        ] {
+            let options = SutOptions { host: "", separate_broadcast_port: false, ..SutOptions::default() };
+            let host_flag = format!("--host={host}");
+            let (sut, [port]) = Sut::try_start_with_ports(&["--noauth", &host_flag], &[], options, |[p]| {
+                let flags = format!("{flags} --http_broadcast_port={{port}}").replace("{port}", &p.to_string());
+                cabby_testkit::sut::Listeners { args: flags.split(' ').map(str::to_owned).collect(), env: Vec::new() }
+            })
+            .unwrap_or_else(|e| panic!("{e:#}"));
+            let out = started_output(&sut);
+            assert_announced(&out, "Accept broadcast requests", host, port);
+            if endpoint != "Serve metrics" {
+                assert_announced(&out, endpoint, host, port);
+            }
+            assert!(!out.contains("accepts requests from this host only"), "{host:?} {endpoint}:\n{out}");
+        }
+    }
+}

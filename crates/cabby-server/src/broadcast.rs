@@ -361,13 +361,15 @@ impl Broadcaster for HttpBroadcaster {
             let host = conf.listen_host(&http_server::current_defaults().host).to_owned();
             (conf.port, conf.path.clone(), host, conf.is_secured())
         };
-        let server = http_server::for_host_port(&host, &port.to_string()).map_err(|e| BroadcastError(e.0))?;
+        let (server, own) = http_server::for_host_port(&host, &port.to_string()).map_err(|e| BroadcastError(e.0))?;
         self.prepare()?;
         server.setup_handler(&path, self.http_handler());
 
         let (level, msg) = self.announcement(&format!("{}{path}", server.address()));
         log(level, &msg, &[]);
-        if !secured && listens_on_loopback(&server) {
+        // Only on a server of its own: on a shared one the host is the other
+        // endpoint's, which --http_broadcast_host does not change.
+        if own && !secured && listens_on_loopback(&server) {
             log(Level::Info, LOOPBACK_ONLY, &[]);
         }
 
