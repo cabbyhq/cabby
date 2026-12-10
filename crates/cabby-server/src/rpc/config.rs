@@ -74,25 +74,45 @@ impl Default for Config {
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secret = |s: &str| if s.is_empty() { "" } else { "***" };
+        // Every field, so that a new one is shown on purpose.
+        let Self {
+            host,
+            proxy_headers,
+            proxy_cookies,
+            concurrency,
+            enable_tls,
+            tls_verify,
+            tls_root_ca,
+            max_recv_size,
+            max_send_size,
+            implementation,
+            dial_fun,
+            secret,
+            request_timeout,
+            command_timeout,
+            wait_timeout,
+            http_request_timeout,
+            secret_base,
+        } = self;
+        let hidden = |s: &str| if s.is_empty() { "" } else { "***" };
         f.debug_struct("Config")
-            .field("host", &super::logged_host(&self.host))
-            .field("proxy_headers", &self.proxy_headers)
-            .field("proxy_cookies", &self.proxy_cookies)
-            .field("concurrency", &self.concurrency)
-            .field("enable_tls", &self.enable_tls)
-            .field("tls_verify", &self.tls_verify)
-            .field("tls_root_ca", &self.tls_root_ca)
-            .field("max_recv_size", &self.max_recv_size)
-            .field("max_send_size", &self.max_send_size)
-            .field("implementation", &self.implementation)
-            .field("dial_fun", &self.dial_fun)
-            .field("secret", &secret(&self.secret))
-            .field("request_timeout", &self.request_timeout)
-            .field("command_timeout", &self.command_timeout)
-            .field("wait_timeout", &self.wait_timeout)
-            .field("http_request_timeout", &self.http_request_timeout)
-            .field("secret_base", &secret(&self.secret_base))
+            .field("host", &super::logged_host(host))
+            .field("proxy_headers", proxy_headers)
+            .field("proxy_cookies", proxy_cookies)
+            .field("concurrency", concurrency)
+            .field("enable_tls", enable_tls)
+            .field("tls_verify", tls_verify)
+            .field("tls_root_ca", tls_root_ca)
+            .field("max_recv_size", max_recv_size)
+            .field("max_send_size", max_send_size)
+            .field("implementation", implementation)
+            .field("dial_fun", dial_fun)
+            .field("secret", &hidden(secret))
+            .field("request_timeout", request_timeout)
+            .field("command_timeout", command_timeout)
+            .field("wait_timeout", wait_timeout)
+            .field("http_request_timeout", http_request_timeout)
+            .field("secret_base", &hidden(secret_base))
             .finish()
     }
 }

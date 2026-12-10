@@ -218,9 +218,10 @@ pub(crate) fn new_http_dialer(config: &Config) -> Result<Dialer, RpcError> {
 
 impl HttpService {
     pub fn new(config: &Config) -> Result<Self, RpcError> {
+        config.check_tls().map_err(RpcError::Other)?;
         let origin = Origin::parse(&config.host).map_err(RpcError::Other)?;
         // An https URL uses TLS with the TLS settings, enabled or not (D-205);
-        // an http URL with TLS on is refused at start-up (`Config::check_tls`).
+        // an http URL with TLS on is refused above (`Config::check_tls`).
         let tls = if origin.https { Some(config.client_tls(&[b"http/1.1"])?) } else { None };
         // Go's zero `MaxIdleConnsPerHost` means its default of 2.
         let max_idle = usize::try_from(config.concurrency).ok().filter(|c| *c > 0).unwrap_or(2);
@@ -541,6 +542,15 @@ mod tests {
         assert_eq!(1, unverified.status);
         let err = call(true).await.expect_err("an untrusted certificate is refused by default");
         assert!(matches!(&err, ClientError::Status(s) if s.code == Code::Unauthenticated), "{err}");
+    }
+
+    /// Pins D-205 for embedders: an `http://` host with TLS on is refused
+    /// when the service is built, as at startup.
+    #[test]
+    fn deviation_d205_an_http_host_with_tls_is_refused() {
+        let config = Config { host: "http://localhost:3000/rpc".into(), enable_tls: true, ..Config::new() };
+        let err = HttpService::new(&config).expect_err("refused");
+        assert!(err.to_string().starts_with("--rpc_host is an http:// URL, but RPC TLS is on"), "{err}");
     }
 
     /// Pins D-132: every metadata pair is sent as `x-cabby-meta-<key>` and as
