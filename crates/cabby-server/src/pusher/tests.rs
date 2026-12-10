@@ -233,12 +233,18 @@ fn deviation_d119_a_slow_events_body_within_the_deadline_is_broadcast() {
 
 // --- Socket IDs ---
 
+/// Whether `id` matches `\A\d+\.\d+\z`, Pusher's socket id format.
+fn valid_socket_id(id: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    id.split_once('.').is_some_and(|(a, b)| digits(a) && digits(b))
+}
+
 #[test]
-fn keeps_valid_socket_ids_and_generates_others() {
-    assert_eq!("1234.5678", generate_socket_id("1234.5678"));
-    for uid in ["", "abc", "1234", "1234.", ".1234", "12.34.56", "1٣.2", "1234.5678\n"] {
-        let id = generate_socket_id(uid);
-        assert!(valid_socket_id(&id), "{uid:?} -> {id:?}");
+fn generated_socket_ids_have_the_socket_id_format() {
+    let id = generate_socket_id();
+    assert!(valid_socket_id(&id), "{id:?}");
+    for not in ["", "abc", "1234", "1234.", ".1234", "12.34.56", "1٣.2", "1234.5678\n"] {
+        assert!(!valid_socket_id(not), "{not:?}");
     }
 }
 
@@ -247,7 +253,7 @@ fn keeps_valid_socket_ids_and_generates_others() {
 #[test]
 fn generated_socket_ids_differ() {
     const IDS: usize = 10_000;
-    let ids: std::collections::HashSet<String> = (0..IDS).map(|_| generate_socket_id("")).collect();
+    let ids: std::collections::HashSet<String> = (0..IDS).map(|_| generate_socket_id()).collect();
     assert_eq!(IDS, ids.len());
 }
 
@@ -303,11 +309,9 @@ struct App {
     metrics: Arc<crate::metrics::Metrics>,
 }
 
-/// What `cli.Runner` mounts when Pusher is enabled, on a fresh server. Clients
-/// choose their socket ids with `X-Request-ID` (`request_id_as_session_id`,
-/// D-137).
+/// What `cli.Runner` mounts when Pusher is enabled, on a fresh server.
 fn app() -> App {
-    app_with(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() })
+    app_with(&ws::Config::new())
 }
 
 /// [`app`] with the given WebSocket settings.
@@ -317,12 +321,12 @@ fn app_with(ws_config: &ws::Config) -> App {
 
 /// [`app`] with `public_channel_prefix`.
 fn app_with_public_channel_prefix(prefix: &str) -> App {
-    build_app(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() }, None, prefix)
+    build_app(&ws::Config::new(), None, prefix)
 }
 
 /// [`app`] with `$pubsub` routed for the node's other sessions, as configured.
 fn app_with_pubsub(streams: &cabby_core::streams::Config) -> App {
-    build_app(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() }, Some(streams), "")
+    build_app(&ws::Config::new(), Some(streams), "")
 }
 
 fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config>, public_channel_prefix: &str) -> App {
@@ -385,17 +389,22 @@ impl crate::node::Connection for Discard {
 type Client = WebSocket<TcpStream>;
 
 impl App {
-    fn connect(&self, socket_id: &str) -> Client {
-        let (ws, got) = self.connect_with_request_id(socket_id);
-        assert_eq!(socket_id, got);
-        ws
+    /// Connects; returns the client and its socket id.
+    fn connect(&self) -> (Client, String) {
+        self.open(&[])
     }
 
     /// Connects with `X-Request-ID: <request_id>`; returns the client and the
     /// socket id of its `pusher:connection_established`.
     fn connect_with_request_id(&self, request_id: &str) -> (Client, String) {
+        self.open(&[("X-Request-ID", request_id)])
+    }
+
+    /// Connects with `headers`; returns the client and the socket id of its
+    /// `pusher:connection_established`.
+    fn open(&self, headers: &[(&str, &str)]) -> (Client, String) {
         let uri: tungstenite::http::Uri = format!("ws://{}{}", self.addr, self.conf.websocket_path()).parse().unwrap();
-        let req = ClientRequestBuilder::new(uri).with_header("X-Request-ID", request_id);
+        let req = headers.iter().fold(ClientRequestBuilder::new(uri), |req, (k, v)| req.with_header(*k, *v));
         let (mut ws, _resp) = tungstenite::client(req, connect(self.addr)).expect("handshake");
         let welcome: Value = serde_json::from_str(&recv(&mut ws)).unwrap();
         assert_eq!("pusher:connection_established", welcome["event"], "{welcome}");
@@ -493,10 +502,10 @@ impl App {
         stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(IO_DEADLINE)).unwrap();
         let uri: tungstenite::http::Uri = format!("ws://{}{}", self.addr, self.conf.websocket_path()).parse().unwrap();
-        let req = ClientRequestBuilder::new(uri).with_header("X-Request-ID", "1234.1234");
-        let (mut ws, _resp) = tungstenite::client(req, stream).expect("handshake");
+        let (mut ws, _resp) = tungstenite::client(ClientRequestBuilder::new(uri), stream).expect("handshake");
         recv(&mut ws);
-        let confirmed = self.subscribe(&mut ws, "1234.1234", "all-chat", None);
+        send(&mut ws, r#"{"event":"pusher:subscribe","data":{"channel":"all-chat"}}"#);
+        let confirmed = recv(&mut ws);
         assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
         ws
     }
@@ -524,12 +533,7 @@ impl App {
 /// nothing while more than that waits for it is disconnected as too slow.
 #[test]
 fn a_pusher_client_that_falls_max_pending_size_behind_is_disconnected() {
-    let ws_config = ws::Config {
-        max_pending_size: 64 * 1024,
-        write_timeout: 60,
-        request_id_as_session_id: true,
-        ..ws::Config::new()
-    };
+    let ws_config = ws::Config { max_pending_size: 64 * 1024, write_timeout: 60, ..ws::Config::new() };
     let app = app_with(&ws_config);
     let client = app.reader_of_all_chat();
     // At most 12.5 MiB.
@@ -549,8 +553,7 @@ fn a_pusher_client_that_falls_max_pending_size_behind_is_disconnected() {
 /// default is 2 s).
 #[test]
 fn a_pusher_session_takes_the_websocket_write_timeout() {
-    let ws_config =
-        ws::Config { max_pending_size: 0, write_timeout: 60, request_id_as_session_id: true, ..ws::Config::new() };
+    let ws_config = ws::Config { max_pending_size: 0, write_timeout: 60, ..ws::Config::new() };
     let app = app_with(&ws_config);
     let client = app.reader_of_all_chat();
     // 2 MiB: more than the sockets take.
@@ -592,10 +595,10 @@ fn serves_the_pusher_protocol_and_rest_api() {
     let app = app();
 
     // Public channel + REST event.
-    let mut a = app.connect("1234.1234");
+    let (mut a, a_id) = app.connect();
     assert_eq!(
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"all-chat"}"#,
-        app.subscribe(&mut a, "1234.1234", "all-chat", None)
+        app.subscribe(&mut a, &a_id, "all-chat", None)
     );
 
     let body = br#"{"name":"test-event","channel":"all-chat","data":"{\"message\":\"hello\"}"}"#;
@@ -608,13 +611,13 @@ fn serves_the_pusher_protocol_and_rest_api() {
     assert_eq!(r#"{"event":"pusher:pong"}"#, recv(&mut a));
 
     // Private channel: a bad signature is rejected; client events reach the others.
-    let mut b = app.connect("1234.4321");
+    let (mut b, b_id) = app.connect();
     send(&mut b, r#"{"event":"pusher:subscribe","data":{"channel":"private-foobar","auth":"bla-bla"}}"#);
     assert_eq!(r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#, recv(&mut b));
 
     let ok = r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"private-foobar"}"#;
-    assert_eq!(ok, app.subscribe(&mut a, "1234.1234", "private-foobar", None));
-    assert_eq!(ok, app.subscribe(&mut b, "1234.4321", "private-foobar", None));
+    assert_eq!(ok, app.subscribe(&mut a, &a_id, "private-foobar", None));
+    assert_eq!(ok, app.subscribe(&mut b, &b_id, "private-foobar", None));
 
     send(&mut a, r#"{"event":"client-message","channel":"private-foobar","data":{"text":"hi","n":1.50}}"#);
     assert_eq!(r#"{"event":"client-message","data":{"n":1.5,"text":"hi"},"channel":"private-foobar"}"#, recv(&mut b));
@@ -623,12 +626,12 @@ fn serves_the_pusher_protocol_and_rest_api() {
     let data_a = r#"{"user_id":"10","user_info":{"name":"Mr. Channels"}}"#;
     assert_eq!(
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{\"presence\":{\"count\":1,\"ids\":[\"10\"],\"hash\":{\"10\":{\"name\":\"Mr. Channels\"}}}}","channel":"presence-room"}"#,
-        app.subscribe(&mut a, "1234.1234", "presence-room", Some(data_a))
+        app.subscribe(&mut a, &a_id, "presence-room", Some(data_a))
     );
     // The join goes to the other members only (D-136): a gets none for itself.
     app.wait_for_users("presence-room", &["10"]);
     let data_b = r#"{"user_id":"42","user_info":{"name":"Lolo"}}"#;
-    let confirmed = app.subscribe(&mut b, "1234.4321", "presence-room", Some(data_b));
+    let confirmed = app.subscribe(&mut b, &b_id, "presence-room", Some(data_b));
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     assert_eq!(
         r#"{"event":"pusher_internal:member_added","data":"{\"user_id\":\"42\",\"user_info\":{\"name\":\"Lolo\"}}","channel":"presence-room"}"#,
@@ -658,16 +661,16 @@ fn serves_the_pusher_protocol_and_rest_api() {
 #[test]
 fn the_public_channel_prefix_refuses_other_public_channels() {
     let app = app_with_public_channel_prefix("public-");
-    let mut a = app.connect("1234.1234");
+    let (mut a, a_id) = app.connect();
     let rejected = r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#;
     let succeeded = |channel: &str| {
         format!(r#"{{"event":"pusher_internal:subscription_succeeded","data":"{{}}","channel":"{channel}"}}"#)
     };
 
-    assert_eq!(succeeded("public-chat"), app.subscribe(&mut a, "1234.1234", "public-chat", None));
-    assert_eq!(rejected, app.subscribe(&mut a, "1234.1234", "user_1", None));
-    assert_eq!(succeeded("private-chat"), app.subscribe(&mut a, "1234.1234", "private-chat", None));
-    let confirmed = app.subscribe(&mut a, "1234.1234", "presence-room", Some(r#"{"user_id":"10"}"#));
+    assert_eq!(succeeded("public-chat"), app.subscribe(&mut a, &a_id, "public-chat", None));
+    assert_eq!(rejected, app.subscribe(&mut a, &a_id, "user_1", None));
+    assert_eq!(succeeded("private-chat"), app.subscribe(&mut a, &a_id, "private-chat", None));
+    let confirmed = app.subscribe(&mut a, &a_id, "presence-room", Some(r#"{"user_id":"10"}"#));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
 
     // Only the confirmed public channel gets broadcasts.
@@ -682,14 +685,14 @@ fn the_public_channel_prefix_refuses_other_public_channels() {
 fn deviation_d178_a_channel_pubsub_cannot_carry_is_refused() {
     let app = app();
     crate::pubsub::refuse_stream(&app.node, "all-chat");
-    let mut a = app.connect("1234.1234");
+    let (mut a, a_id) = app.connect();
     assert_eq!(
         r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#,
-        app.subscribe(&mut a, "1234.1234", "all-chat", None)
+        app.subscribe(&mut a, &a_id, "all-chat", None)
     );
     assert_eq!(
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"other-chat"}"#,
-        app.subscribe(&mut a, "1234.1234", "other-chat", None)
+        app.subscribe(&mut a, &a_id, "other-chat", None)
     );
 }
 
@@ -711,21 +714,21 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
         assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     };
 
-    let mut a = app.connect("1.1");
-    join(&mut a, "1.1", "alice");
+    let (mut a, a_id) = app.connect();
+    join(&mut a, &a_id, "alice");
     app.wait_for_users("presence-room", &["alice"]);
     app.trigger("presence-room", "after-alice");
     assert_eq!(room_event("after-alice"), recv(&mut a));
 
-    let mut b = app.connect("2.2");
-    join(&mut b, "2.2", "bob");
+    let (mut b, b_id) = app.connect();
+    join(&mut b, &b_id, "bob");
     assert_eq!(added("bob"), recv(&mut a));
     app.trigger("presence-room", "after-bob");
     assert_eq!(room_event("after-bob"), recv(&mut a));
     assert_eq!(room_event("after-bob"), recv(&mut b));
 
-    let mut a2 = app.connect("3.3");
-    join(&mut a2, "3.3", "alice");
+    let (mut a2, a2_id) = app.connect();
+    join(&mut a2, &a2_id, "alice");
     // a2's later frames are handled after its subscription and presence join.
     send(&mut a2, r#"{"event":"client-after-alice-again","channel":"presence-room","data":{}}"#);
     let client_marker = r#"{"event":"client-after-alice-again","data":{},"channel":"presence-room"}"#;
@@ -743,9 +746,9 @@ fn deviation_d136_presence_joiner_gets_no_member_added_for_itself() {
 #[test]
 fn deviation_d057_batch_events_are_broadcast() {
     let app = app();
-    let mut a = app.connect("1234.1234");
-    app.subscribe(&mut a, "1234.1234", "chat-1", None);
-    app.subscribe(&mut a, "1234.1234", "chat-2", None);
+    let (mut a, a_id) = app.connect();
+    app.subscribe(&mut a, &a_id, "chat-1", None);
+    app.subscribe(&mut a, &a_id, "chat-2", None);
 
     let body = br#"{"batch":[{"name":"e1","channel":"chat-1","data":"{\"n\":1}"},{"name":"e2","channel":"chat-2","data":"{\"n\":2}"}]}"#;
     let target = signed_target(&app.conf, "POST", "/apps/my-test-id/batch_events", Some(body));
@@ -935,16 +938,6 @@ fn deviation_d137_the_socket_id_is_generated_by_default() {
     );
 }
 
-/// Pins D-137: with `request_id_as_session_id`, a valid socket id in
-/// `X-Request-ID` is the socket id; another value is not.
-#[test]
-fn deviation_d137_request_id_as_session_id_keeps_a_valid_socket_id() {
-    let app = app();
-    assert_eq!("1234.5678", app.connect_with_request_id("1234.5678").1);
-    let (_, socket_id) = app.connect_with_request_id("not-a-socket-id");
-    assert!(valid_socket_id(&socket_id), "{socket_id}");
-}
-
 /// A client that subscribes to a public stream through `$pubsub`
 /// (`--public_streams`) whispers to it: the Pusher subscriber of the public
 /// channel of that name does not receive it (only private and presence
@@ -954,10 +947,10 @@ fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
     let mut streams = cabby_core::streams::Config::new();
     streams.public = true;
     let app = app_with_pubsub(&streams);
-    let mut pusher = app.connect("1234.1234");
+    let (mut pusher, pusher_id) = app.connect();
     assert_eq!(
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"orders"}"#,
-        app.subscribe(&mut pusher, "1234.1234", "orders", None)
+        app.subscribe(&mut pusher, &pusher_id, "orders", None)
     );
 
     let node = &app.node;
@@ -983,14 +976,14 @@ fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
 #[test]
 fn a_failed_presence_subscription_leaves_no_channel_state() {
     let app = app();
-    let mut a = app.connect("1234.1234");
+    let (mut a, a_id) = app.connect();
     // The failure is logged; the client is sent nothing.
-    app.send_subscribe(&mut a, "1234.1234", "presence-room", Some("null"));
+    app.send_subscribe(&mut a, &a_id, "presence-room", Some("null"));
     // Commands run in order: once this one is confirmed, the failed one is done.
-    let confirmed = app.subscribe(&mut a, "1234.1234", "public-chat", None);
+    let confirmed = app.subscribe(&mut a, &a_id, "public-chat", None);
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
 
-    assert_eq!(None, app.channel_state("1234.1234", "presence-room"));
+    assert_eq!(None, app.channel_state(&a_id, "presence-room"));
 }
 
 /// A validly signed subscribe to a presence channel the socket holds is
@@ -1001,28 +994,28 @@ fn a_failed_presence_subscription_leaves_no_channel_state() {
 fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
     let app = app();
     let x = r#"{"user_id":"10","user_info":{"name":"X"}}"#;
-    let mut a = app.connect("1234.1234");
-    let confirmed = app.subscribe(&mut a, "1234.1234", "presence-room", Some(x));
+    let (mut a, a_id) = app.connect();
+    let confirmed = app.subscribe(&mut a, &a_id, "presence-room", Some(x));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     app.wait_for_users("presence-room", &["10"]);
-    let mut b = app.connect("1234.4321");
-    let confirmed = app.subscribe(&mut b, "1234.4321", "presence-room", Some(r#"{"user_id":"42"}"#));
+    let (mut b, b_id) = app.connect();
+    let confirmed = app.subscribe(&mut b, &b_id, "presence-room", Some(r#"{"user_id":"42"}"#));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     assert_eq!(room_member_event("member_added", "42"), recv(&mut a));
 
-    app.send_subscribe(&mut a, "1234.1234", "presence-room", Some(r#"{"user_id":"11","user_info":{"name":"Y"}}"#));
+    app.send_subscribe(&mut a, &a_id, "presence-room", Some(r#"{"user_id":"11","user_info":{"name":"Y"}}"#));
     // Commands run in order: once this one is confirmed, the duplicate is done.
-    let confirmed = app.subscribe(&mut a, "1234.1234", "public-chat", None);
+    let confirmed = app.subscribe(&mut a, &a_id, "public-chat", None);
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     app.trigger("presence-room", "marker");
     assert_eq!(room_event("marker"), recv(&mut a));
     assert_eq!(room_event("marker"), recv(&mut b));
 
-    let state = app.channel_state("1234.1234", "presence-room").expect("the held channel's state");
+    let state = app.channel_state(&a_id, "presence-room").expect("the held channel's state");
     assert_eq!(Some(x), state.get("channel_data").map(String::as_str), "{state:?}");
     assert_eq!(vec!["10", "42"], app.users("presence-room"));
-    let mut c = app.connect("1234.5678");
-    let confirmed = app.subscribe(&mut c, "1234.5678", "presence-room", Some(r#"{"user_id":"7"}"#));
+    let (mut c, c_id) = app.connect();
+    let confirmed = app.subscribe(&mut c, &c_id, "presence-room", Some(r#"{"user_id":"7"}"#));
     assert!(confirmed.contains(r#"\"10\":{\"name\":\"X\"}"#), "{confirmed}");
     assert!(!confirmed.contains(r#"\"11\""#), "{confirmed}");
     assert_eq!(room_member_event("member_added", "7"), recv(&mut b));
@@ -1038,17 +1031,17 @@ fn a_duplicate_presence_subscription_keeps_the_held_channel_data() {
 #[test]
 fn a_duplicate_private_subscription_is_refused() {
     let app = app();
-    let mut a = app.connect("1234.1234");
+    let (mut a, a_id) = app.connect();
     let ok = r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"private-chat"}"#;
-    assert_eq!(ok, app.subscribe(&mut a, "1234.1234", "private-chat", None));
+    assert_eq!(ok, app.subscribe(&mut a, &a_id, "private-chat", None));
 
-    app.send_subscribe(&mut a, "1234.1234", "private-chat", None);
+    app.send_subscribe(&mut a, &a_id, "private-chat", None);
     send(&mut a, r#"{"event":"pusher:subscribe","data":{"channel":"private-chat","auth":"bla-bla"}}"#);
     assert_eq!(r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#, recv(&mut a));
     app.trigger("private-chat", "marker");
     assert_eq!(r#"{"event":"marker","data":"{}","channel":"private-chat"}"#, recv(&mut a));
 
-    let state = app.channel_state("1234.1234", "private-chat").expect("the held channel's state");
+    let state = app.channel_state(&a_id, "private-chat").expect("the held channel's state");
     assert_eq!(Some("1"), state.get(VERIFIED_STATE_FIELD).map(String::as_str), "{state:?}");
 }
 
@@ -1062,19 +1055,19 @@ fn a_duplicate_private_subscription_is_refused() {
 fn deviation_d198_numeric_and_string_user_ids_are_one_member() {
     let app = app();
 
-    let mut c = app.connect("3.3");
-    let confirmed = app.subscribe(&mut c, "3.3", "presence-room", Some(r#"{"user_id":"42"}"#));
+    let (mut c, c_id) = app.connect();
+    let confirmed = app.subscribe(&mut c, &c_id, "presence-room", Some(r#"{"user_id":"42"}"#));
     assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
     app.wait_for_users("presence-room", &["42"]);
 
-    let mut a = app.connect("1.1");
-    let confirmed = app.subscribe(&mut a, "1.1", "presence-room", Some(r#"{"user_id":10}"#));
+    let (mut a, a_id) = app.connect();
+    let confirmed = app.subscribe(&mut a, &a_id, "presence-room", Some(r#"{"user_id":10}"#));
     assert!(confirmed.contains(r#"\"ids\":[\"42\",\"10\"]"#), "{confirmed}");
     assert_eq!(room_member_event("member_added", "10"), recv(&mut c));
     app.wait_for_users("presence-room", &["10", "42"]);
 
-    let mut b = app.connect("2.2");
-    let confirmed = app.subscribe(&mut b, "2.2", "presence-room", Some(r#"{"user_id":"10"}"#));
+    let (mut b, b_id) = app.connect();
+    let confirmed = app.subscribe(&mut b, &b_id, "presence-room", Some(r#"{"user_id":"10"}"#));
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     app.trigger("presence-room", "after-b");
     assert_eq!(room_event("after-b"), recv(&mut c));
@@ -1134,15 +1127,15 @@ fn deviation_d198_the_signature_covers_channel_data_as_sent() {
     let app = app();
     let rejected = r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#;
     let signed = r#"{"user_id":10}"#;
-    let mut a = app.connect("1.1");
+    let (mut a, a_id) = app.connect();
 
     for sent in [r#"{"user_id":"10"}"#, r#"{"user_id": 10}"#, r#"{"user_id":11}"#, r#"{"user_id":10.0}"#] {
-        app.send_subscribe_signed_for(&mut a, "1.1", "presence-room", Some(signed), Some(sent));
+        app.send_subscribe_signed_for(&mut a, &a_id, "presence-room", Some(signed), Some(sent));
         assert_eq!(rejected, recv(&mut a), "{sent}");
     }
     assert_eq!(Vec::<String>::new(), app.users("presence-room"));
 
-    app.send_subscribe_signed_for(&mut a, "1.1", "presence-room", Some(signed), Some(signed));
+    app.send_subscribe_signed_for(&mut a, &a_id, "presence-room", Some(signed), Some(signed));
     let confirmed = recv(&mut a);
     assert!(confirmed.contains(r#"\"ids\":[\"10\"]"#), "{confirmed}");
     app.wait_for_users("presence-room", &["10"]);
@@ -1160,4 +1153,27 @@ fn deviation_d199_origin() {
         other => panic!("refused with 403, got {:?}", other.map(|(_, resp)| resp.status())),
     }
     crate::node::test_support::assert_counted(&app.metrics, Some(DisconnectReason::Origin));
+}
+
+// --- D-205: the socket id is the server's ---
+
+/// Pins D-205: with `request_id_as_session_id`, a Pusher connection still
+/// gets a socket id the server generates (in Pusher's format), also when
+/// `X-Request-ID` holds a valid socket id; two connections with the same
+/// header get two ids, and the header is logged as the request id.
+#[test]
+fn deviation_d205_the_socket_id_is_generated_with_request_id_as_session_id() {
+    let app = app_with(&ws::Config { request_id_as_session_id: true, ..ws::Config::new() });
+    let (mut ws, socket_id) = app.connect_with_request_id("1234.5678");
+    assert_ne!("1234.5678", socket_id);
+    assert!(valid_socket_id(&socket_id), "{socket_id}");
+    let (_other_ws, other) = app.connect_with_request_id("1234.5678");
+    assert_ne!(socket_id, other, "each connection has its own socket id");
+    assert_eq!(
+        r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"private-foobar"}"#,
+        app.subscribe(&mut ws, &socket_id, "private-foobar", None)
+    );
+    let session = app.node.hub().sessions().into_iter().find(|s| s.get_id() == socket_id).expect("the session");
+    let context = session.logger().context().iter().map(|a| format!("{}={:?}", a.key, a.value)).collect::<Vec<_>>();
+    assert!(context.iter().any(|a| a.starts_with("request_id=") && a.contains("1234.5678")), "{context:?}");
 }

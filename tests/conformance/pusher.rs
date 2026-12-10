@@ -1,9 +1,9 @@
 //! Pusher compatibility (`--pusher_app_id`, `--pusher_app_key`, `--pusher_secret`),
 //! observed externally: the Pusher WebSocket protocol at `/app/<key>` and the REST
 //! API at `/apps/<app_id>/...` on the main port. Signatures are computed client-side
-//! (`cabby_testkit::pusher_auth`), as Pusher client libraries do. The tests set
-//! the socket ids with `X-Request-ID`, so Cabby runs with
-//! `CABBY_REQUEST_ID_AS_SESSION_ID=true` (D-137).
+//! (`cabby_testkit::pusher_auth`), as Pusher client libraries do, for the socket
+//! id each connection gets in `pusher:connection_established` (the server
+//! chooses it, D-205).
 
 use std::time::{Duration, Instant};
 
@@ -11,12 +11,13 @@ use cabby_testkit::pusher_auth::{
     channel_auth, get_channel_users, hmac_sha256_hex_bytes, md5_hex, now_timestamp, signed_target,
 };
 use cabby_testkit::raw_http;
-use cabby_testkit::sut::{REQUEST_ID_AS_SESSION_ID, Sut};
+use cabby_testkit::sut::Sut;
 use cabby_testkit::text_ws::TextWs;
 use serde_json::json;
 
 // The worked example from https://pusher.com/docs/channels/library_auth_reference/auth-signatures/
-// (used by the upstream verifier and executor tests): key and secret.
+// (used by the upstream verifier and executor tests): key and secret, and the
+// signatures for socket 1234.1234.
 const APP_ID: &str = "my-test-id";
 const KEY: &str = "278d425bdf160c739803";
 const SECRET: &str = "7ad3773142a6692b25b8";
@@ -33,16 +34,31 @@ fn start(extra: &[&str]) -> Sut {
     let secret = format!("--pusher_secret={SECRET}");
     let mut args = vec![app.as_str(), key.as_str(), secret.as_str(), "--broadcast_adapter=http"];
     args.extend_from_slice(extra);
-    Sut::try_start(&args, &[REQUEST_ID_AS_SESSION_ID]).unwrap_or_else(|e| panic!("{e:#}"))
+    Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// Connects with `X-Request-ID: <socket_id>` (a valid Pusher socket ID is kept
-/// with `REQUEST_ID_AS_SESSION_ID`).
-fn connect(sut: &Sut, socket_id: &str) -> TextWs {
-    TextWs::connect(sut.addr(), &format!("/app/{KEY}"), &[("X-Request-ID", socket_id)]).unwrap_or_else(|e| {
+/// Connects; returns the socket and its `pusher:connection_established` frame.
+fn connect_established(sut: &Sut) -> (TextWs, String) {
+    let mut ws = TextWs::connect(sut.addr(), &format!("/app/{KEY}"), &[]).unwrap_or_else(|e| {
         sut.process.propagate_pending();
         panic!("connecting failed: {e:#}\nSUT output:\n{}", sut.process.output())
-    })
+    });
+    let established = recv(&mut ws);
+    (ws, established)
+}
+
+/// The socket id of a `pusher:connection_established` frame.
+fn socket_id_of(established: &str) -> String {
+    let frame: serde_json::Value = serde_json::from_str(established).expect("JSON");
+    assert_eq!("pusher:connection_established", frame["event"], "{established}");
+    let data: serde_json::Value = serde_json::from_str(frame["data"].as_str().expect("data")).expect("data JSON");
+    data["socket_id"].as_str().expect("socket_id").to_owned()
+}
+
+/// Connects; returns the socket and its socket id.
+fn connect(sut: &Sut) -> (TextWs, String) {
+    let (ws, established) = connect_established(sut);
+    (ws, socket_id_of(&established))
 }
 
 fn recv(ws: &mut TextWs) -> String {
@@ -71,27 +87,33 @@ fn api(sut: &Sut, method: &str, target: &str, body: &[u8]) -> raw_http::Response
 /// external-for: pusher/controller_test.go#TestPusherController/Subscribe_private_(success)
 #[test]
 fn websocket_subscriptions() {
-    let sut = start(&[]);
-    let mut ws = connect(&sut, "1234.1234");
+    // The worked example's signatures.
+    assert_eq!(SIGNATURE, channel_auth(KEY, SECRET, "1234.1234:private-foobar"));
+    assert_eq!(PRESENCE_SIGNATURE, channel_auth(KEY, SECRET, &format!("1234.1234:presence-foobar:{PRESENCE_DATA}")));
 
+    let sut = start(&[]);
+    let (mut ws, established) = connect_established(&sut);
+    let socket_id = socket_id_of(&established);
     assert_eq!(
-        r#"{"event":"pusher:connection_established","data":"{\"socket_id\":\"1234.1234\",\"activity_timeout\":30}"}"#,
-        recv(&mut ws)
+        format!(
+            r#"{{"event":"pusher:connection_established","data":"{{\"socket_id\":\"{socket_id}\",\"activity_timeout\":30}}"}}"#
+        ),
+        established
     );
+    let signature = channel_auth(KEY, SECRET, &format!("{socket_id}:private-foobar"));
 
     subscribe(&mut ws, json!({"channel": "all-chat", "auth": ""}));
     assert_eq!(r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"all-chat"}"#, recv(&mut ws));
 
-    subscribe(&mut ws, json!({"channel": "private-foobar", "auth": SIGNATURE}));
+    subscribe(&mut ws, json!({"channel": "private-foobar", "auth": signature}));
     assert_eq!(
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{}","channel":"private-foobar"}"#,
         recv(&mut ws)
     );
 
-    let mut other = connect(&sut, "1234.4321");
-    recv(&mut other);
-    // The signature is for socket 1234.1234.
-    subscribe(&mut other, json!({"channel": "private-foobar", "auth": SIGNATURE}));
+    let (mut other, _) = connect(&sut);
+    // The signature is for the first socket.
+    subscribe(&mut other, json!({"channel": "private-foobar", "auth": signature}));
     assert_eq!(r#"{"event":"pusher:error","data":{"message":"rejected","code":4009}}"#, recv(&mut other));
 
     subscribe(&mut other, json!({"channel": "private-foobar", "auth": "bla-bla"}));
@@ -103,13 +125,10 @@ fn websocket_subscriptions() {
 #[test]
 fn presence_subscription() {
     let sut = start(&["--broker=memory"]);
-    let mut ws = connect(&sut, "1234.1234");
-    recv(&mut ws);
+    let (mut ws, socket_id) = connect(&sut);
+    let auth = channel_auth(KEY, SECRET, &format!("{socket_id}:presence-foobar:{PRESENCE_DATA}"));
 
-    subscribe(
-        &mut ws,
-        json!({"channel": "presence-foobar", "auth": PRESENCE_SIGNATURE, "channel_data": PRESENCE_DATA}),
-    );
+    subscribe(&mut ws, json!({"channel": "presence-foobar", "auth": auth, "channel_data": PRESENCE_DATA}));
 
     assert_eq!(
         r#"{"event":"pusher_internal:subscription_succeeded","data":"{\"presence\":{\"count\":1,\"ids\":[\"10\"],\"hash\":{\"10\":{\"name\":\"Mr. Channels\"}}}}","channel":"presence-foobar"}"#,
@@ -130,8 +149,7 @@ fn events_path() -> String {
 #[test]
 fn rest_api_event_reaches_subscribers() {
     let sut = start(&[]);
-    let mut ws = connect(&sut, "1234.1234");
-    recv(&mut ws);
+    let (mut ws, _) = connect(&sut);
     subscribe(&mut ws, json!({"channel": "test-channel", "auth": ""}));
     recv(&mut ws);
 
@@ -196,8 +214,7 @@ fn signed_bytes_target(method: &str, path: (&str, &[u8]), params: &[(&str, &str,
 #[test]
 fn rest_api_query_values_that_are_not_utf8_are_signed_as_bytes() {
     let sut = start(&[]);
-    let mut ws = connect(&sut, "1234.1234");
-    recv(&mut ws);
+    let (mut ws, _) = connect(&sut);
     subscribe(&mut ws, json!({"channel": "test-channel", "auth": ""}));
     recv(&mut ws);
 
@@ -252,9 +269,8 @@ fn rest_api_channel_users() {
 
     // Two members join over WebSocket (the upstream test adds them to the broker).
     let mut members = Vec::new();
-    for (socket, user) in [("2025.1", "user-1"), ("2025.2", "user-2")] {
-        let mut ws = connect(&sut, socket);
-        recv(&mut ws);
+    for user in ["user-1", "user-2"] {
+        let (mut ws, socket) = connect(&sut);
         let channel_data = json!({"user_id": user, "user_info": {"name": user}}).to_string();
         let auth = channel_auth(KEY, SECRET, &format!("{socket}:{channel}:{channel_data}"));
         subscribe(&mut ws, json!({"channel": channel, "auth": auth, "channel_data": channel_data}));
@@ -295,11 +311,10 @@ fn channel_data(user: &str) -> String {
     json!({"user_id": user, "user_info": {"name": user}}).to_string()
 }
 
-/// Connects `socket` and subscribes it to the presence `channel` as `user`; returns the
-/// socket and its `subscription_succeeded` frame.
-fn join(sut: &Sut, socket: &str, channel: &str, user: &str) -> (TextWs, String) {
-    let mut ws = connect(sut, socket);
-    recv(&mut ws);
+/// Connects a socket and subscribes it to the presence `channel` as `user`; returns
+/// the socket and its `subscription_succeeded` frame.
+fn join(sut: &Sut, channel: &str, user: &str) -> (TextWs, String) {
+    let (mut ws, socket) = connect(sut);
     let data = channel_data(user);
     let auth = channel_auth(KEY, SECRET, &format!("{socket}:{channel}:{data}"));
     subscribe(&mut ws, json!({"channel": channel, "auth": auth, "channel_data": data}));
@@ -390,14 +405,14 @@ fn sorted_users(sut: &Sut, channel: &str) -> Vec<String> {
 /// `deviation_d136_presence_joiner_gets_no_member_added_for_itself`).
 fn presence_on_one_server(sut: &Sut, channel: &str) {
     // bob joins an empty channel.
-    let (mut bob, confirmed) = join(sut, "2026.1", channel, "bob");
+    let (mut bob, confirmed) = join(sut, channel, "bob");
     assert!(confirmed.contains(r#"\"count\":1"#), "{confirmed}");
     assert_eq!(vec!["bob"], users_when(sut, channel, |ids| !ids.is_empty()));
     rest_marker(sut, channel, "m1-rest");
     assert_eq!(own_join(channel, "bob"), frames_before(&mut bob, "m1-rest"));
 
     // alice joins: bob gets one member_added, alice none for herself.
-    let (mut alice, confirmed) = join(sut, "2026.2", channel, "alice");
+    let (mut alice, confirmed) = join(sut, channel, "alice");
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     client_marker(&mut alice, channel, "m2-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m2-client"));
@@ -406,7 +421,7 @@ fn presence_on_one_server(sut: &Sut, channel: &str) {
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m2-rest"));
 
     // A second socket of alice: no member_added for anyone.
-    let (mut alice2, confirmed) = join(sut, "2026.3", channel, "alice");
+    let (mut alice2, confirmed) = join(sut, channel, "alice");
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     client_marker(&mut alice2, channel, "m3-client");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m3-client"));
@@ -438,12 +453,12 @@ fn presence_on_one_server(sut: &Sut, channel: &str) {
 fn presence_across_servers(one: &Sut, two: &Sut) {
     let channel = &format!("presence-{}", cabby_testkit::services::unique("d136"));
 
-    let (mut bob, _) = join(two, "2026.1", channel, "bob");
+    let (mut bob, _) = join(two, channel, "bob");
     assert_eq!(vec!["bob"], users_when(two, channel, |ids| !ids.is_empty()));
     rest_marker(two, channel, "m1-rest");
     assert_eq!(own_join(channel, "bob"), frames_before(&mut bob, "m1-rest"));
 
-    let (mut alice, confirmed) = join(one, "2026.2", channel, "alice");
+    let (mut alice, confirmed) = join(one, channel, "alice");
     assert!(confirmed.contains(r#"\"count\":1"#), "{confirmed}");
     client_marker(&mut alice, channel, "m2-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m2-client"));
@@ -591,13 +606,13 @@ fn deviation_d143_pusher_presence_is_one_list_across_servers() {
     let two = start_on(&scope);
     let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
 
-    let (mut bob, confirmed) = join(&two, "2026.1", channel, "bob");
+    let (mut bob, confirmed) = join(&two, channel, "bob");
     assert!(confirmed.contains(r#"\"count\":1"#), "{confirmed}");
     assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
     rest_marker(&two, channel, "m1-rest");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m1-rest"));
 
-    let (mut alice, confirmed) = join(&one, "2026.2", channel, "alice");
+    let (mut alice, confirmed) = join(&one, channel, "alice");
     assert!(confirmed.contains(r#"\"count\":2"#), "server one lists bob: {confirmed}");
     assert!(confirmed.contains(r#"\"bob\":{\"name\":\"bob\"}"#), "{confirmed}");
     client_marker(&mut alice, channel, "m2-client");
@@ -609,7 +624,7 @@ fn deviation_d143_pusher_presence_is_one_list_across_servers() {
     assert_eq!(vec!["alice", "bob"], users_when(&two, channel, |ids| ids.len() == 2));
 
     // A second socket of alice, on server two: nobody gets member_added.
-    let (mut alice2, confirmed) = join(&two, "2026.3", channel, "alice");
+    let (mut alice2, confirmed) = join(&two, channel, "alice");
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     client_marker(&mut alice2, channel, "m3-client");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m3-client"));
@@ -648,11 +663,11 @@ fn deviation_d143_pusher_members_of_a_killed_server_are_removed_after_the_ttl() 
     let two = start_on(&scope);
     let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
 
-    let (mut bob, _) = join(&two, "2026.1", channel, "bob");
+    let (mut bob, _) = join(&two, channel, "bob");
     assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
     rest_marker(&two, channel, "m0-rest");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m0-rest"));
-    let (mut alice, _) = join(&one, "2026.2", channel, "alice");
+    let (mut alice, _) = join(&one, channel, "alice");
     client_marker(&mut alice, channel, "m1-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
 
@@ -683,11 +698,11 @@ fn deviation_d143_pusher_presence_lost_in_redis_comes_back_without_own_member_ad
     let two = start_on(&scope);
     let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
 
-    let (mut bob, _) = join(&two, "2026.1", channel, "bob");
+    let (mut bob, _) = join(&two, channel, "bob");
     assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
     rest_marker(&two, channel, "m0-rest");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m0-rest"));
-    let (mut alice, _) = join(&one, "2026.2", channel, "alice");
+    let (mut alice, _) = join(&one, channel, "alice");
     client_marker(&mut alice, channel, "m1-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
     rest_marker(&one, channel, "m1-rest");
@@ -723,16 +738,16 @@ fn deviation_d143_pusher_reconnect_on_another_server_keeps_the_member() {
     let two = start_on(&scope);
     let channel = &format!("presence-{}", cabby_testkit::services::unique("d143"));
 
-    let (mut bob, _) = join(&two, "2026.1", channel, "bob");
+    let (mut bob, _) = join(&two, channel, "bob");
     assert_eq!(vec!["bob"], users_when(&two, channel, |ids| !ids.is_empty()));
     rest_marker(&two, channel, "m0-rest");
     assert_eq!(Vec::<String>::new(), frames_before(&mut bob, "m0-rest"));
-    let (mut alice, _) = join(&one, "2026.2", channel, "alice");
+    let (mut alice, _) = join(&one, channel, "alice");
     client_marker(&mut alice, channel, "m1-client");
     assert_eq!(vec![member_added(channel, "alice")], frames_before(&mut bob, "m1-client"));
 
     drop(alice);
-    let (_alice2, confirmed) = join(&two, "2026.3", channel, "alice");
+    let (_alice2, confirmed) = join(&two, channel, "alice");
     assert!(confirmed.contains(r#"\"count\":2"#), "{confirmed}");
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {

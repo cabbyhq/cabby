@@ -7,20 +7,22 @@ use std::time::Duration;
 
 use cabby_testkit::pusher_auth::{channel_auth, get_channel_users, now_timestamp, signed_target};
 use cabby_testkit::raw_http;
-use cabby_testkit::sut::REQUEST_ID_AS_SESSION_ID;
 use cabby_testkit::wsdirector::{Client, Connection, Expect, Protocol, StepError};
 use serde_json::json;
 
 use crate::support::*;
 
-/// A client whose socket id is `socket_id`, set through `x-request-id`: the
-/// server runs with [`REQUEST_ID_AS_SESSION_ID`] (D-137).
-fn pusher_client(url: &str, socket_id: &str) -> Result<Client, StepError> {
-    wsd(
-        url,
-        Protocol::Base,
-        Connection { headers: vec![("x-request-id".into(), socket_id.into())], ..Default::default() },
-    )
+/// A connected client and the socket id of its `pusher:connection_established`
+/// (the server chooses it, D-205; upstream sets it with `x-request-id`).
+fn pusher_client(url: &str) -> Result<(Client, String), StepError> {
+    let mut c = wsd(url, Protocol::Base, Connection::default())?;
+    let established = c.receive(&established())?;
+    let data: serde_json::Value = established["data"]
+        .as_str()
+        .and_then(|d| serde_json::from_str(d).ok())
+        .ok_or_else(|| StepError::Client(format!("connection_established without data: {established}")))?;
+    let socket_id = data["socket_id"].as_str().unwrap_or_default().to_owned();
+    Ok((c, socket_id))
 }
 
 fn established() -> Expect {
@@ -66,15 +68,15 @@ fn pusher() {
 
 /// upstream: features/pusher-private.testfile#scenario
 /// note: wait_all barriers become sequential steps
+/// note: Deviation D-205: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)
 #[test]
 fn pusher_private() {
     let sut = launch(
         &["--pusher_app_id=my-test-id", "--pusher_app_key=ballard", "--public_streams", "--pusher_secret=oaugc1"],
-        &[REQUEST_ID_AS_SESSION_ID],
+        &[],
     );
     let url = ws_url(&sut, "/app/ballard");
-    let subscribe = |c: &mut Client, socket_id: &str| -> Result<(), StepError> {
-        c.receive(&established())?;
+    let subscribe = |(c, socket_id): &mut (Client, String)| -> Result<(), StepError> {
         c.send(&json!({
             "event": "pusher:subscribe",
             "data": {"channel": "private-test", "auth": channel_auth("ballard", "oaugc1", &format!("{socket_id}:private-test"))},
@@ -82,13 +84,13 @@ fn pusher_private() {
         c.receive(&Expect::Partial(json!({"event": "pusher_internal:subscription_succeeded"}))).map(drop)
     };
 
-    let mut publisher = pusher_client(&url, "2025.1234");
-    let mut subscriber = pusher_client(&url, "2025.4343");
-    let publisher_result = publisher.as_mut().map_err(|e| e.clone()).and_then(|c| subscribe(c, "2025.1234"));
-    let subscriber_result = subscriber.as_mut().map_err(|e| e.clone()).and_then(|c| subscribe(c, "2025.4343"));
+    let mut publisher = pusher_client(&url);
+    let mut subscriber = pusher_client(&url);
+    let publisher_result = publisher.as_mut().map_err(|e| e.clone()).and_then(subscribe);
+    let subscriber_result = subscriber.as_mut().map_err(|e| e.clone()).and_then(subscribe);
     // wait_all: both are subscribed.
     let (publisher_result, subscriber_result) = match (publisher_result, subscriber_result, publisher, subscriber) {
-        (Ok(()), Ok(()), Ok(mut p), Ok(mut s)) => {
+        (Ok(()), Ok(()), Ok((mut p, _)), Ok((mut s, _))) => {
             p.send(&json!({
                 "event": "client-forgotten",
                 "channel": "private-test",
@@ -110,6 +112,7 @@ fn pusher_private() {
 /// upstream: features/pusher-presence.testfile#scenario
 /// note: wait_all barriers become sequential steps; channel users polled once per second, at most 6 times (inherent polling)
 /// note: --pusher_api_port gets a reserved port with the server start, which waits until it listens and is retried on new ports if one is taken (upstream: the fixed port 8087)
+/// note: Deviation D-205: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)
 /// The two `wait_all` barriers order the clients: the second connects after
 /// the first has joined. The channel users are then polled over the REST API
 /// once per second, at most 6 times (upstream: `sleep 1` per poll until both
@@ -124,13 +127,12 @@ fn pusher_presence() {
             "--pusher_secret=oaugc1",
             "--broker=memory",
         ],
-        &[REQUEST_ID_AS_SESSION_ID],
+        &[],
         "--pusher_api_port={port}",
     );
     let url = ws_url(&sut, "/app/ballard");
-    let join = |c: &mut Client, socket_id: &str, user: &str, name: &str, succeeded: &str| -> Result<(), StepError> {
+    let join = |(c, socket_id): &mut (Client, String), user: &str, name: &str, succeeded: &str| {
         let channel_data = json!({"user_id": user, "user_info": {"name": name}}).to_string();
-        c.receive(&established())?;
         c.send(&json!({
             "event": "pusher:subscribe",
             "data": {
@@ -143,23 +145,22 @@ fn pusher_presence() {
             .map(drop)
     };
 
-    let mut first = pusher_client(&url, "2025.123");
+    let mut first = pusher_client(&url);
     let first_joined = first.as_mut().map_err(|e| e.clone()).and_then(|c| {
-        join(c, "2025.123", "312", "Vova", r#"{"presence":{"count":1,"ids":["312"],"hash":{"312":{"name":"Vova"}}}}"#)
+        join(c, "312", "Vova", r#"{"presence":{"count":1,"ids":["312"],"hash":{"312":{"name":"Vova"}}}}"#)
     });
     // wait_all
-    let mut second = pusher_client(&url, "2025.321");
+    let mut second = pusher_client(&url);
     let second_result = second.as_mut().map_err(|e| e.clone()).and_then(|c| {
         join(
             c,
-            "2025.321",
             "42",
             "Lolo",
             r#"{"presence":{"count":2,"ids":["312","42"],"hash":{"312":{"name":"Vova"},"42":{"name":"Lolo"}}}}"#,
         )
     });
     let first_result = first_joined.and_then(|()| {
-        first.as_mut().map_err(|e| e.clone())?.receive(&Expect::Partial(json!({
+        first.as_mut().map_err(|e| e.clone())?.0.receive(&Expect::Partial(json!({
             "event": "pusher_internal:member_added",
             "channel": "presence-test",
             "data": r#"{"user_id":"42","user_info":{"name":"Lolo"}}"#,
@@ -193,12 +194,11 @@ fn pusher_presence() {
 fn pusher_private_frames_are_exact() {
     let sut = launch(
         &["--pusher_app_id=my-test-id", "--pusher_app_key=ballard", "--public_streams", "--pusher_secret=oaugc1"],
-        &[REQUEST_ID_AS_SESSION_ID],
+        &[],
     );
     let url = ws_url(&sut, "/app/ballard");
-    let subscribe = |socket_id: &str| -> Result<Client, StepError> {
-        let mut c = pusher_client(&url, socket_id)?;
-        c.receive(&established())?;
+    let subscribe = || -> Result<Client, StepError> {
+        let (mut c, socket_id) = pusher_client(&url)?;
         c.send(&json!({
             "event": "pusher:subscribe",
             "data": {"channel": "private-test", "auth": channel_auth("ballard", "oaugc1", &format!("{socket_id}:private-test"))},
@@ -208,8 +208,8 @@ fn pusher_private_frames_are_exact() {
     };
 
     let result = (|| -> Result<(), StepError> {
-        let mut publisher = subscribe("2025.1234")?;
-        let mut subscriber = subscribe("2025.4343")?;
+        let mut publisher = subscribe()?;
+        let mut subscriber = subscribe()?;
         publisher.send(&json!({
             "event": "client-forgotten",
             "channel": "private-test",

@@ -137,27 +137,13 @@ cabby_core::toml_section!(Config, "pusher.Config" {
 
 // --- Socket IDs (pusher.go) ---
 
-/// Whether `uid` matches `\A\d+\.\d+\z` (Go `\d` is ASCII).
-fn valid_socket_id(uid: &str) -> bool {
-    match uid.split_once('.') {
-        Some((a, b)) => {
-            let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-            digits(a) && digits(b)
-        }
-        None => false,
-    }
-}
-
-/// Returns `uid` if it is a valid Pusher socket ID (`<digits>.<digits>`), or a newly
-/// generated one (upstream `GenerateSocketID`): two random 64-bit numbers in
-/// that format, so ids generated at the same time differ (D-167).
-pub fn generate_socket_id(uid: &str) -> String {
-    if valid_socket_id(uid) {
-        return uid.to_owned();
-    }
+/// A new Pusher socket ID (upstream `GenerateSocketID`): two random 64-bit
+/// numbers as `<digits>.<digits>`, so ids generated at the same time differ
+/// (D-167). The server always chooses the socket id (D-205).
+pub fn generate_socket_id() -> String {
     let mut bytes = [0u8; 16];
-    // The OS generator does not fail in practice (the bytes would stay zero).
-    let _ = getrandom::fill(&mut bytes);
+    // Socket ids must be unique (D-205), so a failing OS generator is fatal.
+    getrandom::fill(&mut bytes).expect("the OS random number generator failed");
     let random = u128::from_ne_bytes(bytes);
     format!("{}.{}", random >> 64, random as u64)
 }
@@ -1140,8 +1126,7 @@ impl NodeExecutor for Executor {
 /// `pusherWebsocketHandler`'s session callback): the Pusher encoder and executor,
 /// the write timeout and pending size limit of `ws_config` (as for Action Cable
 /// sessions), no server pings (Pusher clients ping), presence keepalives every
-/// half `presence_ttl` seconds, a generated socket ID (or a valid one from
-/// `X-Request-ID` with `request_id_as_session_id`, D-137), an immediate
+/// half `presence_ttl` seconds, a generated socket ID (D-205), an immediate
 /// `Authenticated` with `{"sid":"<socket id>"}` and the
 /// `pusher:connection_established` welcome.
 pub fn session_handler(
@@ -1173,9 +1158,8 @@ pub fn session_handler(
         opts.extend(ws_config.session_options());
         opts.extend(info.request_id_option());
 
-        // A generated session id never has the socket id format: the socket id
-        // is generated too, unless the request id is the session id (D-137).
-        let socket_id = generate_socket_id(&info.uid);
+        // The socket id is the server's, whatever the request carries (D-205).
+        let socket_id = generate_socket_id();
         let session = Session::new(&node, Arc::new(conn.clone()), &info.url, info.headers, &socket_id, opts);
 
         let sid = session.get_id();
@@ -1197,7 +1181,9 @@ pub fn session_handler(
 
 /// The Pusher WebSocket endpoint: mount it at [`Config::websocket_path`]
 /// (upstream `ws.WebsocketHandler(nil, extractor, &c.WS, ...)` with
-/// [`session_handler`]).
+/// [`session_handler`]). `request_id_as_session_id` does not apply: a valid
+/// `X-Request-ID` is logged as the session's request id, and the socket id
+/// is generated (D-205).
 pub fn websocket_handler(
     node: Arc<Node>,
     conf: &Config,
@@ -1205,6 +1191,7 @@ pub fn websocket_handler(
     extractor: Option<SharedHeadersExtractor>,
     presence_ttl: i64,
 ) -> WebsocketHandler {
+    let ws_config = &ws::Config { request_id_as_session_id: false, ..ws_config.clone() };
     let metrics = node.instrumenter();
     ws::websocket_handler(
         Vec::new(),

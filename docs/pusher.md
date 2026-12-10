@@ -42,6 +42,13 @@ channel's other subscribers, never the sender. Client events are always on for t
 A client event on a public channel, or on a channel the socket is not subscribed to, is dropped,
 and the sender gets no reply.
 
+## Socket ids
+
+The server chooses every socket id, in Pusher's format (`<digits>.<digits>`), and
+`pusher:connection_established` carries it. `--request_id_as_session_id` does not apply to Pusher
+connections: a valid `X-Request-ID` is logged as the session's `request_id`, as it is without the
+setting.
+
 ## Leaving a presence channel
 
 A socket that unsubscribes leaves at once: when it was the user's last socket on the channel, the

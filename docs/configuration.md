@@ -281,9 +281,9 @@ An invalid header is ignored. To pass the header to the application, add it to `
 
 `--request_id_as_session_id` (`CABBY_REQUEST_ID_AS_SESSION_ID=true`, or
 `request_id_as_session_id = true` under `[server]`) makes a valid `X-Request-ID` the session
-id (and, in Pusher's format, the socket id), for setups that rely on it; then nothing more is
-logged, since the header is the `sid`. It is a Cabby-only setting, off by
-default, and has no `ANYCABLE_*` name (deviation D-137). Session restore
+id, for setups that rely on it; then nothing more is logged, since the header is the `sid`. It
+does not apply to Pusher connections, whose socket id the server always chooses (D-205). It is a
+Cabby-only setting, off by default, and has no `ANYCABLE_*` name (deviation D-137). Session restore
 (`X-Cabby-Restore-Sid`, `X-AnyCable-Restore-Sid`, `?sid=`) works the same with the setting on or
 off.
 

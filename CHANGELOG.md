@@ -86,6 +86,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- **Breaking:** `--request_id_as_session_id` no longer applies to Pusher connections: their socket
+  id is always one the server generates, and a valid `X-Request-ID` is logged as the session's
+  `request_id`. Affected: setups that chose Pusher socket ids through `X-Request-ID`; read the
+  socket id from `pusher:connection_established` instead (D-205).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener
