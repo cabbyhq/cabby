@@ -561,19 +561,26 @@ impl Connection {
         self.ctx.cancel();
     }
 
-    /// Waits, up to `limit`, until the connection is closed.
+    /// Waits, up to `limit`, until the connection is closed; a wait that
+    /// may block holds no command pool seat or Tokio worker meanwhile
+    /// ([`blocking::wait`](cabby_core::utils::blocking::wait)).
     fn wait_closed(&self, limit: Duration) {
-        let mut state = self.state();
-        #[cfg(test)]
-        {
-            state.waiting += 1;
+        if self.is_done() {
+            return;
         }
-        state = self.closed.wait_timeout_while(state, limit, |s| !s.done).unwrap_or_else(PoisonError::into_inner).0;
-        #[cfg(test)]
-        {
-            state.waiting -= 1;
-        }
-        drop(state);
+        cabby_core::utils::blocking::wait(|| {
+            let mut state = self.state();
+            #[cfg(test)]
+            {
+                state.waiting += 1;
+            }
+            state = self.closed.wait_timeout_while(state, limit, |s| !s.done).unwrap_or_else(PoisonError::into_inner).0;
+            #[cfg(test)]
+            {
+                state.waiting -= 1;
+            }
+            drop(state);
+        });
     }
 
     /// Whether the connection was closed (upstream unexported `done` field).
@@ -1356,11 +1363,13 @@ impl Handler {
 /// The response of a session closed while it was authenticated: `200`, with
 /// what the session sent. The remote disconnect's event comes before its
 /// close, but a session closed from another thread (the hub's) may not have
-/// it yet: the response waits, up to `limit`, for the close to reach `conn`.
+/// it yet: the response ends once the close reaches `conn`, or after
+/// `limit`. It starts first, so that what the session could not add to a
+/// full backlog, and its close, go on (the writable handler).
 fn respond_closed(conn: &Connection, w: &SharedResponseWriter, limit: Duration) {
     lock_writer(w).write_header(200);
-    conn.wait_closed(limit);
     conn.established();
+    conn.wait_closed(limit);
 }
 
 /// [`Handler`] on the HTTP server: the body of a POST (its commands) is read once
@@ -1393,9 +1402,24 @@ mod tests {
     struct Writes {
         headers: http::HeaderMap,
         writes: Arc<Mutex<Vec<String>>>,
+        nonblocking: bool,
     }
 
+    /// A [`Writes`] writer (`nonblocking` or not), and its writes.
+    fn recorded(nonblocking: bool) -> (Arc<Mutex<Vec<String>>>, SharedResponseWriter) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let w =
+            shared_writer(Box::new(Writes { headers: http::HeaderMap::new(), writes: writes.clone(), nonblocking }));
+        (writes, w)
+    }
+
+    /// How long the tests let a closed session's response wait.
+    const CLOSED_WAIT: Duration = Duration::from_secs(5);
+
     impl server::ResponseWriter for Writes {
+        fn nonblocking(&self) -> bool {
+            self.nonblocking
+        }
         fn headers_mut(&mut self) -> &mut http::HeaderMap {
             &mut self.headers
         }
@@ -1413,8 +1437,7 @@ mod tests {
     /// and so carries the welcome and the disconnect.
     #[test]
     fn deviation_d213_a_session_closed_from_another_thread_ends_with_its_disconnect() {
-        let writes = Arc::new(Mutex::new(Vec::new()));
-        let w = shared_writer(Box::new(Writes { headers: http::HeaderMap::new(), writes: writes.clone() }));
+        let (writes, w) = recorded(false);
         let conn = Arc::new(Connection::with_writer(w.clone()));
         conn.write(b"welcome", Instant::now()).unwrap();
         let responded = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1429,13 +1452,74 @@ mod tests {
             })
         };
         let started = Instant::now();
-        respond_closed(&conn, &w, Duration::from_secs(5));
+        respond_closed(&conn, &w, CLOSED_WAIT);
         let waited = started.elapsed();
-        let sent = writes.lock().unwrap().clone();
+        let sent = writes.lock().unwrap().concat();
         responded.store(true, std::sync::atomic::Ordering::SeqCst);
         hub.join().unwrap();
-        assert_eq!(vec!["welcome\n\ndisconnect\n\n".to_owned()], sent, "one write, once closed");
-        assert!(waited < Duration::from_millis(2500), "woken by the close, not the limit: {waited:?}");
+        assert_eq!("welcome\n\ndisconnect\n\n", sent);
+        assert!(waited < CLOSED_WAIT / 2, "woken by the close, not the limit: {waited:?}");
+    }
+
+    /// Pins D-213 for a session whose backlog is full: the disconnect event
+    /// it could not add waits for the response to start (its writable
+    /// handler), and so does its close. The response starts, then waits, so
+    /// it ends with the event, without waiting out its limit.
+    #[test]
+    fn deviation_d213_a_closed_session_with_a_full_backlog_ends_with_its_disconnect() {
+        let (writes, w) = recorded(true);
+        let conn = Arc::new(Connection::with_writer(w.clone()));
+        assert!(conn.try_write(&[Bytes::from(vec![b'x'; server::MAX_BUFFERED])]).unwrap(), "the backlog, full");
+        let disconnect = || Bytes::from_static(b"disconnect");
+        let parked = Arc::downgrade(&conn);
+        node::Connection::set_writable_handler(
+            &*conn,
+            Box::new(move || {
+                if let Some(conn) = parked.upgrade() {
+                    conn.try_write(&[disconnect()]).unwrap();
+                    conn.close(CLOSE_NORMAL_CLOSURE, "Closed remotely");
+                }
+            }),
+        );
+        assert!(!conn.try_write(&[disconnect()]).unwrap(), "refused, parked");
+
+        let started = Instant::now();
+        respond_closed(&conn, &w, CLOSED_WAIT);
+        let waited = started.elapsed();
+        assert!(writes.lock().unwrap().concat().ends_with("x\n\ndisconnect\n\n"));
+        assert!(waited < CLOSED_WAIT / 2, "not the limit: {waited:?}");
+    }
+
+    /// The wait of a closed session's response gives its Tokio worker up
+    /// (as other synchronous waits do): the session's close, a task of the
+    /// same one-worker runtime, runs meanwhile.
+    #[test]
+    fn a_closed_sessions_response_waits_without_holding_its_tokio_worker() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (writes, w) = recorded(false);
+        let conn = Arc::new(Connection::with_writer(w.clone()));
+        conn.write(b"welcome", Instant::now()).unwrap();
+        let waited = rt.block_on(async {
+            let responding = {
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    respond_closed(&conn, &w, CLOSED_WAIT);
+                    started.elapsed()
+                })
+            };
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                while conn.state().waiting == 0 && !conn.is_done() {
+                    tokio::task::yield_now().await;
+                }
+                conn.write(b"disconnect", Instant::now()).unwrap();
+                conn.close(CLOSE_NORMAL_CLOSURE, "Closed remotely");
+            });
+            responding.await.unwrap()
+        });
+        assert_eq!("welcome\n\ndisconnect\n\n", writes.lock().unwrap().concat());
+        assert!(waited < CLOSED_WAIT / 2, "not the limit: {waited:?}");
     }
 
     #[test]
