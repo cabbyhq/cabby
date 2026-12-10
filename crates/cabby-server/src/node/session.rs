@@ -1785,13 +1785,14 @@ impl Session {
                     metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
                     return Ok(());
                 }
+                let _prepaid = UnusedTokenDropped(self);
                 // Nested deeper than serde_json's default limit, perhaps within
                 // Go's: decoded, handled and dropped on a thread whose stack fits it.
                 // The command may wait there for the application: the command pool
                 // seat is given up meanwhile (D-036; deep threads have their own
                 // bound, D-056).
                 let deep = || cabby_core::gojson::deep::with_deep_nesting(|| self.read_deep_message(message));
-                let res = match super::tasks::blocking(deep) {
+                return match super::tasks::blocking(deep) {
                     Ok(res) => res,
                     Err(DeepNestingError::Busy) => {
                         // Deviation D-056: too many deep messages at once; this
@@ -1807,9 +1808,6 @@ impl Session {
                         Err(NodeError(e.0))
                     }
                 };
-                // A token its command did not use (a ping's) is not kept.
-                self.limits().take_prepaid();
-                return res;
             }
             Err(e) => {
                 metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
@@ -2352,6 +2350,19 @@ struct ReaderInner {
 #[derive(Clone)]
 pub struct SessionReader {
     inner: Arc<ReaderInner>,
+}
+
+/// Drops the command token taken for a deep message that its command did not
+/// use (a ping's, D-216) once the message is handled, also when its handling
+/// panics. A session without token buckets is left without.
+struct UnusedTokenDropped<'a>(&'a Session);
+
+impl Drop for UnusedTokenDropped<'_> {
+    fn drop(&mut self) {
+        if let Some(limits) = self.0.limits.get() {
+            limits.take_prepaid();
+        }
+    }
 }
 
 impl std::fmt::Debug for SessionReader {

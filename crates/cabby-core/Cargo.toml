@@ -7,6 +7,10 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# Counters for tests of other crates (enabled from their dev-dependencies).
+test-support = []
+
 [dependencies]
 async-nats.workspace = true
 base64.workspace = true

@@ -43,7 +43,8 @@ pub const DEEP_PERMIT_WAIT: Duration = Duration::from_millis(250);
 
 thread_local! {
     static DEEP: Cell<bool> = const { Cell::new(false) };
-    /// The deep-nesting threads this thread has started.
+    /// The deep-nesting threads this thread has started (for tests).
+    #[cfg(any(test, feature = "test-support"))]
     static STARTED: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -114,6 +115,7 @@ impl Limiter {
                     f()
                 })
                 .map_err(|_| DeepNestingError::Spawn)?;
+            #[cfg(any(test, feature = "test-support"))]
             STARTED.with(|n| n.set(n.get() + 1));
             Ok(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         })
@@ -123,7 +125,8 @@ impl Limiter {
 static DEEP_THREADS: Limiter = Limiter::new(MAX_CONCURRENT_DEEP_THREADS);
 
 /// How many deep-nesting threads ([`with_deep_nesting`]) the current thread
-/// has started.
+/// has started. For tests only.
+#[cfg(any(test, feature = "test-support"))]
 pub fn threads_started_here() -> u64 {
     STARTED.with(Cell::get)
 }

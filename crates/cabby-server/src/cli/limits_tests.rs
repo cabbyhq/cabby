@@ -236,8 +236,13 @@ impl Client {
 
     /// Sends `frame` (if any), then a ping; the frames answered before the pong.
     fn exchange(&mut self, frame: Option<&Value>) -> Vec<Value> {
+        self.exchange_text(frame.map(Value::to_string).as_deref())
+    }
+
+    /// [`Client::exchange`] for a frame already written out.
+    fn exchange_text(&mut self, frame: Option<&str>) -> Vec<Value> {
         if let Some(frame) = frame {
-            self.send(frame);
+            self.ws.send(tungstenite::Message::text(frame)).expect("send");
         }
         self.send(&self.protocol.ping());
         let mut answered = Vec::new();
@@ -387,8 +392,53 @@ fn deviation_d200_each_operation_costs_one_token() {
     }
 }
 
+/// `frame` with its `"DEEP"` string replaced by an array nested deeper than
+/// the default decoder goes (D-056).
+fn deep(frame: &Value) -> String {
+    frame.to_string().replace(r#""DEEP""#, &format!("{}{}", "[".repeat(5000), "]".repeat(5000)))
+}
+
+/// Pins D-216 with D-200: a message that needs a deep decode takes a command
+/// token before it, which its command uses: whatever its command, it costs
+/// one command token in all, on top of a whisper or client event's whisper
+/// token; a held unsubscribe and the leave of a joined presence, which take
+/// a token without being refused, use that one too.
+#[test]
+fn deviation_d216_a_deep_message_costs_one_command_token() {
+    let limits = Limits { max_subscriptions: None, commands: burst(1000), whispers: burst(1000) };
+    let s = stream("s");
+    let cable: Vec<(&str, Value, (u32, u32))> = vec![
+        ("subscribe", json!({"command": "subscribe", "identifier": s, "data": "DEEP"}), (1, 0)),
+        ("message", json!({"command": "message", "identifier": s, "data": "DEEP"}), (1, 0)),
+        ("whisper", json!({"command": "whisper", "identifier": s, "data": "DEEP"}), (1, 1)),
+        ("join", json!({"command": "join", "identifier": s, "presence": {"id": "u1", "info": "x"}}), (1, 0)),
+        ("leave of the joined presence", json!({"command": "leave", "identifier": s, "data": "DEEP"}), (1, 0)),
+        ("leave of no presence", json!({"command": "leave", "identifier": s, "data": "DEEP"}), (1, 0)),
+        ("held unsubscribe", json!({"command": "unsubscribe", "identifier": s, "data": "DEEP"}), (1, 0)),
+        ("unsubscribe of nothing held", json!({"command": "unsubscribe", "identifier": s, "data": "DEEP"}), (1, 0)),
+        ("ping", json!({"command": "ping", "data": "DEEP"}), (1, 0)),
+    ];
+    let pusher: Vec<(&str, Value, (u32, u32))> = vec![
+        ("pusher:subscribe", json!({"event": "pusher:subscribe", "data": {"channel": "chat"}}), (1, 0)),
+        ("client event", json!({"event": "client-typing", "channel": "chat", "data": "DEEP"}), (1, 1)),
+    ];
+    for (protocol, ops) in [(Protocol::ActionCable, cable), (Protocol::Pusher, pusher)] {
+        let served = Served::new(limits);
+        let mut client = Client::connect(&served, protocol);
+        let session = served.session();
+        for (name, op, tokens) in ops {
+            let frame = if op.to_string().contains(r#""DEEP""#) { deep(&op) } else { op.to_string() };
+            let before = served.taken(&session);
+            client.exchange_text(Some(&frame));
+            let after = served.taken(&session);
+            assert_eq!(tokens, (after.0 - before.0, after.1 - before.1), "{protocol:?} {name}");
+        }
+    }
+}
+
 /// Pins D-200: with no limit set, the commands of a session, joins, leaves
-/// and unsubscribes included, make no token bucket.
+/// and unsubscribes included, make no token bucket; nor do deep messages
+/// (D-216).
 #[test]
 fn deviation_d200_no_limits_no_buckets() {
     let served = Served::new(Limits::default());
@@ -405,6 +455,11 @@ fn deviation_d200_no_limits_no_buckets() {
         json!({"command": "unsubscribe", "identifier": s}),
     ] {
         client.exchange(Some(&op));
+    }
+    for op in
+        [json!({"command": "ping", "data": "DEEP"}), json!({"command": "message", "identifier": s, "data": "DEEP"})]
+    {
+        client.exchange_text(Some(&deep(&op)));
     }
     assert!(!served.session().has_limits());
 }
