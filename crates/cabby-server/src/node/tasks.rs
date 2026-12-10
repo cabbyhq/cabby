@@ -162,7 +162,44 @@ pub(super) fn on_task_pool() -> bool {
 /// Runs a node task that may block on the controller (authentication, a client
 /// command) on the command pool. Tasks start in submission order.
 pub fn execute(task: Task) {
+    #[cfg(test)]
+    let task = submitted_here::track(task);
     submit(command_pool(), task);
+}
+
+/// Command pool tasks submitted from the current thread that have not
+/// finished, for tests that check what such tasks did (or did not do).
+#[cfg(test)]
+pub(crate) mod submitted_here {
+    use super::Task;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static UNFINISHED: Arc<AtomicUsize> = Arc::default();
+    }
+
+    /// Counted until it has run, or been dropped without running.
+    pub(super) fn track(task: Task) -> Task {
+        struct Finished(Arc<AtomicUsize>);
+        impl Drop for Finished {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let unfinished = UNFINISHED.with(Arc::clone);
+        unfinished.fetch_add(1, Ordering::SeqCst);
+        let finished = Finished(unfinished);
+        Box::new(move || {
+            let _finished = finished;
+            task();
+        })
+    }
+
+    /// Whether every command pool task submitted from this thread has finished.
+    pub(crate) fn finished() -> bool {
+        UNFINISHED.with(|n| n.load(Ordering::SeqCst) == 0)
+    }
 }
 
 /// Sets the number of command pool seats (at least one). Running workers above

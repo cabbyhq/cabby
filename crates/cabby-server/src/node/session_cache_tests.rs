@@ -3096,8 +3096,9 @@ fn deviation_d084_a_payload_that_is_not_a_remote_disconnect_keeps_nothing() {
 
     remote_disconnect(&rig, "");
     remote_disconnect(&rig, ALICE);
-    test_support::wait_until("the broker's record", || rig.broker.kept_revocation(ALICE).is_some());
-    assert_eq!(None, rig.broker.kept_revocation(""));
+    test_support::wait_until("the broker's writes", super::tasks::submitted_here::finished);
+    let kept: Vec<String> = lock(&rig.broker.revocations).keys().cloned().collect();
+    assert_eq!(vec![ALICE.to_owned()], kept);
 }
 
 /// Pins D-084: a remote disconnect that an endpoint answers for and the
