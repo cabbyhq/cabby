@@ -106,14 +106,17 @@ fn configured_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
     if configured.is_empty() { vec![(DEFAULT_URL, None)] } else { configured }
 }
 
-/// Parses the comma-separated server list (`nats.Connect(servers)`). Errors leave
-/// out credentials (D-080); for a URL that may hold part of a password, they
-/// show it as logs do and give no reason, which may quote part of it (D-093).
+/// Parses the comma-separated server list (`nats.Connect(servers)`), each URL
+/// without its credentials, which the client presents through its options
+/// ([`with_url_credentials`]). Errors leave out credentials (D-080); for a
+/// URL that may hold part of a password, they show it as logs do and give no
+/// reason, which may quote part of it (D-093). Credentials that cannot be
+/// read ([`addr_credentials`]) are an error, which names no part of them.
 pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
     configured_servers(servers)
         .into_iter()
         .map(|(s, shown)| {
-            with_local_host(s).parse::<ServerAddr>().map_err(|e| match &shown {
+            let addr = server_addr(s).map_err(|e| match &shown {
                 Some(shown) => {
                     NatsError(format!("nats: invalid server URL {:?}", super::logged_server(s, Some(shown))))
                 }
@@ -121,9 +124,50 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
                     "nats: invalid server URL {:?}: {e}",
                     redact_refused_listed_url(s, &super::SERVER_SCHEMES)
                 )),
-            })
+            })?;
+            addr_credentials(&addr).map_err(|()| {
+                let at = match &shown {
+                    Some(shown) => super::logged_server(s, Some(shown)),
+                    None => redact_refused_listed_url(s, &super::SERVER_SCHEMES),
+                };
+                NatsError(format!(
+                    "nats: invalid credentials in server URL {at:?}: they can't be read; percent-encode special \
+                     characters in them"
+                ))
+            })?;
+            without_credentials(addr)
         })
         .collect()
+}
+
+/// A URL of the server list as the client reads it: `nats://` when it has no
+/// scheme, the loopback address when it has no host ([`with_local_host`]).
+fn server_addr(server: &str) -> std::io::Result<ServerAddr> {
+    with_local_host(server).parse()
+}
+
+/// `addr` without its user and password.
+fn without_credentials(addr: ServerAddr) -> Result<ServerAddr, NatsError> {
+    let mut url = addr.into_inner();
+    let cleared = url.set_username("").and_then(|()| url.set_password(None));
+    debug_assert!(cleared.is_ok(), "a NATS URL has a host");
+    ServerAddr::from_url(url).map_err(|e| NatsError(format!("nats: invalid server URL: {e}")))
+}
+
+/// The credentials of `addr`, as the client reads its URL, escapes decoded:
+/// a token (`nats://token@host`), or a user and a password; none without, or
+/// with an empty user and no password (`nats://@host`). `Err` for credentials
+/// that cannot be read: an escape that is not one (`%zz`), or one that does
+/// not decode to text.
+fn addr_credentials(addr: &ServerAddr) -> Result<Option<Credentials>, ()> {
+    let decode =
+        |s: &str| crate::gourl::path_unescape(s).ok().and_then(|bytes| String::from_utf8(bytes).ok()).ok_or(());
+    let user = decode(addr.username().unwrap_or_default())?;
+    Ok(match addr.password() {
+        Some(password) => Some(Credentials::UserPassword(user, decode(password)?)),
+        None if user.is_empty() => None,
+        None => Some(Credentials::Token(user)),
+    })
 }
 
 /// Credentials in a NATS server URL. `Debug` hides them.
@@ -145,17 +189,27 @@ impl std::fmt::Debug for Credentials {
 }
 
 /// The credentials of the first URL of the comma-separated server list
-/// that has any (escapes decoded), which a client presents to every server.
+/// that has any ([`addr_credentials`]; a URL without a scheme is read as a
+/// `nats://` one, as the client reads it), which a client presents to every
+/// server.
 pub fn url_credentials(servers: &str) -> Option<Credentials> {
-    let user = configured_servers(servers).into_iter().find_map(|(s, _)| crate::gourl::GoUrl::parse(s).ok()?.user)?;
+    configured_servers(servers).into_iter().find_map(|(s, _)| addr_credentials(&server_addr(s).ok()?).ok()?)
+}
+
+/// The credentials of `url`, one URL read as Go reads it (escapes decoded):
+/// a token, an empty one included, or a user and a password; none for a URL
+/// without credentials or one Go cannot read.
+pub fn go_url_credentials(url: &str) -> Option<Credentials> {
+    let user = crate::gourl::GoUrl::parse(url).ok()?.user?;
     Some(match user.password {
         Some(password) => Credentials::UserPassword(user.username, password),
         None => Credentials::Token(user.username),
     })
 }
 
-/// `options` with [`url_credentials`] of `servers`: the client does not take
-/// them from the URLs itself.
+/// `options` with [`url_credentials`] of `servers`: the client (async-nats)
+/// authenticates with its options only, and the URLs it gets carry none
+/// ([`server_addrs`]), so no text it makes of them holds them.
 pub fn with_url_credentials(options: ConnectOptions, servers: &str) -> ConnectOptions {
     match url_credentials(servers) {
         Some(Credentials::UserPassword(user, password)) => options.user_and_password(user, password),
@@ -778,6 +832,37 @@ mod tests {
         );
     }
 
+    /// A client reads its credentials as it reads its server URLs: a URL
+    /// without a scheme as a `nats://` one, and any character the URL takes
+    /// in them (escapes decoded). Credentials that cannot be read stop the
+    /// start, with an error that names no part of them; an empty user with
+    /// no password is none. Before, credentials in a URL without a scheme,
+    /// or with such a character, were not sent, and an empty one hid the
+    /// credentials of a later URL.
+    #[test]
+    fn credentials_are_read_as_the_server_urls_are() {
+        let token = |t: &str| Some(Credentials::Token(t.into()));
+        for (servers, want) in [
+            ("tok@h1:4222", token("tok")),
+            ("alice:pa%40ss@127.0.0.1:4222", Some(Credentials::UserPassword("alice".into(), "pa@ss".into()))),
+            ("nats://to^ken@h1:4222", token("to^ken")),
+            ("nats://to{k}en@h1:4222", token("to{k}en")),
+            ("nats://t\u{e9}k@h1:4222", token("t\u{e9}k")),
+            ("nats://t%C3%A9k@h1:4222", token("t\u{e9}k")),
+            ("nats://@h1:4222, nats://s3cr3t@h2:4222", token("s3cr3t")),
+            ("nats://@h1:4222", None),
+        ] {
+            assert_eq!(want, url_credentials(servers), "{servers}");
+            let addrs = server_addrs(servers).unwrap_or_else(|e| panic!("{servers}: {e}"));
+            assert!(addrs.iter().all(|a| !a.has_user_pass() && a.password().is_none()), "{servers}: {addrs:?}");
+        }
+        for servers in ["nats://Qx7m%zzZp9@h1:4222", "nats://alice:Qx7m%FFZp9@h1:4222", "Qx7m%zz@h1:4222"] {
+            let err = server_addrs(servers).expect_err(servers).to_string();
+            assert!(err.contains("invalid credentials in server URL") && err.contains("h1:4222"), "{servers}: {err}");
+            assert!(!err.contains("Qx7m") && !err.contains("Zp9"), "{servers}: {err}");
+        }
+    }
+
     #[test]
     fn server_addrs_split_on_commas() {
         let addrs = server_addrs("nats://a:4222, nats://b:4223").unwrap();
@@ -816,7 +901,8 @@ mod tests {
             assert_eq!(("127.0.0.1", port), (addr.host(), addr.port()), "{servers}");
         }
         let addrs = server_addrs("nats://user:pass@:4223").unwrap();
-        assert!(addrs[0].has_user_pass(), "credentials are kept");
+        assert!(!addrs[0].has_user_pass(), "the credentials go through the options");
+        assert_eq!(None, addrs[0].password());
         let addrs = server_addrs("nats://a:4222, nats://:4223").unwrap();
         assert_eq!(vec!["a", "127.0.0.1"], addrs.iter().map(ServerAddr::host).collect::<Vec<_>>());
     }

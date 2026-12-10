@@ -86,6 +86,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- **Breaking:** credentials in a `--nats_servers` URL that can't be read, an escape that isn't one
+  (`%zz`) or escapes that don't decode to UTF-8 text, stop the start, with an error that names the
+  server without them. Before, credentials were ignored, and such a URL connected without any.
+  Affected: a URL with such credentials; percent-encode the character, or remove them.
 - **Breaking:** embedded NATS requires the credentials in `--enats_addr` of its clients
   (`nats://<token>@host:port`, or `<user>:<password>@`), Cabby's own among them; routes and gateways
   are unaffected. Before, credentials in the address were ignored. Affected: anyone with credentials
@@ -269,7 +273,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
-  list that has any. Before, they connected without them ([`docs/nats.md`](docs/nats.md)). Anyone
+  list that has any, read as the URL is: an entry without a scheme (`tok@h1:4222`) as a `nats://`
+  one, any character the URL takes in them, and an empty user with no password as none. Before,
+  they connected without them ([`docs/nats.md`](docs/nats.md)). Anyone
   with credentials in those URLs notices: they are now sent. Nothing needs to change unless the
   server refuses them; then correct or remove them.
 - A restore on a session's own server that stops (its client left, or its time ran out) while

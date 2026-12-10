@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::logger::{Level, Logger};
-use cabby_core::nats::client::{Credentials, url_credentials, with_url_credentials};
+use cabby_core::nats::client::{Credentials, go_url_credentials, with_url_credentials};
 use cabby_core::nats::{SERVER_SCHEMES, servers_without_credentials};
 use cabby_core::toml_config::{string_list, toml_quote};
 use cabby_core::utils::{nanoid, redact_refused_listed_url};
@@ -126,7 +126,7 @@ fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
                 .into(),
         )
     };
-    let credentials = url_credentials(addr);
+    let credentials = go_url_credentials(addr);
     let secret = match &credentials {
         None if addr.contains('@') => return Err(unreadable()),
         // A comma would make it a list, of which clients read the first URL
