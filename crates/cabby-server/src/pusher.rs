@@ -1509,6 +1509,10 @@ impl RestApi {
             log(Level::Debug, "pusher secret is empty", &[]);
             return Err(401);
         }
+        if self.conf.app_key.is_empty() {
+            log(Level::Debug, "pusher app key is empty", &[]);
+            return Err(401);
+        }
 
         // The decoded keys and values, as bytes.
         let Some(pairs) = query_pairs(uri.query().unwrap_or_default()) else {
@@ -1520,7 +1524,16 @@ impl RestApi {
         let key = param("auth_key");
         let auth_timestamp = param("auth_timestamp");
         let auth_version = param("auth_version");
-        let signature = param("auth_signature");
+        // D-205: exactly one `auth_signature`, as the only key `string_to_sign`
+        // leaves out whatever its case.
+        let mut signatures = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case(b"auth_signature"));
+        let signature = match (signatures.next(), signatures.next()) {
+            (Some((k, v)), None) if k == b"auth_signature" => v.clone(),
+            _ => {
+                log(Level::Debug, "not exactly one auth_signature", &[]);
+                return Err(401);
+            }
+        };
 
         // D-205: the application's key, and the one version Pusher defines.
         if key != self.conf.app_key.as_bytes() {
@@ -1568,7 +1581,14 @@ impl RestApi {
             return Err(401);
         }
 
-        Ok(Authorized { endpoint, body_md5: param("body_md5") })
+        // D-205: a body is read only when the signature covers its digest.
+        let body_md5 = param("body_md5");
+        if endpoint.has_body() && body_md5.is_empty() {
+            log(Level::Debug, "body_md5 is missing", &[]);
+            return Err(401);
+        }
+
+        Ok(Authorized { endpoint, body_md5 })
     }
 
     /// The endpoint `method` and the decoded `path` name (D-205).

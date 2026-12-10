@@ -1317,6 +1317,47 @@ fn a_max_body_size_of_zero_or_less_refuses_every_body() {
     }
 }
 
+/// Pins D-205: a request carries exactly one `auth_signature` (the key in
+/// any case); another one, even beside a valid signature, is 401.
+#[test]
+fn deviation_d205_a_request_has_one_auth_signature() {
+    let (conf, api, recorded) = rest_api(|_| {});
+    let body = br#"{"name":"e","channel":"chat","data":"{}"}"#;
+    let signed = signed_target(&conf, "POST", "/apps/app/events", Some(body));
+    assert_eq!(200, call(&api, "POST", &signed, body).0);
+    for extra in ["auth_signature=junk", "AUTH_SIGNATURE=junk", "Auth_Signature="] {
+        assert_eq!(401, call(&api, "POST", &format!("{signed}&{extra}"), body).0, "{extra}");
+    }
+    let (path, query) = signed.split_once('?').unwrap();
+    let upper = query.replace("auth_signature=", "AUTH_SIGNATURE=");
+    assert_eq!(401, call(&api, "POST", &format!("{path}?{upper}"), body).0, "the key in capitals only");
+    assert_eq!(1, recorded.0.lock().unwrap().len(), "only the first request is broadcast");
+}
+
+/// Pins D-205: a request to an endpoint with a body (`events`,
+/// `batch_events`) is 401 without `body_md5`, before its body is read: a
+/// body over `max_body_size` is 401, not 413.
+#[test]
+fn deviation_d205_a_body_request_without_body_md5_is_refused_before_the_body_is_read() {
+    let (conf, api, recorded) = rest_api(|conf| conf.max_body_size = 8);
+    let body = br#"{"name":"e","channel":"chat","data":"{}"}"#;
+    for path in ["/apps/app/events", "/apps/app/batch_events"] {
+        assert_eq!(401, call(&api, "POST", &signed_target(&conf, "POST", path, None), body).0, "{path}");
+        assert_eq!(413, call(&api, "POST", &signed_target(&conf, "POST", path, Some(body)), body).0, "{path}");
+    }
+    assert!(recorded.0.lock().unwrap().is_empty());
+}
+
+/// Pins D-205: without an application key (a [`RestApi`] built directly),
+/// every request is 401, also one whose `auth_key` is empty.
+#[test]
+fn deviation_d205_an_empty_app_key_refuses_every_request() {
+    let (conf, api, recorded) = rest_api(|conf| conf.app_key = String::new());
+    let body = br#"{"name":"e","channel":"chat","data":"{}"}"#;
+    assert_eq!(401, call(&api, "POST", &signed_target(&conf, "POST", "/apps/app/events", Some(body)), body).0);
+    assert!(recorded.0.lock().unwrap().is_empty());
+}
+
 // --- D-206: the socket id is the server's ---
 
 /// Pins D-206: with `request_id_as_session_id`, a Pusher connection still

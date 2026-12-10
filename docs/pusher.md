@@ -14,9 +14,10 @@ The REST API serves three endpoints: `POST /apps/<app_id>/events`,
 presence). Any other path is `404`. A request is signed as the
 [Pusher HTTP API](https://pusher.com/docs/channels/library_auth_reference/rest-api/) defines and
 the official server libraries do: `auth_key` is the application key, `auth_version` is `1.0`,
-`auth_timestamp` is within 600 seconds of the server's clock, and every query parameter is signed
-(keys lowercased, sorted, unescaped); a request that fails a check, or whose query does not parse,
-is `401`. An event names at most 100 channels; more is `400` and nothing is broadcast. `info` in an
+`auth_timestamp` is within 600 seconds of the server's clock, every query parameter is signed
+(keys lowercased, sorted, unescaped) by the one `auth_signature`, and a `POST` carries `body_md5`;
+a request that fails a check, or whose query does not parse, is `401`, and a `POST` without
+`body_md5` is refused before its body is read. An event names at most 100 channels; more is `400` and nothing is broadcast. `info` in an
 events body is accepted and ignored: the answer is always `{}`. `GET /apps/<app_id>/channels`,
 `GET /apps/<app_id>/channels/<channel>` and `POST /apps/<app_id>/users/<user_id>/terminate_connections`
 are not served.

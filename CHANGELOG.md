@@ -89,8 +89,9 @@ Differences from the AnyCable Go server are listed by ID in
 - **Breaking:** The Pusher REST API serves only `POST /apps/<app_id>/events`,
   `POST /apps/<app_id>/batch_events` and `GET /apps/<app_id>/channels/<channel>/users`; other paths
   answer `404`. A request answers `401` unless `auth_key` is the application key, `auth_version`
-  is `1.0` and every query parameter is signed, as the Pusher HTTP API defines; a query pair that
-  does not parse (a `;` or a bad escape) is also `401`. An event names at
+  is `1.0` and every query parameter is signed by exactly one `auth_signature`, as the Pusher HTTP
+  API defines; a query pair that does not parse (a `;` or a bad escape), and a `POST` without
+  `body_md5` (refused before its body is read), are also `401`. An event names at
   most 100 channels (`400` above). Affected: REST clients that post to other paths (now `404`), or
   that sign with another key or version or leave a query parameter unsigned (now `401`); sign with
   the application key as `auth_key`, `auth_version=1.0` and every query parameter, and post events
