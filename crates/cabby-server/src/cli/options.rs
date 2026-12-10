@@ -646,16 +646,6 @@ fn finalize(state: State, emit: &mut dyn FnMut(&str)) -> Result<Config, CliError
         c.http_broadcast.secret_base.clear();
     }
 
-    // Without a secret the HTTP broadcast endpoint listens on the loopback
-    // address, unless it shares the main server (D-207).
-    if c.http_broadcast.host.is_empty() {
-        c.http_broadcast.host = if c.http_broadcast.port == c.server.port {
-            c.server.host.clone()
-        } else {
-            c.http_broadcast.listen_host(&c.server.host).to_owned()
-        };
-    }
-
     Ok(c)
 }
 
@@ -1807,23 +1797,18 @@ mod tests {
         assert!(out.contains("DEPRECATION WARNING: turbo_rails_key option is deprecated\n"), "{out}");
     }
 
-    /// Pins D-207: without a secret the HTTP broadcast endpoint listens on
-    /// 127.0.0.1; with one it follows `--host`; `--http_broadcast_host` (or
-    /// `CABBY_HTTP_BROADCAST_HOST`) overrides both; a port shared with the
-    /// main server keeps the main host.
+    /// Pins D-207: `--http_broadcast_host` and `CABBY_HTTP_BROADCAST_HOST`
+    /// set the host as given; empty by default, it is picked at startup.
     #[test]
     fn deviation_d207_http_broadcast_host() {
         let host = |args: &[&str], env: &[(&str, &str)]| run(args, env).0.unwrap().0.http_broadcast.host;
-        assert_eq!("127.0.0.1", host(&["--host=0.0.0.0"], &[]));
-        assert_eq!("0.0.0.0", host(&["--host=0.0.0.0", "--secret=s"], &[]));
-        assert_eq!("0.0.0.0", host(&["--host=0.0.0.0", "--broadcast_key=k", "--http_broadcast_port=8091"], &[]));
         for secret in [&[][..], &["--secret=s"][..]] {
+            assert_eq!("", host(&[&["--host=0.0.0.0"][..], secret].concat(), &[]));
             let args = [&["--host=0.0.0.0", "--http_broadcast_host=10.0.0.5"][..], secret].concat();
             assert_eq!("10.0.0.5", host(&args, &[]));
             let env = [("CABBY_HTTP_BROADCAST_HOST", "10.0.0.6")];
             assert_eq!("10.0.0.6", host(&[&["--host=0.0.0.0"][..], secret].concat(), &env));
         }
-        assert_eq!("0.0.0.0", host(&["--host=0.0.0.0", "--http_broadcast_port=8080"], &[]));
     }
 
     #[test]

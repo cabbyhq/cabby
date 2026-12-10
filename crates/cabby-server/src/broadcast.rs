@@ -179,6 +179,12 @@ clients; set --broadcast_key or --secret to require authorization";
 const LOOPBACK_ONLY: &str = "The HTTP broadcast endpoint has no secret, so it accepts requests from this \
 host only; set --broadcast_key or --secret, or --http_broadcast_host to listen on other addresses";
 
+/// Whether `server`, the one the endpoint was mounted on, listens on
+/// [`LOOPBACK_HOST`] only.
+fn listens_on_loopback(server: &HttpServer) -> bool {
+    server.address().split_once("://").is_some_and(|(_, addr)| addr.starts_with(&format!("{LOOPBACK_HOST}:")))
+}
+
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
     let mut all = Vec::with_capacity(attrs.len() + 2);
     all.push(Attr::new("context", LogValue::String("broadcast".into())));
@@ -361,7 +367,7 @@ impl Broadcaster for HttpBroadcaster {
 
         let (level, msg) = self.announcement(&format!("{}{path}", server.address()));
         log(level, &msg, &[]);
-        if !secured && host == LOOPBACK_HOST {
+        if !secured && listens_on_loopback(&server) {
             log(Level::Info, LOOPBACK_ONLY, &[]);
         }
 
@@ -730,8 +736,7 @@ mod tests {
     }
 
     /// Pins D-207: without a secret the endpoint listens on the loopback
-    /// address unless a host is set; with one, on the main server's host; on
-    /// a port another server already has, it joins that server.
+    /// address unless a host is set; with one, on the main server's host.
     #[test]
     fn deviation_d207_the_endpoint_without_a_secret_listens_on_loopback() {
         let open = HttpConfig::new();
@@ -745,22 +750,13 @@ mod tests {
             assert_eq!("10.0.0.5", set.listen_host("0.0.0.0"));
         }
 
-        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let port = free_port();
-        let broadcaster = HttpBroadcaster::new(
-            Arc::new(Recorder::default()) as Arc<dyn Handler>,
-            &HttpConfig { port: i64::from(port), ..open },
-        );
+        // Port 0: no other test asks the registry for it.
+        let broadcaster = HttpBroadcaster::new(Arc::new(Recorder::default()) as Arc<dyn Handler>, &open);
         broadcaster.start(std::sync::mpsc::channel().0).unwrap();
         let server = broadcaster.server.lock().unwrap().clone().expect("started");
-        assert_eq!(format!("http://127.0.0.1:{port}"), server.address());
+        assert_eq!("http://127.0.0.1:0", server.address());
+        assert!(listens_on_loopback(&server));
         broadcaster.shutdown().unwrap();
-
-        let shared = free_port().to_string();
-        let main = http_server::for_host_port("localhost", &shared).unwrap();
-        let joined = http_server::for_host_port(LOOPBACK_HOST, &shared).unwrap();
-        assert!(Arc::ptr_eq(&main, &joined), "a port shared with another server keeps its host");
-        assert_eq!(format!("http://localhost:{shared}"), joined.address());
     }
 
     /// Pins D-084: a broadcast whose remote disconnect the broker could not

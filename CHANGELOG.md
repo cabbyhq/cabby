@@ -108,7 +108,8 @@ Differences from the AnyCable Go server are listed by ID in
 - **Breaking:** without a broadcast secret, the HTTP broadcast endpoint (port 8090 by default) now
   listens on `127.0.0.1` only and logs so at startup; with a secret it listens on `--host` as
   before. The new `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host` under
-  `[http_broadcast]`) sets the address. Affected: setups that broadcast over HTTP without a secret
+  `[http_broadcast]`) sets the address; on a port another endpoint uses (the main port, the API,
+  the Pusher API, metrics) the endpoint keeps listening on `--host`. Affected: setups that broadcast over HTTP without a secret
   from another host or container, the Docker image included. Set a secret
   (`--broadcast_key` or `--secret`), or `--http_broadcast_host=0.0.0.0` (D-207).
 - An `https://` HTTP RPC host now follows `--rpc_tls_verify` and `--rpc_tls_root_ca` without

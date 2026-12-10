@@ -23,6 +23,7 @@ mod brokers;
 mod client_messages;
 mod delivery_order;
 mod health;
+mod http_broadcast_host;
 mod identity;
 mod issues;
 mod logging;

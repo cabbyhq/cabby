@@ -68,11 +68,14 @@ pub struct SutOptions {
     /// The prefix of the variables `via_env` sets: `ANYCABLE_` (the default,
     /// which both servers read) or `CABBY_` (Cabby only, D-061).
     pub env_prefix: &'static str,
+    /// The host to pass (`127.0.0.1`, the default); empty, none is passed and
+    /// the server picks its own (a preset's, for one).
+    pub host: &'static str,
 }
 
 impl Default for SutOptions {
     fn default() -> Self {
-        Self { separate_broadcast_port: true, via_env: false, env_prefix: "ANYCABLE_" }
+        Self { separate_broadcast_port: true, via_env: false, env_prefix: "ANYCABLE_", host: "127.0.0.1" }
     }
 }
 
@@ -175,12 +178,18 @@ impl Sut {
         cmd.envs(env.iter().copied());
         if options.via_env {
             let prefix = options.env_prefix;
-            cmd.env(format!("{prefix}HOST"), "127.0.0.1").env(format!("{prefix}PORT"), port.to_string());
+            if !options.host.is_empty() {
+                cmd.env(format!("{prefix}HOST"), options.host);
+            }
+            cmd.env(format!("{prefix}PORT"), port.to_string());
             if options.separate_broadcast_port {
                 cmd.env(format!("{prefix}HTTP_BROADCAST_PORT"), broadcast_port.to_string());
             }
         } else {
-            cmd.arg("--host=127.0.0.1").arg(format!("--port={port}"));
+            if !options.host.is_empty() {
+                cmd.arg(format!("--host={}", options.host));
+            }
+            cmd.arg(format!("--port={port}"));
             if options.separate_broadcast_port {
                 cmd.arg(format!("--http_broadcast_port={broadcast_port}"));
             }
