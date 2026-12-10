@@ -271,7 +271,9 @@ impl GoPool {
         blocking::wait(|| self.ensure_worker_until(deadline))
     }
 
-    /// [`ensure_worker`](Self::ensure_worker), starting no worker after `deadline`.
+    /// [`ensure_worker`](Self::ensure_worker): starts a worker whenever a
+    /// retry is due, waits for a start under way until `deadline`, and for a
+    /// retry only if it is due by `deadline`.
     fn ensure_worker_until(&self, deadline: Instant) -> bool {
         let mut failed = false;
         let mut st = lock(&self.shared.state);
@@ -302,6 +304,11 @@ impl GoPool {
             }
             st = self.shared.start_ended.wait_timeout(st, until - now).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    /// Whether a worker start failed within the last `window`.
+    pub fn start_failed_within(&self, window: Duration) -> bool {
+        lock(&self.shared.state).failed_start.is_some_and(|at| at.elapsed() < window)
     }
 
     /// Makes the next `n` thread starts fail (tests of callers).
@@ -766,9 +773,12 @@ mod tests {
     fn ensure_worker_starts_one_for_tasks_left_without_a_worker() {
         let pool = GoPool::new("t", 1);
         assert!(pool.ensure_worker(Duration::ZERO), "nothing queued");
+        assert!(!pool.start_failed_within(Duration::MAX), "no start failed yet");
         pool.fail_spawns(usize::MAX);
         let (tx, rx) = mpsc::channel();
         assert!(pool.try_schedule(Box::new(move || tx.send(()).unwrap())).is_ok(), "queued");
+        assert!(pool.start_failed_within(Duration::MAX), "the start failed");
+        assert!(!pool.start_failed_within(Duration::ZERO));
         assert!(!pool.ensure_worker(Duration::ZERO), "no thread starts");
         pool.fail_spawns(1);
         assert!(pool.ensure_worker(Duration::from_secs(5)), "the start after one retry");

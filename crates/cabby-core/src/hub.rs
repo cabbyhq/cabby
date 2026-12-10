@@ -521,7 +521,7 @@ type Disconnect = (Arc<str>, bool);
 /// Remote disconnects waiting for the remote-commands pool, in arrival
 /// order, each command once: the queue holds at most two per identifier
 /// (`reconnect` true and false), and only for identifiers with a session in
-/// the hub ([`DisconnectQueue::remove`]).
+/// the hub ([`Disconnects::remove`]).
 #[derive(Default)]
 struct DisconnectQueue {
     /// The commands in arrival order, each with the number it was queued
@@ -584,6 +584,49 @@ impl DisconnectQueue {
     }
 }
 
+/// The hub's [`DisconnectQueue`], and whether a command waits in it, which
+/// is read without the queue's lock.
+#[derive(Default)]
+struct Disconnects {
+    queue: Mutex<DisconnectQueue>,
+    /// Whether the queue holds a command, set under its lock. Commands are
+    /// queued only under the hub state's read lock, so under its write lock
+    /// the flag can turn false (a worker took the last command) but not true.
+    waiting: AtomicBool,
+}
+
+impl Disconnects {
+    /// Queues `command`, under the hub state's read lock: whether the queue
+    /// was empty, and whether the command was added (it was not waiting yet).
+    fn push(&self, command: Disconnect) -> (bool, bool) {
+        let mut queue = lock(&self.queue);
+        let first = queue.queued.is_empty();
+        let added = queue.push(command);
+        self.waiting.store(true, Ordering::Relaxed);
+        (first, added)
+    }
+
+    /// The next command.
+    fn pop(&self) -> Option<Disconnect> {
+        let mut queue = lock(&self.queue);
+        let next = queue.pop();
+        self.waiting.store(!queue.queued.is_empty(), Ordering::Relaxed);
+        next
+    }
+
+    /// Drops the commands of `identifier`, whose last session left the hub,
+    /// under the hub state's write lock: no command is queued meanwhile, so
+    /// with none waiting the queue's lock is not taken.
+    fn remove(&self, identifier: &Arc<str>) {
+        if !self.waiting.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut queue = lock(&self.queue);
+        queue.remove(identifier);
+        self.waiting.store(!queue.queued.is_empty(), Ordering::Relaxed);
+    }
+}
+
 struct HubInner<S: ?Sized> {
     gates: Box<[Gate<S>]>,
     /// Upstream `l.With("component", "hub")`.
@@ -593,7 +636,7 @@ struct HubInner<S: ?Sized> {
     pool: GoPool,
     /// Remote disconnects waiting for the pool's workers
     /// ([`Hub::remote_disconnect`]).
-    disconnects: Mutex<DisconnectQueue>,
+    disconnects: Disconnects,
     lifecycle: Mutex<Lifecycle>,
     lifecycle_changed: Condvar,
 }
@@ -610,12 +653,22 @@ impl<S: ?Sized + HubSession> HubInner<S> {
         info
     }
 
+    /// Drops the queued remote disconnects of the identifiers `left` was
+    /// registered with once no session has them. Called under the state's
+    /// write lock, so that a remote disconnect of a session registered
+    /// meanwhile stays queued.
+    fn drop_disconnects_of(&self, state: &HubState<S>, left: &SessionInfo<S>) {
+        if !state.identifiers.contains_key(&left.identifiers) {
+            self.disconnects.remove(&left.identifiers);
+        }
+    }
+
     /// A remote-commands pool task: runs the queued remote disconnects until
     /// none is left ([`Hub::remote_disconnect`]).
     fn disconnect_queued(&self) {
         // Not `while let`: the queue's lock must not be held while sessions disconnect.
         loop {
-            let Some((identifier, reconnect)) = lock(&self.disconnects).pop() else { return };
+            let Some((identifier, reconnect)) = self.disconnects.pop() else { return };
             self.disconnect_sessions(&identifier, reconnect);
         }
     }
@@ -678,7 +731,7 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
                 // Created eagerly, as upstream: it is listed by `utils::all_pools()`
                 // (the runner's "Go pools initialized" log line).
                 pool: GoPool::new("remote commands", REMOTE_COMMANDS_POOL_SIZE),
-                disconnects: Mutex::new(DisconnectQueue::default()),
+                disconnects: Disconnects::default(),
                 lifecycle: Mutex::new(Lifecycle::default()),
                 lifecycle_changed: Condvar::new(),
             }),
@@ -697,7 +750,8 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
     /// tasks waiting in its own queue, which its workers start after the
     /// command joined. Only a pool left without a worker, as no thread could
     /// be started, has none to run its queue: then the command that finds
-    /// the queue empty tries again [`SPAWN_RETRY`] after the failed start,
+    /// the queue empty, when no start failed within the last
+    /// [`SPAWN_RETRY`], tries again [`SPAWN_RETRY`] after its failed start,
     /// and every other call does not wait, so a backlog does not hold the
     /// caller: one that queues a command tries once, and one that finds the
     /// same command queued tries only when no start failed within the last
@@ -708,16 +762,19 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
         // session left is not queued after it was dropped from the queue.
         let queued = {
             let state = read(&self.inner.state);
-            state.identifiers.get_key_value(msg.identifier.as_str()).map(|(identifier, _)| {
-                let mut queue = lock(&self.inner.disconnects);
-                (queue.queued.is_empty(), queue.push((Arc::clone(identifier), msg.reconnect)))
-            })
+            state
+                .identifiers
+                .get_key_value(msg.identifier.as_str())
+                .map(|(identifier, _)| self.inner.disconnects.push((Arc::clone(identifier), msg.reconnect)))
         };
         let Some((first, added)) = queued else {
             log_debug!(self.inner.log, "cannot disconnect session",
                 "identifier" => &msg.identifier, "reason" => "not found");
             return;
         };
+        // Read before this command's own start can fail: a queue emptied by
+        // departing sessions does not make the next command wait again.
+        let retry = first && !self.inner.pool.start_failed_within(SPAWN_RETRY);
         if added {
             // A task left in the pool's queue does not keep the hub.
             let inner = Arc::downgrade(&self.inner);
@@ -729,7 +786,7 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
             // Refused by a full pool: the tasks in its queue take the command.
             let _full = self.inner.pool.try_schedule(Box::new(task));
         }
-        self.inner.pool.ensure_worker(if first { SPAWN_RETRY } else { std::time::Duration::ZERO });
+        self.inner.pool.ensure_worker(if retry { SPAWN_RETRY } else { std::time::Duration::ZERO });
     }
 }
 
@@ -806,6 +863,9 @@ impl<S: ?Sized + HubSession> Hub<S> {
         let mut state = write(&self.inner.state);
         let replaced = state.insert(key, info);
         if let (Some(old), Some(new)) = (&replaced, state.sessions.get(&key)) {
+            // Registered again under other identifiers, the session may have
+            // been the last one of its old identifiers.
+            self.inner.drop_disconnects_of(&state, old);
             // The gates keep the session's subscriptions, so the new entry
             // takes over their list, and the replaced one (which a
             // subscription in progress may hold) takes no more. No one else
@@ -828,12 +888,8 @@ impl<S: ?Sized + HubSession> Hub<S> {
         let removed = {
             let mut state = write(&self.inner.state);
             let removed = state.remove(session_key(session));
-            if let Some(info) = &removed
-                && !state.identifiers.contains_key(&info.identifiers)
-            {
-                // Under the state's lock, so that a remote disconnect of a
-                // session registered meanwhile stays queued.
-                lock(&self.inner.disconnects).remove(&info.identifiers);
+            if let Some(info) = &removed {
+                self.inner.drop_disconnects_of(&state, info);
             }
             removed
         };
@@ -1682,9 +1738,67 @@ mod tests {
         hub.shutdown();
     }
 
+    /// A session registered again under other identifiers takes the queued
+    /// remote disconnects of its old ones with it, once no session has them.
+    #[test]
+    fn deviation_d203_a_session_registered_again_under_other_identifiers_leaves_no_disconnect_queued() {
+        let hub: Hub = Hub::new(1);
+        hub.inner.pool.fail_spawns(usize::MAX);
+        let renamed = Arc::new(Renamed(Mutex::new("old")));
+        let session: SessionRef = renamed.clone();
+        hub.add_session(Arc::clone(&session));
+        hub.remote_disconnect(RemoteDisconnectMessage { identifier: "old".into(), reconnect: true });
+        assert_eq!(1, queued_disconnects(&hub).0);
+
+        *lock(&renamed.0) = "new";
+        hub.add_session(Arc::clone(&session));
+        assert_eq!(0, queued_disconnects(&hub).0, "no session has the old identifiers");
+        hub.shutdown();
+    }
+
+    /// While no pool thread can start, a queue emptied by departing sessions
+    /// does not make the next command wait for a retry again: only a command
+    /// that finds the queue empty with no failed start within the last
+    /// [`SPAWN_RETRY`] waits.
+    #[test]
+    fn deviation_d203_a_queue_emptied_by_departing_sessions_does_not_make_the_next_command_wait() {
+        let hub: Hub = Hub::new(1);
+        hub.inner.pool.fail_spawns(usize::MAX);
+        let session = |i: usize| -> SessionRef {
+            Arc::new(StalledSession { identifiers: format!("user-{i}"), stalled: Default::default() })
+        };
+        // How long a remote disconnect of a newly registered session takes.
+        let disconnect = |session: &SessionRef| {
+            hub.add_session(Arc::clone(session));
+            let started = std::time::Instant::now();
+            hub.remote_disconnect(RemoteDisconnectMessage { identifier: session.get_identifiers(), reconnect: true });
+            started.elapsed()
+        };
+
+        let first = session(0);
+        let took = disconnect(&first);
+        assert!(took >= SPAWN_RETRY, "the first command waits for a retry, took {took:?}");
+        hub.remove_session(&first);
+
+        // A pause past `SPAWN_RETRY` between two calls makes the next one wait
+        // again, rightly: the one after it does not.
+        let waits: Vec<_> = (1..=10)
+            .map(session)
+            .map(|next| {
+                assert_eq!(0, queued_disconnects(&hub).0, "the last session took its command along");
+                let took = disconnect(&next);
+                hub.remove_session(&next);
+                took
+            })
+            .take_while(|took| *took >= SPAWN_RETRY / 2)
+            .collect();
+        assert!(waits.len() < 10, "every command after an emptied queue waited: {waits:?}");
+        hub.shutdown();
+    }
+
     /// Commands queued, and entries the queue holds.
     fn queued_disconnects(hub: &Hub) -> (usize, usize) {
-        let queue = lock(&hub.inner.disconnects);
+        let queue = lock(&hub.inner.disconnects.queue);
         (queue.queued.len(), queue.order.len())
     }
 
