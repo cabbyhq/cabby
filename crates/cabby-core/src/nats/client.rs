@@ -750,6 +750,17 @@ mod tests {
         assert!(!attempts.refusal_due(now + Duration::from_secs(59)));
         assert!(attempts.refusal_due(now + REFUSAL_LOG_INTERVAL));
         assert!(!attempts.refusal_due(now + REFUSAL_LOG_INTERVAL + Duration::from_secs(1)));
+
+        // Two refusals in a row: one warning.
+        crate::logger::captured::install();
+        let attempts = Attempts::new(Logger::root().with("test", "two-refusals"), Box::new(|_| {}));
+        let refused = async_nats::Event::ClientError(async_nats::ClientError::Other("authorization violation".into()));
+        attempts.on_event(&refused);
+        attempts.on_event(&refused);
+        let logged = crate::logger::captured::records(|r| r.attrs.first().is_some_and(|a| a == "test=two-refusals"));
+        assert_eq!(1, logged.len(), "{logged:?}");
+        assert_eq!(crate::logger::Level::Warn, logged[0].level);
+        assert!(logged[0].msg.starts_with("connection refused"), "{logged:?}");
     }
 
     /// A client presents the credentials of the first server URL that has

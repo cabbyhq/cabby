@@ -457,6 +457,43 @@ pub fn optional_value<T: LogValuer>(v: Option<&T>) -> LogValue {
     }
 }
 
+/// The records of this crate's tests: the sink is global and set once, so
+/// every test that reads records shares this one.
+#[cfg(test)]
+pub(crate) mod captured {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::{Attr, Level, Record, set_min_level, set_sink};
+
+    /// A record written: its level, message and attributes (context first) as
+    /// `key=value`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct Captured {
+        pub level: Level,
+        pub msg: String,
+        pub attrs: Vec<String>,
+    }
+
+    static RECORDS: Mutex<Vec<Captured>> = Mutex::new(Vec::new());
+
+    fn sink(r: &Record<'_>) {
+        let attrs = r.context.iter().chain(r.attrs).map(Attr::to_string).collect();
+        let record = Captured { level: r.level, msg: r.msg.to_owned(), attrs };
+        RECORDS.lock().unwrap_or_else(PoisonError::into_inner).push(record);
+    }
+
+    /// Captures the records at info level and above, from now on.
+    pub(crate) fn install() {
+        set_sink(sink);
+        set_min_level(Some(Level::Info));
+    }
+
+    /// The records captured that `pick` picks (other tests log too).
+    pub(crate) fn records(pick: impl Fn(&Captured) -> bool) -> Vec<Captured> {
+        RECORDS.lock().unwrap_or_else(PoisonError::into_inner).iter().filter(|r| pick(r)).cloned().collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,27 +523,21 @@ mod tests {
     /// so debug records on hot paths cost a level check.
     #[test]
     fn disabled_records_build_no_attributes() {
-        use std::sync::atomic::AtomicUsize;
-        static WRITTEN: AtomicUsize = AtomicUsize::new(0);
-        // Other tests of this binary log through the same (global) sink.
-        fn sink(r: &Record<'_>) {
-            let attrs: Vec<String> = r.context.iter().chain(r.attrs).map(Attr::to_string).collect();
-            if r.msg.starts_with("logger-test ") && attrs == ["context=node", "sid=s1", "k=2"] {
-                WRITTEN.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        set_sink(sink);
-        set_min_level(Some(Level::Info));
+        captured::install();
+        let written = || {
+            captured::records(|r| r.msg.starts_with("logger-test ") && r.attrs == ["context=node", "sid=s1", "k=2"])
+                .len()
+        };
         let log = Logger::default().with("context", "node").with("sid", "s1");
 
         let mut built = 0;
         crate::log_debug!(log, "logger-test skipped", "k" => { built += 1; 2 });
         assert_eq!(0, built);
-        assert_eq!(0, WRITTEN.load(Ordering::SeqCst));
+        assert_eq!(0, written());
 
         crate::log_info!(log, "logger-test written", "k" => { built += 1; 2 });
         assert_eq!(1, built);
-        assert_eq!(1, WRITTEN.load(Ordering::SeqCst));
+        assert_eq!(1, written());
     }
 
     #[test]
