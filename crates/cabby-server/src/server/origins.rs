@@ -96,6 +96,14 @@ impl AllowedOrigins {
         self.allowed(origin) != OriginMatch::Denied
     }
 
+    /// Whether SSE and Durable Streams refuse a request with this `Origin`
+    /// header value (empty when absent) (D-203): one a page sends from an
+    /// origin the setting does not allow. A request without `Origin` is not
+    /// refused (clients other than browsers send none).
+    pub fn refuses(&self, origin: &str) -> bool {
+        !origin.is_empty() && !self.allows(origin)
+    }
+
     /// How an `Origin` header value (empty when absent) is allowed: an entry
     /// that names it wins over one whose host is `*`.
     pub(crate) fn allowed(&self, origin: &str) -> OriginMatch {
@@ -557,6 +565,19 @@ mod tests {
                 assert!(!none.allows(origin), "{setting:?} {origin:?}");
             }
         }
+    }
+
+    /// Pins D-203: SSE and Durable Streams refuse an `Origin` the setting does
+    /// not allow (an opaque `null` origin too), and no request without one.
+    #[test]
+    fn deviation_d203_refuses_only_origins_not_allowed() {
+        let listed = AllowedOrigins::new("https://a.example");
+        assert!(!listed.refuses(""));
+        assert!(!listed.refuses("https://a.example"));
+        for origin in ["https://evil.example", "http://a.example", "null"] {
+            assert!(listed.refuses(origin), "{origin:?}");
+        }
+        assert!(!AllowedOrigins::new("").refuses("https://evil.example"));
     }
 
     /// Pins D-128: an entry with a scheme is a full origin, compared with the

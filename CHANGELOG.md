@@ -105,6 +105,10 @@ Differences from the AnyCable Go server are listed by ID in
   `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
   are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
   subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-204).
+- SSE requests (`GET`, and `POST` with any body type) and Durable Streams reads with an `Origin`
+  that `--allowed_origins` does not allow now get `403`, as WebSocket upgrades do, before the
+  application is called; they count as `disconnects_total{reason="origin"}`. Requests without
+  `Origin` and preflight requests are answered as before (D-203).
 - The health endpoint answers `503 Service Unavailable` with the body `Shutting down` from the
   shutdown signal until the listener closes, that is through `--shutdown_delay`, after which health
   checks are refused with the other connections; before, it answered `200` until the listener

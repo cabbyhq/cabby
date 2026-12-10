@@ -41,7 +41,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::Instrumenter;
-use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, Node, Session, SessionOption};
+use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, DisconnectReason, Node, Session, SessionOption};
 use crate::server::{
     self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
     SharedResponseWriter, StopWaits, WritableHandler, lock_writer, query_param, query_param_utf8, shared_writer,
@@ -1122,7 +1122,8 @@ impl Handler {
         let method = req.method();
         {
             let mut w = lock_writer(w);
-            write_cors_headers(w.headers_mut(), &header(req, "Origin"), &self.allowed_hosts);
+            let origin = header(req, "Origin");
+            write_cors_headers(w.headers_mut(), &origin, &self.allowed_hosts);
 
             // Respond to preflight requests.
             if method == http::Method::OPTIONS {
@@ -1133,6 +1134,13 @@ impl Handler {
             // SSE only supports GET and POST requests.
             if method != http::Method::GET && method != http::Method::POST {
                 w.write_header(405);
+                return None;
+            }
+
+            // A page on an origin that is not allowed, as a WebSocket upgrade (D-203).
+            if self.allowed_hosts.refuses(&origin) {
+                DisconnectReason::Origin.count(self.node.instrumenter().as_ref());
+                w.write_header(403);
                 return None;
             }
 
@@ -1809,9 +1817,9 @@ mod tests {
         assert_eq!(0, endpoint.app.sign_ins.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// The endpoint rejects no origin: a preflight from an origin that is not
-    /// allowed is answered 200 without `Access-Control-Allow-Origin`, and without
-    /// waiting for the body its headers announce.
+    /// A preflight from an origin that is not allowed is answered 200 without
+    /// `Access-Control-Allow-Origin` (the request it announces gets 403, D-203),
+    /// and without waiting for the body its headers announce.
     #[test]
     fn deviation_d096_a_preflight_is_answered_without_its_body() {
         let mut config = Config::new();
@@ -1835,6 +1843,40 @@ mod tests {
             let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
             (endpoint.addr, endpoint)
         });
+    }
+
+    /// Pins D-203 on SSE: a GET, and a POST with a `text/plain` body (which a
+    /// page sends without a preflight), from an origin `allowed_origins` does
+    /// not allow are answered 403 before sign-in, without waiting for the body.
+    /// Requests from an allowed origin, or with no `Origin`, stream as before.
+    #[test]
+    fn deviation_d203_a_request_from_a_disallowed_origin_is_refused() {
+        let mut config = Config::new();
+        config.allowed_origins = "https://a.example".into();
+        let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
+        let sign_ins = || endpoint.app.sign_ins.load(std::sync::atomic::Ordering::SeqCst);
+        for head in [
+            "GET /events?stream=s1 HTTP/1.1",
+            "POST /events HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nExpect: 100-continue",
+        ] {
+            let (mut stream, sent) =
+                endpoint.send(&format!("{head}\r\nOrigin: https://evil.example\r\nCookie: session=1"));
+            let resp = answered_without_the_body(&mut stream, sent);
+            assert_eq!(403, resp.status, "{head}");
+            assert_eq!(None, resp.header("access-control-allow-origin"), "{head}");
+        }
+        assert_eq!(0, sign_ins());
+        assert_eq!(0, endpoint.node.size());
+
+        for origin in ["Origin: https://a.example\r\n", ""] {
+            let (stream, _) = endpoint.send(&format!("GET /events?stream=s1 HTTP/1.1\r\n{origin}Cookie: session=1"));
+            let mut r = std::io::BufReader::new(stream);
+            let mut status = String::new();
+            std::io::BufRead::read_line(&mut r, &mut status).unwrap();
+            assert!(status.starts_with("HTTP/1.1 200"), "{origin:?}: {status}");
+            read_until(&mut r, "event: confirm_subscription");
+        }
+        assert_eq!(2, sign_ins());
     }
 
     /// Sign-in needs no body: a failed one is answered 401 without waiting for

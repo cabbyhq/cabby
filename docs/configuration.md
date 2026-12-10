@@ -194,6 +194,11 @@ headers from SSE, Durable Streams, and with `--http_broadcast_cors` the HTTP bro
 and the Pusher REST API. Empty, the default, allows every origin. `cors_hosts` under `[api]` takes the
 same entries for the API's CORS headers.
 
+A WebSocket upgrade, an SSE request or a Durable Streams read whose `Origin` the list does not
+allow gets `403 Forbidden`, before the application is called (deviation D-203). SSE and Durable
+Streams requests without `Origin`, as clients other than browsers send them, are served whatever
+the list says.
+
 A browser sends the user's cookies with a WebSocket connection whatever page opens it. If your
 application authenticates connections with cookies, as Rails applications usually do, a page on any
 site the user visits can then open a connection as that user, unless `allowed_origins` turns it
@@ -847,7 +852,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 
 | `reason` | The server refuses or closes the connection when |
 |---|---|
-| `origin` | the WebSocket handshake (Action Cable or Pusher) comes from an origin `--allowed_origins` does not allow; the client gets `403` |
+| `origin` | the WebSocket handshake (Action Cable or Pusher), the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
 | `max_conn` | the server refuses a WebSocket connection because it is at capacity (the `Try again later` close). No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
