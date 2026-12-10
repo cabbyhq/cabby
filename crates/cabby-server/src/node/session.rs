@@ -1196,6 +1196,8 @@ impl Session {
         if self.is_closed() {
             return;
         }
+        #[cfg(test)]
+        tests::pause_before_ping();
         let (interval, precision, native) = {
             let s = self.settings();
             (s.ping_interval, s.ping_precision.clone(), s.native_ping)
@@ -1209,7 +1211,17 @@ impl Session {
                 self.push_frame(Arc::new(frame));
                 Ok(())
             }
-            Ok(frame) => self.write_frame_with_deadline(&Arc::new(frame), deadline),
+            Ok(frame) => {
+                // Checked again under the write lock, which a closed session's
+                // disconnect message and close are written under or after: a
+                // ping that waited for another write while the session closed
+                // is not written after them.
+                let _w = lock(&self.write_lock);
+                if self.is_closed() {
+                    return;
+                }
+                self.write_data_locked(&Arc::new(frame), deadline)
+            }
             Err(e) => {
                 log_error!(self.logger(), "failed to encode ping message", "error" => e.0.clone());
                 Err(ConnectionError(e.0))
@@ -2226,20 +2238,23 @@ impl Session {
     fn write_frame_with_deadline(&self, frame: &Arc<SentFrame>, deadline: Instant) -> Result<(), ConnectionError> {
         match frame.frame_type {
             FrameType::Text | FrameType::Binary => {
-                let res = {
-                    let _w = lock(&self.write_lock);
-                    self.conn.write_frame(frame, deadline)
-                };
-                if res.is_ok() {
-                    self.metrics().counter_add(METRICS_DATA_SENT, frame.payload.len() as u64);
-                }
-                res
+                let _w = lock(&self.write_lock);
+                self.write_data_locked(frame, deadline)
             }
             FrameType::Close => {
                 self.conn.close(frame.close_code, &frame.close_reason);
                 Err(ConnectionError("closed".into()))
             }
         }
+    }
+
+    /// Writes a text or binary frame, with the write lock held.
+    fn write_data_locked(&self, frame: &Arc<SentFrame>, deadline: Instant) -> Result<(), ConnectionError> {
+        let res = self.conn.write_frame(frame, deadline);
+        if res.is_ok() {
+            self.metrics().counter_add(METRICS_DATA_SENT, frame.payload.len() as u64);
+        }
+        res
     }
 
     /// Restores identifiers, states, subscriptions and the Disconnect interest
@@ -2702,6 +2717,19 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Runs once when this thread next sends a ping, after the ping
+        /// found the session open (see `send_ping`).
+        static PING_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The pause point in [`Session::send_ping`].
+    pub(super) fn pause_before_ping() {
+        if let Some(pause) = PING_PAUSE.take() {
+            pause();
+        }
+    }
+
     type Callback = Box<dyn FnOnce() + Send>;
     /// Elapsed time, last timer id, pending timers (id, due, callback).
     type ClockState = (Duration, u64, Vec<(u64, Duration, Callback)>);
@@ -2857,6 +2885,37 @@ mod tests {
         clock.advance(Duration::from_secs(3));
         assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
         assert_eq!(1, clock.pending(), "one timer armed for the next ping");
+    }
+
+    /// A ping that found the session open, and was not written yet when the
+    /// session closed and wrote its disconnect message and close frame
+    /// (it waited for another write to a slow client), is not written after
+    /// them.
+    #[test]
+    fn a_ping_under_way_when_the_session_closes_is_not_written_after_its_disconnect() {
+        let clock = TestClock::new();
+        let (s, rx) = session(&clock, vec![SessionOption::PingInterval(Duration::from_secs(3))]);
+        let (paused_tx, paused) = channel();
+        let (go, go_rx) = channel::<()>();
+        let pinger = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                PING_PAUSE.set(Some(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    let _ = go_rx.recv();
+                })));
+                s.send_ping();
+            })
+        };
+        paused.recv_timeout(Duration::from_secs(5)).expect("the ping found the session open");
+
+        s.close_with_message(&DisconnectMessage::new(SLOW_CLIENT_REASON, true), SLOW_CLIENT_REASON);
+        assert_eq!(r#"{"type":"disconnect","reason":"too_slow","reconnect":true}"#, next(&rx));
+        assert_eq!("close:1000", next(&rx));
+        go.send(()).unwrap();
+        pinger.join().unwrap();
+        let after: Vec<String> = rx.try_iter().collect();
+        assert!(after.iter().all(|f| !f.contains(r#""type":"ping""#)), "written after the close: {after:?}");
     }
 
     /// A timer that fired is not stopped again when the next one is armed (on
