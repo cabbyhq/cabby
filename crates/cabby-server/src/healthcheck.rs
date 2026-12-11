@@ -2,9 +2,10 @@
 //! or curl. It sends `GET <health path>` to `<host>:<port>` and succeeds on a
 //! 200 response, over HTTPS when the server serves TLS (`ssl_cert` and
 //! `ssl_key` set; the certificate is not verified, as the probe reaches the
-//! server by its address, not by the names the certificate holds). The host, the port, the path
-//! and the TLS settings come from the variables the server's flags read
-//! (`CABBY_*`, then `ANYCABLE_*`); the probe can't see command-line flags.
+//! server by its address, not by the names the certificate holds). The host,
+//! the port, the path and the TLS settings come from the variables the
+//! server's flags read (`CABBY_*`, then `ANYCABLE_*`); the probe can't see
+//! command-line flags.
 //!
 //! The host (`CABBY_HOST`, then `ANYCABLE_HOST`) gives the addresses to try, in
 //! order, until one is healthy: `127.0.0.1` then `::1` when it is empty,
