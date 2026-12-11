@@ -37,9 +37,9 @@ Differences from the AnyCable Go server are listed by ID in
   reason: `origin`, `max_conn`, `auth_failed`, `too_slow`, `no_pong`, `invalid_frame`,
   `rate_limited`, `server_restart` or `remote`. All nine series exist from start-up, at 0, and no
   other appears; a connection counts once, for the first reason, and one the client closes or that
-  is lost does not count. `max_conn` has no source yet. StatsD sends the reason
-  as a tag after the default tags, or, without `--metrics_tags`, as the metric
-  `disconnects_total.<reason>`; the metrics log line names each series the same way (D-199,
+  is lost does not count. `max_conn` has no source yet. StatsD sends each reason as the metric
+  `disconnects_total.<reason>`, with the default tags as any metric, so adding a default tag keeps
+  the names; the metrics log line names each series the same way (D-199,
   [`docs/configuration.md`](docs/configuration.md#disconnect-metrics)).
 - `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under
   `[app]`, in seconds; Cabby-only, no `ANYCABLE_*` name) spreads the end of a shutdown: after
@@ -275,6 +275,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- StatsD default tags (`--metrics_tags`) holding a character that the `--statsd_tags_format`
+  uses to end a tag, the tags or the line (`|`, a line break, the tag separator; with `influxdb`
+  and `graphite` also `:`, a space and `=`) are sent with that character as `_`. Before, it was
+  sent as it was, and broke the packet (D-220).
 - At shutdown, the servers of `--api_port` and `--pusher_api_port` stop right after the main
   port's server, before the server closes the sessions left and stops its broker. Before, they
   stopped after the broker and pub/sub, so a request in between could reach a stopped node (D-201).

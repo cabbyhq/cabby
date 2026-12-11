@@ -950,10 +950,11 @@ its schedule (the long-poll interval, `--ds_sse_ttl`).
 In Prometheus each reason is one sample with the default tags and `reason`, labels sorted by name
 (`reason` replaces a default tag of that name):
 `anycable_go_disconnects_total{reason="no_pong"} 3`. StatsD sends a reason's count for the
-interval when it is not 0. With `--metrics_tags`, `reason` is a tag after the default tags (it
-replaces a default tag of that name), in the `--statsd_tags_format`
-(`disconnects_total:3|c|#env:prod,reason:no_pong` with `datadog`). Without `--metrics_tags`, no tag
-is sent: each reason is its own metric, `disconnects_total.<reason>` (`disconnects_total.no_pong:3|c`).
+interval when it is not 0, each reason as its own metric, `disconnects_total.<reason>`
+(`disconnects_total.no_pong:3|c`), with the default tags as any metric
+(`disconnects_total.no_pong:3|c|#env:prod` with `--metrics_tags=env:prod` and `datadog`): adding a
+default tag keeps the names. In a default tag, a character the `--statsd_tags_format` uses to end a
+tag, the tags or the line is sent as `_` (D-220).
 The metrics log line and a
 `--metrics_log_formatter` script name each reason `disconnects_total.<reason>`
 (`disconnects_total.no_pong=3`); `--metrics_log_filter=disconnects_total` keeps all nine.

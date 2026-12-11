@@ -57,16 +57,26 @@ struct TagFormat {
 }
 
 impl TagFormat {
-    /// Appends the tag `key`/`value` to `tags`, rendered tags in this format.
+    /// Appends the tag `key`/`value` to `tags`, rendered tags in this format,
+    /// each character that would end the tag in it sent as `_` (D-220).
     fn push(&self, tags: &mut String, key: &str, value: &str) {
         if tags.is_empty() {
             tags.push_str(self.first);
         } else {
             tags.push(self.other);
         }
-        tags.push_str(key);
+        tags.extend(key.chars().map(|c| if c == self.key_value || self.ends_tag(c) { '_' } else { c }));
         tags.push(self.key_value);
-        tags.push_str(value);
+        tags.extend(value.chars().map(|c| if self.ends_tag(c) { '_' } else { c }));
+    }
+
+    /// Whether `c` in a tag would end it: the line, the type and tags
+    /// separator `|`, the separator of tags; in the metric name (InfluxDB,
+    /// Graphite) also the value's `:`, a space and the key-value separator.
+    fn ends_tag(&self, c: char) -> bool {
+        matches!(c, '\n' | '\r' | '|')
+            || c == self.other
+            || (self.in_name && (matches!(c, ':' | ' ') || c == self.key_value))
     }
 }
 
@@ -123,8 +133,8 @@ struct Client {
     /// Pre-rendered default tags (with the leading separator), placed per
     /// the format's `in_name`.
     tags: String,
-    /// The format and the default tags, sorted; `None` without default tags.
-    tagged: Option<(TagFormat, Vec<(String, String)>)>,
+    /// Whether the default tags follow the metric name (see `TagFormat::in_name`).
+    in_name: bool,
     queue: mpsc::SyncSender<Vec<u8>>,
     /// Never sends; dropping it (with the queue) stops the sender thread.
     stop: mpsc::Sender<Infallible>,
@@ -298,7 +308,7 @@ impl StatsdWriter {
     /// Renders the interval's packets and queues them for the sender.
     fn queue_packets(&self, client: &Client, metrics: &Metrics) {
         let prefix = &self.config.prefix;
-        let in_name = client.tagged.as_ref().is_some_and(|(f, _)| f.in_name);
+        let in_name = client.in_name;
         let mut lines: Vec<String> = Vec::new();
         let mut line = |name: &str, tags: &str, value: i64, kind: &str| {
             let mut l = String::with_capacity(prefix.len() + name.len() + tags.len() + 24);
@@ -328,21 +338,9 @@ impl StatsdWriter {
         metrics.each_labeled_counter(&mut |c| {
             for (value, s) in c.series() {
                 let v = s.interval_value() as i64;
-                if v == 0 {
-                    continue;
-                }
-                match &client.tagged {
-                    // The label is a tag after the default tags, replacing a default tag of its name.
-                    Some((format, defaults)) => {
-                        let mut tags = String::new();
-                        for (k, t) in defaults.iter().filter(|(k, _)| k != c.label()) {
-                            format.push(&mut tags, k, t);
-                        }
-                        format.push(&mut tags, c.label(), value);
-                        line(c.name(), &tags, v, "c");
-                    }
-                    // No tags at all: the series is named as in the metrics log line.
-                    None => line(&format!("{}.{value}", c.name()), "", v, "c"),
+                // Named as in the metrics log line, with or without default tags (D-199).
+                if v != 0 {
+                    line(&format!("{}.{value}", c.name()), &client.tags, v, "c");
                 }
             }
         });
@@ -384,21 +382,21 @@ impl StatsdWriter {
 impl IntervalWriter for StatsdWriter {
     fn run(&self, interval: u64) -> Result<(), MetricsError> {
         let mut rendered = String::new();
-        let mut tagged = None;
+        let mut in_name = false;
         if let Some(tags) = &self.tags {
             let format = resolve_tag_format(&self.config.tag_format)?;
             // Upstream passes a Go map (random order); sorted here.
-            let mut sorted: Vec<_> = tags.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut sorted: Vec<_> = tags.iter().collect();
             sorted.sort();
-            for (k, v) in &sorted {
+            for (k, v) in sorted {
                 format.push(&mut rendered, k, v);
             }
-            tagged = (!sorted.is_empty()).then_some((format, sorted));
+            in_name = format.in_name;
         }
         let started = self.client.start(|| {
             let lost = Arc::new(AtomicU64::new(0));
             let SenderHandles { queue, stop, connected, finished } = self.start_sender(&lost)?;
-            Ok(Box::new(Client { tags: rendered, tagged, queue, stop, lost, connected, finished }))
+            Ok(Box::new(Client { tags: rendered, in_name, queue, stop, lost, connected, finished }))
         })?;
         if !started {
             // Stopped already: the metrics are shutting down.
@@ -749,12 +747,12 @@ mod tests {
         w.stop();
     }
 
-    /// The series of a labeled counter are sent with the counter's label as a
-    /// tag after the default tags, in each tag format, replacing a default tag
-    /// of the label's name; a series with nothing in the interval is not sent,
-    /// as a counter is not (D-199).
+    /// The series of a labeled counter keep their name, `<name>.<value>`,
+    /// with default tags as without: the default tags follow it in each tag
+    /// format, a default tag of the label's name included; a series with
+    /// nothing in the interval is not sent, as a counter is not (D-199).
     #[test]
-    fn deviation_d199_labeled_counters_are_sent_with_their_label_as_a_tag() {
+    fn deviation_d199_labeled_counters_keep_their_name_with_default_tags() {
         let m = Metrics::new(Vec::new(), 0);
         m.register_labeled_counter("disconnects_total", "", "reason", &["origin", "no_pong"]);
         m.labeled_counter_increment("disconnects_total", "no_pong");
@@ -764,17 +762,36 @@ mod tests {
         };
         let env = tags(&[("env", "prod")]);
         let cases = [
-            ("datadog", env.clone(), "anycable_go.disconnects_total:2|c|#env:prod,reason:no_pong\n"),
-            ("influxdb", env.clone(), "anycable_go.disconnects_total,env=prod,reason=no_pong:2|c\n"),
-            ("graphite", env, "anycable_go.disconnects_total;env=prod;reason=no_pong:2|c\n"),
+            ("datadog", env.clone(), "anycable_go.disconnects_total.no_pong:2|c|#env:prod\n"),
+            ("influxdb", env.clone(), "anycable_go.disconnects_total.no_pong,env=prod:2|c\n"),
+            ("graphite", env, "anycable_go.disconnects_total.no_pong;env=prod:2|c\n"),
             (
                 "datadog",
                 tags(&[("env", "prod"), ("reason", "default"), ("zone", "a")]),
-                "anycable_go.disconnects_total:2|c|#env:prod,zone:a,reason:no_pong\n",
+                "anycable_go.disconnects_total.no_pong:2|c|#env:prod,reason:default,zone:a\n",
             ),
         ];
         for (format, tags, want) in cases {
             assert_eq!(Some(want.to_owned()), sent_once(format, tags, &m), "{format}");
+        }
+    }
+
+    /// Pins D-220: a character of a default tag that would end the tag, the
+    /// tags, the metric name or the line in the tag format is sent as `_`;
+    /// the others are sent as they are.
+    #[test]
+    fn deviation_d220_default_tags_are_escaped_per_tag_format() {
+        let m = Metrics::new(Vec::new(), 0);
+        m.register_counter("clients_total", "");
+        m.counter_increment("clients_total");
+        let tags = Some(StringMap::from([("k:e=y".to_owned(), "a|b,c d:e=f;g\nh#é".to_owned())]));
+        let cases = [
+            ("datadog", "anycable_go.clients_total:1|c|#k_e=y:a_b_c d:e=f;g_h#é\n"),
+            ("influxdb", "anycable_go.clients_total,k_e_y=a_b_c_d_e_f;g_h#é:1|c\n"),
+            ("graphite", "anycable_go.clients_total;k_e_y=a_b,c_d_e_f_g_h#é:1|c\n"),
+        ];
+        for (format, want) in cases {
+            assert_eq!(Some(want.to_owned()), sent_once(format, tags.clone(), &m), "{format}");
         }
     }
 
