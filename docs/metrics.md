@@ -93,7 +93,7 @@ With `--norpc` none of these exists. No RPC latency metric is exported.
 | `restored_sessions_total` | counter | sessions | Sessions restored from the session cache |
 | `failed_session_restores_total` | counter | sessions | Restores asked for that did not happen |
 | `failed_session_restores_revocation_store_total` | counter | sessions | Of those, restores refused because the broker could not tell its remote disconnects |
-| `failed_revocation_writes_total` | counter | writes | Writes of a remote disconnect to the broker that failed, each after one more attempt: the HTTP broadcast endpoint's, and each server's own as it handles the command, so one disconnect counts once per path on each server |
+| `failed_revocation_writes_total` | counter | writes | Writes of a remote disconnect to the broker that failed, each after one more attempt: the HTTP broadcast endpoint's and the API's, and each server's own as it handles the command, so one disconnect counts once per path on each server |
 
 Details in [Recovery metrics](configuration.md#recovery-metrics).
 

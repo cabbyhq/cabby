@@ -20,7 +20,7 @@ Set the job name in `CabbyDown` to your scrape job's. With `--metrics_namespace=
 |---|---|---|
 | `CabbyDown` | the scrape fails for 2 min | critical |
 | `CabbyClientsDroppedToZero` | no clients for 5 min, after an average of at least 10 over the hour before (clears about an hour later) | warning |
-| `CabbyRpcErrorRate` | over 5% of RPC calls fail for 5 min, more than 5 of them | critical |
+| `CabbyRpcErrorRate` | over 5% of RPC calls fail for 5 min, 5 or more of them | critical |
 | `CabbyRpcWaitTimeouts` | calls keep timing out waiting for an `--rpc_concurrency` slot, 10 min | warning |
 | `CabbyDisconnectSpike` | over 1/s disconnects for one reason, 10 min (`server_restart`, `remote` excluded) | warning |
 | `CabbySlowClientDisconnects` | over 0.1/s disconnects for `--ws_max_pending_size` for 10 min | warning |

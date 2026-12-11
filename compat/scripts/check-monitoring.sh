@@ -2,8 +2,8 @@
 # Checks docs/monitoring: the alert rules with promtool (`check rules`, then the unit tests in
 # alerts.test.yml), the Grafana dashboard's expressions with promtool and its structure with
 # jq. promtool comes from the pinned Prometheus release, checksum-verified, kept in
-# target/tools. Needs curl, jq, tar and sha256sum or shasum. That every metric they use is exported is checked by a cabby-server unit
-# test (`metrics_docs_tests`).
+# target/tools. Needs curl, jq, tar and sha256sum or shasum. That every metric they use is
+# exported is checked by a cabby-server unit test (`metrics_docs_tests`).
 set -euo pipefail
 version=3.16.0
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -23,10 +23,11 @@ esac
 name="prometheus-${version}.${os}-${arch}"
 tools="${root}/target/tools"
 promtool="${tools}/${name}/promtool"
-# Downloaded and extracted in a temporary directory, removed on exit; promtool is moved into
-# place only once verified, so an interrupted run leaves nothing half-written behind.
-tmp="${TMPDIR:-/tmp}"
-work="$(mktemp -d "${tmp%/}/check-monitoring.XXXXXX")"
+# Downloaded and extracted in a temporary directory under target/tools (same file system, so
+# the final move is atomic), removed on exit; promtool is moved into place only once verified,
+# so an interrupted run leaves nothing half-written behind.
+mkdir -p "${tools}"
+work="$(mktemp -d "${tools}/.work.XXXXXX")"
 trap 'rm -rf "${work}"' EXIT
 if [ ! -x "${promtool}" ]; then
   tarball="${work}/${name}.tar.gz"

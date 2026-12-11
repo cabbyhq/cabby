@@ -206,18 +206,19 @@ tests:
               summary: "Cabby a is not scraped"
               description: "The /metrics scrape has failed for 2 minutes."
 
-  # Wait timeouts and SQLite write errors that go on fire after 10 minutes; a burst of two,
-  # 15 s apart, does not fire at all (it would have with 5 minutes of `for`).
+  # Wait timeouts and SQLite write errors that go on fire after 10 minutes. Two errors 120 s
+  # apart (first seen at 2m15s and 4m15s) keep increase() above 0 for over 6 minutes: with 5 minutes of
+  # `for` they would fire by 8m; with 10 they never do.
   - interval: 15s
     input_series:
       - series: 'anycable_go_rpc_wait_timeout_total{instance="a"}'
         values: '0+1x80'
       - series: 'anycable_go_rpc_wait_timeout_total{instance="b"}'
-        values: '0x8 1 2x71'
+        values: '0x8 1x7 2x64'
       - series: 'anycable_go_sqlite_write_errors_total{instance="a"}'
         values: '0+1x80'
       - series: 'anycable_go_sqlite_write_errors_total{instance="b"}'
-        values: '0x8 1 2x71'
+        values: '0x8 1x7 2x64'
     alert_rule_test:
       - eval_time: 8m
         alertname: CabbyRpcWaitTimeouts
