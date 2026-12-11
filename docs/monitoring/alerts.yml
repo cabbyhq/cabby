@@ -18,24 +18,26 @@ groups:
           description: "The /metrics scrape has failed for 2 minutes."
 
       # Clients all gone: had at least 10 on average over the hour before, none for 5 minutes.
+      # It clears once that hour's average falls under 10 (about an hour later). A small site
+      # whose traffic drops to 0 at night may see it then: raise the floor of 10 to suit.
       - alert: CabbyClientsDroppedToZero
         expr: |
           anycable_go_clients_num == 0
             and avg_over_time(anycable_go_clients_num[1h] offset 10m) >= 10
         for: 5m
         labels:
-          severity: critical
+          severity: warning
         annotations:
           summary: "Cabby {{ $labels.instance }} has no clients"
           description: "clients_num has been 0 for 5 minutes after averaging at least 10 over the previous hour."
 
-      # More than 5% of RPC calls fail (after their retries) for 5 minutes, with at least
-      # 0.1 calls/s so a single failure on an idle server does not page.
+      # More than 5% of RPC calls fail (after their retries) for 5 minutes, and at least 5
+      # failed in the last 5 minutes, so a single failure on a quiet server does not page.
       - alert: CabbyRpcErrorRate
         expr: |
           rate(anycable_go_rpc_error_total[5m])
             / rate(anycable_go_rpc_call_total[5m]) > 0.05
-          and rate(anycable_go_rpc_call_total[5m]) > 0.1
+          and increase(anycable_go_rpc_error_total[5m]) >= 5
         for: 5m
         labels:
           severity: critical
@@ -66,8 +68,9 @@ groups:
           summary: "Cabby {{ $labels.instance }}: {{ $value | humanize }}/s disconnects for {{ $labels.reason }}"
           description: "disconnects_total{reason=\"{{ $labels.reason }}\"} above 1/s for 10 minutes."
 
-      # Sessions closed for falling behind, more than 1 every 10 s for 10 minutes: clients on
-      # slow links, or more broadcast traffic than they can take.
+      # Sessions closed for falling --ws_max_pending_size behind, more than 1 every 10 s for 10
+      # minutes: clients on slow links, or more broadcast traffic than they can take. Write
+      # timeouts are not in this counter; disconnects_total{reason="too_slow"} has both.
       - alert: CabbySlowClientDisconnects
         expr: rate(anycable_go_disconnected_slow_clients_total[5m]) > 0.1
         for: 10m
@@ -116,6 +119,17 @@ groups:
           summary: "Cabby {{ $labels.instance }}: Redis broker reconnects repeatedly"
           description: "redis_broker_reconnects_total rose by more than 3 in 10 minutes."
 
+      # Redis broker: operations keep failing (timeouts included), however few. Errors are
+      # counted per operation, so a quiet node in an outage shows few of them.
+      - alert: CabbyRedisBrokerFailing
+        expr: increase(anycable_go_redis_broker_errors_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Redis broker operations keep failing"
+          description: "redis_broker_errors_total has risen in every 5-minute window for 10 minutes."
+
       # Redis broker: operations fail (timeouts included) more than once every 10 s.
       - alert: CabbyRedisBrokerErrors
         expr: rate(anycable_go_redis_broker_errors_total[5m]) > 0.1
@@ -134,6 +148,18 @@ groups:
         annotations:
           summary: "Cabby {{ $labels.instance }}: Postgres reconnects repeatedly"
           description: "postgres_reconnects_total rose by more than 3 in 10 minutes."
+
+      # Postgres: operations keep failing, however few. A Postgres that stays down gives an
+      # error every 30 s at most (the reconnect back-off), and postgres_reconnects_total only
+      # moves once a reconnect succeeds.
+      - alert: CabbyPostgresFailing
+        expr: increase(anycable_go_postgres_errors_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Postgres operations keep failing"
+          description: "postgres_errors_total has risen in every 5-minute window for 10 minutes."
 
       # Postgres: operations fail more than once every 10 s.
       - alert: CabbyPostgresErrors
@@ -156,13 +182,22 @@ groups:
           summary: "Cabby {{ $labels.instance }}: Postgres pub/sub messages lost"
           description: "postgres_unpublished_total or postgres_dropped_total increased in the last 10 minutes."
 
-      # SQLite broker: a batch write failed, or writes were dropped on queue overflow.
-      - alert: CabbySqliteWritesLost
-        expr: |
-          increase(anycable_go_sqlite_write_errors_total[10m]) > 0
-            or increase(anycable_go_sqlite_dropped_total[10m]) > 0
+      # SQLite broker: batch writes keep failing. A failed batch is kept and retried, so
+      # nothing is lost yet, but the queue grows meanwhile.
+      - alert: CabbySqliteWriteErrors
+        expr: increase(anycable_go_sqlite_write_errors_total[5m]) > 0
+        for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Cabby {{ $labels.instance }}: SQLite broker writes lost"
-          description: "sqlite_write_errors_total or sqlite_dropped_total increased in the last 10 minutes."
+          summary: "Cabby {{ $labels.instance }}: SQLite broker batch writes fail"
+          description: "sqlite_write_errors_total has risen for 5 minutes: check the disk."
+
+      # SQLite broker: writes dropped because the queue was full; those writes are lost.
+      - alert: CabbySqliteWritesDropped
+        expr: increase(anycable_go_sqlite_dropped_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: SQLite broker writes dropped"
+          description: "sqlite_dropped_total increased in the last 10 minutes."

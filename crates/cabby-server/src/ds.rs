@@ -1348,7 +1348,10 @@ pub fn ds_handler(
     let allowed_hosts = AllowedOrigins::new(&config.allowed_origins);
 
     if let Some(m) = &metrics {
-        m.register_counter(METRICS_REQUESTS_TOTAL, "The total number of durable streams HEAD/GET requests");
+        m.register_counter(
+            METRICS_REQUESTS_TOTAL,
+            "The total number of durable streams GET reads that passed authorization (HEAD is not counted)",
+        );
         m.register_counter(METRICS_POLL_TOTAL, "The total number of durable streams long-poll requests");
         m.register_counter(METRICS_SSE_TOTAL, "The total number of durable streams SSE requests");
         m.register_gauge(METRICS_POLL_NUM, "The number of active durable streams long-poll clients");

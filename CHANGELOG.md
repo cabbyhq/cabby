@@ -303,6 +303,8 @@ Differences from the AnyCable Go server are listed by ID in
 - `cabby-healthcheck` sends its `GET` over HTTPS, without verifying the certificate, when
   `CABBY_SSL_CERT` and `CABBY_SSL_KEY` are set, and succeeds on a `200` only, so it fails during
   `--shutdown_delay`, when the health endpoint answers `503` (D-201).
+- The Prometheus help text of `ds_requests_total` says what it counts: Durable Streams GET reads
+  that passed authorization.
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
   list that has any, read as the URL is: an entry without a scheme (`tok@h1:4222`) as a `nats://`

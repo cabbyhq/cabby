@@ -61,15 +61,37 @@
       },
       {
         "type": "query",
+        "name": "job",
+        "label": "Job",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(${namespace}_clients_num, job)",
+        "query": {
+          "query": "label_values(${namespace}_clients_num, job)",
+          "refId": "job"
+        },
+        "current": {},
+        "hide": 0,
+        "refresh": 2,
+        "regex": "",
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true
+      },
+      {
+        "type": "query",
         "name": "instance",
         "label": "Instance",
         "datasource": {
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "definition": "label_values(${namespace}_clients_num, instance)",
+        "definition": "label_values(${namespace}_clients_num{job=~\"$job\"}, instance)",
         "query": {
-          "query": "label_values(${namespace}_clients_num, instance)",
+          "query": "label_values(${namespace}_clients_num{job=~\"$job\"}, instance)",
           "refId": "instance"
         },
         "current": {},
@@ -143,7 +165,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(${namespace}_clients_num{instance=~\"$instance\"})",
+          "expr": "sum(${namespace}_clients_num{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": true
         }
@@ -195,7 +217,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(${namespace}_clients_uniq_num{instance=~\"$instance\"})",
+          "expr": "sum(${namespace}_clients_uniq_num{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": true
         }
@@ -247,7 +269,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(${namespace}_broadcast_streams_num{instance=~\"$instance\"})",
+          "expr": "sum(${namespace}_broadcast_streams_num{job=~\"$job\", instance=~\"$instance\"})",
           "legendFormat": "",
           "range": true
         }
@@ -299,7 +321,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(${namespace}_server_msg_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum(rate(${namespace}_server_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "",
           "range": true
         }
@@ -351,7 +373,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(${namespace}_rpc_call_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum(rate(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "",
           "range": true
         }
@@ -361,7 +383,7 @@
       "type": "stat",
       "id": 7,
       "title": "RPC errors",
-      "description": "rpc_error_total / rpc_call_total",
+      "description": "rpc_error_total / rpc_call_total (0 when there are no calls)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -403,7 +425,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(${namespace}_rpc_error_total{instance=~\"$instance\"}[$__rate_interval])) / sum(rate(${namespace}_rpc_call_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum(rate(${namespace}_rpc_error_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) / (sum(rate(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) > 0) or vector(0)",
           "legendFormat": "",
           "range": true
         }
@@ -472,7 +494,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_clients_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_clients_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "sessions {{instance}}",
           "range": true
         },
@@ -482,7 +504,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_clients_uniq_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_clients_uniq_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "unique {{instance}}",
           "range": true
         }
@@ -538,7 +560,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_broadcast_streams_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_broadcast_streams_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "{{instance}}",
           "range": true
         }
@@ -594,7 +616,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_sse_clients_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_sse_clients_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "SSE {{instance}}",
           "range": true
         },
@@ -604,7 +626,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_ds_poll_clients_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_ds_poll_clients_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "DS long-poll {{instance}}",
           "range": true
         },
@@ -614,7 +636,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_ds_sse_clients_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_ds_sse_clients_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "DS SSE {{instance}}",
           "range": true
         }
@@ -624,7 +646,7 @@
       "type": "timeseries",
       "id": 12,
       "title": "Durable Streams requests",
-      "description": "With --ds only.",
+      "description": "With --ds only. GET reads that passed authorization; HEAD is not counted.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -670,8 +692,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_ds_requests_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "HEAD/GET {{instance}}",
+          "expr": "rate(${namespace}_ds_requests_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "GET {{instance}}",
           "range": true
         },
         {
@@ -680,7 +702,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_ds_poll_requests_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_ds_poll_requests_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "long-poll {{instance}}",
           "range": true
         },
@@ -690,7 +712,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_ds_sse_requests_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_ds_sse_requests_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "SSE {{instance}}",
           "range": true
         }
@@ -759,7 +781,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (reason) (rate(${namespace}_disconnects_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "expr": "sum by (reason) (rate(${namespace}_disconnects_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{reason}}",
           "range": true
         }
@@ -768,8 +790,8 @@
     {
       "type": "timeseries",
       "id": 15,
-      "title": "Rejections and failed authentications",
-      "description": "rejected_clients_total (refused before a session), failed_auths_total, disconnected_slow_clients_total.",
+      "title": "Rejections, failed authentications, discarded Disconnect calls",
+      "description": "rejected_clients_total (refused before a session), failed_auths_total (refused by the application), disconnected_slow_clients_total (over --ws_max_pending_size), disconnect_queue_discarded_total.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -815,7 +837,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rejected_clients_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rejected_clients_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "rejected {{instance}}",
           "range": true
         },
@@ -825,7 +847,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_failed_auths_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_failed_auths_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "failed auth {{instance}}",
           "range": true
         },
@@ -835,8 +857,18 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_disconnected_slow_clients_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_disconnected_slow_clients_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "slow clients {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_disconnect_queue_discarded_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Disconnect calls discarded {{instance}}",
           "range": true
         }
       ]
@@ -845,7 +877,7 @@
       "type": "timeseries",
       "id": 16,
       "title": "Disconnect queue",
-      "description": "Disconnect calls waiting (disconnect_queue_size) and dropped (disconnect_queue_discarded_total).",
+      "description": "Disconnect calls waiting in the rate-limited queue (disconnect_queue_size).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -891,18 +923,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_disconnect_queue_size{instance=~\"$instance\"}",
-          "legendFormat": "queued {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "increase(${namespace}_disconnect_queue_discarded_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "discarded {{instance}}",
+          "expr": "${namespace}_disconnect_queue_size{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "range": true
         }
       ]
@@ -924,7 +946,7 @@
       "type": "timeseries",
       "id": 18,
       "title": "Client messages",
-      "description": "Received (client_msg_total) and not recognized (failed_client_msg_total).",
+      "description": "Received (client_msg_total) and not decoded or handled, per-connection limits included (failed_client_msg_total).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -970,7 +992,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_client_msg_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_client_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "received {{instance}}",
           "range": true
         },
@@ -980,8 +1002,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_failed_client_msg_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "unrecognized {{instance}}",
+          "expr": "rate(${namespace}_failed_client_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "failed {{instance}}",
           "range": true
         }
       ]
@@ -1036,7 +1058,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_server_msg_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_server_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "sent {{instance}}",
           "range": true
         },
@@ -1046,7 +1068,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_failed_server_msg_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_failed_server_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "failed {{instance}}",
           "range": true
         },
@@ -1056,7 +1078,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_timeout_server_msg_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_timeout_server_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "write timeout {{instance}}",
           "range": true
         }
@@ -1112,7 +1134,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_data_sent_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_data_sent_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "sent {{instance}}",
           "range": true
         },
@@ -1122,7 +1144,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_data_rcvd_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_data_rcvd_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "received {{instance}}",
           "range": true
         }
@@ -1178,7 +1200,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_publications_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_publications_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "publications {{instance}}",
           "range": true
         },
@@ -1188,7 +1210,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_broadcast_msg_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_broadcast_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "pub/sub {{instance}}",
           "range": true
         },
@@ -1198,7 +1220,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_remote_commands_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_remote_commands_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "remote commands {{instance}}",
           "range": true
         },
@@ -1208,7 +1230,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_failed_broadcast_msg_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_failed_broadcast_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "unrecognized {{instance}}",
           "range": true
         }
@@ -1277,7 +1299,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_call_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "calls {{instance}}",
           "range": true
         },
@@ -1287,7 +1309,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_error_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_error_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "errors {{instance}}",
           "range": true
         },
@@ -1297,7 +1319,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_canceled_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_canceled_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "canceled {{instance}}",
           "range": true
         }
@@ -1353,7 +1375,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_error_total{instance=~\"$instance\"}[$__rate_interval]) / rate(${namespace}_rpc_call_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_error_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]) / (rate(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval]) > 0)",
           "legendFormat": "{{instance}}",
           "range": true
         }
@@ -1409,7 +1431,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_timeout_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_timeout_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "timeouts {{instance}}",
           "range": true
         },
@@ -1419,7 +1441,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_retries_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_retries_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "retries {{instance}}",
           "range": true
         },
@@ -1429,7 +1451,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_rpc_wait_timeout_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_rpc_wait_timeout_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "wait timeouts {{instance}}",
           "range": true
         }
@@ -1438,8 +1460,8 @@
     {
       "type": "timeseries",
       "id": 26,
-      "title": "RPC pending calls and gRPC connections",
-      "description": "rpc_pending_num; grpc_active_conn_num with gRPC only.",
+      "title": "RPC calls waiting for a slot",
+      "description": "rpc_pending_num: calls waiting for an --rpc_concurrency slot.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1485,25 +1507,71 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_rpc_pending_num{instance=~\"$instance\"}",
-          "legendFormat": "pending {{instance}}",
+          "expr": "${namespace}_rpc_pending_num{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 27,
+      "title": "gRPC connections",
+      "description": "grpc_active_conn_num: HTTP/2 connections to the application, gRPC only.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 73
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
         },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
         {
-          "refId": "B",
+          "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_grpc_active_conn_num{instance=~\"$instance\"}",
-          "legendFormat": "gRPC connections {{instance}}",
+          "expr": "${namespace}_grpc_active_conn_num{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
           "range": true
         }
       ]
     },
     {
       "type": "row",
-      "id": 27,
+      "id": 28,
       "title": "History and session recovery",
       "collapsed": false,
       "panels": [],
@@ -1511,166 +1579,14 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 73
+        "y": 81
       }
     },
     {
       "type": "timeseries",
-      "id": 28,
+      "id": 29,
       "title": "History",
       "description": "History requests, rejected ones, messages sent from history.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 74
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_history_requests_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "requests {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_rejected_history_requests_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "rejected {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_history_msg_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "messages {{instance}}",
-          "range": true
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "id": 29,
-      "title": "Session restores",
-      "description": "Restored sessions, failed restores, and of those the ones the broker could not check.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 74
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ops",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_restored_sessions_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "restored {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_failed_session_restores_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "failed {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_failed_session_restores_revocation_store_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "broker unavailable {{instance}}",
-          "range": true
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "id": 30,
-      "title": "Remote disconnect write failures",
-      "description": "failed_revocation_writes_total: any increase needs attention.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1683,7 +1599,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "ops",
           "min": 0,
           "custom": {
             "drawStyle": "line",
@@ -1716,7 +1632,159 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "increase(${namespace}_failed_revocation_writes_total{instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "rate(${namespace}_history_requests_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "requests {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_rejected_history_requests_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "rejected {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_history_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "messages {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 30,
+      "title": "Session restores",
+      "description": "Restored sessions, failed restores, and of those the ones the broker could not check.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 82
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_restored_sessions_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "restored {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_failed_session_restores_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "failed {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_failed_session_restores_revocation_store_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "broker unavailable {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 31,
+      "title": "Remote disconnect write failures",
+      "description": "failed_revocation_writes_total: any rise needs attention.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 90
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_failed_revocation_writes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "{{instance}}",
           "range": true
         }
@@ -1724,7 +1792,7 @@
     },
     {
       "type": "row",
-      "id": 31,
+      "id": 32,
       "title": "Brokers",
       "collapsed": false,
       "panels": [],
@@ -1732,12 +1800,12 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 90
+        "y": 98
       }
     },
     {
       "type": "timeseries",
-      "id": 32,
+      "id": 33,
       "title": "Redis broker errors",
       "description": "With --broker=redis only.",
       "datasource": {
@@ -1748,234 +1816,6 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 91
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_redis_broker_errors_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "errors {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_redis_broker_timeouts_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "timeouts {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "increase(${namespace}_redis_broker_reconnects_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "reconnects {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "D",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "increase(${namespace}_redis_broker_epoch_rotations_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "epoch rotations {{instance}}",
-          "range": true
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "id": 33,
-      "title": "Redis broker last operation",
-      "description": "redis_broker_operation_ms: duration of the last operation.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 91
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ms",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "${namespace}_redis_broker_operation_ms{instance=~\"$instance\"}",
-          "legendFormat": "{{instance}}",
-          "range": true
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "id": 34,
-      "title": "Postgres errors and losses",
-      "description": "With a Postgres broker, pub/sub or broadcast adapter only.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 99
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_postgres_errors_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "errors {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "increase(${namespace}_postgres_reconnects_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "reconnects {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "C",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_postgres_unpublished_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "unpublished {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "D",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_postgres_dropped_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dropped {{instance}}",
-          "range": true
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "id": 35,
-      "title": "Postgres throughput",
-      "description": "Overflow-table messages, claimed outbox broadcasts, retried broadcasts.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
         "y": 99
       },
       "fieldConfig": {
@@ -2013,8 +1853,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_postgres_spillover_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "spillover {{instance}}",
+          "expr": "rate(${namespace}_redis_broker_errors_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "errors {{instance}}",
           "range": true
         },
         {
@@ -2023,8 +1863,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_postgres_claimed_broadcasts_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "claimed {{instance}}",
+          "expr": "rate(${namespace}_redis_broker_timeouts_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "timeouts {{instance}}",
           "range": true
         },
         {
@@ -2033,17 +1873,27 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_postgres_broadcast_retries_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "retries {{instance}}",
+          "expr": "rate(${namespace}_redis_broker_reconnects_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "reconnects {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_redis_broker_epoch_rotations_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "epoch rotations {{instance}}",
           "range": true
         }
       ]
     },
     {
       "type": "timeseries",
-      "id": 36,
-      "title": "Postgres last operation",
-      "description": "postgres_query_ms: duration of the last operation.",
+      "id": 34,
+      "title": "Redis broker last operation",
+      "description": "redis_broker_operation_ms: duration of the last operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2051,8 +1901,8 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 0,
-        "y": 107
+        "x": 12,
+        "y": 99
       },
       "fieldConfig": {
         "defaults": {
@@ -2089,7 +1939,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_postgres_query_ms{instance=~\"$instance\"}",
+          "expr": "${namespace}_redis_broker_operation_ms{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "{{instance}}",
           "range": true
         }
@@ -2097,9 +1947,9 @@
     },
     {
       "type": "timeseries",
-      "id": 37,
-      "title": "SQLite broker",
-      "description": "With --broker=sqlite only: queue, write errors and drops.",
+      "id": 35,
+      "title": "Postgres errors and losses",
+      "description": "With a Postgres broker, pub/sub or broadcast adapter only.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2107,12 +1957,12 @@
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
+        "x": 0,
         "y": 107
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "ops",
           "min": 0,
           "custom": {
             "drawStyle": "line",
@@ -2145,8 +1995,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_sqlite_queue_size{instance=~\"$instance\"}",
-          "legendFormat": "queued {{instance}}",
+          "expr": "rate(${namespace}_postgres_errors_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "errors {{instance}}",
           "range": true
         },
         {
@@ -2155,8 +2005,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_sqlite_write_errors_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "write errors {{instance}}",
+          "expr": "rate(${namespace}_postgres_reconnects_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "reconnects {{instance}}",
           "range": true
         },
         {
@@ -2165,8 +2015,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_sqlite_dropped_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dropped {{instance}}",
+          "expr": "rate(${namespace}_postgres_unpublished_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "unpublished {{instance}}",
           "range": true
         },
         {
@@ -2175,37 +2025,93 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_sqlite_dropped_history_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dropped history {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "E",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_sqlite_dropped_session_touch_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dropped touches {{instance}}",
-          "range": true
-        },
-        {
-          "refId": "F",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "rate(${namespace}_sqlite_dropped_session_commit_total{instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dropped commits {{instance}}",
+          "expr": "rate(${namespace}_postgres_dropped_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "dropped {{instance}}",
           "range": true
         }
       ]
     },
     {
       "type": "timeseries",
-      "id": 38,
-      "title": "SQLite last batch write",
-      "description": "sqlite_batch_write_ms: duration of the last batch write.",
+      "id": 36,
+      "title": "Postgres throughput",
+      "description": "Overflow-table messages, claimed outbox broadcasts, retried broadcasts.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 107
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_postgres_spillover_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "spillover {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_postgres_claimed_broadcasts_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "claimed {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_postgres_broadcast_retries_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "retries {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 37,
+      "title": "Postgres last operation",
+      "description": "postgres_query_ms: duration of the last operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2251,76 +2157,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_sqlite_batch_write_ms{instance=~\"$instance\"}",
-          "legendFormat": "{{instance}}",
-          "range": true
-        }
-      ]
-    },
-    {
-      "type": "row",
-      "id": 39,
-      "title": "Process",
-      "collapsed": false,
-      "panels": [],
-      "gridPos": {
-        "h": 1,
-        "w": 24,
-        "x": 0,
-        "y": 123
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 40,
-      "title": "Memory (RSS)",
-      "description": "mem_sys_bytes: resident set size, Linux only.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 124
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "min": 0,
-          "custom": {
-            "drawStyle": "line",
-            "lineWidth": 1,
-            "fillOpacity": 10,
-            "showPoints": "never",
-            "stacking": {
-              "mode": "none",
-              "group": "A"
-            }
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "${namespace}_mem_sys_bytes{instance=~\"$instance\"}",
+          "expr": "${namespace}_postgres_query_ms{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "{{instance}}",
           "range": true
         }
@@ -2328,9 +2165,9 @@
     },
     {
       "type": "timeseries",
-      "id": 41,
-      "title": "Threads",
-      "description": "goroutines_num: OS threads of the process, Linux only.",
+      "id": 38,
+      "title": "SQLite queue",
+      "description": "With --broker=sqlite only: writes waiting to be persisted (sqlite_queue_size).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2339,7 +2176,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 124
+        "y": 115
       },
       "fieldConfig": {
         "defaults": {
@@ -2376,7 +2213,284 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "${namespace}_goroutines_num{instance=~\"$instance\"}",
+          "expr": "${namespace}_sqlite_queue_size{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 39,
+      "title": "SQLite write errors and drops",
+      "description": "Failed batch writes (kept and retried) and writes dropped on queue overflow.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 123
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_sqlite_write_errors_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "write errors (retried) {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_sqlite_dropped_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "dropped {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_sqlite_dropped_history_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "dropped history {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_sqlite_dropped_session_touch_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "dropped touches {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_sqlite_dropped_session_commit_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "dropped commits {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 40,
+      "title": "SQLite last batch write",
+      "description": "sqlite_batch_write_ms: duration of the last batch write.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 123
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "${namespace}_sqlite_batch_write_ms{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 41,
+      "title": "Process",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 131
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 42,
+      "title": "Memory (RSS)",
+      "description": "mem_sys_bytes: resident set size, Linux only.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 132
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "${namespace}_mem_sys_bytes{job=~\"$job\", instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 43,
+      "title": "Threads",
+      "description": "goroutines_num: OS threads of the process, Linux only.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 132
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "${namespace}_goroutines_num{job=~\"$job\", instance=~\"$instance\"}",
           "legendFormat": "{{instance}}",
           "range": true
         }

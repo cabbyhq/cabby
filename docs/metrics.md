@@ -15,8 +15,8 @@ There are no histograms. A ready-made Grafana dashboard and Prometheus alert rul
 - The prefix is `anycable_go`; `--metrics_namespace=cabby` makes it `cabby`
   ([Metrics names](configuration.md#metrics-names)). `--statsd_prefix` replaces the StatsD one.
 - `--metrics_tags` adds its tags to every series (Prometheus labels, StatsD tags).
-- StatsD sends a counter's increase over the interval (`|c`, skipped when 0) and a gauge's value
-  (`|g`).
+- StatsD and the log line give a counter's increase over the interval (StatsD skips a 0) and a
+  gauge's value.
 - The tables below give names without the prefix.
 
 ## Connections
@@ -32,7 +32,7 @@ which move as clients come and go.
 | `sse_clients_num` | gauge | clients | Open SSE clients (with `--sse`) |
 | `ds_poll_clients_num` | gauge | clients | Open Durable Streams long-poll reads (with `--ds`) |
 | `ds_sse_clients_num` | gauge | clients | Open Durable Streams SSE reads (with `--ds`) |
-| `ds_requests_total` | counter | requests | Durable Streams HEAD and GET requests (with `--ds`) |
+| `ds_requests_total` | counter | requests | Durable Streams GET reads that passed authorization; HEAD is not counted (with `--ds`) |
 | `ds_poll_requests_total` | counter | requests | Durable Streams long-poll requests (with `--ds`) |
 | `ds_sse_requests_total` | counter | requests | Durable Streams SSE requests (with `--ds`) |
 
@@ -42,22 +42,22 @@ which move as clients come and go.
 |---|---|---|---|
 | `disconnects_total{reason}` | counter | connections | Connections the server refused or closed, by `reason` |
 | `rejected_clients_total` | counter | connections | Connections refused before a session started (`origin`, `max_conn`) |
-| `failed_auths_total` | counter | attempts | Authentications that did not succeed |
-| `disconnected_slow_clients_total` | counter | sessions | Sessions closed for falling behind (`--ws_max_pending_size`, write timeout) |
+| `failed_auths_total` | counter | attempts | Authentications the application refused |
+| `disconnected_slow_clients_total` | counter | sessions | Sessions closed for falling `--ws_max_pending_size` behind (`disconnects_total{reason="too_slow"}` also counts write timeouts) |
 | `disconnect_queue_size` | gauge | calls | Disconnect calls waiting in the rate-limited queue |
 | `disconnect_queue_discarded_total` | counter | calls | Disconnect calls dropped because that queue was full |
 
 `reason` is always one of nine values, all present from start-up: `origin`, `max_conn`,
 `auth_failed`, `too_slow`, `no_pong`, `invalid_frame`, `rate_limited`, `server_restart`, `remote`
 ([Disconnect metrics](configuration.md#disconnect-metrics)). `max_conn` has no source yet. StatsD
-and the log line name a reason `disconnects_total.<reason>` when there are no `--metrics_tags`.
+and the log line name each reason `disconnects_total.<reason>`, with or without `--metrics_tags`.
 
 ## Messages
 
 | Metric | Type | Unit | Meaning |
 |---|---|---|---|
 | `client_msg_total` | counter | messages | Messages received from clients |
-| `failed_client_msg_total` | counter | messages | Client messages that were not recognized |
+| `failed_client_msg_total` | counter | messages | Client messages that could not be decoded or handled, including ones refused by a per-connection limit |
 | `server_msg_total` | counter | messages | Messages sent to clients |
 | `failed_server_msg_total` | counter | messages | Messages that could not be sent to clients |
 | `timeout_server_msg_total` | counter | messages | Of those, the ones that hit the write timeout |
@@ -78,10 +78,10 @@ and the log line name a reason `disconnects_total.<reason>` when there are no `-
 | `rpc_retries_total` | counter | attempts | Attempts retried (application unavailable or out of capacity) |
 | `rpc_canceled_total` | counter | calls | Calls canceled, for example because the client left |
 | `rpc_wait_timeout_total` | counter | calls | Calls that timed out waiting for an `--rpc_concurrency` slot |
-| `rpc_pending_num` | gauge | calls | Calls waiting for or holding a slot |
+| `rpc_pending_num` | gauge | calls | Calls waiting for an `--rpc_concurrency` slot |
 | `grpc_active_conn_num` | gauge | connections | HTTP/2 connections to the application (gRPC only) |
 
-No RPC latency metric is exported.
+With `--norpc` none of these exists. No RPC latency metric is exported.
 
 ## History and session recovery
 
@@ -99,7 +99,8 @@ Details in [Recovery metrics](configuration.md#recovery-metrics).
 
 ## Brokers
 
-Each set exists only with its broker or adapter.
+Each set exists only with its broker or adapter. Details for Redis and PostgreSQL in
+[`redis-broker.md`](redis-broker.md#logs-and-metrics) and [`postgres.md`](postgres.md#metrics).
 
 | Metric | Type | Unit | Meaning |
 |---|---|---|---|

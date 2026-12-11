@@ -3,7 +3,8 @@ rule_files:
   - alerts.yml
 evaluation_interval: 1m
 tests:
-  # 10% of 1 call/s fail: fires once the 5 minutes of `for` have passed; 2% does not.
+  # 10% of 1 call/s fail: fires once the 5 minutes of `for` have passed; 2% does not, nor
+  # 50% of a call a minute (fewer than 5 errors in 5 minutes).
   - interval: 1m
     input_series:
       - series: 'anycable_go_rpc_call_total{instance="a"}'
@@ -14,6 +15,10 @@ tests:
         values: '0+60x20'
       - series: 'anycable_go_rpc_error_total{instance="b"}'
         values: '0+1.2x20'
+      - series: 'anycable_go_rpc_call_total{instance="c"}'
+        values: '0+1x20'
+      - series: 'anycable_go_rpc_error_total{instance="c"}'
+        values: '0+0.5x20'
     alert_rule_test:
       - eval_time: 3m
         alertname: CabbyRpcErrorRate
@@ -41,7 +46,7 @@ tests:
       - eval_time: 78m
         alertname: CabbyClientsDroppedToZero
         exp_alerts:
-          - exp_labels: {severity: critical, instance: a}
+          - exp_labels: {severity: warning, instance: a}
             exp_annotations:
               summary: "Cabby a has no clients"
               description: "clients_num has been 0 for 5 minutes after averaging at least 10 over the previous hour."
@@ -97,3 +102,24 @@ tests:
             exp_annotations:
               summary: "Cabby a: Redis broker reconnects repeatedly"
               description: "redis_broker_reconnects_total rose by more than 3 in 10 minutes."
+
+  # A Postgres that stays down on a quiet node: one error every 30 s. The persistence warning
+  # fires; the 0.1/s critical alert does not.
+  - interval: 30s
+    input_series:
+      - series: 'anycable_go_postgres_errors_total{instance="a"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CabbyPostgresFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: CabbyPostgresFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: Postgres operations keep failing"
+              description: "postgres_errors_total has risen in every 5-minute window for 10 minutes."
+      - eval_time: 20m
+        alertname: CabbyPostgresErrors
+        exp_alerts: []

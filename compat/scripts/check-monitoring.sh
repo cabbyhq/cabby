@@ -57,6 +57,9 @@ problems="$(jq -r '
     (if ($p.targets | length) > 0 then empty else "\($at): no targets" end),
     ($p.targets[]? | select(.datasource != ds or (.expr | type) != "string" or .expr == "")
       | "\($at): target \(.refId) has no expr or another datasource"),
+    ($p.targets[]? | select((.expr | type) == "string")
+      | select((.expr | contains("${namespace}_") and contains("job=~\"$job\"") and contains("instance=~\"$instance\"")) | not)
+      | "\($at): target \(.refId) does not use ${namespace}_, job=~\"$job\" and instance=~\"$instance\""),
     (if ($p.gridPos | [.h, .w, .x, .y] | all(type == "number")) and $p.gridPos.x + $p.gridPos.w <= 24
       then empty else "\($at): bad gridPos" end))
 ' "${dir}/cabby-dashboard.json")"

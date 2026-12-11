@@ -1,8 +1,10 @@
-//! `docs/metrics.md` lists every metric the server exports, and the Grafana
-//! dashboard and the Prometheus alert rules in `docs/monitoring` use only
-//! those (the dashboard's `${namespace}` taken as the default namespace).
+//! `docs/metrics.md` lists every metric the server exports, with its type, and
+//! the Grafana dashboard and the Prometheus alert rules in `docs/monitoring`
+//! use only those (the dashboard's `${namespace}` taken as the default
+//! namespace).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -10,15 +12,31 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::{Instrumenter, Metrics, PROMETHEUS_NAMESPACE};
 use crate::node::{self, DisconnectReason, Node, NodeOption};
 
-fn read_doc(path: &str) -> String {
-    let full = format!("{}/../../docs/{path}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{full}: {e}"))
+/// The source files whose non-test code registers metrics: the parts
+/// [`exported`] registers, one each.
+const REGISTERING_FILES: [&str; 7] = [
+    "cabby-server/src/broker/redis.rs",
+    "cabby-server/src/cli/sqlite.rs",
+    "cabby-server/src/ds.rs",
+    "cabby-server/src/node/app.rs",
+    "cabby-server/src/postgres/mod.rs",
+    "cabby-server/src/rpc/mod.rs",
+    "cabby-server/src/sse.rs",
+];
+
+fn workspace_path(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
 }
 
-/// Every metric a server can export, without the namespace: each part's own
-/// registration, with every optional part (SSE, Durable Streams, gRPC, each
-/// broker that has metrics) turned on.
-fn exported() -> BTreeSet<String> {
+fn read_doc(path: &str) -> String {
+    let full = workspace_path(&format!("docs/{path}"));
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
+}
+
+/// Every metric a server can export, without the namespace, and its type:
+/// each part's own registration ([`REGISTERING_FILES`]), with every optional
+/// part (SSE, Durable Streams, gRPC, each broker that has metrics) turned on.
+fn exported() -> BTreeMap<String, String> {
     let registry = Arc::new(Metrics::new(Vec::new(), 0));
     let m: Arc<dyn Instrumenter> = registry.clone();
     let node = Node::new(node::Config::new(), vec![NodeOption::Instrumenter(m.clone())]);
@@ -60,17 +78,25 @@ fn exported() -> BTreeSet<String> {
     registry
         .prometheus()
         .lines()
-        .filter_map(|l| l.strip_prefix("# TYPE ")?.split_whitespace().next()?.strip_prefix(&prefix).map(str::to_owned))
+        .filter_map(|l| {
+            let mut words = l.strip_prefix("# TYPE ")?.split_whitespace();
+            let name = words.next()?.strip_prefix(&prefix)?;
+            Some((name.to_owned(), words.next()?.to_owned()))
+        })
         .collect()
 }
 
-/// The metrics `docs/metrics.md` lists: the first column of its tables, in
-/// backticks, without labels (`disconnects_total{reason}`).
-fn documented() -> BTreeSet<String> {
-    read_doc("metrics.md")
-        .lines()
-        .filter_map(|l| l.strip_prefix("| `")?.split('`').next())
-        .map(|name| name.split('{').next().unwrap_or(name).to_owned())
+/// The metrics `docs/metrics.md` lists and their types: the first column of
+/// its tables, in backticks, without labels (`disconnects_total{reason}`), and
+/// the second.
+fn documented(doc: &str) -> BTreeMap<String, String> {
+    doc.lines()
+        .filter_map(|l| {
+            let mut cells = l.strip_prefix("| `")?.split('|');
+            let name = cells.next()?.split('`').next()?;
+            let name = name.split('{').next().unwrap_or(name);
+            Some((name.to_owned(), cells.next()?.trim().to_owned()))
+        })
         .collect()
 }
 
@@ -89,18 +115,10 @@ fn metric_names(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The exported metric `name` reads: itself, or for a histogram's or
-/// summary's series (`_bucket`, `_sum`, `_count`) the metric they belong to.
-fn resolve<'a>(name: &'a str, exported: &BTreeSet<String>) -> Option<&'a str> {
-    if exported.contains(name) {
-        return Some(name);
-    }
-    ["_bucket", "_sum", "_count"].into_iter().filter_map(|s| name.strip_suffix(s)).find(|base| exported.contains(*base))
-}
-
-/// The `reason` label values `text` matches on (`reason="a"`, `reason=~"a|b"`).
+/// The `reason` label values `text` matches on, with any matcher
+/// (`reason="a"`, `reason!="a"`, `reason=~"a|b"`, `reason!~"a|b"`).
 fn reason_values(text: &str) -> BTreeSet<String> {
-    ["reason=\"", "reason=~\""]
+    ["reason=\"", "reason!=\"", "reason=~\"", "reason!~\""]
         .into_iter()
         .flat_map(|matcher| text.match_indices(matcher).map(move |(i, _)| &text[i + matcher.len()..]))
         .filter_map(|rest| rest.split('"').next())
@@ -108,23 +126,62 @@ fn reason_values(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Every string in the dashboard, one per line: the expressions and variable
+/// queries unescaped, so their quotes read as PromQL's.
+fn dashboard_strings(json: &str) -> String {
+    fn walk(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::String(s) => {
+                out.push_str(s);
+                out.push('\n');
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            serde_json::Value::Object(fields) => fields.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    walk(&serde_json::from_str(json).expect("the dashboard is JSON"), &mut out);
+    out
+}
+
+/// The `.rs` files under `dir`, recursively.
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
 #[test]
-fn every_exported_metric_is_documented_and_every_documented_one_exported() {
-    let (exported, documented) = (exported(), documented());
-    let undocumented: Vec<_> = exported.difference(&documented).collect();
-    let not_exported: Vec<_> = documented.difference(&exported).collect();
+fn every_exported_metric_is_documented_with_its_type_and_every_documented_one_exported() {
+    let doc = read_doc("metrics.md");
+    let (exported, documented) = (exported(), documented(&doc));
+    let undocumented: Vec<_> = exported.keys().filter(|n| !documented.contains_key(*n)).collect();
+    let not_exported: Vec<_> = documented.keys().filter(|n| !exported.contains_key(*n)).collect();
     assert!(undocumented.is_empty(), "missing from docs/metrics.md: {undocumented:?}");
     assert!(not_exported.is_empty(), "in docs/metrics.md but not exported: {not_exported:?}");
+    let wrong_type: Vec<_> = exported.iter().filter(|(n, t)| documented[*n] != **t).collect();
+    assert!(wrong_type.is_empty(), "documented with another type: {wrong_type:?}");
+    let missing: Vec<_> = DisconnectReason::LABELS.iter().filter(|r| !doc.contains(&format!("`{r}`"))).collect();
+    assert!(missing.is_empty(), "reasons missing from docs/metrics.md: {missing:?}");
 }
 
 #[test]
 fn the_dashboard_and_the_alert_rules_use_exported_metrics_only() {
     let exported = exported();
     for path in ["monitoring/cabby-dashboard.json", "monitoring/alerts.yml", "monitoring/alerts.test.yml"] {
-        let text = read_doc(path);
+        let mut text = read_doc(path);
+        if path.ends_with(".json") {
+            text = dashboard_strings(&text);
+        }
         let names = metric_names(&text);
         assert!(!names.is_empty(), "{path} names no metric");
-        let unknown: Vec<_> = names.iter().filter(|n| resolve(n, &exported).is_none()).collect();
+        let unknown: Vec<_> = names.iter().filter(|n| !exported.contains_key(*n)).collect();
         assert!(unknown.is_empty(), "{path} uses metrics the server does not export: {unknown:?}");
         let reasons: Vec<_> =
             reason_values(&text).into_iter().filter(|r| !DisconnectReason::LABELS.contains(&r.as_str())).collect();
@@ -132,27 +189,49 @@ fn the_dashboard_and_the_alert_rules_use_exported_metrics_only() {
     }
 }
 
+/// A new part that registers metrics must be added to [`exported`] (and to
+/// [`REGISTERING_FILES`]), or the checks above would not see its metrics.
+#[test]
+fn every_file_that_registers_metrics_is_covered() {
+    let crates = workspace_path("crates");
+    let mut files = Vec::new();
+    rust_files(&crates, &mut files);
+    let calls = ["register_counter(", "register_gauge(", "register_labeled_counter("];
+    let found: BTreeSet<String> = files
+        .iter()
+        .map(|path| path.strip_prefix(&crates).unwrap().to_string_lossy().replace('\\', "/"))
+        // The test kit, the registry and its writers, and test files.
+        .filter(|rel| {
+            !rel.starts_with("cabby-testkit/")
+                && !rel.starts_with("cabby-server/src/metrics/")
+                && !rel.ends_with("tests.rs")
+                && !rel.ends_with("test_support.rs")
+        })
+        .filter(|rel| {
+            let source = std::fs::read_to_string(crates.join(rel)).unwrap();
+            // Non-test code: up to the file's test module.
+            let code = source.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
+            code.lines().any(|l| !l.contains("fn register_") && calls.iter().any(|c| l.contains(c)))
+        })
+        .collect();
+    assert_eq!(BTreeSet::from(REGISTERING_FILES.map(str::to_owned)), found);
+}
+
 #[test]
 fn metric_names_are_read_from_expressions() {
     let text = r#"sum(rate(${namespace}_rpc_call_total{instance=~"$instance"}[$__rate_interval]))
         increase(anycable_go_failed_revocation_writes_total[10m]) > 0
-        histogram_quantile(0.99, sum by (le) (rate(anycable_go_rpc_latency_ms_bucket[5m])))
-        anycable_go_rpc_latency_ms_sum / anycable_go_rpc_latency_ms_count
+        anycable_go_rpc_error_total / anycable_go_rpc_call_total
         not_anycable_go_this the `anycable_go_` prefix"#;
-    let names = metric_names(text);
-    let want = [
-        "failed_revocation_writes_total",
-        "rpc_call_total",
-        "rpc_latency_ms_bucket",
-        "rpc_latency_ms_count",
-        "rpc_latency_ms_sum",
-    ];
-    assert_eq!(want.map(str::to_owned).into_iter().collect::<BTreeSet<_>>(), names);
+    let want = ["failed_revocation_writes_total", "rpc_call_total", "rpc_error_total"];
+    assert_eq!(BTreeSet::from(want.map(str::to_owned)), metric_names(text));
 
-    let exported: BTreeSet<String> = ["rpc_latency_ms", "rpc_call_total"].map(str::to_owned).into();
-    let resolved: BTreeSet<_> = names.iter().filter_map(|n| resolve(n, &exported)).collect();
-    assert_eq!(BTreeSet::from(["rpc_call_total", "rpc_latency_ms"]), resolved);
+    let reasons = reason_values(r#"x{reason="no_pong"} y{reason=~"origin|too_slow"} z{reason!="a", reason!~"b|c"}"#);
+    let want = ["a", "b", "c", "no_pong", "origin", "too_slow"];
+    assert_eq!(BTreeSet::from(want.map(str::to_owned)), reasons);
 
-    let reasons = reason_values(r#"x{reason="no_pong"} y{reason=~"origin|too_slow"}"#);
-    assert_eq!(["no_pong", "origin", "too_slow"].map(str::to_owned).into_iter().collect::<BTreeSet<_>>(), reasons);
+    let json = r#"{"targets": [{"expr": "rate(${namespace}_disconnects_total{reason=\"no_pong\"}[5m])"}]}"#;
+    let strings = dashboard_strings(json);
+    assert_eq!(BTreeSet::from(["disconnects_total".to_owned()]), metric_names(&strings));
+    assert_eq!(BTreeSet::from(["no_pong".to_owned()]), reason_values(&strings));
 }
