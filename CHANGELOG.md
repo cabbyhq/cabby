@@ -13,15 +13,15 @@ Differences from the AnyCable Go server are listed by ID in
 Cabby 0.7.0 adds per-connection limits on subscriptions, commands and whispers, a drain window that
 spreads reconnects over a rolling replacement, `disconnects_total{reason}`, and `cabby doctor`,
 which checks a configuration and the services it uses. With the Redis, Postgres, SQLite and NATS
-brokers, remote disconnects are written to the broker, so a server that restarts does not restore
-the sessions they closed. Every metric is documented, with a Grafana dashboard and Prometheus alert
-rules in [`docs/monitoring/`](docs/monitoring/README.md). Some defaults change: without a broadcast
-secret the HTTP broadcast endpoint listens on `127.0.0.1` only, a server on `0.0.0.0` accepts IPv6
-connections too, SSE and Durable Streams requests from an origin `--allowed_origins` does not allow
-get `403`, and the Pusher REST API serves only its event, batch and users paths. The new limits and
-the drain window are off by default. The entries marked **Breaking** say who is affected and how to
-keep the old behavior, and the **Upgrade step** entry says what Postgres setups with
-`--postgres_auto_migrate=false` create first.
+brokers, remote disconnects are written to the broker, so once the write succeeds a server that
+restarts does not restore the sessions they closed. Every metric is documented, with a Grafana
+dashboard and Prometheus alert rules in [`docs/monitoring/`](docs/monitoring/README.md). Some
+behavior changes: without a broadcast secret the HTTP broadcast endpoint listens on `127.0.0.1`
+only, a server on `0.0.0.0` accepts IPv6 connections too, SSE and Durable Streams requests from an
+origin `--allowed_origins` does not allow get `403`, and the Pusher REST API serves only its event,
+batch and users paths. The new limits and the drain window are off by default. The entries marked
+**Breaking** say who is affected and what to change, and the **Upgrade step** entry says what to
+create first with the Postgres broker and `--postgres_auto_migrate=false`.
 
 ### Added
 
@@ -214,7 +214,8 @@ keep the old behavior, and the **Upgrade step** entry says what Postgres setups 
   `private-cache-`, `private-encrypted-cache-` or `presence-cache-`) are refused with
   `pusher:subscription_error` on the channel (`{"type":"UnsupportedChannel","error":"cache channels
   are not supported","status":400}`), signed or not: Cabby keeps no last event to replay to new
-  subscribers. Affected: applications whose Pusher clients use such names; rename the channels (D-204).
+  subscribers. Affected: applications whose Pusher clients use such names; rename the channels
+  (D-204).
 - **Breaking:** without a broadcast secret, the HTTP broadcast endpoint (port 8090 by default) now
   listens on `127.0.0.1` only and logs so at startup; with a secret it listens on `--host` as
   before. The new `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host` under
