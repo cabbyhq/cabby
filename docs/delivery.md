@@ -1,110 +1,6 @@
-# Compatibility
+# Delivery and presence
 
-Cabby is a port of AnyCable's open-source Go server at the commit pinned in
-[`compat/upstream.lock`](../compat/upstream.lock) (`anycable/anycable@ef995afb`, server version
-1.6.22). It was built tests-first: the whole upstream test corpus of 1.6.21, 923 cases (Go unit
-tests, Benchi, go-mruby, feature tests and the AnyT conformance suite), was translated to Rust and
-verified against the Go server before any Cabby code was written, and the 42 cases 1.6.22 added
-were translated and verified the same way before Cabby followed them. Of the 965 cases, 934 are
-verified against Go; 31 test behavior Go can't expose and run against Cabby only. 964 pass
-against Cabby; 1 is retired by design (telemetry, D-058)
-([`compat/test-map.json`](../compat/test-map.json), summarized by `cargo xtask report`).
-
-Cabby's own documentation is at [docs.cabbyhq.com](https://docs.cabbyhq.com/install); the
-[AnyCable server docs](https://docs.anycable.io) describe the features the two share. Intended
-differences from the Go server, such as Redis 6 or later for pub/sub, are recorded in
-[`compat/deviations.md`](../compat/deviations.md), most with a pinning test. AnyCable Pro features
-are out of scope.
-
-Every finding from an [independent review](review/2026-11-fable-review.md) is fixed with a
-regression test.
-
-## Migrating from AnyCable
-
-Swap the `anycable-go` binary for `cabby`; your `anycable.toml`, `ANYCABLE_*` variables and
-flags keep working, and `anycable-rails` and your channels need no changes. The image
-(`ghcr.io/cabbyhq/cabby`) differs from a plain binary in two defaults: it listens on `0.0.0.0` and
-takes broadcasts over HTTP only. If your app broadcasts through Redis, set
-`CABBY_BROADCAST_ADAPTER` or `ANYCABLE_BROADCAST_ADAPTER` (for example `http,redisx,redis`);
-Cabby warns at startup when a Redis URL is set but no broadcast adapter uses it (with
-`--broker=redis`, whenever no broadcast adapter reads from Redis). Rename
-to `cabby.toml` and `CABBY_*` when convenient ([`docs/configuration.md`](configuration.md)).
-Two things look different: `cabby --version` prints `cabby 0.6.2 (AnyCable 1.6.22 compatible)`
-instead of `1.6.22`, and Cabby sends no telemetry. The `x-anycable-version` header still says
-`1.6.22`; `x-cabby-version` next to it gives Cabby's version. Cabby also reads `X-Cabby-*` request
-headers and `cabby-token.<jwt>` subprotocols, sends `x-cabby-meta-<key>` RPC headers next to the
-AnyCable ones, and names its metrics `cabby_*` with `--metrics_namespace=cabby`
-([`docs/configuration.md`](configuration.md#cabbys-names-for-request-and-response-headers)). The application secret set to `none` (`--secret=none`, `ANYCABLE_SECRET=none`,
-`secret = "none"`) is treated as not set, as in AnyCable 1.6.22, and Cabby logs a warning at
-startup; remove the setting, or set a real secret. `none` still turns off a single secret, such
-as `--http_rpc_secret=none` (D-086, [`docs/configuration.md`](configuration.md#secrets-and-none)).
-`--allowed_origins` also accepts full origins such as `https://app.example.com`, which never
-match in AnyCable, and Cabby warns at startup about entries that can never match (D-128,
-[`docs/configuration.md`](configuration.md#allowed-origins)). Cabby generates every session id
-(and Pusher socket id) and logs a valid `X-Request-ID` as `request_id=`;
-`--request_id_as_session_id` makes the header the session id, never a Pusher socket id (D-137, D-206,
-[`docs/configuration.md`](configuration.md#session-ids)).
-Cabby verifies the certificate of a Redis server reached over TLS (`rediss://`) by default, where
-AnyCable checks it only with `--redis_tls_verify`; with a self-signed certificate, a private CA or
-a certificate for other names, give the CA with `--redis_tls_ca_cert_path` or set
-`--redis_tls_verify=false` (D-138, [`docs/configuration.md`](configuration.md#redis-tls)).
-Cabby closes an HTTP keep-alive connection that waits more than 620 s for its next request;
-WebSocket connections and streamed responses are not affected. Set
-`--idle_timeout=0` to keep idle connections open, or a value above your load balancer's idle
-timeout if it is longer ([`docs/configuration.md`](configuration.md#idle-keep-alive-connections)).
-
-## Supported for compatibility
-
-These features work, are covered by the translated tests, and stay supported so that existing
-AnyCable deployments can switch without changes. For new setups, prefer the alternative in the
-last column.
-
-| Feature | What it does | For new setups |
-|---|---|---|
-| Embedded NATS (`--embed_nats`) | Runs a `nats-server` as a supervised child process ([`docs/enats.md`](enats.md)). You install `nats-server` yourself; release artifacts don't include it | an external NATS server (`--nats_servers`), for example the official `nats` image |
-| CableReady streams (`--cable_ready`) | Verifies signed CableReady stream names | Turbo Streams (`--turbo_streams`) or signed streams |
-| Legacy Redis pub/sub broadcasting (`--broadcast_adapter=redis`) | Takes broadcasts from a Redis pub/sub channel | `http` or `redisx` (Redis streams) broadcasting |
-| StatsD metrics (`--statsd_host`) | Sends metrics to a StatsD server | Prometheus (`--metrics_http`) |
-| mruby metrics formatters (`--metrics_log_formatter`) | Formats metrics log lines with a Ruby script ([`docs/mruby.md`](mruby.md)). A build feature, off by default and not in release builds | Prometheus, or the default log format |
-
-## Runtime dependencies
-
-Two features run third-party code that Cabby doesn't rewrite in Rust: embedded NATS starts the
-official `nats-server`, a Go binary, as a child process ([`docs/enats.md`](enats.md), D-026), and
-the `mruby` build feature links mruby 1.2.0, a C library ([`docs/mruby.md`](mruby.md)). Release
-builds contain neither.
-
-## Fixes over the reference server
-
-- **Redis silently drops a subscription** ([AnyCable issue 275](https://github.com/anycable/anycable/issues/275)):
-  the Go server stops delivering broadcasts until it is restarted. Cabby resubscribes within about
-  1 s, or notices a half-open connection within about 10 s through a heartbeat.
-- **Redis Streams broadcasting** (`--broadcast_adapter=redisx`): a read takes at most 1000
-  entries, so after an outage the backlog is shared by the servers that read it, and entries are
-  not broadcast a second time by servers that claim them while the first works through a large
-  reply (D-109).
-  Claiming the entries of a stopped server goes through its whole pending list, 100 entries a
-  pass, so entries whose handling keeps failing don't hold back the ones after them (D-110).
-  A failure that repeats on every attempt (a value of another type at the stream key) is
-  retried after a growing delay, up to 8 to 16 s, instead of every 250 ms (D-111).
-  With a block time of 0 (`--redisx_read_block_milliseconds=0`), shutdown doesn't wait for a
-  read until an entry arrives, nor for a group creation Redis doesn't answer (D-147), and each
-  read blocks for 2 s, so a claim pass runs every 2 s on a quiet stream too, taking up to 100
-  entries from where the last one stopped: a few entries a stopped server left pending are
-  handled within about 4 s (D-191). An entry whose handling keeps failing is retried at every
-  pass, as in Go, and its failure is logged at error level once (D-148). A group creation or
-  an acknowledgement that gets no answer has the reader reconnect instead of carrying on, and
-  shutdown keeps a consumer for which entries are pending (one `EVAL` script checks and
-  removes it, which a Redis user restricted by ACL needs: see
-  [Redis ACL](redis-broker.md#redis-acl)), so that other servers claim them instead of losing
-  them (D-188).
-- **Pusher presence channels**: the socket that joins gets no `pusher_internal:member_added` for
-  its own user; only the other subscribers do, as with Pusher. The Go server sends it to the
-  joining socket too, so Laravel Echo's `joining` callback runs for the current user (D-136).
-- **Live order of concurrent broadcasts**: in the Go server, storing a broadcast and handing it
-  to the fan-out are separate steps, so two broadcasts to one stream handled at the same moment
-  can reach subscribers in the reverse order of their offsets. Cabby hands a stream's broadcasts
-  over in offset order ([Delivery order](#delivery-order), D-144).
+How broadcasts and presence reach clients when Cabby runs on one server or several.
 
 ## Delivery order
 
@@ -229,9 +125,9 @@ NATS connection notices a dead server through the client's pings, and reconnects
 
 ## Presence across servers
 
-AnyCable keeps presence in each server's memory broker: with several servers, a client sees the
-members connected to its own server only. In Cabby, the Redis broker (`--broker=redis`) keeps one
-member list per stream for all servers on the same Redis, with one join and one leave per user
-in the cluster (D-143, [`docs/redis-broker.md`](redis-broker.md#presence)). The memory and SQLite
-brokers keep presence per server, as AnyCable's memory broker does; the NATS and Postgres brokers
-keep none ([`docs/configuration.md`](configuration.md#presence-and-the-broker)).
+With several servers, the broker decides which members a client sees. The Redis broker
+(`--broker=redis`) keeps one member list per stream for all servers on the same Redis, with one
+join and one leave per user in the cluster (D-143,
+[`docs/redis-broker.md`](redis-broker.md#presence)). The memory and SQLite brokers keep presence
+per server, so a client sees the members connected to its own server only; the NATS and Postgres
+brokers keep none ([`docs/configuration.md`](configuration.md#presence-and-the-broker)).

@@ -290,7 +290,7 @@ the server's publishing connection.
 
 With another pub/sub (NATS, Postgres, or Redis pub/sub with other settings), each server hands
 its broadcasts to pub/sub in offset order; messages that went through different servers are not
-ordered with each other ([Delivery order](compatibility.md#delivery-order)).
+ordered with each other ([Delivery order](delivery.md#delivery-order)).
 
 ## Presence
 
@@ -499,7 +499,7 @@ When a node's pub/sub connection breaks (Redis pub/sub, or NATS or Postgres pub/
 broker), the node reads what its streams missed from the broker once it has subscribed again,
 and delivers it to its clients, once and in offset order. Redis is often still unreachable for
 the broker for a moment after pub/sub is back, since both use the same Redis: the reads are tried
-again for up to 10 seconds ([After a pub/sub outage](compatibility.md#after-a-pubsub-outage),
+again for up to 10 seconds ([After a pub/sub outage](delivery.md#after-a-pubsub-outage),
 D-146). Presence announcements published meanwhile are not among them, since they are not
 stored: the member list stays right, but the node's clients don't get those join and leave
 events.

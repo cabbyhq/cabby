@@ -320,7 +320,7 @@ Differences from the AnyCable Go server are listed by ID in
   for 36 s, the first delivery came 4.3 to 12.3 s after Redis answered again, and now within
   about 0.3 s; with Redis unreachable for 36 s (new connections closed), 5.2 to 28.3 s, and now
   about 0.3 s. In general a check starts up to 1 s after Redis answers (D-196,
-  [`docs/compatibility.md`](docs/compatibility.md#after-a-pubsub-outage)).
+  [`docs/delivery.md`](docs/delivery.md#after-a-pubsub-outage)).
 
 ### Fixed
 
@@ -1390,7 +1390,7 @@ and shutdown issues.
   four at a time and retried for up to 10 seconds when the broker can't be reached; a history
   that no longer holds every missed message, or a new epoch, is logged once per outage. With the
   memory and SQLite brokers each server keeps only its own history, so nothing can be read back.
-  See [After a pub/sub outage](docs/compatibility.md#after-a-pubsub-outage).
+  See [After a pub/sub outage](docs/delivery.md#after-a-pubsub-outage).
 
 - Live order follows history order (D-144). Two broadcasts to one stream handled at the same
   moment could reach subscribers in the reverse order of their offsets (with the Redis broker,
@@ -1407,7 +1407,7 @@ and shutdown issues.
     are handed over in offset order without waiting for each other's store. Messages that went
     through different servers are not ordered with each other.
 
-  See [Delivery order](docs/compatibility.md#delivery-order).
+  See [Delivery order](docs/delivery.md#delivery-order).
 - A slow client's disconnect no longer holds up other broadcasts. When a session's queue went
   over `--ws_max_pending_size`, the hub thread delivering the broadcast (each delivers the
   messages of many streams) also ran the rest of the disconnect: the session cache and presence

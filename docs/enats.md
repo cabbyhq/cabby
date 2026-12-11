@@ -11,8 +11,9 @@ Upstream links the NATS server into the AnyCable binary as a Go library
 waits up to 5 s for it to accept connections, and probes JetStream over an in-process
 connection. `--embed_nats` turns it on, and the NATS broker and pub/sub then connect to it.
 
-This document is the packaging strategy. The Go runtime dependency it keeps is disclosed in
-[`docs/compatibility.md`](compatibility.md#runtime-dependencies); Cabby does not rewrite NATS.
+This document is the packaging strategy. Embedded NATS runs third-party code: it starts the
+official `nats-server`, a Go binary, as a child process (D-026). Cabby does not rewrite NATS, and
+release builds don't include it.
 
 ## Options considered
 

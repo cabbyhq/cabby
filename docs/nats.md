@@ -53,7 +53,7 @@ What the server says meanwhile:
 
 When the connection is back, pub/sub subscribes to every stream again, and the messages its clients
 missed meanwhile are delivered from the broker's history (with the NATS, Redis or PostgreSQL
-broker; see [`docs/compatibility.md`](compatibility.md#after-a-pubsub-outage)).
+broker; see [`docs/delivery.md`](delivery.md#after-a-pubsub-outage)).
 
 ## A limit on the attempts
 

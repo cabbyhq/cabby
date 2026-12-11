@@ -193,7 +193,7 @@ Messages published while the `LISTEN` connection is down don't arrive through it
 whose history all nodes share (`--broker=postgres`, `redis` or `nats`), the node reads them from
 the broker once it listens again and delivers them to its clients, once and in offset order; with
 the memory or SQLite broker they don't reach this node's clients ([After a pub/sub
-outage](compatibility.md#after-a-pubsub-outage), D-146).
+outage](delivery.md#after-a-pubsub-outage), D-146).
 
 Publications wait in a queue of 1024 per node; when Postgres is slower than the broadcasts, the
 broadcasting caller waits for room, so memory stays bounded. They are sent in batches; a batch
@@ -324,7 +324,7 @@ node resumes its session and catches up on what it missed.
 - **Order.** A node hands its broadcasts to pub/sub in offset order per stream, and a stream's
   broadcasts are still stored concurrently. Messages that went through different nodes reach
   clients in the order their nodes published them, which can differ from their offsets
-  ([Delivery order](compatibility.md#delivery-order)).
+  ([Delivery order](delivery.md#delivery-order)).
 - **History** follows `--history_limit` and `--history_ttl`, with the same answers as the memory
   broker (missing stream, unknown epoch, an offset older than the oldest kept one, an offset past
   the latest). A stream keeps its offsets for 10 times `--history_ttl` after its last message;

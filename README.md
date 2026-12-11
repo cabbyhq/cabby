@@ -87,8 +87,9 @@ and [building from source](docs/development.md#build-from-source).
 
 Configuration: [`docs/configuration.md`](docs/configuration.md); check one, and the services it
 uses, with [`cabby doctor`](docs/doctor.md). Pusher clients:
-[`docs/pusher.md`](docs/pusher.md). Compatibility and migrating from
-AnyCable: [`docs/compatibility.md`](docs/compatibility.md). Building and testing:
+[`docs/pusher.md`](docs/pusher.md). Delivery and presence across servers:
+[`docs/delivery.md`](docs/delivery.md). Moving an existing deployment:
+[Migrating from AnyCable](https://docs.cabbyhq.com/migrating-from-anycable). Building and testing:
 [`docs/development.md`](docs/development.md). Third-party licenses:
 [`docs/third-party.md`](docs/third-party.md).
 
