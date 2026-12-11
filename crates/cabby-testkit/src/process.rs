@@ -155,13 +155,23 @@ impl Supervised {
         }
     }
 
+    /// Sends SIGTERM and returns at once, without waiting for the exit.
+    pub fn terminate(&self) -> Result<()> {
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill").args(["-TERM", &pid]).status().context("running kill")?;
+        if !status.success() {
+            bail!("kill -TERM {pid}: {status}");
+        }
+        Ok(())
+    }
+
     /// Sends SIGTERM, then SIGKILL after `grace`.
     pub fn stop(&mut self, grace: Duration) -> Result<ExitStatus> {
         if let Some(status) = self.poll_exit()? {
             self.join_readers();
             return Ok(status);
         }
-        let _ = Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status();
+        let _ = self.terminate();
         match self.wait_exit(grace) {
             Ok(status) => Ok(status),
             Err(_) => self.kill(),

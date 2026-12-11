@@ -58,7 +58,15 @@ impl Conn {
 impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let timeout = self.timeout()?;
-        self.stream.set_read_timeout(Some(timeout))?;
+        // macOS refuses socket options (EINVAL) once the peer has reset the
+        // connection, as a server that answers before reading a request body
+        // does when the body arrives after it closed; what it sent before is
+        // still there to read, and the read returns at once.
+        if let Err(e) = self.stream.set_read_timeout(Some(timeout))
+            && e.kind() != io::ErrorKind::InvalidInput
+        {
+            return Err(e);
+        }
         self.stream.read(buf)
     }
 }
