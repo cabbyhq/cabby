@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{ClientConfig, ConfigBuilder, DigitallySignedStruct, RootCertStore, SignatureScheme, WantsVerifier};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -57,16 +57,23 @@ pub(crate) fn client_config(options: &TlsOptions) -> Result<Arc<ClientConfig>, S
         }
     }
 
-    let builder = ClientConfig::builder_with_provider(provider())
-        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-        .map_err(|e| e.to_string())?;
-    let mut config = if options.verify {
-        builder.with_root_certificates(roots).with_no_client_auth()
-    } else {
-        builder.dangerous().with_custom_certificate_verifier(Arc::new(NoVerification)).with_no_client_auth()
-    };
+    let mut config =
+        if options.verify { builder()?.with_root_certificates(roots).with_no_client_auth() } else { unverified()? };
     config.alpn_protocols.clone_from(&options.alpn);
     Ok(Arc::new(config))
+}
+
+/// A client configuration for TLS 1.2 or 1.3, before its verifier.
+fn builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, String> {
+    ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+        .map_err(|e| e.to_string())
+}
+
+/// A client configuration for TLS 1.2 or 1.3 that accepts any server
+/// certificate ([`NoVerification`]).
+pub(crate) fn unverified() -> Result<ClientConfig, String> {
+    Ok(builder()?.dangerous().with_custom_certificate_verifier(Arc::new(NoVerification)).with_no_client_auth())
 }
 
 /// Performs the TLS handshake over `stream` for `host`.

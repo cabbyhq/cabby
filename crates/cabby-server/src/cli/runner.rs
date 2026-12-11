@@ -103,6 +103,10 @@ pub struct Runner {
     broadcasters_factory: Option<BroadcastersSource>,
     metrics: Arc<Metrics>,
     shutdownables: Vec<Arc<dyn Shutdownable>>,
+    /// The shutdown steps of the HTTP servers of the API and the Pusher API
+    /// on their own ports: they run right after the main server's, before
+    /// the node's (see [`Runner::stop_listeners_first`]).
+    listener_shutdownables: Vec<Arc<dyn Shutdownable>>,
     shutdown_ctx: ShutdownContext,
     events: Events,
     events_rx: Receiver<Result<(), CliError>>,
@@ -152,6 +156,7 @@ impl Runner {
             broadcasters_factory: None,
             metrics: Arc::new(Metrics::new(Vec::new(), 0)),
             shutdownables: Vec::new(),
+            listener_shutdownables: Vec::new(),
             shutdown_ctx: ShutdownContext::new(timeout),
             events,
             events_rx,
@@ -445,21 +450,15 @@ impl Runner {
             .start_and_announce("WebSocket server")
             .map_err(|e| CliError(format!("WebSocket server at {} stopped: {e}", ws_server.address())))?;
 
-        // We MUST first stop the server (stop accepting new connections), then
-        // gracefully disconnect active clients. Before that: health answers
-        // 503, the delay, the drain.
-        let step = self.server_shutdown(ws_server.clone());
-        self.shutdownables.insert(0, step);
+        // Health answers 503, the delay, the drain; then the listeners stop.
         let timeline = Timeline::new(c.app.shutdown_delay, c.app.shutdown_drain_window);
         let target = drain::Server { stopping, http: ws_server.clone(), node: node.clone() };
         let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
-        self.shutdownables.insert(
-            0,
-            Arc::new(ShutdownFn(move || {
-                block_on(&runtime, timeline.run(&target, &ctx.get()));
-                Ok(())
-            })),
-        );
+        let timeline = Arc::new(ShutdownFn(move || {
+            block_on(&runtime, timeline.run(&target, &ctx.get()));
+            Ok(())
+        }));
+        self.stop_listeners_first(timeline, ws_server.clone());
 
         super::signals::listen(
             self.shutdownables.clone(),
@@ -470,6 +469,17 @@ impl Runner {
 
         // Wait for an error (or none).
         self.events_rx.recv().unwrap_or(Ok(()))
+    }
+
+    /// Puts `before` (the delay and the drain), then the shutdown of the main
+    /// server, then those of the API and Pusher API servers on their own
+    /// ports, ahead of the other steps: we MUST first stop accepting new
+    /// connections and requests, then gracefully disconnect active clients,
+    /// so that no request reaches a node or a broker being shut down.
+    fn stop_listeners_first(&mut self, before: Arc<dyn Shutdownable>, main: Arc<HttpServer>) {
+        let mut first = vec![before, self.server_shutdown(main)];
+        first.append(&mut self.listener_shutdownables);
+        self.shutdownables.splice(0..0, first);
     }
 
     /// Builds and starts the node and its components (upstream unexported
@@ -915,7 +925,7 @@ impl Runner {
             })?;
             api.run().map_err(|e| CliError(e.to_string()))?;
             let (srv, runtime, ctx) = (api.clone(), self.runtime.clone(), self.shutdown_ctx.clone());
-            self.shutdownables.push(Arc::new(ShutdownFn(move || {
+            self.listener_shutdownables.push(Arc::new(ShutdownFn(move || {
                 shut_down_server(&runtime, &ctx, |time_left| srv.shutdown(time_left))
             })));
         }
@@ -961,7 +971,7 @@ impl Runner {
             .map_err(|e| CliError(format!("API HTTP server at {} stopped: {e}", srv.address())))?;
 
         let (ctx, runtime, a, s) = (self.shutdown_ctx.clone(), self.runtime.clone(), api.clone(), srv.clone());
-        self.shutdownables.push(Arc::new(ShutdownFn(move || {
+        self.listener_shutdownables.push(Arc::new(ShutdownFn(move || {
             let _ = a.shutdown();
             shut_down_server(&runtime, &ctx, |time_left| s.shutdown_graceful(time_left))
         })));
@@ -1774,6 +1784,49 @@ mod tests {
         }
 
         assert!(metrics_server.stopped(), "the metrics server is shut down");
+    }
+
+    /// Pins D-201: the servers of the API and the Pusher API on their own
+    /// ports stop right after the main server, before the node and the
+    /// broker: no request reaches a node being shut down. Before, they
+    /// stopped after the broker and pub/sub.
+    #[test]
+    fn deviation_d201_the_api_servers_stop_before_the_node() {
+        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (main_port, api_port, pusher_port) = (free_port(), free_port(), free_port());
+        let c = cli_config(&[
+            "cabby",
+            "--host=127.0.0.1",
+            &format!("--port={main_port}"),
+            &format!("--api_port={api_port}"),
+            "--pusher_app_id=a",
+            "--pusher_app_key=k",
+            "--pusher_secret=s",
+            &format!("--pusher_api_port={pusher_port}"),
+        ]);
+        let options = vec![
+            RunnerOption::Name("Cabby".into()),
+            RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(NullController)))),
+            RunnerOption::DefaultBroker,
+            RunnerOption::DefaultSubscriber,
+        ];
+        let mut runner = Runner::new(c, options).expect("a runner");
+        let node = runner.build_node().expect("the node starts");
+        let main = server::for_port(&main_port.to_string()).expect("the main server");
+        runner.mount_pusher(&node, &main).expect("the Pusher API server starts");
+        runner.start_api_server(&node).expect("the API server starts");
+        runner.stop_listeners_first(Arc::new(ShutdownFn(|| Ok(()))), main);
+
+        let accepts = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        assert!(accepts(api_port) && accepts(pusher_port), "both listen");
+        for step in runner.shutdownables() {
+            if node.is_shutting_down() {
+                assert!(!accepts(api_port), "the API server stopped before the node");
+                assert!(!accepts(pusher_port), "the Pusher API server stopped before the node");
+            }
+            step.shutdown().expect("a shutdown step");
+        }
+        assert!(node.is_shutting_down());
     }
 
     /// An embedded start that fails after the SQLite broker opened its file

@@ -272,6 +272,13 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- At shutdown, the servers of `--api_port` and `--pusher_api_port` stop right after the main
+  port's server, before the server closes the sessions left and stops its broker. Before, they
+  stopped after the broker and pub/sub, so a request in between could reach a stopped node (D-201).
+- `cabby-healthcheck` sends its `GET` over HTTPS, without verifying the certificate, when
+  `CABBY_SSL_CERT` and `CABBY_SSL_KEY` are set, and succeeds on a `200` only. Before, it only
+  checked that the port accepted connections, so it passed during `--shutdown_delay`, when the
+  health endpoint answers `503` (D-201).
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
   list that has any, read as the URL is: an entry without a scheme (`tok@h1:4222`) as a `nats://`

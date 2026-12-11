@@ -55,8 +55,8 @@ EXPOSE 8080 8090
 USER nonroot
 # cabby-healthcheck reads the host, the port and the health path from the same
 # variables as the server (CABBY_HOST, ANYCABLE_HOST; CABBY_PORT, ANYCABLE_PORT,
-# PORT; CABBY_HEALTH_PATH), and only connects when TLS is configured
-# (CABBY_SSL_CERT and CABBY_SSL_KEY). For 0.0.0.0, :: or localhost it tries
+# PORT; CABBY_HEALTH_PATH), and asks over HTTPS, without verifying the
+# certificate, when TLS is configured (CABBY_SSL_CERT and CABBY_SSL_KEY). For 0.0.0.0, :: or localhost it tries
 # 127.0.0.1, then ::1; a host name is resolved. It can't see flags: change these
 # settings with the variables, not with flags.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \

@@ -1,7 +1,8 @@
 //! `cabby-healthcheck`: a health probe for container images that have no shell
 //! or curl. It sends `GET <health path>` to `<host>:<port>` and succeeds on a
-//! 200 response; when the server serves TLS (`ssl_cert` and `ssl_key` set), it
-//! only checks that the port accepts connections. The host, the port, the path
+//! 200 response, over HTTPS when the server serves TLS (`ssl_cert` and
+//! `ssl_key` set; the certificate is not verified, as the probe reaches the
+//! server by its address, not by the names the certificate holds). The host, the port, the path
 //! and the TLS settings come from the variables the server's flags read
 //! (`CABBY_*`, then `ANYCABLE_*`); the probe can't see command-line flags.
 //!
@@ -12,7 +13,11 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 /// The whole probe's time budget, shared by the candidate addresses: under
 /// the image's `HEALTHCHECK --timeout=3s`.
@@ -50,10 +55,29 @@ fn left(until: Instant, what: &str) -> Result<Duration, String> {
     if d.is_zero() { Err(format!("{what}: timed out")) } else { Ok(d) }
 }
 
-/// Connects to `addr` before `until`; `Ok(())` when the port accepts the connection.
-pub fn connect(addr: SocketAddr, until: Instant) -> Result<(), String> {
-    let what = format!("connecting to {addr}");
-    TcpStream::connect_timeout(&addr, left(until, &what)?).map(drop).map_err(|e| format!("{what}: {e}"))
+/// The TLS client of the probe: TLS 1.2 or 1.3, any server certificate
+/// (see the module documentation).
+pub fn tls_client() -> Result<Arc<ClientConfig>, String> {
+    let mut config = crate::client_tls::unverified()?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// A connection the probe sends its request on: plain TCP or TLS over it.
+trait Socket: Read + Write {
+    fn tcp(&self) -> &TcpStream;
+}
+
+impl Socket for TcpStream {
+    fn tcp(&self) -> &TcpStream {
+        self
+    }
+}
+
+impl Socket for StreamOwned<ClientConnection, TcpStream> {
+    fn tcp(&self) -> &TcpStream {
+        &self.sock
+    }
 }
 
 /// The health path: `CABBY_HEALTH_PATH`, then `ANYCABLE_HEALTH_PATH`, else `/health`.
@@ -65,19 +89,33 @@ pub fn health_path(get: impl Fn(&str) -> Option<String>) -> String {
         .unwrap_or_else(|| "/health".to_owned())
 }
 
-/// Sends `GET path` to `addr`, all of it before `until`; `Ok(())` when the
-/// response status is 200.
-pub fn probe(addr: SocketAddr, path: &str, until: Instant) -> Result<(), String> {
+/// Sends `GET path` to `addr`, over TLS with `tls`, all of it before
+/// `until`; `Ok(())` when the response status is 200.
+pub fn probe(addr: SocketAddr, tls: Option<&Arc<ClientConfig>>, path: &str, until: Instant) -> Result<(), String> {
     let connecting = format!("connecting to {addr}");
-    let mut stream =
+    let stream =
         TcpStream::connect_timeout(&addr, left(until, &connecting)?).map_err(|e| format!("{connecting}: {e}"))?;
-    stream.set_write_timeout(Some(left(until, "sending the request")?)).map_err(|e| e.to_string())?;
+    match tls {
+        None => exchange(stream, addr, path, until),
+        Some(config) => {
+            let conn = ClientConnection::new(Arc::clone(config), ServerName::IpAddress(addr.ip().into()))
+                .map_err(|e| format!("{connecting}: {e}"))?;
+            exchange(StreamOwned::new(conn, stream), addr, path, until)
+        }
+    }
+}
+
+/// [`probe`] on a connected `stream` (the TLS handshake, if any, happens on
+/// the first write).
+fn exchange(mut stream: impl Socket, addr: SocketAddr, path: &str, until: Instant) -> Result<(), String> {
+    stream.tcp().set_write_timeout(Some(left(until, "sending the request")?)).map_err(|e| e.to_string())?;
+    stream.tcp().set_read_timeout(Some(left(until, "sending the request")?)).map_err(|e| e.to_string())?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).map_err(|e| format!("sending the request: {e}"))?;
     let mut head = Vec::new();
     let mut buf = [0u8; 128];
     while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 512 {
-        stream.set_read_timeout(Some(left(until, "reading the response")?)).map_err(|e| e.to_string())?;
+        stream.tcp().set_read_timeout(Some(left(until, "reading the response")?)).map_err(|e| e.to_string())?;
         let n = stream.read(&mut buf).map_err(|e| format!("reading the response: {e}"))?;
         if n == 0 {
             break;
@@ -121,17 +159,22 @@ fn candidates(raw: &str, resolve: impl Fn(&str) -> Result<Vec<IpAddr>, String>) 
     Ok(addrs)
 }
 
-/// Checks each of `addrs` in turn (a connection with `tls`, else `GET path`)
-/// and succeeds on the first healthy one; otherwise reports every failure.
+/// Sends `GET path` to each of `addrs` in turn (over TLS with `tls`) and
+/// succeeds on the first healthy one; otherwise reports every failure.
 /// All of it ends by `until`: each candidate gets an equal share of the time
 /// left when its turn comes, so one that stalls leaves time for the next.
-pub fn check_any(addrs: &[SocketAddr], tls: bool, path: &str, until: Instant) -> Result<(), String> {
+pub fn check_any(
+    addrs: &[SocketAddr],
+    tls: Option<&Arc<ClientConfig>>,
+    path: &str,
+    until: Instant,
+) -> Result<(), String> {
     let mut failures = Vec::with_capacity(addrs.len());
     for (i, &addr) in addrs.iter().enumerate() {
         let others = u32::try_from(addrs.len() - i).unwrap_or(u32::MAX);
         let slot = until.saturating_duration_since(Instant::now()) / others;
         let slot_end = Instant::now() + slot;
-        match if tls { connect(addr, slot_end) } else { probe(addr, path, slot_end) } {
+        match probe(addr, tls, path, slot_end) {
             Ok(()) => return Ok(()),
             Err(e) => failures.push(e),
         }
@@ -143,7 +186,8 @@ pub fn check_any(addrs: &[SocketAddr], tls: bool, path: &str, until: Instant) ->
 pub fn run(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     let port = port(&get)?;
     let addrs: Vec<SocketAddr> = hosts(&get)?.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
-    check_any(&addrs, tls(&get), &health_path(&get), Instant::now() + BUDGET)
+    let tls = if tls(&get) { Some(tls_client()?) } else { None };
+    check_any(&addrs, tls.as_ref(), &health_path(&get), Instant::now() + BUDGET)
 }
 
 #[cfg(test)]
@@ -180,7 +224,7 @@ mod tests {
         let (healthy, server) = serve_once("HTTP/1.1 200 OK");
         let started = Instant::now();
 
-        assert_eq!(check_any(&[stalling(), healthy], false, "/health", started + Duration::from_millis(800)), Ok(()));
+        assert_eq!(check_any(&[stalling(), healthy], None, "/health", started + Duration::from_millis(800)), Ok(()));
 
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(350), "the stalled one gets its share: {took:?}");
@@ -193,12 +237,12 @@ mod tests {
         let started = Instant::now();
         let until = started + Duration::from_millis(600);
 
-        let err = check_any(&[stalling(), stalling()], false, "/health", until).expect_err("nothing answers");
+        let err = check_any(&[stalling(), stalling()], None, "/health", until).expect_err("nothing answers");
 
         let took = started.elapsed();
         assert!(took < Duration::from_millis(900), "took {took:?}");
         assert_eq!(2, err.matches("reading the response").count(), "{err}");
-        assert!(check_any(&[stalling()], false, "/health", Instant::now()).is_err(), "no time left");
+        assert!(check_any(&[stalling()], None, "/health", Instant::now()).is_err(), "no time left");
     }
 
     fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -278,13 +322,13 @@ mod tests {
         let (_reserved, refusing) = refusing_addr();
         let (unhealthy, first) = serve_once("HTTP/1.1 503 Service Unavailable");
         let (healthy, second) = serve_once("HTTP/1.1 200 OK");
-        assert_eq!(check_any(&[refusing, unhealthy, healthy], false, "/health", soon()), Ok(()));
+        assert_eq!(check_any(&[refusing, unhealthy, healthy], None, "/health", soon()), Ok(()));
         first.join().expect("server");
         second.join().expect("server");
 
         let (one, first) = serve_once("HTTP/1.1 503 Service Unavailable");
         let (two, second) = serve_once("HTTP/1.1 500 Internal Server Error");
-        let err = check_any(&[one, two], false, "/health", soon()).expect_err("no healthy candidate");
+        let err = check_any(&[one, two], None, "/health", soon()).expect_err("no healthy candidate");
         assert_eq!(
             "GET /health answered \"HTTP/1.1 503 Service Unavailable\"; \
              GET /health answered \"HTTP/1.1 500 Internal Server Error\"",
@@ -352,26 +396,75 @@ mod tests {
         (socket, addr)
     }
 
-    /// With TLS the probe only connects: it can't speak HTTPS without a TLS stack.
+    /// With TLS the probe sends its `GET` over HTTPS, whatever names the
+    /// server's certificate holds: a 200 is healthy, a 503 (as during
+    /// `--shutdown_delay`) is not, and a port that accepts connections but
+    /// does not speak TLS is not either.
     #[test]
-    fn with_tls_a_connection_is_healthy() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        assert_eq!(connect(addr, soon()), Ok(()));
-        assert_eq!(check_any(&[addr], true, "/health", soon()), Ok(()));
+    fn with_tls_the_probe_asks_over_https() {
+        let client = tls_client().expect("the TLS client");
+        let (addr, server) = serve_tls_once("HTTP/1.1 200 OK");
         let (_reserved, refusing) = refusing_addr();
-        assert_eq!(check_any(&[refusing, addr], true, "/health", soon()), Ok(()));
-        assert!(connect(refusing, soon()).expect_err("nothing listens").starts_with("connecting to "));
-        drop(listener);
+        assert_eq!(check_any(&[refusing, addr], Some(&client), "/health", soon()), Ok(()));
+        assert!(server.join().expect("server").starts_with("GET /health HTTP/1.1\r\n"));
+
+        let (addr, server) = serve_tls_once("HTTP/1.1 503 Service Unavailable");
+        assert_eq!(
+            check_any(&[addr], Some(&client), "/health", soon()),
+            Err("GET /health answered \"HTTP/1.1 503 Service Unavailable\"".to_owned())
+        );
+        server.join().expect("server");
+
+        let plain = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let err = check_any(
+            &[plain.local_addr().expect("addr")],
+            Some(&client),
+            "/health",
+            Instant::now() + Duration::from_millis(300),
+        )
+        .expect_err("no TLS");
+        assert!(err.starts_with("sending the request: ") || err.starts_with("reading the response: "), "{err}");
+    }
+
+    /// [`serve_once`] over TLS, with the certificate of `tests/fixtures`.
+    fn serve_tls_once(status_line: &'static str) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let fixture = |name: &str| format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let certs = CertificateDer::pem_file_iter(fixture("server.crt")).unwrap().collect::<Result<Vec<_>, _>>();
+        let key = PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs.unwrap(), key)
+            .unwrap();
+        serve(status_line, move |conn| {
+            let tls = rustls::ServerConnection::new(Arc::new(config)).expect("a TLS connection");
+            Box::new(StreamOwned::new(tls, conn))
+        })
     }
 
     /// A one-shot server answering with `status_line`; the handle yields the
     /// request it received.
     fn serve_once(status_line: &'static str) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        serve(status_line, |conn| Box::new(conn))
+    }
+
+    /// A connection a test server reads and writes.
+    trait Conn: Read + Write {}
+    impl<T: Read + Write> Conn for T {}
+
+    /// [`serve_once`] on the connection `wrap` makes of the accepted one.
+    fn serve(
+        status_line: &'static str,
+        wrap: impl FnOnce(TcpStream) -> Box<dyn Conn> + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let handle = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().expect("accept");
+            let (conn, _) = listener.accept().expect("accept");
+            let mut conn = wrap(conn);
             let mut request = Vec::new();
             let mut buf = [0u8; 512];
             while !request.ends_with(b"\r\n\r\n") {
@@ -388,17 +481,17 @@ mod tests {
     #[test]
     fn a_200_is_healthy_and_anything_else_is_not() {
         let (addr, server) = serve_once("HTTP/1.1 200 OK");
-        assert_eq!(probe(addr, "/health", soon()), Ok(()));
+        assert_eq!(probe(addr, None, "/health", soon()), Ok(()));
         assert!(server.join().expect("server").starts_with("GET /health HTTP/1.1\r\n"));
 
         let (addr, server) = serve_once("HTTP/1.1 503 Service Unavailable");
         assert_eq!(
-            probe(addr, "/health", soon()),
+            probe(addr, None, "/health", soon()),
             Err("GET /health answered \"HTTP/1.1 503 Service Unavailable\"".to_owned())
         );
         server.join().expect("server");
 
         let (_reserved, refusing) = refusing_addr();
-        assert!(probe(refusing, "/health", soon()).expect_err("nothing listens").starts_with("connecting to "));
+        assert!(probe(refusing, None, "/health", soon()).expect_err("nothing listens").starts_with("connecting to "));
     }
 }
