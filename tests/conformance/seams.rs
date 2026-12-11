@@ -6,8 +6,8 @@
 //! policy on SSE, SSE batches and Durable Streams, and CORS preflights
 //! (D-207, D-208). Every case checks that the server logged no panic. The
 //! quick ones (limits, origins) repeat their load and check that the server's
-//! memory, once warmed up, and its threads, once its pools are idle, do not
-//! grow.
+//! memory, once warmed up, does not grow, and that once its pools are idle it
+//! runs no more threads than at its start, plus one started on first use.
 //! Cabby only: the Go arm is not observable.
 
 use std::net::SocketAddr;
@@ -57,12 +57,15 @@ const RSS_SLACK_KIB: u64 = 4 * 1024;
 /// and its pools' idle workers have exited: one started on first use (the
 /// timers'). A thread kept every 50 rounds adds three.
 const THREAD_SLACK: usize = 1;
-/// How long the footprint may take to settle after the load: past the 30 s a
-/// command pool worker stays idle before it exits (10 s for a blocking pool's).
-const SETTLE: Duration = Duration::from_secs(35);
+/// How long the server's threads may take to settle after the load: twice
+/// the 30 s an idle pool worker waits before it exits (`IDLE_TIMEOUT` of the
+/// command and task pools in `node/tasks.rs`, `WORKER_IDLE_TIMEOUT` in
+/// `gopool.rs`; 10 s for a blocking pool's), so that a stalled runner does not
+/// fail the case. The wait ends as soon as they have.
+const SETTLE: Duration = Duration::from_secs(60);
 
 /// The environment of a server whose footprint a case measures. glibc's
-/// malloc keeps up to 8 arenas per CPU (32 on 4 CPUs); once the server's
+/// malloc keeps up to 8 arenas per online CPU (32 with 4); once the server's
 /// threads outnumber them, the short-lived threads that decode deeply nested
 /// messages take turns among the arenas, and each arena keeps the space a
 /// decode freed: memory climbs, in steps, towards a ceiling tens of MiB up
@@ -103,9 +106,9 @@ fn start_measured(args: &[&str]) -> (Sut, Usage) {
 
 /// Runs `load` [`WARM_UP`] times to warm `sut` up, then [`REPEATS`] times
 /// more, and asserts that the server then holds no more memory than after the
-/// warm-up and runs no more threads than at its `start`, each plus its slack
-/// (waiting up to [`SETTLE`]). A failure shows the footprint every
-/// [`SAMPLE_EVERY`] rounds.
+/// warm-up, and that it runs no more threads than at its `start` once its
+/// pools' idle workers have exited (waiting up to [`SETTLE`]), each plus its
+/// slack. A failure shows the footprint every [`SAMPLE_EVERY`] rounds.
 fn assert_no_growth(sut: &Sut, start: Usage, mut load: impl FnMut()) {
     let pid = sut.process.pid();
     let mut samples = vec![(0, Usage::of(pid))];
@@ -116,15 +119,21 @@ fn assert_no_growth(sut: &Sut, start: Usage, mut load: impl FnMut()) {
         }
     }
     let warm = samples.iter().find(|(round, _)| *round == WARM_UP).expect("the warm-up's sample").1;
+    let last = samples.last().expect("the last sample").1;
+    assert!(
+        last.rss_kib <= warm.rss_kib + RSS_SLACK_KIB,
+        "the server holds {last:?} after the repeats; by round: {samples:?}"
+    );
     let deadline = Instant::now() + SETTLE;
     loop {
         let now = Usage::of(pid);
-        if now.rss_kib <= warm.rss_kib + RSS_SLACK_KIB && now.threads <= start.threads + THREAD_SLACK {
+        if now.threads <= start.threads + THREAD_SLACK {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "the server holds {now:?} after the repeats, {start:?} at its start; by round: {samples:?}"
+            "the server runs {} threads {SETTLE:?} after the repeats, {start:?} at its start; by round: {samples:?}",
+            now.threads
         );
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -179,7 +188,7 @@ fn sse_events(stream: &mut EventStream) -> Vec<(String, Value)> {
 
 /// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_with_multiple_subscriptions
 /// regression-for: encoders/json_test.go#TestJSONEncoder/.Decode
-/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response, answered `429` with those events, with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. After 50 more rounds of the same to warm the server up (glibc's malloc held to two arenas), 100 more leave its memory where it was, and once its pools' idle workers have exited it runs no more threads than at its start.
+/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response, answered `429` with those events, with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. After 50 more rounds of the same to warm the server up (glibc's malloc held to two arenas), 100 more leave its memory where it was, and once its pools' idle workers have exited it runs no more threads than at its start, plus one started on first use (the timers').
 /// note: not_observable on Go: per-connection limits are Cabby deviations.
 #[test]
 fn limits_bound_sse_batches_and_deep_pings() {
@@ -510,7 +519,7 @@ const DISALLOWED: &str = "https://other.example.net";
 /// regression-for: sse/handler_test.go#TestSSEHandler/headers_+_CORS
 /// regression-for: ds/handler_test.go#TestDSHandler_GET
 /// regression-for: ws/handler_test.go#TestCheckOrigin
-/// note: Deviations D-207 and D-208 on one server with `--allowed_origins=app.example.com`, SSE and Durable Streams: a disallowed `Origin` is answered `403` with no body on SSE `GET`, SSE `POST /events` (a `text/plain` batch), Durable Streams `GET` and `HEAD`, as a WebSocket upgrade is, each counted in `disconnects_total{reason="origin"}` and `rejected_clients_total`; so is a request without `Origin` marked `Sec-Fetch-Site: cross-site`, while one with neither header is served. A preflight from the allowed origin gets `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` and each endpoint's methods and headers (Durable Streams: `X-Signed`, `If-None-Match` and its exposed headers too); a preflight from a disallowed origin is answered `200` without them. After 50 rounds to warm the server up (glibc's malloc held to two arenas), 100 more leave its memory where it was, and once its pools' idle workers have exited it runs no more threads than at its start.
+/// note: Deviations D-207 and D-208 on one server with `--allowed_origins=app.example.com`, SSE and Durable Streams: a disallowed `Origin` is answered `403` with no body on SSE `GET`, SSE `POST /events` (a `text/plain` batch), Durable Streams `GET` and `HEAD`, as a WebSocket upgrade is, each counted in `disconnects_total{reason="origin"}` and `rejected_clients_total`; so is a request without `Origin` marked `Sec-Fetch-Site: cross-site`, while one with neither header is served. A preflight from the allowed origin gets `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` and each endpoint's methods and headers (Durable Streams: `X-Signed`, `If-None-Match` and its exposed headers too); a preflight from a disallowed origin is answered `200` without them. After 50 rounds to warm the server up (glibc's malloc held to two arenas), 100 more leave its memory where it was, and once its pools' idle workers have exited it runs no more threads than at its start, plus one started on first use (the timers').
 /// note: not_observable on Go: the origin checks of SSE and Durable Streams are Cabby deviations.
 #[test]
 fn origins_on_sse_batches_durable_streams_and_preflights() {
