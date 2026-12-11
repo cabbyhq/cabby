@@ -69,7 +69,8 @@ Differences from the AnyCable Go server are listed by ID in
   Cable, Pusher and SSE connections, an SSE request being bounded on its own; Durable Streams
   reads are not limited. A refused subscription gets `reject_subscription`, or
   `pusher:subscription_error` with status 429; an SSE request goes on with its other
-  subscriptions, and one disconnected mid-batch subscribes nothing more and is answered 429. Other
+  subscriptions, and one disconnected mid-batch subscribes nothing more and is answered 429 (200
+  when something else, such as a remote disconnect, closed it). Other
   refused commands get nothing and count in `failed_client_msg_total`; a refused Pusher client
   event gets `pusher:error` 4301. `3 × burst` refusals by one bucket within 10 s disconnect the
   client with `rate_limited`, free to reconnect, counted in
@@ -92,7 +93,8 @@ Differences from the AnyCable Go server are listed by ID in
   ([`docs/configuration.md`](docs/configuration.md#configuration-file)).
 - **Breaking:** `--streams_presence=false` turns presence off for public `$pubsub` streams too: a
   `join` or a `presence` command on one is then answered as on a signed stream without presence.
-  Before, public streams always had presence. Public streams still always take whispers.
+  Public streams always take whispers. `--print-config` writes `presence = true` or
+  `presence = false` under `[streams]`, so that either loads back.
   Affected: servers with `--streams_presence=false` whose clients use presence on public streams;
   remove the setting (presence is on by default) to keep it (D-219).
 - **Breaking:** credentials in a `--nats_servers` URL that can't be read, an escape that isn't one
@@ -281,21 +283,21 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
-- gRPC RPC over TLS (`--rpc_enable_tls`) sends its requests with the `https` scheme. Before, they
-  named `http`, which a gRPC server or proxy that checks the scheme refuses.
+- gRPC RPC over TLS (`--rpc_enable_tls`) sends its requests with the `https` scheme, which a gRPC
+  server or proxy that checks the scheme requires.
 - StatsD default tags (`--metrics_tags`) holding a character that the `--statsd_tags_format`
-  uses to end a tag, the tags or the line (`|`, a line break, the tag separator; with `influxdb`
-  and `graphite` also `:`, a space and `=`) are sent with that character as `_`. Before, it was
-  sent as it was, and broke the packet (D-220).
+  uses to end a tag, the tags or the line (`|`, a line break, a tab, a NUL, the tag separator; with
+  `influxdb` and `graphite` also `:`, a space and `=`) are sent with that character as `_`, so the
+  packet keeps its form (D-220).
 - At shutdown, the servers of `--api_port` and `--pusher_api_port`, and the HTTP broadcast
-  endpoint on a port of its own (`--http_broadcast_port`), stop right after the main port's
-  server, before the server closes the sessions left and stops its broker. Before, the broadcast
-  endpoint stopped after the node, and the API servers after the broker and pub/sub, so a request
-  in between could reach a stopped node (D-201).
+  endpoint on a port of its own (`--http_broadcast_port`, or on any port in an embedded server),
+  stop right after the main port's server, before the server closes the sessions left and stops
+  its broker, so no request reaches a stopped node. Each answers the requests it has taken while
+  it stops. An HTTP broadcast endpoint on the port of `--metrics_port` stops after the sessions
+  left are closed and before the broker, waiting for the requests it has taken (D-201).
 - `cabby-healthcheck` sends its `GET` over HTTPS, without verifying the certificate, when
-  `CABBY_SSL_CERT` and `CABBY_SSL_KEY` are set, and succeeds on a `200` only. Before, it only
-  checked that the port accepted connections, so it passed during `--shutdown_delay`, when the
-  health endpoint answers `503` (D-201).
+  `CABBY_SSL_CERT` and `CABBY_SSL_KEY` are set, and succeeds on a `200` only, so it fails during
+  `--shutdown_delay`, when the health endpoint answers `503` (D-201).
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
   list that has any, read as the URL is: an entry without a scheme (`tok@h1:4222`) as a `nats://`

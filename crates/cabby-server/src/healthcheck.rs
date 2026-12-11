@@ -112,7 +112,10 @@ fn exchange(mut stream: impl Socket, addr: SocketAddr, path: &str, until: Instan
     stream.tcp().set_write_timeout(Some(left(until, "sending the request")?)).map_err(|e| e.to_string())?;
     stream.tcp().set_read_timeout(Some(left(until, "sending the request")?)).map_err(|e| e.to_string())?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).map_err(|e| format!("sending the request: {e}"))?;
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("sending the request: {e}"))?;
     let mut head = Vec::new();
     let mut buf = [0u8; 128];
     while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 512 {

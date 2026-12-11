@@ -123,6 +123,9 @@ pub struct Runner {
     /// Whether the broadcast adapters were set (flag, variable or file)
     /// rather than left at the default or filled in by a preset.
     broadcast_adapters_set: bool,
+    /// Whether [`Runner::serve`] runs the endpoints, and so stops the main
+    /// port's server first; embedded, nothing else stops it.
+    serving: bool,
 }
 
 impl std::fmt::Debug for Runner {
@@ -166,6 +169,7 @@ impl Runner {
             pusher_controller: None,
             startup_cleanup: None,
             broadcast_adapters_set: false,
+            serving: false,
         };
         r.check_and_set_defaults(options)?;
         Ok(r)
@@ -319,6 +323,7 @@ impl Runner {
     }
 
     fn serve(&mut self) -> Result<(), CliError> {
+        self.serving = true;
         // Before anything starts (D-066).
         check_pusher_secret(&self.config)?;
         let app = &self.config.app;
@@ -563,9 +568,11 @@ impl Runner {
         subscriber.runner.start().map_err(|e| decorate(e, "failed to start subscriber"))?;
         runner_broker.start().map_err(|e| decorate(e, "failed to start broker"))?;
 
-        // The HTTP broadcast endpoint on a port of its own stops before the
-        // node, as the other listeners do (D-201); on a shared port, with the
-        // server it shares.
+        // The HTTP broadcast endpoint on a port of its own (or on any port,
+        // embedded: then no other step stops its server) stops before the
+        // node, as the other listeners do (D-201); on a port another endpoint
+        // shares, after the node, before the broker. Its server stops
+        // gracefully either way.
         let mut listener_steps: Vec<Arc<dyn Shutdownable>> = Vec::new();
         if let Some(source) = self.broadcasters_factory.take() {
             let mut own_http_port = false;
@@ -587,6 +594,7 @@ impl Runner {
                         own_http_port = true;
                     }
                 }
+                own_http_port |= !self.serving;
             }
             let handler = Arc::new(NodeHandler(node.clone()));
             let broadcasters = match source {
@@ -596,25 +604,25 @@ impl Runner {
             .map_err(|e| decorate(e, "couldn't configure broadcasters"))?;
             for broadcaster in broadcasters {
                 broadcaster.start().map_err(|e| decorate(e, "failed to start broadcaster"))?;
-                if own_http_port && broadcaster.is_http_endpoint() {
-                    // Its server stops as the others do, waiting for its
-                    // listener and its requests within the time left. A
-                    // stop that runs out of time is logged and the shutdown
-                    // goes on: an embedded shutdown ends at the first failed
-                    // step, and the node and the broker are still to stop.
-                    let srv =
-                        server::for_port(&self.config.http_broadcast.port.to_string()).map_err(|e| CliError(e.0))?;
-                    let stop_server = self.server_shutdown(srv);
-                    listener_steps.push(Arc::new(ShutdownFn(move || {
-                        if let Err(e) = stop_server.shutdown() {
-                            let attrs = [Attr::new("error", LogValue::String(e.0))];
-                            crate::metrics::log(Level::Warn, "failed to stop the HTTP broadcast server", &attrs);
-                        }
-                        broadcaster.shutdown()
-                    })));
-                } else {
+                if !broadcaster.is_http_endpoint() {
                     node_shutdownables.push(broadcaster);
+                    continue;
                 }
+                // Its server stops as the others do, waiting for its listener
+                // and its requests within the time left. A stop that runs out
+                // of time is logged and the shutdown goes on: an embedded
+                // shutdown ends at the first failed step, and the node and the
+                // broker are still to stop.
+                let srv = server::for_port(&self.config.http_broadcast.port.to_string()).map_err(|e| CliError(e.0))?;
+                let stop_server = self.server_shutdown(srv);
+                let step: Arc<dyn Shutdownable> = Arc::new(ShutdownFn(move || {
+                    if let Err(e) = stop_server.shutdown() {
+                        let attrs = [Attr::new("error", LogValue::String(e.0))];
+                        crate::metrics::log(Level::Warn, "failed to stop the HTTP broadcast server", &attrs);
+                    }
+                    broadcaster.shutdown()
+                }));
+                if own_http_port { listener_steps.push(step) } else { node_shutdownables.push(step) }
             }
         }
 
@@ -1003,9 +1011,12 @@ impl Runner {
             .map_err(|e| CliError(format!("API HTTP server at {} stopped: {e}", srv.address())))?;
 
         let (ctx, runtime, a, s) = (self.shutdown_ctx.clone(), self.runtime.clone(), api.clone(), srv.clone());
+        // The API keeps answering the requests its server still takes while
+        // the server stops.
         self.listener_shutdownables.push(Arc::new(ShutdownFn(move || {
+            let stopped = shut_down_server(&runtime, &ctx, |time_left| s.shutdown_graceful(time_left));
             let _ = a.shutdown();
-            shut_down_server(&runtime, &ctx, |time_left| s.shutdown_graceful(time_left))
+            stopped
         })));
 
         if !api.authenticator().is_enabled() {
@@ -1878,16 +1889,99 @@ mod tests {
         }
         assert!(node.is_shutting_down());
 
+        // Embedded, on its own port or on the server port, which no other
+        // step stops then.
+        let ports = cabby_bench::ports::reserve_n::<2>();
+        let [own, shared] = ports.each_ref().map(cabby_bench::ports::Port::get);
+        for (p, args) in [
+            (own, broadcasts(own).to_vec()),
+            (shared, [&broadcasts(shared)[..], &[format!("--port={shared}")]].concat()),
+        ] {
+            let embedded = Runner::new(config(&args), options()).expect("a runner").embed().expect("embedded");
+            assert!(accepts(p), "the HTTP broadcast server listens: {args:?}");
+            embedded.runner.shutdownables[0].shutdown().expect("the first step");
+            assert!(!accepts(p), "the first step stops the HTTP broadcast server: {args:?}");
+            embedded.shutdown(&Context::default().with_timeout(Duration::from_secs(10))).expect("a shutdown");
+        }
+    }
+
+    /// Pins D-201: the API answers a request that arrives on an open
+    /// connection while its server stops, rather than a not-found page.
+    #[test]
+    fn deviation_d201_the_api_answers_while_its_server_stops() {
+        let options = vec![
+            RunnerOption::Name("Cabby".into()),
+            RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(NullController)))),
+            RunnerOption::DefaultBroker,
+            RunnerOption::DefaultSubscriber,
+            RunnerOption::DefaultBroadcaster,
+        ];
         let port = cabby_bench::ports::reserve();
-        let mut embedded = Runner::new(config(&broadcasts(port.get())), options()).expect("a runner");
-        embedded.run_node().expect("the node starts");
-        assert!(accepts(port.get()), "the HTTP broadcast server listens");
-        let steps = embedded.shutdownables();
-        steps[0].shutdown().expect("the first step");
-        assert!(!accepts(port.get()), "the first step stops the HTTP broadcast server");
-        for step in &steps[1..] {
+        let args = ["cabby", "--host=127.0.0.1", &format!("--api_port={}", port.get())];
+        let mut runner = Runner::new(cli_config(&args), options).expect("a runner");
+        let node = runner.build_node().expect("the node starts");
+        runner.start_api_server(&node).expect("the API server starts");
+
+        let body = r#"{"stream":"s","data":"{}"}"#;
+        let mut request = std::net::TcpStream::connect(("127.0.0.1", port.get())).expect("connected");
+        write!(request, "POST /api/publish HTTP/1.1\r\nHost: x\r\n").unwrap();
+        request.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let step = Arc::clone(&runner.listener_shutdownables[0]);
+        let stopping = std::thread::spawn(move || step.shutdown());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!stopping.is_finished(), "the step waits for the request");
+        write!(request, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        assert_eq!(201, support::read_response(&mut request).status);
+        stopping.join().expect("the step").expect("the step succeeds");
+        for step in runner.shutdownables() {
             step.shutdown().expect("a shutdown step");
         }
+    }
+
+    /// Pins D-201: the HTTP broadcast endpoint on the metrics port stops
+    /// after the node, waiting for a request in progress, before the broker.
+    #[test]
+    fn deviation_d201_the_broadcast_step_on_the_metrics_port_waits() {
+        let options = vec![
+            RunnerOption::Name("Cabby".into()),
+            RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(NullController)))),
+            RunnerOption::DefaultBroker,
+            RunnerOption::DefaultSubscriber,
+            RunnerOption::DefaultBroadcaster,
+        ];
+        let ports = cabby_bench::ports::reserve_n::<2>();
+        let [main_port, metrics_port] = ports.each_ref().map(cabby_bench::ports::Port::get);
+        let args = [
+            "cabby",
+            "--host=127.0.0.1",
+            &format!("--port={main_port}"),
+            &format!("--metrics_port={metrics_port}"),
+            "--metrics_http=/metrics",
+            "--broadcast_adapter=http",
+            &format!("--http_broadcast_port={metrics_port}"),
+        ];
+        let mut runner = Runner::new(cli_config(&args), options).expect("a runner");
+        runner.serving = true;
+        let node = runner.build_node().expect("the node starts");
+
+        let body = r#"{"stream":"s","data":"{}"}"#;
+        let (head, tail) = body.split_at(5);
+        let mut request = std::net::TcpStream::connect(("127.0.0.1", metrics_port)).expect("connected");
+        write!(request, "POST /_broadcast HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{head}", body.len())
+            .unwrap();
+        request.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let steps = runner.shutdownables();
+        let stopping = std::thread::spawn(move || steps.iter().try_for_each(|step| step.shutdown()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(node.is_shutting_down(), "the node stops first");
+        assert!(!stopping.is_finished(), "a step waits for the request");
+        request.write_all(tail.as_bytes()).unwrap();
+        assert_eq!(201, support::read_response(&mut request).status);
+        stopping.join().expect("the steps").expect("the steps succeed");
     }
 
     /// Pins D-201: the step that stops the HTTP broadcast endpoint on a port

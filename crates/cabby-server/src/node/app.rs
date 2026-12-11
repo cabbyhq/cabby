@@ -1982,7 +1982,8 @@ impl Node {
     /// Charges the session a token of `bucket`, when the node limits its
     /// rate: refused when the bucket is empty. A client refused
     /// `3 × burst` times within [`OVERRUN_WINDOW`] is disconnected with
-    /// `rate_limited`, free to reconnect.
+    /// `rate_limited`, free to reconnect: [`Refusal::Overrun`], when that
+    /// closed the session (one closed already is only refused).
     fn charge(&self, s: &Arc<Session>, bucket: Bucket) -> Result<(), Refusal> {
         let Some(rate) = self.limits.rate(bucket) else {
             return Ok(());
@@ -1996,8 +1997,11 @@ impl Node {
             Charge::Overrun => {
                 log_debug!(s.logger(), "rate limits overrun, disconnecting");
                 let reason = DisconnectReason::RateLimited.label();
-                s.disconnect_with_message(&DisconnectMessage::new(reason, true), reason);
-                Err(Refusal::Overrun)
+                if s.disconnect_with_message(&DisconnectMessage::new(reason, true), reason) {
+                    Err(Refusal::Overrun)
+                } else {
+                    Err(Refusal::RateLimited)
+                }
             }
         }
     }

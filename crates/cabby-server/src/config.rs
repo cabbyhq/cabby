@@ -1037,6 +1037,25 @@ mod tests {
             }
         }
 
+        /// Pins D-219: `[streams]` `presence` is on by default and prints as set
+        /// (`presence = true` or `presence = false`), so that either value
+        /// loads back over a default configuration.
+        #[test]
+        fn deviation_d219_streams_presence_loads_back() {
+            assert!(Config::new().streams.presence);
+            for value in [true, false] {
+                let mut c = Config::new();
+                c.streams.presence = value;
+                let printed = c.to_toml();
+                let line = format!("\n# Enable presence support for pub/sub streams\npresence = {value}\n");
+                assert!(printed.contains(&line), "{printed}");
+                let mut back = Config::new();
+                back.load_from_str(&printed).unwrap();
+                assert!(back.unknown_config_keys.is_empty(), "{:?}", back.unknown_config_keys);
+                assert_eq!(c.streams, back.streams);
+            }
+        }
+
         /// Pins D-138: `[redis]` `tls_verify` is on by default and prints as set
         /// (`tls_verify = true` or `tls_verify = false`), so that either value
         /// loads back over a default configuration. An adapter's own Redis

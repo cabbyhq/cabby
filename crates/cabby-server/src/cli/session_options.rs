@@ -315,7 +315,7 @@ mod tests {
             .unwrap();
         }
 
-        /// Pins D-199: with `--max_conn`, a client over the cap waits for a
+        /// Pins D-199: with `--max-conn`, a client over the cap waits for a
         /// free slot, then connects: it is not refused, and no `max_conn`
         /// disconnect is counted.
         #[test]

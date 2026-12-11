@@ -1017,6 +1017,27 @@ fn deviation_d200_restored_subscriptions_are_not_charged() {
     assert_eq!(vec!["chat".to_owned()], restored.session.subscriptions().channels());
 }
 
+/// Pins D-200: a refusal that overruns the limits of a session closed
+/// already (by another disconnect) only refuses: the session keeps the
+/// disconnect it got.
+#[test]
+fn deviation_d200_an_overrun_of_a_closed_session_only_refuses() {
+    let limits = Limits {
+        max_subscriptions: None,
+        commands: Some(Rate { interval: Duration::from_secs(3600), burst: 1 }),
+        whispers: None,
+    };
+    let rig = rig_with(RecordingBroker::new(), vec![NodeOption::Limits(limits)]);
+    let (alice, _) = rig.connect("alice-1", Some("alice"), None);
+    let subscribe = |id: &str| Message { command: "subscribe".into(), identifier: id.into(), ..Default::default() };
+    assert!(rig.node.try_subscribe(&alice.session, &subscribe("a")).is_ok(), "the token");
+    let reason = DisconnectReason::ServerRestart.label();
+    alice.session.disconnect_with_message(&DisconnectMessage::new(reason, true), reason);
+    for id in ["b", "c", "d"] {
+        assert_eq!(Some(Refusal::RateLimited), rig.node.try_subscribe(&alice.session, &subscribe(id)).err(), "{id}");
+    }
+}
+
 /// Pins D-216 with D-200 and D-056: a ping costs nothing, also with a deep
 /// value in a field it does not take (skipped without a deep-nesting
 /// thread); a client message whose fields need a deeper decode than the

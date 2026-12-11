@@ -6,7 +6,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::{self as core_broker, Broker};
@@ -67,10 +67,16 @@ impl Clock for SkewedClock {
     }
 }
 
-/// `inner`, counting the subscribe calls it gets.
+/// What a [`Counting`] controller runs at each subscribe call, with the
+/// session's id.
+type OnSubscribe = Box<dyn Fn(&str) + Send + Sync>;
+
+/// `inner`, counting the subscribe calls it gets; each call runs `on_subscribe`
+/// first, with the session's id, when set.
 struct Counting<C> {
     inner: Arc<C>,
     subscribes: AtomicUsize,
+    on_subscribe: OnceLock<OnSubscribe>,
 }
 
 impl<C: Controller> Controller for Counting<C> {
@@ -85,6 +91,9 @@ impl<C: Controller> Controller for Counting<C> {
     }
     fn subscribe(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
         self.subscribes.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = self.on_subscribe.get() {
+            f(sid);
+        }
         self.inner.subscribe(sid, env, ids, channel)
     }
     fn unsubscribe(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
@@ -165,7 +174,11 @@ impl Served {
         router
             .route(pusher::CHANNEL_NAME, Arc::new(pusher::Controller::new(Some(broker.clone()), pusher_conf.clone())))
             .unwrap();
-        let pubsub = Arc::new(Counting { inner: streams.clone(), subscribes: AtomicUsize::new(0) });
+        let pubsub = Arc::new(Counting {
+            inner: streams.clone(),
+            subscribes: AtomicUsize::new(0),
+            on_subscribe: OnceLock::new(),
+        });
         router.route("$pubsub", pubsub.clone()).unwrap();
         node.set_controller(Arc::new(router));
         node.start().unwrap();
@@ -339,6 +352,19 @@ fn read_until(r: &mut impl BufRead, needle: &str) {
         let mut line = String::new();
         assert!(r.read_line(&mut line).unwrap() > 0, "EOF before {needle:?}: {seen}");
         seen.push_str(&line);
+    }
+}
+
+/// What follows the status line, up to the end of the chunked body.
+fn read_body(r: &mut impl BufRead) -> String {
+    let mut rest = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(r.read_line(&mut line).unwrap() > 0, "EOF before the end of the body: {rest}");
+        if line == "0\r\n" {
+            return rest;
+        }
+        rest.push_str(&line);
     }
 }
 
@@ -657,16 +683,7 @@ fn deviation_d200_an_sse_batch_that_overruns() {
     let batch: Vec<Value> = ["s", "t", "u", "v", "w", "x"].map(|name| subscribe(&stream(name))).into();
     let (status, mut r) = open(served.addr, "POST", "/events", &sse_batch(&batch));
     assert_eq!(429, status);
-    // Up to the end of the chunked body.
-    let mut rest = String::new();
-    loop {
-        let mut line = String::new();
-        assert!(r.read_line(&mut line).unwrap() > 0, "EOF before the end of the body: {rest}");
-        if line == "0\r\n" {
-            break;
-        }
-        rest.push_str(&line);
-    }
+    let rest = read_body(&mut r);
     let events: Vec<&str> = rest.lines().filter_map(|line| line.strip_prefix("event: ")).collect();
     assert_eq!(
         vec!["welcome", "confirm_subscription", "reject_subscription", "reject_subscription", "disconnect"],
@@ -677,6 +694,30 @@ fn deviation_d200_an_sse_batch_that_overruns() {
     assert_eq!(1, served.pubsub.subscribes.load(Ordering::SeqCst), "only the first subscribe got a token");
     served.no_sessions();
     assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
+}
+
+/// Pins D-200: an SSE session closed during its batch (here by a remote
+/// disconnect while its first subscribe is handled) gets `200` with what it
+/// got, its disconnect last; the rest of the batch is not subscribed.
+#[test]
+fn deviation_d200_an_sse_session_closed_during_its_batch() {
+    let served = Served::new(Limits { max_subscriptions: None, commands: burst(5), whispers: None });
+    let node = Arc::downgrade(&served.node);
+    let hook: OnSubscribe = Box::new(move |sid| {
+        let node = node.upgrade().expect("the node");
+        let session = node.hub().sessions().into_iter().find(|s| s.get_id() == sid).expect("the session");
+        let reason = DisconnectReason::Remote.label();
+        session.disconnect_with_message(&cabby_core::common::DisconnectMessage::new(reason, false), reason);
+    });
+    assert!(served.pubsub.on_subscribe.set(hook).is_ok());
+    let batch: Vec<Value> = ["s", "t", "u"].map(|name| subscribe(&stream(name))).into();
+    let (status, mut r) = open(served.addr, "POST", "/events", &sse_batch(&batch));
+    assert_eq!(200, status);
+    let rest = read_body(&mut r);
+    let events: Vec<&str> = rest.lines().filter_map(|line| line.strip_prefix("event: ")).collect();
+    assert_eq!(vec!["welcome", "disconnect"], events, "{rest}");
+    assert_eq!(1, served.pubsub.subscribes.load(Ordering::SeqCst), "the rest of the batch is not subscribed");
+    served.no_sessions();
 }
 
 /// Pins D-200: an unsubscribe of a subscription the session holds, and a

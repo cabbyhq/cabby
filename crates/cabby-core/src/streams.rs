@@ -122,7 +122,8 @@ impl Config {
         secret(&mut out, "# Secret key used to sign and verify pub/sub streams\n", "secret", &self.secret);
         flag(&mut out, "# Enable public (unsigned) streams\n", "public", self.public);
         flag(&mut out, "# Enable whispering support for pub/sub streams\n", "whisper", self.whisper);
-        flag(&mut out, "# Enable presence support for pub/sub streams\n", "presence", self.presence);
+        // On by default: written as set, so that `false` loads back.
+        out.push_str(&format!("# Enable presence support for pub/sub streams\npresence = {}\n", self.presence));
         out.push_str("# Name of the channel used for pub/sub\n");
         out.push_str(&format!("pubsub_channel = {}\n", crate::toml_config::toml_quote(&self.pubsub_channel)));
         flag(&mut out, "# Enable Turbo Streams support\n", "turbo", self.turbo);

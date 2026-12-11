@@ -70,11 +70,12 @@ impl TagFormat {
         tags.extend(value.chars().map(|c| if self.ends_tag(c) { '_' } else { c }));
     }
 
-    /// Whether `c` in a tag would end it: the line, the type and tags
-    /// separator `|`, the separator of tags; in the metric name (InfluxDB,
-    /// Graphite) also the value's `:`, a space and the key-value separator.
+    /// Whether `c` in a tag would end it: the line, a tab or a NUL, the type
+    /// and tags separator `|`, the separator of tags; in the metric name
+    /// (InfluxDB, Graphite) also the value's `:`, a space and the key-value
+    /// separator.
     fn ends_tag(&self, c: char) -> bool {
-        matches!(c, '\n' | '\r' | '|')
+        matches!(c, '\n' | '\r' | '\t' | '\0' | '|')
             || c == self.other
             || (self.in_name && (matches!(c, ':' | ' ') || c == self.key_value))
     }
@@ -784,11 +785,11 @@ mod tests {
         let m = Metrics::new(Vec::new(), 0);
         m.register_counter("clients_total", "");
         m.counter_increment("clients_total");
-        let tags = Some(StringMap::from([("k:e=y".to_owned(), "a|b,c d:e=f;g\nh#é".to_owned())]));
+        let tags = Some(StringMap::from([("k:e=y".to_owned(), "a|b,c d:e=f;g\nh#é\ti\0j".to_owned())]));
         let cases = [
-            ("datadog", "anycable_go.clients_total:1|c|#k_e=y:a_b_c d:e=f;g_h#é\n"),
-            ("influxdb", "anycable_go.clients_total,k_e_y=a_b_c_d_e_f;g_h#é:1|c\n"),
-            ("graphite", "anycable_go.clients_total;k_e_y=a_b,c_d_e_f_g_h#é:1|c\n"),
+            ("datadog", "anycable_go.clients_total:1|c|#k_e=y:a_b_c d:e=f;g_h#é_i_j\n"),
+            ("influxdb", "anycable_go.clients_total,k_e_y=a_b_c_d_e_f;g_h#é_i_j:1|c\n"),
+            ("graphite", "anycable_go.clients_total;k_e_y=a_b,c_d_e_f_g_h#é_i_j:1|c\n"),
         ];
         for (format, want) in cases {
             assert_eq!(Some(want.to_owned()), sent_once(format, tags.clone(), &m), "{format}");

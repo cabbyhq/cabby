@@ -1277,6 +1277,13 @@ impl Handler {
         let status = |code: u16| lock_writer(w).write_header(code);
 
         for cmd in cmds {
+            // Closed meanwhile (a remote disconnect, the server stopping):
+            // the response carries what the session got, and ends.
+            if session.is_closed() {
+                log(Level::Debug, "session closed while subscribing", &ids, &[]);
+                respond_closed(&conn, w, 200, CLOSED_SESSION_WAIT);
+                return None;
+            }
             match self.node.try_subscribe(&session, cmd) {
                 // Refused by a per-connection limit and disconnected by its
                 // overrun (D-200): the rest of the batch is not subscribed,
@@ -1291,6 +1298,9 @@ impl Handler {
                 // other subscriptions (D-200).
                 Err(_) => {}
                 Ok(Ok(Some(res))) if res.status == Status::Success => {}
+                // Its result skipped, the session closed during the call: the
+                // next round answers.
+                Ok(Ok(None)) if session.is_closed() => {}
                 Ok(Ok(Some(_))) => {
                     log(Level::Debug, "subscription rejected", &ids, &[]);
                     status(400);

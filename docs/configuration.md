@@ -728,7 +728,8 @@ by it. It is a Cabby-only setting, with no `ANYCABLE_*` name.
   620 is above all three. If yours keeps connections longer, raise the setting above that.
 - **With `--max-conn`**, an idle connection holds its slot until it is closed. A lower value frees
   slots sooner when clients make a request and then go quiet, for example `--idle_timeout=30`
-  when Cabby faces clients directly.
+  when Cabby faces clients directly. At the cap a new connection waits for a free slot, health
+  checks on the main port included, so a health check can time out while the server is full.
 
 ### Per-connection limits
 
@@ -863,13 +864,16 @@ own, keep serving through the delay and the drain, and stop right after the main
 before the server closes the sessions left and stops its broker. Each waits for its open requests
 within what is left of `--shutdown_timeout`, which the steps after it then do not have. An endpoint
 on one of those ports stops with it: `/metrics` on the port of `--api_port` or
-`--pusher_api_port`, for one. The server of `--metrics_port` stops last; an HTTP broadcast endpoint
-on that port stops after the server has closed the sessions left, and stops `/metrics` with it.
+`--pusher_api_port`, for one. The API servers answer the requests they take while they stop. The
+server of `--metrics_port` stops last; an HTTP broadcast endpoint on that port stops after the
+server has closed the sessions left and before the broker, waiting for its open requests, and
+stops `/metrics` with it. In an embedded server the HTTP broadcast endpoint stops first, whatever
+its port.
 
 The drain closes the sessions open when it starts. A client still connecting then (its connect
 call to the application, or a session restore, in progress) or an upgrade accepted just before
 the listener closed joins later, and is closed with the sessions still open at the end of the
-window.
+drain.
 
 A drained session's cache entry is released, so that another server can restore the session,
 when the session is detached, with its Disconnect call. With slow Disconnect calls the detaching
@@ -938,7 +942,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `reason` | The server refuses or closes the connection when |
 |---|---|
 | `origin` | the WebSocket handshake (Action Cable or Pusher), the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
-| `max_conn` | the server refuses a WebSocket connection because it is at capacity (the `Try again later` close). No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
+| `max_conn` | the server refuses a WebSocket connection because it is at capacity. No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
 | `no_pong` | the client stops answering pings (the extended Action Cable protocol's `--pong_timeout`) |
