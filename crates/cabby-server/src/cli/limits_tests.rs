@@ -5,11 +5,14 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::{self as core_broker, Broker};
-use cabby_core::common::{Status, StreamMessage};
+use cabby_core::common::{
+    CommandResult, ConnectResult, Controller, ControllerError, Outcome, SessionEnv, Status, StreamMessage,
+};
 use cabby_core::router::RouterController;
 use cabby_core::streams::{self, StreamsController};
 use serde_json::{Value, json};
@@ -64,6 +67,43 @@ impl Clock for SkewedClock {
     }
 }
 
+/// `inner`, counting the subscribe calls it gets.
+struct Counting<C> {
+    inner: Arc<C>,
+    subscribes: AtomicUsize,
+}
+
+impl<C: Controller> Controller for Counting<C> {
+    fn start(&self) -> Result<(), ControllerError> {
+        self.inner.start()
+    }
+    fn shutdown(&self) -> Result<(), ControllerError> {
+        self.inner.shutdown()
+    }
+    fn authenticate(&self, sid: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+        self.inner.authenticate(sid, env)
+    }
+    fn subscribe(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
+        self.subscribes.fetch_add(1, Ordering::SeqCst);
+        self.inner.subscribe(sid, env, ids, channel)
+    }
+    fn unsubscribe(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
+        self.inner.unsubscribe(sid, env, ids, channel)
+    }
+    fn perform(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, ch: &str, data: &str) -> Outcome<CommandResult> {
+        self.inner.perform(sid, env, ids, ch, data)
+    }
+    fn disconnect(
+        &self,
+        sid: &str,
+        env: Option<&SessionEnv>,
+        ids: &str,
+        subs: &[String],
+    ) -> Result<(), ControllerError> {
+        self.inner.disconnect(sid, env, ids, subs)
+    }
+}
+
 /// A node with `limits` behind every client endpoint: `/cable` (Action
 /// Cable), the Pusher path, `/events` (SSE) and `/ds/*` (Durable Streams).
 /// Connections are authenticated; public streams and Pusher channels can be
@@ -72,6 +112,8 @@ struct Served {
     node: Arc<Node>,
     limits: Limits,
     metrics: Arc<Metrics>,
+    /// The `$pubsub` controller (public streams).
+    pubsub: Arc<Counting<StreamsController>>,
     addr: SocketAddr,
     server: Arc<HttpServer>,
 }
@@ -123,7 +165,8 @@ impl Served {
         router
             .route(pusher::CHANNEL_NAME, Arc::new(pusher::Controller::new(Some(broker.clone()), pusher_conf.clone())))
             .unwrap();
-        router.route("$pubsub", streams.clone()).unwrap();
+        let pubsub = Arc::new(Counting { inner: streams.clone(), subscribes: AtomicUsize::new(0) });
+        router.route("$pubsub", pubsub.clone()).unwrap();
         node.set_controller(Arc::new(router));
         node.start().unwrap();
 
@@ -141,7 +184,7 @@ impl Served {
             ds::handler(node.clone(), broker, Some(streams), None, shutdown, None, &ds_conf).unwrap(),
         );
         let addr = start(&server);
-        Self { node, limits, metrics, addr, server }
+        Self { node, limits, metrics, pubsub, addr, server }
     }
 
     /// The one session connected, once it is.
@@ -606,8 +649,8 @@ fn deviation_d200_sse_out_of_tokens() {
 
 /// Pins D-200: an SSE request whose refusals overrun its bucket mid-batch is
 /// disconnected with `rate_limited`, counted once: the rest of the batch is
-/// not subscribed, and the response is `429` with what the session sent,
-/// its disconnect last.
+/// not subscribed (no subscribe call), and the response is `429` with what
+/// the session sent, its disconnect last.
 #[test]
 fn deviation_d200_an_sse_batch_that_overruns() {
     let served = Served::new(Limits { max_subscriptions: None, commands: burst(1), whispers: None });
@@ -631,6 +674,7 @@ fn deviation_d200_an_sse_batch_that_overruns() {
         "{rest}"
     );
     assert!(rest.contains(r#""reason":"rate_limited","reconnect":true"#), "{rest}");
+    assert_eq!(1, served.pubsub.subscribes.load(Ordering::SeqCst), "only the first subscribe got a token");
     served.no_sessions();
     assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
 }

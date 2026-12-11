@@ -435,6 +435,9 @@ fn check_subscribed(s: &Session, id: &str) -> Result<(), NodeError> {
 pub(crate) enum Refusal {
     /// The command's token bucket was empty.
     RateLimited,
+    /// The command's token bucket was empty, and this refusal overran it:
+    /// the session is disconnected with `rate_limited`.
+    Overrun,
     /// The session holds `max_subscriptions_per_session` subscriptions.
     TooManySubscriptions,
 }
@@ -442,7 +445,7 @@ pub(crate) enum Refusal {
 impl Refusal {
     pub(crate) const fn text(self) -> &'static str {
         match self {
-            Self::RateLimited => "rate limited",
+            Self::RateLimited | Self::Overrun => "rate limited",
             Self::TooManySubscriptions => "too many subscriptions",
         }
     }
@@ -933,7 +936,8 @@ impl Node {
     /// each at a uniformly random time within `window` from now (so in random
     /// order), and detaches the closed sessions from the node on at most
     /// `shutdown_disconnect_pool_size` threads at a time; returns when the
-    /// window ends or `ctx` does. A session closes on schedule whatever the
+    /// window ends or once every one of them is closed and detached,
+    /// whichever is first, or when `ctx` ends. A session closes on schedule whatever the
     /// detaching takes (its Disconnect call, which may wait on the network),
     /// as a slow client does. From the start of the drain, every Disconnect
     /// call on the node is made at once, as during the shutdown, rather than
@@ -1993,7 +1997,7 @@ impl Node {
                 log_debug!(s.logger(), "rate limits overrun, disconnecting");
                 let reason = DisconnectReason::RateLimited.label();
                 s.disconnect_with_message(&DisconnectMessage::new(reason, true), reason);
-                Err(Refusal::RateLimited)
+                Err(Refusal::Overrun)
             }
         }
     }

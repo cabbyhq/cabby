@@ -41,7 +41,9 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::Instrumenter;
-use crate::node::{self, CLOSE_NORMAL_CLOSURE, ConnectionError, DisconnectReason, Node, Session, SessionOption};
+use crate::node::{
+    self, CLOSE_NORMAL_CLOSURE, ConnectionError, DisconnectReason, Node, Refusal, Session, SessionOption,
+};
 use crate::server::{
     self, AllowedOrigins, ConnInfo, HeadersExtractor, HttpRequest, RequestInfo, ResponseFuture, ResponseWriter,
     SharedResponseWriter, StopWaits, WritableHandler, lock_writer, query_param, query_param_utf8, shared_writer,
@@ -1279,7 +1281,7 @@ impl Handler {
                 // Refused by a per-connection limit and disconnected by its
                 // overrun (D-200): the rest of the batch is not subscribed,
                 // and the response carries what the session sent.
-                Err(_) if session.is_closed() => {
+                Err(Refusal::Overrun) => {
                     log(Level::Debug, "session closed by its rate limits", &ids, &[]);
                     respond_closed(&conn, w, 429, CLOSED_SESSION_WAIT);
                     return None;
