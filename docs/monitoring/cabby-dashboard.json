@@ -1738,7 +1738,7 @@
       "type": "timeseries",
       "id": 31,
       "title": "Remote disconnect write failures",
-      "description": "failed_revocation_writes_total: any rise needs attention.",
+      "description": "failed_revocation_writes_total, per interval: any rise needs attention.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1751,7 +1751,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "ops",
+          "unit": "short",
           "min": 0,
           "custom": {
             "drawStyle": "line",
@@ -1784,7 +1784,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(${namespace}_failed_revocation_writes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "expr": "increase(${namespace}_failed_revocation_writes_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "{{instance}}",
           "range": true
         }

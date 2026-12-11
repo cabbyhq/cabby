@@ -34,6 +34,8 @@ Set the job name in `CabbyDown` to your scrape job's. With `--metrics_namespace=
 | `CabbySqliteWriteErrors` | batch writes fail for 5 min (they are retried) | warning |
 | `CabbySqliteWritesDropped` | any write dropped on queue overflow in 10 min | warning |
 
-Thresholds are starting points; tune them to your traffic.
+Thresholds are starting points; tune them to your traffic. The `Failing` warnings fire with the
+`Errors` alerts in a full outage; an Alertmanager inhibit rule (`Cabby*Errors` muting the matching
+`Cabby*Failing` on the same instance) keeps one page.
 [`alerts.test.yml`](alerts.test.yml) has unit tests of the rules. `compat/scripts/check-monitoring.sh`
 runs `promtool` on both files and checks the dashboard's structure (CI runs it too).

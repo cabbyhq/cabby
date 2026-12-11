@@ -31,9 +31,10 @@ jobs:
       - run: cargo clippy -p cabby-server --all-targets -- -D warnings
       - run: cargo xtask check-inputs
       # docs/monitoring: promtool (pinned, checksum-verified) checks and tests the alert rules,
-      # jq the dashboard's structure. Last, so that a failed download hides no lint result. The
-      # metric names they use are checked by a unit test.
+      # jq the dashboard's structure. Last, so that a failed download hides no lint result, and run
+      # even when a lint step failed. The metric names they use are checked by a unit test.
       - name: Alert rules and Grafana dashboard
+        if: ${{ !cancelled() }}
         run: compat/scripts/check-monitoring.sh
 
   rust:

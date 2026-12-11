@@ -189,6 +189,25 @@ fn the_dashboard_and_the_alert_rules_use_exported_metrics_only() {
     }
 }
 
+/// The non-test code of a Rust source file: up to its first inline test
+/// module (`#[cfg(test)]` then `mod name {`); an out-of-line `mod name;`
+/// declaration does not end it.
+fn non_test_code(source: &str) -> &str {
+    let marker = "\n#[cfg(test)]\nmod ";
+    let end = source
+        .match_indices(marker)
+        .map(|(i, _)| i)
+        .find(|i| source[i + marker.len()..].lines().next().is_some_and(|l| l.trim_end().ends_with('{')))
+        .unwrap_or(source.len());
+    &source[..end]
+}
+
+/// The lines of `code` that call a registration (not the ones defining it).
+fn registration_lines(code: &str) -> usize {
+    let calls = ["register_counter(", "register_gauge(", "register_labeled_counter("];
+    code.lines().filter(|l| !l.contains("fn register_") && calls.iter().any(|c| l.contains(c))).count()
+}
+
 /// A new part that registers metrics must be added to [`exported`] (and to
 /// [`REGISTERING_FILES`]), or the checks above would not see its metrics.
 #[test]
@@ -196,25 +215,32 @@ fn every_file_that_registers_metrics_is_covered() {
     let crates = workspace_path("crates");
     let mut files = Vec::new();
     rust_files(&crates, &mut files);
-    let calls = ["register_counter(", "register_gauge(", "register_labeled_counter("];
-    let found: BTreeSet<String> = files
+    let registering: BTreeMap<String, usize> = files
         .iter()
         .map(|path| path.strip_prefix(&crates).unwrap().to_string_lossy().replace('\\', "/"))
-        // The test kit, the registry and its writers, and test files.
+        // The test kit and test files.
         .filter(|rel| {
-            !rel.starts_with("cabby-testkit/")
-                && !rel.starts_with("cabby-server/src/metrics/")
-                && !rel.ends_with("tests.rs")
-                && !rel.ends_with("test_support.rs")
+            !rel.starts_with("cabby-testkit/") && !rel.ends_with("tests.rs") && !rel.ends_with("test_support.rs")
         })
-        .filter(|rel| {
-            let source = std::fs::read_to_string(crates.join(rel)).unwrap();
-            // Non-test code: up to the file's test module.
-            let code = source.split("\n#[cfg(test)]\nmod ").next().unwrap_or_default();
-            code.lines().any(|l| !l.contains("fn register_") && calls.iter().any(|c| l.contains(c)))
+        .map(|rel| {
+            let source = std::fs::read_to_string(crates.join(&rel)).unwrap();
+            let lines = registration_lines(non_test_code(&source));
+            (rel, lines)
         })
+        .filter(|(_, lines)| *lines > 0)
         .collect();
-    assert_eq!(BTreeSet::from(REGISTERING_FILES.map(str::to_owned)), found);
+    let found: BTreeSet<&str> = registering.keys().map(String::as_str).collect();
+    assert_eq!(BTreeSet::from(REGISTERING_FILES), found);
+    // One registration per exported metric, and `rpc_capacity_num`, which is
+    // never registered while `has_dynamic_capacity()` is false.
+    assert_eq!(exported().len() + 1, registering.values().sum::<usize>(), "{registering:?}");
+}
+
+#[test]
+fn test_modules_end_the_non_test_code() {
+    let source = "a\n#[cfg(test)]\nmod x_tests;\nb\n#[cfg(test)]\nmod tests {\nc\n}\n";
+    assert_eq!("a\n#[cfg(test)]\nmod x_tests;\nb", non_test_code(source));
+    assert_eq!("a", non_test_code("a"));
 }
 
 #[test]

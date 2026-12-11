@@ -120,7 +120,8 @@ groups:
           description: "redis_broker_reconnects_total rose by more than 3 in 10 minutes."
 
       # Redis broker: operations keep failing (timeouts included), however few. Errors are
-      # counted per operation, so a quiet node in an outage shows few of them.
+      # counted per operation, so a quiet node in an outage shows few of them. In a full outage
+      # it fires with CabbyRedisBrokerErrors; an Alertmanager inhibit rule can mute it then.
       - alert: CabbyRedisBrokerFailing
         expr: increase(anycable_go_redis_broker_errors_total[5m]) > 0
         for: 10m
@@ -151,7 +152,8 @@ groups:
 
       # Postgres: operations keep failing, however few. A Postgres that stays down gives an
       # error every 30 s at most (the reconnect back-off), and postgres_reconnects_total only
-      # moves once a reconnect succeeds.
+      # moves once a reconnect succeeds. In a full outage it fires with CabbyPostgresErrors; an
+      # Alertmanager inhibit rule can mute it then.
       - alert: CabbyPostgresFailing
         expr: increase(anycable_go_postgres_errors_total[5m]) > 0
         for: 10m
