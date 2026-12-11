@@ -66,7 +66,7 @@ fn messages_nested_up_to_go_limit_are_processed() {
 /// counted was listed and had not begun to exit when its `stat` was read, after
 /// the listing ended, so all of them were running at once when it ended.
 #[cfg(target_os = "linux")]
-pub(crate) fn running_threads_named(pid: u32, name: &str) -> usize {
+fn running_threads_named(pid: u32, name: &str) -> usize {
     const PF_EXITING: u64 = 0x4;
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return 0 };
     let tasks: Vec<_> = tasks.filter_map(Result::ok).map(|t| t.path()).collect();

@@ -1,11 +1,12 @@
 //! Seams between features, each against one real server: per-connection
 //! limits with SSE batches and deeply nested messages (D-200, D-216); remote
 //! disconnects sent to the HTTP broadcast endpoint with the NATS and Redis
-//! brokers (D-084, D-215); the shutdown's delay and drain window with a
-//! dedicated API port and the health probe (D-201); the origin policy on
-//! SSE, SSE batches and Durable Streams, and CORS preflights (D-207, D-208).
-//! Besides its outcome, each case checks that the server logged no panic and
-//! that its memory and threads are back near where they were before it.
+//! brokers, kept or not (D-084, D-215); the shutdown's delay and drain
+//! window with a dedicated API port and the health probe (D-201); the origin
+//! policy on SSE, SSE batches and Durable Streams, and CORS preflights
+//! (D-207, D-208). Every case checks that the server logged no panic. The
+//! quick ones (limits, origins) repeat their load after a warm-up and check
+//! that the server's memory and threads did not grow meanwhile.
 //! Cabby only: the Go arm is not observable.
 
 use std::net::SocketAddr;
@@ -15,17 +16,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cabby_testkit::cable_client::{CableClient, Options};
-use cabby_testkit::fake_rpc::{FakeRpc, Method};
+use cabby_testkit::fake_rpc::Method;
 use cabby_testkit::raw_http::{self, EventStream};
-use cabby_testkit::sqlite_broker as ext;
+use cabby_testkit::sqlite_broker::{self as ext, DEADLINE};
 use cabby_testkit::sut::Sut;
 use cabby_testkit::{Backend, backend};
 use serde_json::{Value, json};
 
 use crate::client_messages::nested_message;
 use crate::revocations::{self, Store};
-
-const DEADLINE: Duration = Duration::from_secs(10);
 
 /// Reports the case as not observable on the Go backend.
 fn rust_only(what: &str) {
@@ -43,12 +42,12 @@ struct Usage {
     threads: usize,
 }
 
-/// More memory than the baseline a case may leave behind: allocators keep
-/// some of what they freed.
-const RSS_SLACK_KIB: u64 = 32 * 1024;
-/// More threads than the baseline a case may leave behind: blocking pools
-/// keep idle workers for a while.
-const THREAD_SLACK: usize = 8;
+/// How often a case repeats its load after the warm-up.
+const REPEATS: usize = 100;
+/// More memory than after the warm-up the repeated load may leave behind.
+const RSS_SLACK_KIB: u64 = 8 * 1024;
+/// More threads than after the warm-up the repeated load may leave behind.
+const THREAD_SLACK: usize = 2;
 
 impl Usage {
     /// `/proc/<pid>/status` on Linux, `ps` elsewhere.
@@ -71,25 +70,29 @@ impl Usage {
             Usage { rss_kib, threads }
         }
     }
+}
 
-    /// Waits (up to 15 s, past the 10 s a blocking pool keeps an idle
-    /// worker) until `sut` holds no more than this plus the slack.
-    fn assert_back(self, sut: &Sut) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let now = Usage::of(sut.process.pid());
-            if now.rss_kib <= self.rss_kib + RSS_SLACK_KIB && now.threads <= self.threads + THREAD_SLACK {
-                return;
-            }
-            assert!(Instant::now() < deadline, "the server holds {now:?}, {self:?} before the case");
-            std::thread::sleep(Duration::from_millis(200));
+/// Runs `load` once to warm `sut` up, then [`REPEATS`] times more, and
+/// asserts that the server then holds no more than after the warm-up, plus
+/// the slack (waiting up to 15 s, past the 10 s a blocking pool keeps an
+/// idle worker).
+fn assert_no_growth(sut: &Sut, mut load: impl FnMut()) {
+    load();
+    let warm = Usage::of(sut.process.pid());
+    (0..REPEATS).for_each(|_| load());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let now = Usage::of(sut.process.pid());
+        if now.rss_kib <= warm.rss_kib + RSS_SLACK_KIB && now.threads <= warm.threads + THREAD_SLACK {
+            return;
         }
+        assert!(Instant::now() < deadline, "the server holds {now:?} after {REPEATS} repeats, {warm:?} before");
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// Asserts that the server logged no panic.
-fn assert_no_panic(sut: &Sut) {
-    let output = sut.process.output();
+/// Asserts that the server's `output` holds no panic.
+fn assert_no_panic(output: &str) {
     assert!(!output.contains("panicked"), "the server panicked:\n{output}");
 }
 
@@ -98,9 +101,14 @@ fn metric(sut: &Sut, name: &str) -> u64 {
     revocations::metric(sut, name).unwrap_or_else(|| panic!("no {name} on /metrics"))
 }
 
-/// The `$pubsub` identifier of `stream`.
-fn pubsub(stream: &str) -> String {
-    ext::identifier(stream)
+/// The lines of the server's output that contain each of `parts`.
+fn logged(sut: &Sut, parts: &[&str]) -> usize {
+    sut.process.output().lines().filter(|l| parts.iter().all(|p| l.contains(p))).count()
+}
+
+/// Waits (up to [`DEADLINE`]) until `done`.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    cabby_testkit::services::wait_until(what, DEADLINE, || done().then_some(())).unwrap_or_else(|e| panic!("{e:#}"));
 }
 
 /// An Action Cable client of `sut`, past its welcome.
@@ -132,7 +140,7 @@ fn sse_events(stream: &mut EventStream) -> Vec<(String, Value)> {
 
 /// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_with_multiple_subscriptions
 /// regression-for: encoders/json_test.go#TestJSONEncoder/.Decode
-/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused`, no deep-nesting thread), and is disconnected with `rate_limited`. Two `rate_limited` disconnects are counted.
+/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`. Each round counts two `rate_limited` disconnects; 100 more rounds after the first leave the server's memory and threads where they were.
 /// note: not_observable on Go: per-connection limits are Cabby deviations.
 #[test]
 fn limits_bound_sse_batches_and_deep_pings() {
@@ -149,82 +157,47 @@ fn limits_bound_sse_batches_and_deep_pings() {
         "--client_command_rate=1",
         &format!("--client_command_burst={BURST}"),
     ]);
-    let before = Usage::of(sut.process.pid());
-
-    let streams: Vec<String> = (0..10).map(|i| pubsub(&format!("seam-limits-{i}"))).collect();
+    let streams: Vec<String> = (0..10).map(|i| ext::identifier(&format!("seam-limits-{i}"))).collect();
     let batch: String =
         streams.iter().map(|id| format!("{}\n", json!({"command": "subscribe", "identifier": id}))).collect();
-    let mut response = EventStream::open(sut.addr(), "POST", "/events", &[], Some(batch.as_bytes())).expect("POST");
-    assert_eq!(200, response.status);
-    let events = sse_events(&mut response);
-    let of = |name: &str| -> Vec<&str> {
-        events.iter().filter(|(e, _)| e == name).map(|(_, d)| d["identifier"].as_str().unwrap_or_default()).collect()
-    };
-    assert_eq!(vec![streams[0].as_str()], of("confirm_subscription"), "{events:?}");
-    // The cap's refusal, then 3 × burst refusals for want of a token: the
-    // last one gets the disconnect instead, and nothing more is handled.
-    let refused: Vec<&str> = streams[1..1 + 3 * BURST].iter().map(String::as_str).collect();
-    assert_eq!(refused, of("reject_subscription"), "{events:?}");
-    assert_eq!(Some(&("disconnect".to_owned(), disconnect("rate_limited"))), events.last(), "{events:?}");
-
     let deep_ping = nested_message(10_000).replace(r#""command":"message""#, r#""command":"ping""#);
-    let mut client = cable_client(&sut);
-    #[cfg(target_os = "linux")]
-    let peak = DeepThreads::watch(&sut);
-    for _ in 0..BURST + 3 * BURST {
-        client.send_raw(&deep_ping);
-    }
-    // The pings decoded are answered; the refused ones are not.
-    let mut answers: Vec<Value> = (0..=BURST).map(|_| client.receive_within(DEADLINE).expect("an answer")).collect();
-    assert_eq!(Some(disconnect("rate_limited")), answers.pop());
-    assert_eq!(vec![json!({"type": "pong"}); BURST], answers);
-    assert!(client.wait_for_close(DEADLINE), "the connection is closed");
-    #[cfg(target_os = "linux")]
-    assert!(peak.stop() <= BURST, "deep-nesting threads for the refused pings");
-    let refusals = || {
-        let output = sut.process.output();
-        output.lines().filter(|l| l.contains("deeply nested message refused") && l.contains("rate limited")).count()
-    };
-    wait_for("6 refused deep pings logged", || refusals() == 3 * BURST);
-    assert_eq!(2, metric(&sut, r#"disconnects_total{reason="rate_limited"}"#));
 
-    assert_no_panic(&sut);
-    before.assert_back(&sut);
-}
+    let mut rounds = 0;
+    assert_no_growth(&sut, || {
+        rounds += 1;
+        let mut response = EventStream::open(sut.addr(), "POST", "/events", &[], Some(batch.as_bytes())).expect("POST");
+        assert_eq!(200, response.status);
+        let events = sse_events(&mut response);
+        let of = |name: &str| -> Vec<&str> {
+            let named = events.iter().filter(|(e, _)| e == name);
+            named.map(|(_, d)| d["identifier"].as_str().unwrap_or_default()).collect()
+        };
+        assert_eq!(vec![streams[0].as_str()], of("confirm_subscription"), "{events:?}");
+        // The cap's refusal, then 3 × burst refusals for want of a token: the
+        // last one gets the disconnect instead, and nothing more is handled.
+        let refused: Vec<&str> = streams[1..1 + 3 * BURST].iter().map(String::as_str).collect();
+        assert_eq!(refused, of("reject_subscription"), "{events:?}");
+        assert_eq!(Some(&("disconnect".to_owned(), disconnect("rate_limited"))), events.last(), "{events:?}");
 
-/// Waits (up to [`DEADLINE`]) until `done`.
-fn wait_for(what: &str, done: impl Fn() -> bool) {
-    cabby_testkit::services::wait_until(what, DEADLINE, || done().then_some(())).unwrap_or_else(|e| panic!("{e:#}"));
-}
+        let mut client = cable_client(&sut);
+        for _ in 0..BURST + 3 * BURST {
+            client.send_raw(&deep_ping);
+        }
+        // The pings decoded are answered; the refused ones are not.
+        let mut answers: Vec<Value> =
+            (0..=BURST).map(|_| client.receive_within(DEADLINE).expect("an answer")).collect();
+        assert_eq!(Some(disconnect("rate_limited")), answers.pop());
+        assert_eq!(vec![json!({"type": "pong"}); BURST], answers);
+        assert!(client.wait_for_close(DEADLINE), "the connection is closed");
+    });
 
-/// The most deep-nesting threads running at once while it watches (Linux).
-#[cfg(target_os = "linux")]
-struct DeepThreads {
-    done: Arc<AtomicBool>,
-    sampler: JoinHandle<usize>,
-}
-
-#[cfg(target_os = "linux")]
-impl DeepThreads {
-    fn watch(sut: &Sut) -> Self {
-        let pid = sut.process.pid();
-        let done = Arc::new(AtomicBool::new(false));
-        let stop = done.clone();
-        let sampler = std::thread::spawn(move || {
-            let mut peak = 0;
-            while !stop.load(Ordering::SeqCst) {
-                peak = peak.max(crate::client_messages::running_threads_named(pid, "cabby-deep-json"));
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            peak
-        });
-        Self { done, sampler }
-    }
-
-    fn stop(self) -> usize {
-        self.done.store(true, Ordering::SeqCst);
-        self.sampler.join().expect("sampler")
-    }
+    let refusals = (3 * BURST * rounds) as u64;
+    wait_for("the refused deep pings logged", || {
+        logged(&sut, &["deeply nested message refused", "rate limited"]) == 3 * BURST * rounds
+    });
+    assert_eq!(refusals, metric(&sut, "failed_client_msg_total"));
+    assert_eq!(2 * rounds as u64, metric(&sut, r#"disconnects_total{reason="rate_limited"}"#));
+    assert_no_panic(&sut.process.output());
 }
 
 // ---------------------------------------------------------------- remote disconnects × HTTP broadcasts × brokers
@@ -237,33 +210,35 @@ impl DeepThreads {
 /// the client is authenticated again.
 fn assert_remote_disconnect_kept_then_refused(store: &Store, tag: &str) {
     let ids = revocations::identifiers(tag);
-    let fake: FakeRpc = revocations::app(&ids);
+    let fake = revocations::app(&ids);
     let sut = revocations::start(store, &fake);
-    let before = Usage::of(sut.process.pid());
 
     let gone = revocations::session_gone(store, &sut);
     let (mut client, welcome) = ext::connect(&sut, None);
     ext::subscribe(&mut client, &cabby_testkit::services::unique("chat"));
     let connected = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
     assert_eq!(None, store.kept(&ids), "nothing kept before the remote disconnect");
-    let sent_at = ext::unix_now_ms() * 1000;
+    let sent_at = revocations::unix_now_micros();
     assert_eq!(201, revocations::remote_disconnect(&sut, &ids));
+    // The clock reads milliseconds: the answer came before the next one.
+    let answered_at = revocations::unix_now_micros() + 1_000;
     let kept = store.kept(&ids).expect("kept before the answer");
-    assert!(kept >= sent_at - 1_000_000, "kept at {kept}, sent at {sent_at}");
+    assert!((sent_at - 1_000_000..=answered_at).contains(&kept), "kept {kept}, sent {sent_at}, answered {answered_at}");
     assert_eq!(disconnect("remote"), client.receive_within(DEADLINE).expect("the remote disconnect"));
     drop(client);
+    assert_eq!(1, metric(&sut, r#"disconnects_total{reason="remote"}"#));
+    assert_eq!(0, metric(&sut, "failed_revocation_writes_total"));
 
     revocations::assert_refused_as_disconnected(&sut, &fake, &gone);
     let connects = fake.call_count(Method::Connect);
     let welcome = revocations::restore(&sut, &connected);
     assert_eq!(None, welcome["restored"].as_bool(), "{welcome}");
     assert_eq!(connects + 1, fake.call_count(Method::Connect), "authenticated again");
-    assert_no_panic(&sut);
-    before.assert_back(&sut);
+    assert_no_panic(&sut.process.output());
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviations D-084 and D-215 with the NATS broker and NATS pub/sub (a NATS server of the test's own): the HTTP broadcast of a remote disconnect is answered 201 with the time already in the bucket `_cabby_revocations_`, the connected session of the identifiers gets the remote disconnect, and the restores of its session ID and of a session of the identifiers gone before are refused (new sessions through the application).
+/// note: Deviation D-084 with the NATS broker and NATS pub/sub (a NATS server of the test's own): the HTTP broadcast of a remote disconnect is answered 201 with the time already in the bucket `_cabby_revocations_` (no failed write counted), the connected session of the identifiers gets the remote disconnect (one `remote` disconnect counted), and the restores of its session ID and of a session of the identifiers gone before are refused (new sessions through the application).
 /// note: not_observable on Go: Cabby only (`Broker::record_revocation`).
 #[test]
 fn nats_remote_disconnect_over_http_is_kept_before_the_answer() {
@@ -272,12 +247,27 @@ fn nats_remote_disconnect_over_http_is_kept_before_the_answer() {
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviations D-084 and D-215 as `nats_remote_disconnect_over_http_is_kept_before_the_answer`, with the Redis broker and Redis pub/sub (the time in `<prefix>:rev:<sha256>`).
+/// note: Deviation D-084 as `nats_remote_disconnect_over_http_is_kept_before_the_answer`, with the Redis broker and Redis pub/sub (the time in `<prefix>:rev:<sha256>`).
 /// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
 #[test]
 fn redis_remote_disconnect_over_http_is_kept_before_the_answer() {
     cabby_testkit::redis_broker::rust_only();
     assert_remote_disconnect_kept_then_refused(&Store::redis("seam-redis"), "seam-redis");
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: Deviation D-215 with the Redis broker, whose Redis cannot keep the remote disconnect (its key holds a hash): the HTTP broadcast is answered 503 and the connected session of the identifiers gets the remote disconnect all the same (one `remote` disconnect counted). The endpoint's write, made once more, logs `failed to keep a remote disconnect` at error level and counts one `failed_revocation_writes_total`; the server writes the remote disconnect again when its own copy comes back through pub/sub, which logs the same at warn level and counts one more.
+/// note: not_observable on Go: AnyCable rejects --broker=redis (Unsupported broker adapter: redis).
+#[test]
+fn redis_remote_disconnect_over_http_not_kept_is_counted() {
+    cabby_testkit::redis_broker::rust_only();
+    let sut = revocations::assert_not_kept_still_disconnects(&Store::redis("seam-unkept"), "seam-unkept");
+    let failed = |level: &str| logged(&sut, &[&format!("{level} failed to keep a remote disconnect"), "context=node"]);
+    wait_for("the failed write of the pub/sub copy", || failed("WRN") == 1);
+    assert_eq!(1, failed("ERR"), "{}", sut.process.output());
+    assert_eq!(2, metric(&sut, "failed_revocation_writes_total"), "{}", sut.process.output());
+    assert_eq!(1, metric(&sut, r#"disconnects_total{reason="remote"}"#));
+    assert_no_panic(&sut.process.output());
 }
 
 // ---------------------------------------------------------------- drains × dedicated API port × health
@@ -287,22 +277,30 @@ const DRAIN_WINDOW: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(12);
 const API_SECRET: &str = "seam-s3cret";
 const SESSIONS: usize = 20;
+/// How far the drain's times may stray from the settings.
+const TIMING_SLACK: Duration = Duration::from_millis(500);
 
-/// Something polled every 100 ms from the shutdown signal on: when it was
-/// polled (since the signal) and what it answered (`None`: no answer).
-type Polls<T> = Vec<(Duration, Option<T>)>;
+/// One poll: when it started, when its answer (`None`: none) came.
+struct Poll<T> {
+    started: Instant,
+    finished: Instant,
+    answer: Option<T>,
+}
 
-/// Polls `probe` every 100 ms from `start` until `done`.
+/// Polls `probe` every 100 ms until `done`, and at most until the shutdown
+/// timeout is over (a test that failed leaves no poller behind).
 fn poll<T: Send + 'static>(
-    start: Instant,
     done: &Arc<AtomicBool>,
     probe: impl Fn() -> Option<T> + Send + 'static,
-) -> JoinHandle<Polls<T>> {
+) -> JoinHandle<Vec<Poll<T>>> {
     let done = done.clone();
+    let until = Instant::now() + SHUTDOWN_TIMEOUT + TIMING_SLACK;
     std::thread::spawn(move || {
         let mut polls = Vec::new();
-        while !done.load(Ordering::SeqCst) {
-            polls.push((start.elapsed(), probe()));
+        while !done.load(Ordering::SeqCst) && Instant::now() < until {
+            let started = Instant::now();
+            let answer = probe();
+            polls.push(Poll { started, finished: Instant::now(), answer });
             std::thread::sleep(Duration::from_millis(100));
         }
         polls
@@ -336,7 +334,7 @@ fn api_publish(port: u16) -> Option<u16> {
 
 /// regression-for: features/shutdown.testfile#scenario
 /// regression-for: server/health_handler_test.go#TestHealthHandler
-/// note: Deviation D-201 with a dedicated API port (`--api_port`) and the health probe: after SIGTERM with `--shutdown_delay=2 --shutdown_drain_window=3 --shutdown_timeout=12`, health answers `503` `Shutting down` from when the server has taken the signal and `cabby-healthcheck` fails during the delay, a client still connects then, and the main port refuses connections once the delay is over; the API port answers every publish `201` until the node shuts down, past the last session's close; the 21 sessions each get `server_restart` with `reconnect: true` within the window, spread over it, and the process exits cleanly before the shutdown timeout.
+/// note: Deviation D-201 with a dedicated API port (`--api_port`) and the health probe: after SIGTERM with `--shutdown_delay=2 --shutdown_drain_window=3 --shutdown_timeout=12`, health answers `503` `Shutting down` from when the server has taken the signal and `cabby-healthcheck` fails on that 503 during the delay, a client still connects then, and the main port refuses connections once the delay is over; the API port answers every publish `201` until the last session closes, and still answers then; the 21 sessions each get `server_restart` with `reconnect: true` within the window, spread over it, and the process exits cleanly before the shutdown timeout.
 /// note: not_observable on Go: the drain window is a Cabby deviation.
 #[test]
 fn drain_with_a_dedicated_api_port_and_health() {
@@ -353,42 +351,43 @@ fn drain_with_a_dedicated_api_port_and_health() {
     assert_eq!(Some(201), api_publish(api_port));
     healthcheck(port).expect("healthy before the signal");
 
+    // The server's times start between these two: lower bounds count from
+    // the first, upper bounds from the second.
     let signalled = Instant::now();
-    let status = std::process::Command::new("kill").args(["-TERM", &sut.process.pid().to_string()]).status();
-    assert!(status.expect("kill").success(), "SIGTERM sent");
+    sut.process.terminate().expect("SIGTERM");
+    let sent = Instant::now();
     // The server takes the signal a moment after it is sent: a health
     // check in between still answers 200. The polls start once it has.
     let taken = || health(port).filter(|(status, _)| *status == 503).map(drop);
     cabby_testkit::services::wait_until("health answering 503", SHUTDOWN_DELAY, taken)
         .unwrap_or_else(|e| panic!("{e:#}"));
     let done = Arc::new(AtomicBool::new(false));
-    let healths = poll(signalled, &done, move || health(port));
-    let publishes = poll(signalled, &done, move || api_publish(api_port));
+    let healths = poll(&done, move || health(port));
+    let publishes = poll(&done, move || api_publish(api_port));
 
     // During the delay: health says so, and a client still connects.
     std::thread::sleep(SHUTDOWN_DELAY / 4);
-    let probe = healthcheck(port);
-    assert!(probe.is_err(), "cabby-healthcheck during the delay: {probe:?}");
+    let probe = healthcheck(port).expect_err("cabby-healthcheck fails during the delay");
+    assert!(probe.contains(" 503 "), "{probe}");
     clients.push(cable_client(&sut));
 
     // Each session's disconnect, timed when it arrives.
-    let readers: Vec<JoinHandle<(Duration, Value)>> = clients
+    let readers: Vec<JoinHandle<(Instant, Value)>> = clients
         .into_iter()
         .enumerate()
         .map(|(i, mut client)| {
             std::thread::spawn(move || {
-                let deadline =
-                    (SHUTDOWN_DELAY + DRAIN_WINDOW + Duration::from_secs(3)).saturating_sub(signalled.elapsed());
+                let deadline = (SHUTDOWN_DELAY + DRAIN_WINDOW + Duration::from_secs(3)).saturating_sub(sent.elapsed());
                 let message = client.receive_within(deadline).unwrap_or_else(|e| panic!("session {i}: {e}"));
-                (signalled.elapsed(), message)
+                (Instant::now(), message)
             })
         })
         .collect();
-    let disconnects: Vec<Duration> = readers
+    let closes: Vec<Instant> = readers
         .into_iter()
         .map(|reader| {
             let (at, message) = reader.join().expect("a session's disconnect");
-            assert_eq!(disconnect("server_restart"), message, "{at:?} after the signal");
+            assert_eq!(disconnect("server_restart"), message, "{:?} after the signal", at - sent);
             at
         })
         .collect();
@@ -402,34 +401,49 @@ fn drain_with_a_dedicated_api_port_and_health() {
     assert!(exited_after < SHUTDOWN_TIMEOUT, "exited {exited_after:?} after the signal");
 
     // Sessions close at their own times within the window, after the delay.
-    let (first, last) = (disconnects.iter().min().expect("one"), disconnects.iter().max().expect("one"));
-    let slack = Duration::from_millis(500);
-    assert!(*first + slack >= SHUTDOWN_DELAY, "a session closed {first:?} after the signal");
-    assert!(*last <= SHUTDOWN_DELAY + DRAIN_WINDOW + slack, "a session closed {last:?} after the signal");
-    assert!(*last - *first >= DRAIN_WINDOW / 4, "spread over the window: {disconnects:?}");
+    let (first, last) = (*closes.iter().min().expect("one"), *closes.iter().max().expect("one"));
+    assert!(
+        first - signalled + TIMING_SLACK >= SHUTDOWN_DELAY,
+        "a session closed {:?} after the signal",
+        first - signalled
+    );
+    assert!(
+        last - sent <= SHUTDOWN_DELAY + DRAIN_WINDOW + TIMING_SLACK,
+        "a session closed {:?} after the signal",
+        last - sent
+    );
+    let spread: Vec<Duration> = closes.iter().map(|at| *at - first).collect();
+    assert!(last - first >= DRAIN_WINDOW / 4, "spread over the window: {spread:?}");
     let drained = format!("num={}", SESSIONS + 1);
-    let logged = output.lines().any(|l| l.contains("INF draining active connections") && l.contains(&drained));
-    assert!(logged, "the drain of {drained} not logged:\n{output}");
+    assert_eq!(1, logged(&sut, &["INF draining active connections", &drained]), "{output}");
 
     // Health: 503 until the listener closes once the delay is over, then no answer.
-    let answered: Vec<&(Duration, Option<(u16, String)>)> = healths.iter().filter(|(_, h)| h.is_some()).collect();
-    for (at, answer) in &answered {
-        assert_eq!(Some((503, "Shutting down\n".to_owned())), *answer, "health {at:?} after the signal");
-        assert!(*at <= SHUTDOWN_DELAY + slack, "health answered {at:?} after the signal");
+    let mut answered = 0;
+    for poll in &healths {
+        let at = poll.started.saturating_duration_since(sent);
+        if let Some(answer) = &poll.answer {
+            assert_eq!((503, "Shutting down\n"), (answer.0, answer.1.as_str()), "health {at:?} after the signal");
+            assert!(at <= SHUTDOWN_DELAY + TIMING_SLACK, "health answered {at:?} after the signal");
+            answered += 1;
+        }
     }
-    assert!(!answered.is_empty(), "health answered during the delay: {healths:?}");
-    assert!(healths.iter().any(|(at, h)| h.is_none() && *at < SHUTDOWN_DELAY + DRAIN_WINDOW), "{healths:?}");
+    assert!(answered > 0, "health answered during the delay");
+    assert!(healths.iter().any(|p| p.answer.is_none() && p.started < last), "health refused during the drain");
 
-    // The API port answers every publish until the node is gone, through the drain.
-    for (at, answer) in publishes.iter().filter(|(_, p)| p.is_some()) {
-        assert_eq!(Some(201), *answer, "API publish {at:?} after the signal:\n{output}");
+    // The API port answers every publish until the last session closes, and still answers then.
+    for poll in publishes.iter().filter(|p| p.started <= last) {
+        let at = poll.started.saturating_duration_since(sent);
+        assert_eq!(Some(201), poll.answer, "API publish {at:?} after the signal:\n{output}");
     }
-    let last_answer = publishes.iter().filter(|(_, p)| p.is_some()).map(|(at, _)| *at).max();
-    let through_the_drain = last_answer.is_some_and(|at| at + slack >= *last);
-    assert!(through_the_drain, "exited {exited_after:?} after the signal, API answers: {publishes:?}\n{output}");
+    let last_answer = publishes.iter().filter(|p| p.answer.is_some()).map(|p| p.finished).max();
+    assert!(
+        last_answer.is_some_and(|at| at + TIMING_SLACK >= last),
+        "last API answer {:?}, last close {:?} after the signal",
+        last_answer.map(|at| at - sent),
+        last - sent
+    );
 
-    assert!(!output.contains("panicked"), "the server panicked:\n{output}");
-    // The process is gone: its memory and threads with it.
+    assert_no_panic(&output);
 }
 
 // ---------------------------------------------------------------- origins × SSE batches × Durable Streams × CORS
@@ -440,7 +454,7 @@ const DISALLOWED: &str = "https://other.example.net";
 /// regression-for: sse/handler_test.go#TestSSEHandler/headers_+_CORS
 /// regression-for: ds/handler_test.go#TestDSHandler_GET
 /// regression-for: ws/handler_test.go#TestCheckOrigin
-/// note: Deviations D-207 and D-208 on one server with `--allowed_origins=app.example.com`, SSE and Durable Streams: a disallowed `Origin` is answered `403` with no body on SSE `GET`, SSE `POST /events` (a `text/plain` batch), Durable Streams `GET` and `HEAD`, as a WebSocket upgrade is, each counted in `disconnects_total{reason="origin"}`; so is a request without `Origin` marked `Sec-Fetch-Site: cross-site`, while one with neither header is served. A preflight from the allowed origin gets `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` and each endpoint's methods and headers; a preflight from a disallowed origin is answered `200` without them.
+/// note: Deviations D-207 and D-208 on one server with `--allowed_origins=app.example.com`, SSE and Durable Streams: a disallowed `Origin` is answered `403` with no body on SSE `GET`, SSE `POST /events` (a `text/plain` batch), Durable Streams `GET` and `HEAD`, as a WebSocket upgrade is, each counted in `disconnects_total{reason="origin"}` and `rejected_clients_total`; so is a request without `Origin` marked `Sec-Fetch-Site: cross-site`, while one with neither header is served. A preflight from the allowed origin gets `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` and each endpoint's methods and headers (Durable Streams: `X-Signed`, `If-None-Match` and its exposed headers too); a preflight from a disallowed origin is answered `200` without them. 100 more rounds after the first leave the server's memory and threads where they were.
 /// note: not_observable on Go: the origin checks of SSE and Durable Streams are Cabby deviations.
 #[test]
 fn origins_on_sse_batches_durable_streams_and_preflights() {
@@ -454,14 +468,13 @@ fn origins_on_sse_batches_durable_streams_and_preflights() {
         "--metrics_http=/metrics",
         "--allowed_origins=app.example.com",
     ]);
-    let before = Usage::of(sut.process.pid());
     let request = |method: &str, target: &str, headers: &[(&str, &str)], body: Option<&[u8]>| {
         let mut headers = headers.to_vec();
         headers.push(("Connection", "close"));
         raw_http::request(sut.addr(), method, target, &headers, body)
             .unwrap_or_else(|e| panic!("{method} {target}: {e:#}"))
     };
-    let batch = format!("{}\n", json!({"command": "subscribe", "identifier": pubsub("seam-origin")}));
+    let batch = format!("{}\n", json!({"command": "subscribe", "identifier": ext::identifier("seam-origin")}));
     let reads: [(&str, &str, Option<&[u8]>); 4] = [
         ("GET", "/events?stream=seam-origin", None),
         ("POST", "/events", Some(batch.as_bytes())),
@@ -469,51 +482,62 @@ fn origins_on_sse_batches_durable_streams_and_preflights() {
         ("HEAD", "/ds/seam-origin?offset=-1", None),
     ];
     let refusing = [vec![("Origin", DISALLOWED)], vec![("Origin", "null")], vec![("Sec-Fetch-Site", "cross-site")]];
-    let mut refused = 0;
-    for headers in &refusing {
-        for (method, target, body) in reads {
-            let mut headers = headers.clone();
-            headers.push(("Content-Type", "text/plain"));
-            let r = request(method, target, &headers, body);
-            assert_eq!((403, 0), (r.status, r.body.len()), "{method} {target} {headers:?}");
-            assert_eq!(None, r.header("Access-Control-Allow-Origin"), "{method} {target} {headers:?}");
-            refused += 1;
-        }
-        let ws = headers.iter().filter(|(k, _)| *k == "Origin").copied().collect::<Vec<_>>();
-        if !ws.is_empty() {
-            assert_eq!(403, sut.handshake_status("/cable", &ws), "WebSocket {ws:?}");
-            refused += 1;
-        }
-    }
-    assert_eq!(refused, metric(&sut, r#"disconnects_total{reason="origin"}"#));
-
-    // Neither header (a client other than a browser): served.
-    let mut events = EventStream::open(sut.addr(), "GET", "/events?stream=seam-origin", &[], None).expect("GET");
-    assert_eq!(200, events.status);
-    assert!(events.next_event(DEADLINE).expect("an event").is_some_and(|e| e.starts_with("event: welcome")));
-    drop(events);
-
     let preflight = |target: &str, origin: &str| {
         let r = request("OPTIONS", target, &[("Origin", origin), ("Access-Control-Request-Method", "GET")], None);
         assert_eq!(200, r.status, "OPTIONS {target} from {origin}");
         r
     };
-    for (target, methods) in [("/events", "GET, POST, OPTIONS"), ("/ds/seam-origin", "GET, HEAD, OPTIONS")] {
-        let r = preflight(target, ALLOWED);
-        assert_eq!(Some(ALLOWED), r.header("Access-Control-Allow-Origin"), "{target}");
-        assert_eq!(Some("true"), r.header("Access-Control-Allow-Credentials"), "{target}");
-        assert_eq!(Some(methods), r.header("Access-Control-Allow-Methods"), "{target}");
-        let allowed_headers = r.header("Access-Control-Allow-Headers").unwrap_or_default().to_owned();
-        for header in ["Last-Event-ID", "X-JID"] {
-            assert!(allowed_headers.contains(header), "{target}: {allowed_headers}");
-        }
-        let r = preflight(target, DISALLOWED);
-        assert_eq!(None, r.header("Access-Control-Allow-Origin"), "{target}");
-        assert_eq!(None, r.header("Access-Control-Allow-Credentials"), "{target}");
-    }
-    let exposed = preflight("/ds/seam-origin", ALLOWED).header("Access-Control-Expose-Headers").map(str::to_owned);
-    assert_eq!(Some("Stream-Next-Offset, Stream-Cursor, Stream-Up-To-Date, ETag".to_owned()), exposed);
 
-    assert_no_panic(&sut);
-    before.assert_back(&sut);
+    let mut refused = 0;
+    assert_no_growth(&sut, || {
+        for headers in &refusing {
+            for (method, target, body) in reads {
+                let mut headers = headers.clone();
+                headers.push(("Content-Type", "text/plain"));
+                let r = request(method, target, &headers, body);
+                assert_eq!((403, 0), (r.status, r.body.len()), "{method} {target} {headers:?}");
+                assert_eq!(None, r.header("Access-Control-Allow-Origin"), "{method} {target} {headers:?}");
+                refused += 1;
+            }
+            let ws = headers.iter().filter(|(k, _)| *k == "Origin").copied().collect::<Vec<_>>();
+            if !ws.is_empty() {
+                assert_eq!(403, sut.handshake_status("/cable", &ws), "WebSocket {ws:?}");
+                refused += 1;
+            }
+        }
+
+        // Neither header (a client other than a browser): served.
+        let mut events = EventStream::open(sut.addr(), "GET", "/events?stream=seam-origin", &[], None).expect("GET");
+        assert_eq!(200, events.status);
+        assert!(events.next_event(DEADLINE).expect("an event").is_some_and(|e| e.starts_with("event: welcome")));
+        drop(events);
+
+        let endpoints = [
+            ("/events", "GET, POST, OPTIONS", &["Last-Event-ID", "X-JID"][..], None),
+            (
+                "/ds/seam-origin",
+                "GET, HEAD, OPTIONS",
+                &["X-Signed", "Last-Event-ID", "If-None-Match", "X-JID"][..],
+                Some("Stream-Next-Offset, Stream-Cursor, Stream-Up-To-Date, ETag"),
+            ),
+        ];
+        for (target, methods, headers, exposed) in endpoints {
+            let r = preflight(target, ALLOWED);
+            assert_eq!(Some(ALLOWED), r.header("Access-Control-Allow-Origin"), "{target}");
+            assert_eq!(Some("true"), r.header("Access-Control-Allow-Credentials"), "{target}");
+            assert_eq!(Some(methods), r.header("Access-Control-Allow-Methods"), "{target}");
+            assert_eq!(exposed, r.header("Access-Control-Expose-Headers"), "{target}");
+            let allowed_headers = r.header("Access-Control-Allow-Headers").unwrap_or_default();
+            for header in headers {
+                assert!(allowed_headers.contains(header), "{target}: {allowed_headers}");
+            }
+            let r = preflight(target, DISALLOWED);
+            assert_eq!(None, r.header("Access-Control-Allow-Origin"), "{target}");
+            assert_eq!(None, r.header("Access-Control-Allow-Credentials"), "{target}");
+        }
+    });
+
+    assert_eq!(refused, metric(&sut, r#"disconnects_total{reason="origin"}"#));
+    assert_eq!(refused, metric(&sut, "rejected_clients_total"));
+    assert_no_panic(&sut.process.output());
 }

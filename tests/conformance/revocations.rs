@@ -123,7 +123,7 @@ impl Store {
     /// Waits until the entry of the session `sid` is in the store and no
     /// longer says that the session is connected: its server writes it
     /// again when the session disconnects.
-    pub(crate) fn await_released(&self, sid: &str) {
+    fn await_released(&self, sid: &str) {
         services::wait_until("the session's entry, released by its disconnect", DEADLINE, || {
             self.session(sid).filter(|entry| !entry.contains(r#""live":"#)).map(drop)
         })
@@ -298,7 +298,7 @@ fn assert_restored(sut: &Sut, prev_sid: &str) {
     assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");
 }
 
-fn unix_now_micros() -> i64 {
+pub(crate) fn unix_now_micros() -> i64 {
     ext::unix_now_ms() * 1000
 }
 
@@ -411,8 +411,8 @@ fn deviation_d084_nats_the_later_remote_disconnect_decides() {
 
 /// A server on `store` that cannot keep a remote disconnect still
 /// disconnects the sessions it ends, and the HTTP broadcast endpoint answers
-/// 503: disconnected now, not kept across restarts.
-fn assert_not_kept_still_disconnects(store: &Store, tag: &str) {
+/// 503: disconnected now, not kept across restarts. Returns the server.
+pub(crate) fn assert_not_kept_still_disconnects(store: &Store, tag: &str) -> Sut {
     let ids = identifiers(tag);
     let fake = app(&ids);
     let sut = start(store, &fake);
@@ -423,6 +423,7 @@ fn assert_not_kept_still_disconnects(store: &Store, tag: &str) {
     assert_eq!(503, remote_disconnect(&sut, &ids));
     let disconnect = client.receive_within(DEADLINE).expect("the disconnect");
     assert_eq!(json!({"type": "disconnect", "reason": "remote", "reconnect": true}), disconnect);
+    sut
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect

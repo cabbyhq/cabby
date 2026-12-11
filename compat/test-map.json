@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 460
+      "cases": 461
     },
     "translation": {
       "reviewed": 919,
@@ -30525,6 +30525,15 @@
     },
     {
       "rust_case": "conformance::seams::redis_remote_disconnect_over_http_is_kept_before_the_answer",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::seams::redis_remote_disconnect_over_http_not_kept_is_counted",
       "relation": "regression",
       "links": [
         "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
