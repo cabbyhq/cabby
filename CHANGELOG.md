@@ -31,6 +31,9 @@ Differences from the AnyCable Go server are listed by ID in
   query), then a `warn` line for each warning the server logs at startup; exit code 1 when a
   check fails. The checks run at the same time. `doctor` comes first; `--help` lists it
   ([`docs/doctor.md`](docs/doctor.md)).
+- [`docs/nats.md`](docs/nats.md#the-nats-brokers-copy-of-the-history) says that the NATS broker
+  does not delete JetStream streams (`_ac_<stream>` stays, empty, after its history expires) and
+  how to delete unused ones.
 - [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
   `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
   gets no reply; unsubscribing leaves a presence channel at once, disconnecting after
@@ -333,6 +336,43 @@ Differences from the AnyCable Go server are listed by ID in
   `--shutdown_delay`, when the health endpoint answers `503` (D-201).
 - The Prometheus help text of `ds_requests_total` says what it counts: Durable Streams GET reads
   that passed authorization.
+- Redis pub/sub: while messages arrive faster than the node handles them, a stream subscribed on
+  the node is subscribed in Redis once at most three passes over the messages received, of up to
+  1024 each, are handled: the pass in progress, a heartbeat's, and the subscription's own.
+- Redis pub/sub: the subscriber's heartbeat (5 s after the last one ends) and its check of the
+  subscriptions (10 s after the last one ends) also run while messages arrive faster than the node
+  handles them, each over one pass of up to 1024 messages.
+- NATS broker: broadcasts kept while JetStream is not ready yet are bounded to 64 MiB; a broadcast
+  that does not fit fails (an HTTP broadcast answers `501`) and the first one is logged, and a
+  shutdown frees what is kept. A broadcast made as JetStream becomes ready reports a failed
+  publish (deviation D-227).
+- Postgres pub/sub: the notification of a message over 7500 bytes names its stream (a name of up
+  to 1024 bytes without a NUL), and a node does not read the stored message for a stream it does
+  not deliver: on a local server, 1000 such messages for a stream not delivered on the receiving
+  node hold the next one 151 ms, the publishing alone (deviation D-226).
+- Postgres broker: a broadcast to a stream past its deadline (10 x `--history_ttl` after its last
+  message) starts it again at offset 1 in a new epoch also before pruning has deleted its row, as
+  [`docs/postgres.md`](docs/postgres.md#broker---brokerpostgres) describes, and a pruning pass that
+  meets it meanwhile keeps the new entry (each history delete checks the locked row again)
+  (deviation D-225).
+- Postgres broker: trimming history beyond `--history_limit` (every 30 seconds) reads, for each
+  stream with more offsets than the limit, a range of the history index, then only the entries it
+  deletes, not the whole history table: with 660,000 entries in 6,000 streams beyond the limit, a
+  batch of 10,000 deletes takes about 9 ms on a local server.
+- SQLite broker: a session deleted while the write queue is full (a restore took it, or it was
+  deleted at disconnect) is deleted from the file too: deletes wait apart, bounded by 100,000 of
+  their own, and the queue drops history writes, touches and commits, never a delete. Past that
+  bound the oldest delete goes, and a start within `--sessions_ttl`, or before the latest stored
+  session expires, restores no session. Once the writer has stopped after a panic, writes are
+  dropped and counted at once, the writer records the same at once, and the file stays locked
+  until the server stops (deviation D-224).
+- SQLite broker: the in-memory copy of the remote disconnects that restores read drops the expired
+  ones a minute after its last sweep, on the next write or read, and gives back most of the memory
+  they held.
+- `skip_verify` in a Redis URL (`rediss://host:6380?skip_verify=true`) turns certificate
+  verification off for the connections that use TLS, whatever `--redis_tls_verify` says, and
+  startup warns about it, naming the URL's setting (deviation D-223,
+  [`docs/configuration.md`](docs/configuration.md#redis-tls)).
 - NATS clients present the credentials in their server URLs (`--nats_servers`): a user and a
   password (`nats://user:pass@host`) or a token (`nats://token@host`), those of the first URL in the
   list that has any, read as the URL is: an entry without a scheme (`tok@h1:4222`) as a `nats://`

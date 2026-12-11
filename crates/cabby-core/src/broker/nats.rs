@@ -14,7 +14,8 @@
 //! JetStream is initialized in the background after [`Broker::start`]
 //! (upstream waits for a JetStream cluster to become ready); operations that
 //! need it wait up to [`JETSTREAM_READY_TIMEOUT`]. Broadcasts made before it
-//! is ready are kept in a backlog and published once it is.
+//! is ready are kept in a backlog (up to [`BACKLOG_MAX_BYTES`]) and published
+//! once it is.
 //!
 //! The [`Broker`] trait is synchronous; every NATS operation runs on the
 //! shared NATS runtime and the calling thread waits for it
@@ -69,6 +70,11 @@ const STREAM_HISTORY_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// How long `Shutdown` waits for the connection to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many bytes of broadcasts ([`backlog_size`]: each message's struct and
+/// text) the backlog keeps while JetStream is not ready; a broadcast that
+/// does not fit fails (D-227).
+pub const BACKLOG_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// How many session touches of one batch wait for JetStream at once.
 const TOUCHES_IN_FLIGHT: usize = 64;
@@ -134,6 +140,21 @@ fn log_retry(cooldown: Duration, e: &dyn std::fmt::Display) {
 
 fn secs(n: i64) -> Duration {
     Duration::from_secs(u64::try_from(n).unwrap_or(0))
+}
+
+/// Broadcasts made before JetStream is ready, and their size in bytes.
+#[derive(Default)]
+struct Backlog {
+    messages: Vec<StreamMessage>,
+    bytes: usize,
+    /// A broadcast that did not fit was logged (once).
+    full_logged: bool,
+}
+
+/// The memory a broadcast holds in the [`Backlog`]: the message and its text.
+fn backlog_size(msg: &StreamMessage) -> usize {
+    let meta = msg.meta.as_ref().map_or(0, |m| m.exclude_socket.len() + m.broadcast_type.len());
+    std::mem::size_of::<StreamMessage>() + msg.stream.len() + msg.data.len() + meta
 }
 
 /// JetStream handles, available once initialized.
@@ -525,7 +546,9 @@ struct Inner {
     ready: Ready,
     client: Mutex<Option<Arc<Client>>>,
     js: RwLock<Option<Js>>,
-    backlog: Mutex<Vec<StreamMessage>>,
+    backlog: Mutex<Backlog>,
+    /// [`BACKLOG_MAX_BYTES`], lower in tests.
+    backlog_max_bytes: usize,
     /// The JetStream streams made, by stream: when NATS created each one (unix
     /// nanoseconds), which tells a stream from one made again under its name.
     jstreams: Lru<i128>,
@@ -576,7 +599,8 @@ impl Nats {
                 ready: Ready { state: Mutex::new(ReadyState::Pending), cv: Condvar::new() },
                 client: Mutex::new(None),
                 js: RwLock::new(None),
-                backlog: Mutex::new(Vec::new()),
+                backlog: Mutex::default(),
+                backlog_max_bytes: BACKLOG_MAX_BYTES,
                 jstreams: Lru::new(history_ttl),
                 jconsumers: Lru::new(history_ttl),
                 consumer_retries: ConsumerRetries::new(CONSUMER_RETRY_MAX),
@@ -1083,22 +1107,36 @@ impl Inner {
         Ok(())
     }
 
-    fn backlog_add(self: &Arc<Self>, msg: StreamMessage) {
+    /// Keeps `msg` until JetStream is ready; fails when the backlog has no
+    /// room for it (D-227).
+    fn backlog_add(self: &Arc<Self>, msg: StreamMessage) -> Result<(), BrokerError> {
         let mut backlog = lock(&self.backlog);
         match self.ready.state() {
-            ReadyState::Pending => backlog.push(msg),
+            ReadyState::Pending => {
+                let size = backlog_size(&msg);
+                if backlog.bytes.saturating_add(size) > self.backlog_max_bytes {
+                    if !std::mem::replace(&mut backlog.full_logged, true) {
+                        log_warn!(log(), "JetStream is not ready yet and its backlog is full: broadcasts fail until it is ready",
+                            "max_bytes" => self.backlog_max_bytes);
+                    }
+                    return Err(err("JetStream is not ready yet and the broadcast backlog is full"));
+                }
+                backlog.bytes += size;
+                backlog.messages.push(msg);
+            }
             // JetStream became ready meanwhile (the backlog may already be flushed).
             ReadyState::Ready => {
                 drop(backlog);
-                let _ = self.publish(&msg);
+                return self.publish(&msg);
             }
             // It never will be: nothing is kept (the runner exits with the error).
             ReadyState::Failed(_) => {}
         }
+        Ok(())
     }
 
     fn backlog_flush(self: &Arc<Self>) {
-        let pending = std::mem::take(&mut *lock(&self.backlog));
+        let pending = std::mem::take(&mut *lock(&self.backlog)).messages;
         for msg in pending {
             let _ = self.publish(&msg);
         }
@@ -1468,6 +1506,8 @@ impl Inner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Never published now: their memory goes back.
+        *lock(&self.backlog) = Backlog::default();
         for task in lock(&self.tasks).drain(..) {
             task.abort();
         }
@@ -1812,7 +1852,7 @@ impl Broker for Nats {
                 Err(e) => {
                     inner.ready.set(ReadyState::Failed(e.clone()));
                     // Messages kept while waiting can no longer be published.
-                    lock(&inner.backlog).clear();
+                    *lock(&inner.backlog) = Backlog::default();
                     if let Some(done) = lock(&inner.done).take() {
                         let _ = done.send(err(e));
                     }
@@ -1848,8 +1888,7 @@ impl Broker for Nats {
         }
         if self.inner.ready.wait(JETSTREAM_READY_TIMEOUT).is_err() {
             log_debug!(log(), "JetStream is not ready yet to publish messages, add to backlog");
-            self.inner.backlog_add(msg.clone());
-            return Ok(());
+            return self.inner.backlog_add(msg.clone());
         }
         self.inner.publish(msg)
     }
@@ -2385,7 +2424,7 @@ mod tests {
         for _ in 0..100 {
             broker.handle_broadcast(&msg).unwrap();
         }
-        let kept = lock(&broker.inner.backlog).len();
+        let kept = lock(&broker.inner.backlog).messages.len();
         broker.shutdown().unwrap();
         drop(server);
 
@@ -2397,6 +2436,29 @@ mod tests {
         );
         assert_eq!(0, kept);
         assert!(lock(&rec.0).is_empty());
+    }
+
+    /// Pins D-227: while JetStream is not ready, broadcasts are kept up to
+    /// the backlog's size in bytes (each message's struct and text); one
+    /// that does not fit fails, and is not kept.
+    #[test]
+    fn deviation_d227_a_broadcast_that_does_not_fit_the_backlog_fails() {
+        // Nothing listens: JetStream is not ready during the test.
+        let mut broker = Nats::new(None, &Config::new(), &nats_config(unique_port()));
+        let msg = |data: &str| StreamMessage { stream: "s".into(), data: data.into(), ..Default::default() };
+        let max = backlog_size(&msg("abcd")) * 2;
+        assert_eq!(max, 2 * (std::mem::size_of::<StreamMessage>() + 5), "a message's struct counts too");
+        Arc::get_mut(&mut broker.inner).expect("not shared yet").backlog_max_bytes = max;
+        broker.start().unwrap();
+
+        assert!(broker.handle_broadcast(&msg("abcd")).is_ok());
+        assert!(broker.handle_broadcast(&msg("efgh")).is_ok(), "exactly full");
+        let e = broker.handle_broadcast(&msg("i")).unwrap_err();
+        assert_eq!("JetStream is not ready yet and the broadcast backlog is full", e.message);
+        let kept: Vec<String> = lock(&broker.inner.backlog).messages.iter().map(|m| m.data.clone()).collect();
+        broker.shutdown().unwrap();
+        assert_eq!(vec!["abcd", "efgh"], kept);
+        assert_eq!(0, lock(&broker.inner.backlog).bytes, "a shutdown gives the backlog's memory back");
     }
 
     /// Broadcasts made while JetStream is not ready are published once it is

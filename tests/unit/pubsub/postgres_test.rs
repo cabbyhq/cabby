@@ -276,6 +276,42 @@ fn deviation_d070_postgres_spilled_and_inline_messages_keep_their_order() {
     assert!(received == sent, "out of order: {:?}", received.iter().map(|d| &d[..d.len().min(12)]).collect::<Vec<_>>());
 }
 
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: Deviation D-226: the notification of a spilled message names its stream only when Postgres text can hold the name; a stream name with a NUL goes without, and the message is still delivered.
+#[test]
+fn deviation_d226_postgres_a_spilled_message_for_a_stream_named_with_a_nul_is_delivered() {
+    let h = Postgres::new();
+    let handler = TestHandler::new();
+    let s = ShutdownGuard(h.subscriber(&handler));
+    s.0.start().expect("start");
+    let stream = "nul\0name";
+    s.0.subscribe(stream);
+    h.wait(stream);
+
+    let big = format!("{{\"text\":\"{}\"}}", "x".repeat(9000));
+    s.0.broadcast(&msg(stream, &big));
+    let got = handler.receive().expect("the spilled message");
+    assert_eq!((stream, big.as_str()), (got.stream.as_str(), got.data.as_str()));
+}
+
+/// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
+/// note: Deviation D-226: the notification of a spilled message stays below the 8000-byte NOTIFY limit with the longest stream name it names (1024 bytes, each escaped to six), so the message is delivered.
+#[test]
+fn deviation_d226_postgres_a_spilled_message_for_the_longest_named_stream_is_delivered() {
+    let h = Postgres::new();
+    let handler = TestHandler::new();
+    let s = ShutdownGuard(h.subscriber(&handler));
+    s.0.start().expect("start");
+    let stream = "\u{1}".repeat(cabby_server::postgres::pubsub::REF_STREAM_LIMIT);
+    s.0.subscribe(&stream);
+    h.wait(&stream);
+
+    let big = format!("{{\"text\":\"{}\"}}", "x".repeat(9000));
+    s.0.broadcast(&msg(&stream, &big));
+    let got = handler.receive().expect("the spilled message");
+    assert_eq!((stream.as_str(), big.as_str()), (got.stream.as_str(), got.data.as_str()));
+}
+
 /// Starts a subscriber whose connections go through `proxy`.
 fn proxied(h: &Postgres, proxy: &FaultProxy, handler: &TestHandler, metrics: Metrics) -> ShutdownGuard {
     let mut config = h.config.clone();

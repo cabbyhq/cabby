@@ -316,9 +316,10 @@ load are left out up to those it held when the first fault started plus 2, as th
 those).
 
 Results depend on where a fault falls relative to the server's 5 s heartbeat on its Redis
-subscription connection (a `PING` every 5 s, answered within 5 s): a freeze is noticed at the next
-`PING` that goes unanswered, so the same fault can move the counters, the losses and the recovery
-time differently from one run to the next. Compare runs with the same timing, or several runs.
+subscription connection (a `PING` 5 s after the last one ends, answered within 5 s): a freeze is
+noticed at the next `PING` that goes unanswered, so the same fault can move the counters, the
+losses and the recovery time differently from one run to the next. Compare runs with the same
+timing, or several runs.
 
 ## Rolling replacement
 

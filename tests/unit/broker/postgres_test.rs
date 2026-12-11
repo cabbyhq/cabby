@@ -1105,6 +1105,68 @@ fn deviation_d071_postgres_a_position_from_before_a_prune_is_not_found() {
     assert_eq!(vec!["b2", "b3"], history.iter().map(|m| m.data.as_str()).collect::<Vec<_>>());
 }
 
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-225: a stream past its deadline (10 x history_ttl after its last message) that is written before a pruning pass deletes its row starts again as a pruned one does: at offset 1, in a new epoch, and a position from before is not found. The deadline is moved into the past (the database clock can't be advanced) and nothing is pruned.
+#[test]
+fn deviation_d225_postgres_an_expired_stream_written_before_its_prune_starts_again() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = broker(&scope, &new_config(), Some(rec.clone()));
+    stored(&broker, &rec, "s", "a1");
+    stored(&broker, &rec, "s", "a2");
+    let old = stored(&broker, &rec, "s", "a3");
+    scope.execute(&format!("UPDATE {} SET deadline_sec = 0 WHERE stream = 's'", scope.table("streams")));
+    assert!(broker.peak("s").unwrap().is_none(), "expired");
+
+    let new = stored(&broker, &rec, "s", "b1");
+    assert_eq!(1, new.offset, "starts again at offset 1");
+    assert_ne!(old.epoch, new.epoch, "in a new epoch");
+    let history = broker.history_from("s", &old.epoch, old.offset);
+    assert!(history.is_err(), "a position from before: {history:?}");
+    stored(&broker, &rec, "s", "b2");
+    let history = broker.history_from("s", &new.epoch, new.offset).expect("history after b1");
+    assert_eq!(vec!["b2"], history.iter().map(|m| m.data.as_str()).collect::<Vec<_>>());
+    let since = broker.history_since("s", 0).expect("history since").unwrap_or_default();
+    assert_eq!(vec!["b1", "b2"], since.iter().map(|m| m.data.as_str()).collect::<Vec<_>>(), "nothing from before");
+    let a3 = scope.scalar(&format!("SELECT count(*) FROM {} WHERE stream = 's' AND seq = 3", scope.table("history")));
+    assert_eq!(Some("1".to_owned()), a3, "a3's row is still there, and hidden");
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-225: a pruning pass that meets an expired stream while it starts again (its row and its entry at offset 1 rewritten by a transaction the pass waits for) keeps both: each delete checks the row it locked again (the entry's time, the stream's deadline). The restart is made by hand in a transaction held open while the pass runs.
+#[test]
+fn deviation_d225_postgres_a_prune_that_waits_for_a_restart_keeps_it() {
+    let scope = scope();
+    let rec = Arc::new(Recorder::default());
+    let broker = Arc::new(broker(&scope, &new_config(), Some(rec.clone())));
+    stored(&broker, &rec, "s", "a1");
+    let (streams, history) = (scope.table("streams"), scope.table("history"));
+    scope.execute(&format!(
+        "UPDATE {streams} SET deadline_sec = 0, last_ts_sec = 0 WHERE stream = 's'; \
+         UPDATE {history} SET ts_sec = 0 WHERE stream = 's'"
+    ));
+    let restart = scope.other_session();
+    restart.execute(&format!(
+        "BEGIN; \
+         UPDATE {streams} SET max_seq = 1, deadline_sec = EXTRACT(EPOCH FROM now())::bigint + 3000, \
+           last_ts_sec = EXTRACT(EPOCH FROM now())::bigint WHERE stream = 's'; \
+         UPDATE {history} SET ts_sec = EXTRACT(EPOCH FROM now())::bigint, data = 'b1' WHERE stream = 's' AND seq = 1;"
+    ));
+    let pruning = std::thread::spawn({
+        let broker = broker.clone();
+        move || broker.prune()
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!pruning.is_finished(), "the pass waits for the restart");
+    restart.execute("COMMIT;");
+    assert!(pruning.join().unwrap().expect("prune"));
+
+    let entry = scope.scalar(&format!("SELECT data FROM {history} WHERE stream = 's' AND seq = 1"));
+    assert_eq!(Some("b1".to_owned()), entry, "the new entry is kept");
+    let row = scope.scalar(&format!("SELECT max_seq FROM {streams} WHERE stream = 's'"));
+    assert_eq!(Some("1".to_owned()), row, "and the stream's row");
+}
+
 /// The node behind a pub/sub catch-up: records the data it is handed.
 struct CatchUpNode {
     broker: Arc<PostgresBroker>,
@@ -1427,4 +1489,40 @@ fn deviation_d084_postgres_keeps_the_later_remote_disconnect() {
     assert_eq!(None, a.revoked_at(&x).expect("read"), "expired");
     a.record_revocation(&x, revocations::AT).expect("write");
     assert_eq!(Some(revocations::AT), b.revoked_at(&x).expect("read"), "the expired row is replaced");
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_Expire
+/// note: Deviation D-071: trimming history beyond history_limit reads, per stream with more offsets than the limit, a range of the history primary key, then each entry it deletes by its row address, not the whole history table (1000 streams, 300 of them 20 entries beyond the limit of 100); the pass trims those streams to the limit, oldest entries first.
+#[test]
+fn deviation_d071_postgres_trimming_to_the_history_limit_reads_through_the_index() {
+    let scope = scope();
+    let broker = broker(&scope, &new_config(), None);
+    let (streams, history) = (scope.table("streams"), scope.table("history"));
+    scope.execute(&format!(
+        "INSERT INTO {streams} (stream, max_seq, deadline_sec, last_ts_sec) \
+         SELECT 's' || i, CASE WHEN i <= 300 THEN 120 ELSE 100 END, EXTRACT(EPOCH FROM now())::bigint + 3600, 0 \
+         FROM generate_series(1, 1000) i; \
+         INSERT INTO {history} (stream, seq, ts_sec, data) \
+         SELECT 's' || i, q, EXTRACT(EPOCH FROM now())::bigint, 'x' FROM generate_series(1, 1000) i, generate_series(1, 100) q; \
+         INSERT INTO {history} (stream, seq, ts_sec, data) \
+         SELECT 's' || i, q, EXTRACT(EPOCH FROM now())::bigint, 'x' FROM generate_series(1, 300) i, generate_series(101, 120) q; \
+         ANALYZE {streams}; ANALYZE {history}"
+    ));
+    let (settings, sql) = PostgresBroker::trim_to_limit_sql(&scope.config()).expect("names");
+    let plan = scope
+        .rows(&format!("BEGIN; {settings}; EXPLAIN {}; ROLLBACK", sql.replace("$1", "100")))
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plan.contains("cabby_history_pkey"), "{plan}");
+    assert!(plan.contains("Tid Scan on cabby_history"), "{plan}");
+    assert!(!plan.contains("Seq Scan on cabby_history"), "{plan}");
+
+    assert!(broker.prune().expect("prune"), "this node held the pruning lock");
+    let count = |stream: &str| scope.scalar(&format!("SELECT count(*) FROM {history} WHERE stream = '{stream}'"));
+    let hundred = Some("100".to_owned());
+    assert_eq!((&hundred, &hundred, &hundred), (&count("s1"), &count("s300"), &count("s301")));
+    let oldest = |stream: &str| scope.scalar(&format!("SELECT min(seq) FROM {history} WHERE stream = '{stream}'"));
+    assert_eq!((Some("21".to_owned()), Some("1".to_owned())), (oldest("s300"), oldest("s301")));
 }

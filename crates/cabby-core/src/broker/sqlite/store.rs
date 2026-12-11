@@ -19,8 +19,9 @@ pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// a released one.
 pub(super) const MIGRATIONS: &[&str] = &[SCHEMA_V1];
 
-/// `meta` holds `schema_version`, `epoch` and `clean_shutdown`. It exists in
-/// every version, so the version can be read before migrating.
+/// `meta` holds `schema_version`, `epoch`, `clean_shutdown` and, after a run
+/// that may have lost a session delete, [`SESSIONS_DROPPED`]. It exists in every
+/// version, so the version can be read before migrating.
 const CREATE_META: &str = "CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -300,6 +301,41 @@ pub(super) fn migrate(conn: &Connection, migrations: &[&str]) -> Result<(), Stor
         tx.commit()?;
     }
     Ok(())
+}
+
+/// The `meta` key a run that may have lost a session delete sets, to the
+/// time (unix milliseconds) until which a session written before the loss
+/// may still be live: the file may hold sessions the broker had deleted, so
+/// a start before then restores none.
+const SESSIONS_DROPPED: &str = "sessions_dropped";
+
+/// Records that the file may hold deleted sessions live until `until_ms`, or
+/// until a stored session or an earlier mark expires, whichever is later (a
+/// session stored with a longer `--sessions_ttl`, or a clock set back).
+pub(super) fn mark_sessions_dropped(conn: &Connection, until_ms: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, CAST(max(?2,
+           COALESCE((SELECT max(expires_at_ms) FROM sessions), ?2),
+           COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1), ?2)) AS TEXT))
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![SESSIONS_DROPPED, until_ms],
+    )?;
+    Ok(())
+}
+
+/// Takes the [`SESSIONS_DROPPED`] mark; while it holds at `now_ms` (or can't
+/// be read), deletes every stored session as well, in the same transaction.
+/// Returns whether it did.
+pub(super) fn forget_dropped_sessions(conn: &mut Connection, now_ms: i64) -> Result<bool, StoreError> {
+    let tx = conn.transaction()?;
+    let Some(until) = meta_get(&tx, SESSIONS_DROPPED)? else { return Ok(false) };
+    let forget = until.parse::<i64>().map_or(true, |until_ms| now_ms < until_ms);
+    if forget {
+        tx.execute("DELETE FROM sessions", [])?;
+    }
+    tx.execute("DELETE FROM meta WHERE key = ?1", [SESSIONS_DROPPED])?;
+    tx.commit()?;
+    Ok(forget)
 }
 
 pub(super) fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>, StoreError> {
@@ -686,6 +722,26 @@ mod tests {
         for code in [ffi::SQLITE_BUSY, ffi::SQLITE_PERM, ffi::SQLITE_CANTOPEN, ffi::SQLITE_READONLY, ffi::SQLITE_FULL] {
             assert!(matches!(classify(code), StoreError::Sqlite(_)), "code {code} is not corruption");
         }
+    }
+
+    /// Pins D-224: the mark of lost session deletes holds at least until
+    /// every stored session expires (one stored with a longer
+    /// `--sessions_ttl`, say), and never moves back.
+    #[test]
+    fn deviation_d224_a_lost_delete_mark_outlasts_every_stored_session() {
+        let dir = TempDir::new();
+        let mut conn = open(&dir.file("cabby.db")).unwrap();
+        write_batch(&mut conn, &[commit("a", 5_000)], &StreamMaxima::new(), 300, T0, false).unwrap();
+
+        mark_sessions_dropped(&conn, 1_000).unwrap();
+        assert_eq!(Some("5000".to_owned()), meta_get(&conn, SESSIONS_DROPPED).unwrap(), "the stored session's expiry");
+        mark_sessions_dropped(&conn, 9_000).unwrap();
+        assert_eq!(Some("9000".to_owned()), meta_get(&conn, SESSIONS_DROPPED).unwrap());
+        mark_sessions_dropped(&conn, 2_000).unwrap();
+        assert_eq!(Some("9000".to_owned()), meta_get(&conn, SESSIONS_DROPPED).unwrap(), "not moved back");
+
+        assert!(forget_dropped_sessions(&mut conn, 8_999).unwrap());
+        assert_eq!(None, meta_get(&conn, SESSIONS_DROPPED).unwrap());
     }
 
     #[test]

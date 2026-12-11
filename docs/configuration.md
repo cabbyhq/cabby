@@ -619,6 +619,13 @@ use a host name the certificate is issued for, or turn the check off with
 WRN Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable verification
 ```
 
+`skip_verify` in the URL whose scheme turns TLS on (`rediss://redis:6380?skip_verify=true`, in the
+first of `--redis_url` or of `--redis_sentinels`) turns the check off as well, whatever
+`--redis_tls_verify` says; startup then logs `WRN Redis server TLS certificate is not verified;
+remove skip_verify from the Redis URL to enable verification` (`from the first of --redis_sentinels`
+when that URL decides; `set --redis_tls_verify=true and remove skip_verify from ...` when
+`--redis_tls_verify` is off too; deviation D-223).
+
 With Sentinel, the master's certificate is accepted when it is valid for the address the
 Sentinel gives for the master, or for the host of the first `--redis_sentinels` address; see
 [Sentinel and TLS](redis-broker.md#sentinel-and-tls). The client certificate is presented whether

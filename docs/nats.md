@@ -131,6 +131,20 @@ no subscriber waits for it.
 
 None of this costs a healthy broadcast a request: the checks follow a failure.
 
+Broadcasts made while JetStream is not ready yet (at startup, while the broker initializes it) wait
+1 s each, then are kept and published once it is ready; the server keeps up to 64 MiB of them (each
+message counted with the memory it takes). A broadcast that does not fit fails (an HTTP broadcast
+answers `501`), and the first one logs `WRN JetStream is not ready yet and its backlog is full:
+broadcasts fail until it is ready` (D-227).
+
+JetStream streams are not deleted: `_ac_<stream>` stays on the NATS server, empty once its messages
+pass `--history_ttl` after the stream's last broadcast. Measured: 1,000 streams broadcast to once
+each with `--history_ttl=1` were all still there, empty, 3 s later. With stream names that change
+often (one per record, per user, per session) their number grows; each costs the NATS server some
+memory and, with file storage, a directory. Delete the ones no longer used with the NATS tools
+(`nats stream rm _ac_<stream>`) when no server broadcasts to them: a stream deleted while it is used
+is made again at its next broadcast, its offsets starting again at 1 in the same epoch (see above).
+
 ## The NATS broker's buckets
 
 The NATS broker keeps sessions in the key-value bucket `_anycable_`, the epoch in

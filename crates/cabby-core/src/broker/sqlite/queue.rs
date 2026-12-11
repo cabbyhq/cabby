@@ -7,14 +7,19 @@
 //! oldest session commit, until it is within both. The incoming op counts as
 //! queued, so a history op arriving at a queue full of session ops is itself
 //! the one dropped; an op larger than `max_bytes` on its own is dropped
-//! without evicting anything. Taken ops no longer count toward either bound.
-//! Every drop is reported to the caller, so the broker counts it.
+//! without evicting anything. Session deletes wait apart, bounded by
+//! `capacity` deletes of their own (D-224): an overflow of the other ops never
+//! drops them, and they take no room from those ops. Past their bound, the
+//! oldest delete goes. Taken ops no longer count toward any bound. Every drop
+//! is reported to the caller, so the broker counts it.
 //!
 //! A dropped history op leaves a gap the file can't fill, so the queue also
 //! remembers that history was dropped during this run (the shutdown is then
 //! never marked clean, and the next start rotates the epoch) and each stream's
 //! highest dropped offset (still written to `streams.max_seq`, so the stream
-//! loads at its true offset).
+//! loads at its true offset). A dropped session delete leaves a session the
+//! file still has, so the queue remembers that too: the next start then
+//! restores no session.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -32,7 +37,7 @@ pub(crate) enum WriteOp {
     SessionCommit { sid: String, data: Vec<u8>, expires_at_ms: i64 },
     /// A new expiry (unix milliseconds) for a stored session.
     SessionTouch { sid: String, expires_at_ms: i64 },
-    /// A deleted session (queued and dropped with the commits, whose lane it shares).
+    /// A deleted session (reported with the commits; bounded apart, D-224).
     SessionDelete { sid: String },
 }
 
@@ -53,12 +58,14 @@ impl WriteOp {
         }
     }
 
-    /// Payload bytes held by this op (used to bound total queued memory).
+    /// Payload bytes held by this op (used to bound total queued memory);
+    /// none for a delete, which its own lane bounds by count.
     pub(crate) fn approx_bytes(&self) -> usize {
         match self {
             WriteOp::History { stream, data, .. } => stream.len() + data.len(),
             WriteOp::SessionCommit { sid, data, .. } => sid.len() + data.len(),
-            WriteOp::SessionTouch { sid, .. } | WriteOp::SessionDelete { sid } => sid.len(),
+            WriteOp::SessionTouch { sid, .. } => sid.len(),
+            WriteOp::SessionDelete { .. } => 0,
         }
     }
 }
@@ -85,13 +92,19 @@ type Lane = VecDeque<(u64, WriteOp)>;
 struct Lanes {
     history: Lane,
     touches: Lane,
+    /// Session commits, which an overflow drops last.
     commits: Lane,
+    /// Session deletes, bounded apart.
+    deletes: Lane,
     bytes: usize,
     next_seq: u64,
     /// Set by [`WriteQueue::close`]: the deadline of the final flush.
     closed: Option<Instant>,
     /// A history op was dropped during this run (on overflow or after close).
     history_dropped: bool,
+    /// Session deletes dropped during this run (past their lane's bound, or
+    /// after close).
+    sessions_dropped: u64,
     /// The first op pushed after close was logged.
     late_logged: bool,
     /// The highest dropped offset per stream, not yet taken by the writer.
@@ -102,6 +115,7 @@ struct Lanes {
 }
 
 impl Lanes {
+    /// The lane an overflow drops ops of `kind` from.
     fn lane(&mut self, kind: OpKind) -> &mut Lane {
         match kind {
             OpKind::History => &mut self.history,
@@ -110,31 +124,45 @@ impl Lanes {
         }
     }
 
-    fn len(&self) -> usize {
-        self.history.len() + self.touches.len() + self.commits.len()
-    }
-
-    /// Remembers a dropped op (only history ops leave a gap).
-    fn record_drop(&mut self, op: &WriteOp) {
-        if let WriteOp::History { stream, offset, ts_secs, .. } = op {
-            self.history_dropped = true;
-            raise(&mut self.dropped_streams, stream, *offset, *ts_secs);
+    /// The lane `op` waits in.
+    fn lane_of(&mut self, op: &WriteOp) -> &mut Lane {
+        match op {
+            WriteOp::SessionDelete { .. } => &mut self.deletes,
+            op => self.lane(op.kind()),
         }
     }
 
-    fn front_seq(&self, kind: OpKind) -> Option<u64> {
-        let lane = match kind {
-            OpKind::History => &self.history,
-            OpKind::SessionTouch => &self.touches,
-            OpKind::SessionCommit => &self.commits,
-        };
-        lane.front().map(|(seq, _)| *seq)
+    fn lanes(&mut self) -> [&mut Lane; 4] {
+        [&mut self.history, &mut self.touches, &mut self.commits, &mut self.deletes]
+    }
+
+    fn len(&self) -> usize {
+        self.bounded_len() + self.deletes.len()
+    }
+
+    /// The ops within `capacity` and `max_bytes` (all but the deletes).
+    fn bounded_len(&self) -> usize {
+        self.history.len() + self.touches.len() + self.commits.len()
+    }
+
+    /// Remembers a dropped op: a history op leaves a gap, a session delete a
+    /// session the file still has.
+    fn record_drop(&mut self, op: &WriteOp) {
+        match op {
+            WriteOp::History { stream, offset, ts_secs, .. } => {
+                self.history_dropped = true;
+                raise(&mut self.dropped_streams, stream, *offset, *ts_secs);
+            }
+            WriteOp::SessionDelete { .. } => self.sessions_dropped += 1,
+            WriteOp::SessionCommit { .. } | WriteOp::SessionTouch { .. } => {}
+        }
     }
 
     /// The oldest op across the lanes.
     fn pop_oldest(&mut self) -> Option<WriteOp> {
-        let (_, kind) = DROP_ORDER.into_iter().filter_map(|kind| self.front_seq(kind).map(|seq| (seq, kind))).min()?;
-        let (_, op) = self.lane(kind).pop_front()?;
+        let (_, oldest) =
+            self.lanes().into_iter().filter_map(|lane| Some((lane.front()?.0, lane))).min_by_key(|(seq, _)| *seq)?;
+        let (_, op) = oldest.pop_front()?;
         self.bytes = self.bytes.saturating_sub(op.approx_bytes());
         Some(op)
     }
@@ -207,7 +235,7 @@ impl WriteQueue {
                 let kind = op.kind();
                 drop(lanes);
                 if first {
-                    log_warn!(super::log(), "a write arrived after the SQLite broker shut down and is not persisted",
+                    log_warn!(super::log(), "a write arrived after the SQLite writer stopped and is not persisted",
                         "kind" => format!("{kind:?}"));
                 }
                 on_drop(kind);
@@ -221,8 +249,14 @@ impl WriteQueue {
                 let seq = lanes.next_seq;
                 lanes.next_seq += 1;
                 lanes.bytes += op_bytes;
-                lanes.lane(op.kind()).push_back((seq, op));
-                while lanes.len() > self.capacity || lanes.bytes > self.max_bytes {
+                lanes.lane_of(&op).push_back((seq, op));
+                if lanes.deletes.len() > self.capacity
+                    && let Some((_, op)) = lanes.deletes.pop_front()
+                {
+                    lanes.record_drop(&op);
+                    dropped[op.kind() as usize] += 1;
+                }
+                while lanes.bounded_len() > self.capacity || lanes.bytes > self.max_bytes {
                     let mut evicted = false;
                     for kind in DROP_ORDER {
                         if let Some((_, op)) = lanes.lane(kind).pop_front() {
@@ -277,6 +311,11 @@ impl WriteQueue {
         lock(&self.lanes).history_dropped
     }
 
+    /// How many session deletes were dropped during this run.
+    pub(crate) fn sessions_dropped(&self) -> u64 {
+        lock(&self.lanes).sessions_dropped
+    }
+
     #[cfg(test)]
     fn bytes(&self) -> usize {
         lock(&self.lanes).bytes
@@ -323,6 +362,20 @@ impl WriteQueue {
         self.ready.notify_all();
     }
 
+    /// Closes the queue for good once the writer is gone: what is queued is
+    /// dropped now, and every later op on arrival; `on_drop` reports each.
+    pub(crate) fn abandon(&self, mut on_drop: impl FnMut(OpKind)) {
+        self.close(Instant::now());
+        let ops = {
+            let mut lanes = lock(&self.lanes);
+            let n = lanes.len();
+            let ops = lanes.take(n);
+            ops.iter().for_each(|op| lanes.record_drop(op));
+            ops
+        };
+        ops.iter().for_each(|op| on_drop(op.kind()));
+    }
+
     pub(crate) fn closed(&self) -> Option<Instant> {
         lock(&self.lanes).closed
     }
@@ -349,6 +402,41 @@ mod tests {
 
         assert_eq!(3, q.len());
         assert_eq!(vec![commit("c", 1), commit("d", 1), commit("e", 1)], q.take_all());
+    }
+
+    fn delete(sid: &str) -> WriteOp {
+        WriteOp::SessionDelete { sid: sid.into() }
+    }
+
+    /// Pins D-224: an overflow of the other ops never drops a session
+    /// delete: the commits before and after it go. Order across kinds is kept.
+    #[test]
+    fn deviation_d224_an_overflow_does_not_drop_a_session_delete() {
+        let q = WriteQueue::new(2, 1000);
+        q.push(commit("a", 1));
+        q.push(delete("a"));
+        q.push(commit("b", 1));
+        assert_eq!(Some(OpKind::SessionCommit), q.push(commit("c", 1)), "the commit before it goes");
+        assert_eq!(Some(OpKind::SessionCommit), q.push(commit("d", 1)), "and the one after it");
+        assert_eq!(vec![delete("a"), commit("c", 1), commit("d", 1)], q.take_all());
+        assert_eq!(0, q.sessions_dropped());
+    }
+
+    /// Pins D-224: deletes have a bound of their own (`capacity` deletes):
+    /// queued deletes leave the other ops their room, and past the bound the
+    /// oldest delete is dropped, reported, and remembered.
+    #[test]
+    fn deviation_d224_session_deletes_have_a_bound_of_their_own() {
+        let q = WriteQueue::new(2, 1000);
+        q.push(delete("a"));
+        q.push(delete("b"));
+        assert_eq!(None, q.push(commit("x", 1)), "the deletes leave the commit its room");
+        assert_eq!(None, q.push(history("s", 1)));
+        assert_eq!(0, q.sessions_dropped());
+        assert_eq!(Some(OpKind::SessionCommit), q.push(delete("c")), "the oldest delete goes");
+        assert_eq!(1, q.sessions_dropped());
+        assert!(!q.history_dropped());
+        assert_eq!(vec![delete("b"), commit("x", 1), history("s", 1), delete("c")], q.take_all());
     }
 
     #[test]

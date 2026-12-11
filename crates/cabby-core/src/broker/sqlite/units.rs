@@ -26,6 +26,12 @@ pub(super) fn now_millis(clock: &dyn Clock) -> i64 {
     millis(clock.now())
 }
 
+/// Until when (unix milliseconds) a session written by `now_ms` may still
+/// be live in the file: one `sessions_ttl` (seconds) later.
+pub(super) fn session_horizon(now_ms: i64, sessions_ttl: i64) -> i64 {
+    now_ms.saturating_add(sessions_ttl.saturating_mul(1000))
+}
+
 /// When a stream last written at `ts_secs` may be dropped: ten history TTLs
 /// later, as `Memstream::append` computes it.
 pub(super) fn stream_deadline(ts_secs: i64, history_ttl: i64) -> i64 {

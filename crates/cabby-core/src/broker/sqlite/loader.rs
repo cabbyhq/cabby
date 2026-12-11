@@ -4,6 +4,7 @@
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params};
@@ -132,7 +133,7 @@ pub(super) fn load(
         took: started.elapsed(),
     };
     log_info!(log(), &report.summary(), "path" => path.display().to_string());
-    Ok(Loaded { db: Database { conn, lock, path: path.to_owned() }, report })
+    Ok(Loaded { db: Database { conn, lock: Arc::new(lock), path: path.to_owned() }, report })
 }
 
 /// Renames a corrupt database (with its -wal and -shm) and logs where it went.
@@ -178,7 +179,15 @@ fn read(
     };
     store::mark_running(conn, &epoch)?;
     let streams = read_streams(conn, config, clock)?;
-    let sessions = read_sessions(conn, clock)?;
+    let sessions = if store::forget_dropped_sessions(conn, units::now_millis(clock))? {
+        log_warn!(
+            log(),
+            "session deletes were lost during an earlier run (the write queue was full, or its writer stopped); no session is restored"
+        );
+        Vec::new()
+    } else {
+        read_sessions(conn, clock)?
+    };
     Ok(Contents { epoch, previous, streams, sessions })
 }
 
@@ -402,6 +411,26 @@ mod tests {
         assert_ne!("abcd", memory.epoch());
         assert_eq!(Previous::Unclean, loaded.report.previous);
         assert_eq!(Some(memory.epoch()), store::meta_get(&loaded.db.conn, "epoch").unwrap());
+    }
+
+    /// Pins D-224: a mark of lost session deletes keeps every session from
+    /// being restored until the time it names (the sessions written before
+    /// the loss have expired by then), and is taken either way.
+    #[test]
+    fn deviation_d224_a_lost_delete_mark_holds_until_the_time_it_names() {
+        let now_ms = T0 * 1000;
+        for (until_ms, restored) in [(now_ms + 1, 0), (now_ms, 1)] {
+            let dir = TempDir::new();
+            let until = until_ms.to_string();
+            seed(&dir.db(), 300, &[commit("a", now_ms + 60_000)], &[("sessions_dropped", until.as_str())]);
+
+            let (_, loaded) = load_into(&dir, &Config::new(), &TestClock::new()).unwrap();
+
+            assert_eq!(restored, loaded.report.sessions, "until {until_ms}");
+            let rows = loaded.db.conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!(restored as i64, rows);
+            assert_eq!(None, store::meta_get(&loaded.db.conn, "sessions_dropped").unwrap());
+        }
     }
 
     #[test]

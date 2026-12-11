@@ -5,7 +5,8 @@
 //!   message in one statement: an upsert of `<prefix>streams` (`max_seq + 1`)
 //!   feeding the insert into `<prefix>history`. The upsert locks the stream's
 //!   row, so offsets are monotonic per stream across nodes. A stream whose
-//!   row was pruned starts again at offset 1, in an epoch of its own.
+//!   row was pruned, or is past its deadline (`EXCLUDED.last_ts_sec` is the
+//!   statement's `now`), starts again at offset 1, in an epoch of its own.
 //! - **Time.** Timestamps, TTLs and session expiry use the database clock
 //!   (`clock_timestamp()`), so nodes with skewed clocks agree. A stream's
 //!   timestamps never go backwards (`last_ts_sec`), which keeps retained
@@ -106,6 +107,31 @@ fn expired_rows(n: &Names) -> [String; 4] {
     ]
 }
 
+/// The deletion of history entries beyond `history_limit` (`$1`): per live
+/// stream that has more offsets than the limit, a range of its primary key,
+/// oldest first, then each entry by its row address (a TID scan, which
+/// [`TRIM_PLAN`] keeps), so a pass reads the streams table and the entries it
+/// deletes, not the whole history table. The delete checks the row it locks
+/// again: an entry rewritten meanwhile (a stream started again at offset 1)
+/// has another row version (`xmin`) and is kept. An expired stream is left to
+/// the stream pruning (it may start again).
+fn trim_to_limit(n: &Names) -> String {
+    let (streams, history) = (n.table(STREAMS), n.table(HISTORY));
+    format!(
+        "DELETE FROM {history} t USING \
+         (SELECT h.ctid, h.xmin FROM {streams} s CROSS JOIN LATERAL \
+          (SELECT ctid, xmin FROM {history} WHERE stream = s.stream AND seq <= s.max_seq - $1 \
+           ORDER BY seq LIMIT {PRUNE_BATCH}) h \
+          WHERE s.max_seq > $1 AND s.deadline_sec >= {TX_NOW_S} LIMIT {PRUNE_BATCH}) d \
+         WHERE t.ctid = d.ctid AND t.xmin = d.xmin"
+    )
+}
+
+/// Planner settings for [`trim_to_limit`]'s transaction: with many streams
+/// beyond the limit, PostgreSQL would otherwise hash the selected entries
+/// and scan the whole history table for them.
+const TRIM_PLAN: &str = "SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off";
+
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
 }
@@ -159,6 +185,14 @@ enum Prune {
 }
 
 impl Prune {
+    /// Settings for the step's transaction, after the limits.
+    fn plan_settings(&self) -> &'static str {
+        match self {
+            Prune::Limit(_) => TRIM_PLAN,
+            _ => "",
+        }
+    }
+
     /// What the step deletes, for errors.
     fn what(&self, n: &Names) -> String {
         match self {
@@ -213,9 +247,12 @@ impl Sql {
                  next_seq AS ( \
                    INSERT INTO {streams} AS s (stream, max_seq, deadline_sec, last_ts_sec, epoch) \
                    SELECT $1, 1, clock.now + $3, clock.now, $4 FROM clock \
-                   ON CONFLICT (stream) DO UPDATE SET max_seq = s.max_seq + 1, \
+                   ON CONFLICT (stream) DO UPDATE SET \
+                     max_seq = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec THEN s.max_seq + 1 ELSE 1 END, \
                      deadline_sec = GREATEST(s.deadline_sec, EXCLUDED.deadline_sec), \
-                     last_ts_sec = GREATEST(s.last_ts_sec, EXCLUDED.last_ts_sec) \
+                     last_ts_sec = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec \
+                       THEN GREATEST(s.last_ts_sec, EXCLUDED.last_ts_sec) ELSE EXCLUDED.last_ts_sec END, \
+                     epoch = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec THEN s.epoch ELSE EXCLUDED.epoch END \
                    RETURNING max_seq, last_ts_sec, epoch), \
                  ins AS ( \
                    INSERT INTO {history} (stream, seq, ts_sec, data) \
@@ -264,11 +301,13 @@ impl Sql {
                 "SELECT revoked_at FROM {revocations} WHERE identifiers_sha256 = $1 AND expires_at_ms > {NOW_MS}"
             ),
             prune: vec![
-                Prune::Limit(format!(
-                    "DELETE FROM {history} WHERE ctid IN (SELECT h.ctid FROM {history} h JOIN {streams} s \
-                     ON h.stream = s.stream WHERE h.seq <= s.max_seq - $1 LIMIT {PRUNE_BATCH})"
+                // Each delete checks the row it locks again (its version, its
+                // time): an entry rewritten meanwhile (a stream started again
+                // at offset 1) is kept.
+                Prune::Limit(trim_to_limit(n)),
+                Prune::Ttl(format!(
+                    "DELETE FROM {history} WHERE ctid IN ({expired_history}) AND ts_sec < {NOW_S} - $1"
                 )),
-                Prune::Ttl(format!("DELETE FROM {history} WHERE ctid IN ({expired_history})")),
                 Prune::Streams {
                     streams: format!(
                         // The outer condition is checked again on the locked row, so a
@@ -412,6 +451,14 @@ impl PostgresBroker {
     #[doc(hidden)]
     pub fn expired_rows_sql(pg: &PostgresConfig) -> Result<[String; 4], BrokerError> {
         Names::from_config(pg).map(|n| expired_rows(&n)).map_err(err)
+    }
+
+    /// The deletion of history entries beyond `history_limit` (`$1`) that
+    /// pruning runs, for `pg`, and the planner settings it runs with (tests
+    /// read its plan).
+    #[doc(hidden)]
+    pub fn trim_to_limit_sql(pg: &PostgresConfig) -> Result<(&'static str, String), BrokerError> {
+        Names::from_config(pg).map(|n| (TRIM_PLAN, trim_to_limit(&n))).map_err(err)
     }
 
     /// The shared epoch as this node last saw it (the epoch of the streams
@@ -635,9 +682,10 @@ impl Inner {
     ) -> Result<Option<u64>, tokio_postgres::Error> {
         let tx = client.transaction().await?;
         tx.batch_execute(&format!(
-            "SET LOCAL statement_timeout = '{}s'; SET LOCAL lock_timeout = '{}ms'",
+            "SET LOCAL statement_timeout = '{}s'; SET LOCAL lock_timeout = '{}ms'; {}",
             PRUNE_STATEMENT_TIMEOUT.as_secs(),
-            self.prune_lock_timeout.as_millis()
+            self.prune_lock_timeout.as_millis(),
+            step.plan_settings()
         ))
         .await?;
         let locked: bool =
@@ -981,6 +1029,21 @@ mod tests {
         };
         let after_limit = streams.split_once("LIMIT").map(|(_, rest)| rest).unwrap();
         assert!(after_limit.contains(&format!("AND deadline_sec < {NOW_S}")), "{streams}");
+    }
+
+    /// The history deletes check the locked row again too: its version
+    /// (beyond the limit) or its time (beyond the TTL), so an entry rewritten
+    /// meanwhile is kept, also by servers whose TID recheck misses it.
+    #[test]
+    fn history_entries_are_checked_again_on_the_locked_row() {
+        let sql = Sql::new(&Names::from_config(&PostgresConfig::new()).unwrap());
+        for step in &sql.prune {
+            match step {
+                Prune::Limit(limit) => assert!(limit.ends_with("t.ctid = d.ctid AND t.xmin = d.xmin"), "{limit}"),
+                Prune::Ttl(ttl) => assert!(ttl.ends_with(&format!(") AND ts_sec < {NOW_S} - $1")), "{ttl}"),
+                _ => {}
+            }
+        }
     }
 
     /// Observing the epoch it already has takes only the read lock: it

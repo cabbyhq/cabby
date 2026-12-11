@@ -208,8 +208,8 @@ extended-protocol client that drops a message whose offset is not above the high
 missed messages once, as live messages, including ones published shortly before it subscribed.
 
 A pub/sub connection that stalls without breaking delays messages instead of losing them: they
-arrive when it moves again. Redis pub/sub sends `PING` every 5 seconds and treats a connection
-that doesn't answer within 5 seconds as broken, then reconnects after 250 ms, then after about 2
+arrive when it moves again. Redis pub/sub sends `PING` 5 s after the last one ends and treats a
+connection that doesn't answer in 5 s as broken, then reconnects after 250 ms, then after about 2
 to 4, 4 to 8, ... seconds. It starts a reconnect within about two seconds of Redis answering
 while the engine is in backoff (D-196): during a wait longer than 1 s it checks at most once a
 second whether Redis answers (connection setup, authentication and `PING` within 1 s, with the

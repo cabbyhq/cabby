@@ -1,8 +1,11 @@
 //! The writer thread.
 //!
 //! Live delivery never waits for the disk: a failing disk only fills the
-//! bounded queue (which then drops history first) and the log (the first
-//! failure, then at most one line per interval, then the recovery).
+//! bounded queue (which then drops history first, and session deletes past
+//! their own bound) and the log (the first failure, then at most one line per
+//! interval, then the recovery). A dropped session delete is recorded in the
+//! file with the next write that goes through, so the next start restores no
+//! session.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -12,7 +15,7 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 
 use super::queue::{self, StreamMaxima, WriteOp, WriteQueue};
-use super::store::{self, Touched};
+use super::store::{self, StoreError, Touched};
 use super::{SqliteObserver, log, units};
 use crate::broker::{Clock, Config};
 use crate::{log_error, log_info, log_warn};
@@ -31,11 +34,59 @@ const SHUTDOWN_VACUUM_PAGES: u32 = 25_600;
 /// Pause between attempts of the final write.
 const FINAL_RETRY: Duration = Duration::from_millis(100);
 
-/// The open database, its lock file and its path, owned by the persister.
+/// The open database, its lock file (shared with the broker) and its path.
 pub(super) struct Database {
     pub(super) conn: Connection,
-    pub(super) lock: File,
+    pub(super) lock: Arc<File>,
     pub(super) path: PathBuf,
+}
+
+/// The file's record of the session deletes the queue dropped.
+struct SessionsMark {
+    /// How many lost deletes the record covers.
+    marked: u64,
+    /// Deletes taken from the queue that the final flush could not write.
+    unwritten: u64,
+    sessions_ttl: i64,
+}
+
+impl SessionsMark {
+    /// The deletes lost so far: dropped by the queue, or not written.
+    fn lost(&self, queue: &WriteQueue) -> u64 {
+        queue.sessions_dropped() + self.unwritten
+    }
+
+    /// Whether deletes were lost since the last record.
+    fn due(&self, queue: &WriteQueue) -> bool {
+        self.lost(queue) > self.marked
+    }
+
+    /// Records in the file the session deletes lost since the last call
+    /// ([`store::mark_sessions_dropped`]), until the later of `--sessions_ttl`
+    /// from now and the expiries in `batch`, the ops written next.
+    fn record(
+        &mut self,
+        queue: &WriteQueue,
+        clock: &dyn Clock,
+        conn: &Connection,
+        batch: &[WriteOp],
+    ) -> Result<(), StoreError> {
+        let dropped = self.lost(queue);
+        if dropped > self.marked {
+            let until_ms = batch
+                .iter()
+                .filter_map(|op| match op {
+                    WriteOp::SessionCommit { expires_at_ms, .. } | WriteOp::SessionTouch { expires_at_ms, .. } => {
+                        Some(*expires_at_ms)
+                    }
+                    _ => None,
+                })
+                .fold(units::session_horizon(units::now_millis(clock), self.sessions_ttl), i64::max);
+            store::mark_sessions_dropped(conn, until_ms)?;
+            self.marked = dropped;
+        }
+        Ok(())
+    }
 }
 
 /// The persister's intervals, fixed in production.
@@ -104,9 +155,13 @@ pub(super) struct Persister {
     dropped: StreamMaxima,
     last_prune: Instant,
     errors: ErrorLog,
+    sessions_mark: SessionsMark,
     /// Makes the next tick panic (tests of a writer that died).
     #[cfg(test)]
     pub(super) panic_on_tick: bool,
+    /// Makes the final flush panic.
+    #[cfg(test)]
+    pub(super) panic_on_finish: bool,
 }
 
 impl Persister {
@@ -131,8 +186,11 @@ impl Persister {
             dropped: StreamMaxima::new(),
             last_prune: Instant::now(),
             errors: ErrorLog::new(timing.error_log_interval),
+            sessions_mark: SessionsMark { marked: 0, unwritten: 0, sessions_ttl: config.sessions_ttl },
             #[cfg(test)]
             panic_on_tick: false,
+            #[cfg(test)]
+            panic_on_finish: false,
         }
     }
 
@@ -157,7 +215,7 @@ impl Persister {
             self.queue.pause(self.timing.flush_interval);
         }
         self.take_dropped();
-        if !self.pending.is_empty() || !self.dropped.is_empty() {
+        if !self.pending.is_empty() || !self.dropped.is_empty() || self.sessions_mark.due(&self.queue) {
             let ops = std::mem::take(&mut self.pending);
             if !self.write(&ops, false) {
                 self.pending = ops;
@@ -180,7 +238,10 @@ impl Persister {
     fn write(&mut self, ops: &[WriteOp], clean_shutdown: bool) -> bool {
         let started = Instant::now();
         let now_secs = units::now_secs(self.clock.as_ref());
-        match store::write_batch(&mut self.db.conn, ops, &self.dropped, self.history_ttl, now_secs, clean_shutdown) {
+        let written = self.sessions_mark.record(&self.queue, self.clock.as_ref(), &self.db.conn, ops).and_then(|()| {
+            store::write_batch(&mut self.db.conn, ops, &self.dropped, self.history_ttl, now_secs, clean_shutdown)
+        });
+        match written {
             Ok(touched) => {
                 self.observer.batch_written(started.elapsed());
                 self.touched.extend(touched);
@@ -230,6 +291,8 @@ impl Persister {
     /// run; then checkpoints the WAL, closes the database and releases the
     /// lock. Returns whether it marked it clean.
     pub(super) fn finish(mut self, deadline: Instant) -> bool {
+        #[cfg(test)]
+        assert!(!self.panic_on_finish, "a writer panic in the final flush for the test");
         let mut ops = std::mem::take(&mut self.pending);
         ops.extend(self.queue.take_all());
         self.take_dropped();
@@ -251,6 +314,11 @@ impl Persister {
         if !written {
             log_warn!(log(), "the final SQLite write did not finish in time; the next start uses a new epoch",
                 "path" => path.clone(), "ops" => ops.len());
+            for op in &ops {
+                self.observer.dropped(op.kind());
+            }
+            let deletes = ops.iter().filter(|op| matches!(op, WriteOp::SessionDelete { .. })).count();
+            self.sessions_mark.unwritten += deletes as u64;
         } else if !complete {
             log_warn!(log(), "history writes were dropped during this run (the write queue was full); the next start uses a new epoch",
                 "path" => path.clone());
@@ -273,6 +341,14 @@ impl Persister {
                 log_warn!(log(), "failed to take back the clean SQLite shutdown mark", "path" => path.clone(),
                     "error" => e.to_string());
             }
+        }
+        if let Err(e) = self.sessions_mark.record(&self.queue, self.clock.as_ref(), &conn, &[]) {
+            log_warn!(log(), "failed to record the dropped SQLite session deletes", "path" => path.clone(),
+                "error" => e.to_string());
+        }
+        if self.sessions_mark.marked > 0 {
+            log_warn!(log(), "session deletes were dropped during this run (the write queue was full); a start within --sessions_ttl restores no session",
+                "path" => path.clone());
         }
         if let Err(e) = store::checkpoint(&conn) {
             log_warn!(log(), "failed to checkpoint the SQLite WAL", "path" => path.clone(), "error" => e.to_string());
@@ -313,7 +389,7 @@ mod tests {
         timing: Timing,
     ) -> Persister {
         let lock = File::create(dir.file("cabby.db.lock")).unwrap();
-        let db = Database { conn, lock, path: dir.file("cabby.db") };
+        let db = Database { conn, lock: Arc::new(lock), path: dir.file("cabby.db") };
         Persister::new(db, queue.clone(), config, TestClock::new(), observer.clone(), timing)
     }
 
@@ -358,6 +434,30 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30), "did not wait for the 60 s tick");
         assert_eq!(3, history_count(&dir));
         assert_eq!(1, observer.batches());
+    }
+
+    /// Pins D-224: the mark of a lost session delete, written with a batch,
+    /// holds until the latest expiry of the batch's sessions too (one written
+    /// before the clock was set back, say).
+    #[test]
+    fn deviation_d224_a_lost_delete_mark_outlasts_the_sessions_written_with_it() {
+        let dir = TempDir::new();
+        let queue = Arc::new(WriteQueue::new(1, 1000));
+        let observer = Arc::new(Recording::default());
+        let conn = store::open(&dir.file("cabby.db")).unwrap();
+        let config = Config::new();
+        let mut p = persister(&dir, conn, &queue, &observer, &config, timing(Duration::from_millis(1)));
+        let later_ms = units::session_horizon(T0 * 1000, config.sessions_ttl) + 3_600_000;
+        for sid in ["a", "b"] {
+            queue.push(WriteOp::SessionDelete { sid: sid.into() });
+        }
+        queue.push(WriteOp::SessionCommit { sid: "c".into(), data: vec![1], expires_at_ms: later_ms });
+        assert_eq!(1, queue.sessions_dropped(), "the oldest delete went");
+
+        p.tick();
+
+        let conn = Connection::open(dir.file("cabby.db")).unwrap();
+        assert_eq!(Some(later_ms.to_string()), store::meta_get(&conn, "sessions_dropped").unwrap());
     }
 
     #[test]

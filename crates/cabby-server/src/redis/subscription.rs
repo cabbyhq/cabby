@@ -13,9 +13,10 @@
 //! - Each push carries Redis' count of the connection's subscriptions; a count
 //!   that differs from the confirmed set means Redis changed something silently,
 //!   and every desired channel is subscribed again (`SUBSCRIBE` is idempotent).
-//! - Every [`RECONCILE_INTERVAL`] the engine re-subscribes the primary channel
-//!   to obtain a fresh count and fixes any difference between the sets.
-//! - Every [`HEARTBEAT_INTERVAL`] it sends `PING`; a reply that does not arrive
+//! - Every [`RECONCILE_INTERVAL`] (from the end of the last one) the engine
+//!   re-subscribes the primary channel to obtain a fresh count and fixes any
+//!   difference between the sets.
+//! - Every [`HEARTBEAT_INTERVAL`] (likewise) it sends `PING`; a reply that does not arrive
 //!   within [`RESPONSE_TIMEOUT`] (or any lost connection) makes it reconnect and
 //!   subscribe to every desired channel again (half-open connections).
 //!
@@ -82,6 +83,8 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const PROBE_BUDGET: Duration = Duration::from_secs(1);
 /// Upstream `batchSubscribeSize`.
 const BATCH_SIZE: usize = 256;
+/// At most this many pushes are applied in one pass (`Session::drain`).
+const DRAIN_MAX: usize = 1024;
 
 /// Receives what the subscriber connection delivers.
 pub(crate) trait Sink: Send + Sync + 'static {
@@ -536,6 +539,31 @@ impl Session {
                     let channels = std::mem::take(&mut self.dropped);
                     self.sync(engine, channels).await
                 },
+                // Before the requests and the pushes: messages that keep
+                // coming do not hold the heartbeat or the reconciliation back.
+                // Each is next due a whole interval after it ends, so a long
+                // one does not leave them due at every turn.
+                _ = heartbeat.tick() => {
+                    let pinged = self.ping(engine).await;
+                    heartbeat.reset();
+                    pinged
+                },
+                _ = reconcile.tick() => {
+                    let reconciled = self.reconcile(engine).await;
+                    reconcile.reset();
+                    reconciled
+                },
+                // Before the pushes: while messages keep coming, a channel
+                // that becomes desired waits for the pass in progress and one
+                // more over the messages already received, each bounded
+                // (`drain`).
+                channel = engine.rx.recv() => {
+                    let mut touched: HashSet<String> = channel.into_iter().collect();
+                    while let Ok(c) = engine.rx.try_recv() {
+                        touched.insert(c);
+                    }
+                    self.sync(engine, touched).await
+                },
                 push = self.pushes.recv() => match push {
                     None => Err(End::Lost("connection closed".to_owned())),
                     Some(push) => {
@@ -546,15 +574,6 @@ impl Session {
                         }
                     }
                 },
-                channel = engine.rx.recv() => {
-                    let mut touched: HashSet<String> = channel.into_iter().collect();
-                    while let Ok(c) = engine.rx.try_recv() {
-                        touched.insert(c);
-                    }
-                    self.sync(engine, touched).await
-                },
-                _ = heartbeat.tick() => self.ping(engine).await,
-                _ = reconcile.tick() => self.reconcile(engine).await,
             };
             if let Err(end) = result {
                 return end;
@@ -631,9 +650,16 @@ impl Session {
         }
     }
 
-    /// Applies the pushes already received (without waiting for more).
+    /// Applies the pushes already received when it starts, at most
+    /// [`DRAIN_MAX`] (without waiting for more, nor taking those that arrive
+    /// meanwhile: messages that keep coming faster than they are handled
+    /// would hold the engine here).
     fn drain(&mut self, engine: &mut Engine, touched: &mut HashSet<String>) -> Result<(), End> {
-        while let Ok(push) = self.pushes.try_recv() {
+        for _ in 0..self.pushes.len().min(DRAIN_MAX) {
+            if engine.shared.stop.is_cancelled() {
+                break;
+            }
+            let Ok(push) = self.pushes.try_recv() else { break };
             self.on_push(engine, push, touched)?;
         }
         Ok(())
@@ -731,11 +757,8 @@ impl Session {
         let reply: redis::RedisResult<Value> = redis::cmd("PING").query_async(&mut self.conn).await;
         match reply {
             Err(e) if is_fatal(&e) => Err(End::Lost(format!("heartbeat failed: {e}"))),
-            _ => {
-                let mut touched = HashSet::new();
-                self.drain(engine, &mut touched)?;
-                self.sync(engine, touched).await
-            }
+            // One pass over the pushes received (`sync` starts with it).
+            _ => self.sync(engine, HashSet::new()).await,
         }
     }
 
@@ -746,8 +769,8 @@ impl Session {
         if engine.shared.is_desired(&primary) {
             self.subscribe(engine, vec![primary]).await?;
         }
-        let mut touched = HashSet::new();
-        self.drain(engine, &mut touched)?;
+        // `sync` starts with a pass over the pushes received, the
+        // confirmation among them, and adds the channels they change.
         let all: HashSet<String> = {
             let desired = engine.shared.desired();
             desired.iter().chain(self.confirmed.iter()).cloned().collect()
@@ -1142,6 +1165,218 @@ mod tests {
         assert!(expected.is_empty());
         assert!(!take_expected(&mut expected, "a"), "an unsolicited one");
         assert!(!take_expected(&mut expected, "b"));
+    }
+
+    /// Takes 1 ms per message, off the runtime's worker (the connection goes
+    /// on reading messages meanwhile), and counts them.
+    #[derive(Default)]
+    struct Slow(AtomicUsize);
+
+    impl Sink for Slow {
+        fn message(&self, _channel: &str, _payload: &[u8]) {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(1)));
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The Redis server for tests, `CABBY_TEST_REDIS_URL`: the tests that
+    /// need one are skipped without it.
+    fn test_redis_url() -> Option<String> {
+        std::env::var("CABBY_TEST_REDIS_URL").ok().filter(|u| !u.is_empty())
+    }
+
+    /// A name no other test uses.
+    fn unique(kind: &str) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        format!("cabby_test_{kind}_{}_{nanos}", std::process::id())
+    }
+
+    /// An engine connected with `engine_url`, subscribed to channel `busy`,
+    /// with a [`Slow`] sink, and a publisher sending `busy` about 5 messages
+    /// per millisecond (faster than the sink handles them) until dropped.
+    struct Busy {
+        busy: String,
+        /// When the engine started; its heartbeat is due
+        /// [`HEARTBEAT_INTERVAL`] later.
+        started: std::time::Instant,
+        admin: redis::Connection,
+        subscriptions: Subscriptions,
+        sink: Arc<Slow>,
+        published: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        publisher: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Busy {
+        fn start(url: &str, engine_url: &str) -> Self {
+            let busy = unique("busy");
+            let client = redis::Client::open(url).unwrap();
+            let subscriptions = Subscriptions::new(settings());
+            subscriptions.subscribe(&busy);
+            let spec = RedisConfig { url: engine_url.to_owned(), ..RedisConfig::new() }.connect_spec().unwrap();
+            let sink = Arc::new(Slow::default());
+            let started = std::time::Instant::now();
+            subscriptions.start(spec, sink.clone(), Box::new(|_| {}));
+            let mut busy_fixture = Busy {
+                busy: busy.clone(),
+                started,
+                admin: client.get_connection().unwrap(),
+                subscriptions,
+                sink,
+                published: Arc::default(),
+                stop: Arc::default(),
+                publisher: None,
+            };
+            busy_fixture.wait_subscribed(&busy, Duration::from_secs(5)).expect("subscribed");
+            let (stop, published, mut conn) =
+                (busy_fixture.stop.clone(), busy_fixture.published.clone(), client.get_connection().unwrap());
+            busy_fixture.publisher = Some(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut pipe = redis::pipe();
+                    for _ in 0..5 {
+                        pipe.cmd("PUBLISH").arg(&busy).arg("m").ignore();
+                    }
+                    pipe.query::<()>(&mut conn).unwrap();
+                    published.fetch_add(5, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }));
+            busy_fixture
+        }
+
+        fn handled(&self) -> usize {
+            self.sink.0.load(Ordering::Relaxed)
+        }
+
+        /// Messages published and not handled yet.
+        fn backlog(&self) -> usize {
+            self.published.load(Ordering::Relaxed).saturating_sub(self.handled())
+        }
+
+        fn still_publishing(&self) -> bool {
+            self.publisher.as_ref().is_some_and(|p| !p.is_finished())
+        }
+
+        /// Waits up to `timeout` until Redis has `channel` subscribed; the
+        /// messages handled meanwhile, or `None`.
+        fn wait_subscribed(&mut self, channel: &str, timeout: Duration) -> Option<usize> {
+            let handled_before = self.handled();
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let (_, n): (String, i64) =
+                    redis::cmd("PUBSUB").arg("NUMSUB").arg(channel).query(&mut self.admin).unwrap();
+                if n == 1 {
+                    return Some(self.handled() - handled_before);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(publisher) = self.publisher.take() {
+                let _ = publisher.join();
+            }
+            self.subscriptions.shutdown(Duration::from_secs(5));
+        }
+    }
+
+    /// While messages keep coming faster than the sink handles them, a
+    /// channel that becomes desired is still subscribed in Redis, once at
+    /// most three passes of [`DRAIN_MAX`] messages are handled: the pass in
+    /// progress, the heartbeat's (one pass, due just after the channel), and
+    /// the one before the `SUBSCRIBE`. Runs with `CABBY_TEST_REDIS_URL`
+    /// (skipped without).
+    #[test]
+    fn a_channel_is_subscribed_while_messages_keep_coming() {
+        let Some(url) = test_redis_url() else { return };
+        let mut busy = Busy::start(&url, &url);
+        // Thousands of messages are waiting for the sink, and the heartbeat
+        // is due within the pass in progress (a pass takes about a second).
+        let heartbeat_due = busy.started + HEARTBEAT_INTERVAL;
+        std::thread::sleep(
+            (heartbeat_due - Duration::from_millis(100)).saturating_duration_since(std::time::Instant::now()),
+        );
+        assert!(busy.backlog() > 3 * DRAIN_MAX, "only {} messages wait", busy.backlog());
+
+        let new = format!("{}_new", busy.busy);
+        busy.subscriptions.subscribe(&new);
+        let handled = busy.wait_subscribed(&new, Duration::from_secs(30));
+        assert!(busy.still_publishing(), "the publisher stopped early");
+        let handled = handled.unwrap_or_else(|| panic!("{new} is not subscribed while messages keep coming"));
+        // The three passes, and what is handled until the next NUMSUB
+        // (polled every 10 ms).
+        assert!(handled <= 3 * DRAIN_MAX + 64, "{handled} messages handled before {new} was subscribed");
+    }
+
+    /// While messages keep coming faster than the sink handles them, the
+    /// heartbeat still runs (as the reconciliation does): Redis sees the
+    /// engine's `PING`. The engine connects as a user of its own, which
+    /// tells its connection apart in `CLIENT LIST`. Runs with
+    /// `CABBY_TEST_REDIS_URL` (skipped without, or with credentials in it).
+    #[test]
+    fn heartbeats_go_on_while_messages_keep_coming() {
+        let Some(url) = test_redis_url().filter(|u| u.starts_with("redis://") && !u.contains('@')) else { return };
+        let mut user = AclUser::create(&url);
+        let engine_url = url.replacen("redis://", &format!("redis://{}:x@", user.name), 1);
+        // Dropped first: the engine stops before its user goes.
+        let busy = Busy::start(&url, &engine_url);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(busy.backlog() > DRAIN_MAX, "only {} messages wait", busy.backlog());
+
+        let deadline = std::time::Instant::now() + HEARTBEAT_INTERVAL * 2 + Duration::from_secs(2);
+        let mut pinged = false;
+        while !pinged && std::time::Instant::now() < deadline {
+            pinged = user.last_command().as_deref() == Some("ping");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(busy.still_publishing(), "the publisher stopped early");
+        assert!(pinged, "no heartbeat while messages keep coming");
+    }
+
+    /// A Redis user of a test's own, with every permission and no password,
+    /// removed when dropped.
+    struct AclUser {
+        name: String,
+        admin: redis::Connection,
+    }
+
+    impl AclUser {
+        fn create(url: &str) -> Self {
+            let (name, mut admin) = (unique("user"), redis::Client::open(url).unwrap().get_connection().unwrap());
+            redis::cmd("ACL")
+                .arg("SETUSER")
+                .arg(&name)
+                .arg("on")
+                .arg("nopass")
+                .arg("allchannels")
+                .arg("allkeys")
+                .arg("+@all")
+                .query::<()>(&mut admin)
+                .unwrap();
+            AclUser { name, admin }
+        }
+
+        /// The last command of the user's connection, from `CLIENT LIST`.
+        fn last_command(&mut self) -> Option<String> {
+            let clients: String = redis::cmd("CLIENT").arg("LIST").query(&mut self.admin).unwrap();
+            let user = format!(" user={} ", self.name);
+            clients
+                .lines()
+                .find(|l| l.contains(&user))
+                .and_then(|line| line.split(' ').find_map(|field| field.strip_prefix("cmd=")).map(str::to_owned))
+        }
+    }
+
+    impl Drop for AclUser {
+        fn drop(&mut self) {
+            let _ = redis::cmd("ACL").arg("DELUSER").arg(&self.name).query::<i64>(&mut self.admin);
+        }
     }
 
     /// An owner dropped without `shutdown` (a server whose start fails after

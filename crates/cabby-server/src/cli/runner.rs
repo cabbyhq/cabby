@@ -1205,6 +1205,11 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
         (Config::new(), none, "allowed_origins allows every origin"),
         (cli(&["--redis_url=rediss://redis:6379", "--redis_tls_verify=false"]), none, "certificate is not verified"),
         (
+            cli(&["--redis_url=rediss://redis:6379?skip_verify=true"]),
+            none,
+            "certificate is not verified; remove skip_verify from the Redis URL",
+        ),
+        (
             cli(&["--metrics_port=8090", "--metrics_http=/metrics", "--http_broadcast_host=10.0.0.5"]),
             none,
             "--http_broadcast_host is ignored: port 8090 is shared with the metrics endpoint",
@@ -1226,7 +1231,7 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
 /// configuration file) is not `[redis]`: TLS without verification there is
 /// reported on its own, naming the section, when the adapter is in use.
 fn redis_tls_warnings(c: &Config) -> Vec<String> {
-    let mut warnings: Vec<String> = redis_tls_warning(c).into_iter().map(str::to_owned).collect();
+    let mut warnings: Vec<String> = redis_tls_warning(c).into_iter().collect();
     let adapters = [
         (c.pubsub_adapter == "redis", &c.redis_pubsub.redis, "Redis pub/sub", "redis_pubsub.Redis"),
         (c.broadcasts("redisx"), &c.redis_broadcast.redis, "the redisx broadcaster", "redis_stream_broadcast.redis"),
@@ -1243,25 +1248,45 @@ fn redis_tls_warnings(c: &Config) -> Vec<String> {
             != (&c.redis.url, &c.redis.sentinels, c.redis.tls_verify, c.redis.sentinel_tls)
     };
     for (used, redis, what, section) in adapters {
-        if used && redis.as_ref().filter(own).is_some_and(|r| r.tls_verification_skipped()) {
+        if let Some(r) = redis.as_ref().filter(own).filter(|r| used && r.tls_verification_skipped()) {
+            let key = if r.sentinels.is_empty() { "url" } else { "sentinels" };
+            let fix = verification_fix(r, "set tls_verify = true", key);
             warnings.push(format!(
-                "Redis server TLS certificate is not verified for {what}; set tls_verify = true in [{section}] to enable verification"
+                "Redis server TLS certificate is not verified for {what}; {fix} in [{section}] to enable verification"
             ));
         }
     }
     warnings
 }
 
+/// How to turn verification on again for `r`, which skips it: `enable` turns
+/// its `tls_verify` on, and `url` names the deciding URL, whose `skip_verify`
+/// turns verification off whatever `tls_verify` says (D-223).
+fn verification_fix(r: &crate::redis::RedisConfig, enable: &str, url: &str) -> String {
+    let mut verifying = r.clone();
+    verifying.tls_verify = true;
+    match (r.tls_verify, verifying.tls_verification_skipped()) {
+        (true, _) => format!("remove skip_verify from {url}"),
+        (false, true) => format!("{enable} and remove skip_verify from {url}"),
+        (false, false) => enable.to_owned(),
+    }
+}
+
 /// The warning for `[redis]` (D-081).
-fn redis_tls_warning(c: &Config) -> Option<&'static str> {
-    if c.redis.tls_verification_skipped() {
-        Some("Redis server TLS certificate is not verified; set --redis_tls_verify=true to enable verification")
-    } else if !c.redis.tls_request_unused() {
+fn redis_tls_warning(c: &Config) -> Option<String> {
+    let r = &c.redis;
+    if r.tls_verification_skipped() {
+        let url = if r.sentinels.is_empty() { "the Redis URL" } else { "the first of --redis_sentinels" };
+        let fix = verification_fix(r, "set --redis_tls_verify=true", url);
+        Some(format!("Redis server TLS certificate is not verified; {fix} to enable verification"))
+    } else if !r.tls_request_unused() {
         None
-    } else if c.redis.is_sentinel() {
-        Some("Redis connections do not use TLS; use rediss:// in the first of --redis_sentinels to enable it")
+    } else if r.is_sentinel() {
+        Some(
+            "Redis connections do not use TLS; use rediss:// in the first of --redis_sentinels to enable it".to_owned(),
+        )
     } else {
-        Some("Redis connections do not use TLS; use rediss:// in the first URL of --redis_url to enable it")
+        Some("Redis connections do not use TLS; use rediss:// in the first URL of --redis_url to enable it".to_owned())
     }
 }
 
@@ -2712,6 +2737,70 @@ authorization"
         assert!(
             adapter("redis", &["redis", "redisx"], "[redis_pubsub.Redis]\nurl = \"rediss://other:6380\"\n").is_empty()
         );
+    }
+
+    /// Pins D-223: TLS left unverified by the URL's `skip_verify` is
+    /// reported, naming the URL's setting (and `tls_verify` too when it is
+    /// off as well).
+    #[test]
+    fn deviation_d223_skip_verify_in_the_url_is_reported() {
+        let mut c = Config::new();
+        c.redis.url = "rediss://redis:6380?skip_verify=true".to_owned();
+        assert_eq!(
+            vec![
+                "Redis server TLS certificate is not verified; remove skip_verify from the Redis URL to enable verification"
+                    .to_owned()
+            ],
+            redis_tls_warnings(&c)
+        );
+        c.redis.tls_verify = false;
+        assert_eq!(
+            vec![
+                "Redis server TLS certificate is not verified; set --redis_tls_verify=true and remove skip_verify from the Redis URL to enable verification"
+                    .to_owned()
+            ],
+            redis_tls_warnings(&c),
+            "both settings named"
+        );
+
+        let mut c = Config::new();
+        c.redis.url = "redis://mymaster".to_owned();
+        c.redis.sentinels = "rediss://s1:26379?skip_verify=true".to_owned();
+        assert_eq!(
+            vec![
+                "Redis server TLS certificate is not verified; remove skip_verify from the first of --redis_sentinels to enable verification"
+                    .to_owned()
+            ],
+            redis_tls_warnings(&c)
+        );
+
+        for (section, key) in [
+            ("url = \"rediss://other:6380?skip_verify=true\"", "url"),
+            ("url = \"redis://mymaster\"\nsentinels = \"rediss://s1:26379?skip_verify=true\"", "sentinels"),
+        ] {
+            let mut c = Config::new();
+            c.pubsub_adapter = "redis".to_owned();
+            let file = format!("[redis_pubsub.Redis]\n{section}\n");
+            assert!(cabby_core::toml_config::decode(&mut c, &file).unwrap().is_empty());
+            assert_eq!(
+                vec![format!(
+                    "Redis server TLS certificate is not verified for Redis pub/sub; remove skip_verify from {key} in [redis_pubsub.Redis] to enable verification"
+                )],
+                redis_tls_warnings(&c)
+            );
+            assert!(
+                cabby_core::toml_config::decode(&mut c, "[redis_pubsub.Redis]\ntls_verify = false\n")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                vec![format!(
+                    "Redis server TLS certificate is not verified for Redis pub/sub; set tls_verify = true and remove skip_verify from {key} in [redis_pubsub.Redis] to enable verification"
+                )],
+                redis_tls_warnings(&c),
+                "both settings named"
+            );
+        }
     }
 
     /// Pins D-115: a master over TLS with plain Sentinel connections is

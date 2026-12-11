@@ -133,9 +133,13 @@ pub struct SqliteBroker {
     /// Held while a session change is made in memory and queued, so the file
     /// gets session changes in the order memory had them.
     session_writes: Mutex<()>,
-    /// The connection revocations are written on; `None` once the broker
-    /// stops (the persister closes the file last).
-    revocations: Mutex<Option<rusqlite::Connection>>,
+    /// The connection revocations are written on (and a writer panic,
+    /// [`record_writer_panic`]); `None` once the broker stops (the persister
+    /// closes the file last).
+    revocations: Arc<Mutex<Option<rusqlite::Connection>>>,
+    /// The file's lock, shared with the persister: held until both are done
+    /// with the file, also when the writer panicked.
+    file_lock: Mutex<Option<Arc<std::fs::File>>>,
     /// The live revocations of the file, which restores read; updated while
     /// `revocations` is held, so it follows the file's order. `None` once
     /// the broker stops.
@@ -149,29 +153,60 @@ struct KeptRevocations {
     by_key: HashMap<String, (i64, i64)>,
     /// How many there were after the last sweep of expired ones.
     swept_len: usize,
+    /// When the last sweep ran (unix milliseconds).
+    swept_at_ms: i64,
+    /// No entry expires before this (unix milliseconds): until then a sweep
+    /// has nothing to do.
+    earliest_expiry_ms: i64,
 }
 
 impl KeptRevocations {
     /// At least this many are kept before expired ones are swept.
     const SWEEP_FLOOR: usize = 512;
+    /// How long after a sweep expired ones are swept, whatever their number.
+    const SWEEP_INTERVAL_MS: i64 = 60_000;
 
-    fn new(rows: Vec<(String, i64, i64)>) -> Self {
+    fn new(rows: Vec<(String, i64, i64)>, now_ms: i64) -> Self {
         let by_key: HashMap<_, _> = rows.into_iter().map(|(key, at, expires_ms)| (key, (at, expires_ms))).collect();
-        Self { swept_len: by_key.len(), by_key }
+        let earliest_expiry_ms = Self::earliest(&by_key);
+        Self { swept_len: by_key.len(), by_key, swept_at_ms: now_ms, earliest_expiry_ms }
+    }
+
+    fn earliest(by_key: &HashMap<String, (i64, i64)>) -> i64 {
+        by_key.values().map(|(_, expires_ms)| *expires_ms).min().unwrap_or(i64::MAX)
     }
 
     fn get(&self, key: &str, now_ms: i64) -> Option<i64> {
         self.by_key.get(key).filter(|(_, expires_ms)| *expires_ms > now_ms).map(|(at, _)| *at)
     }
 
-    /// Sets what the file keeps under `key`, and sweeps expired ones once
-    /// their number has doubled since the last sweep.
+    /// Sets what the file keeps under `key` ([`Self::sweep_if_due`]).
     fn set(&mut self, key: String, at: i64, expires_ms: i64, now_ms: i64) {
         self.by_key.insert(key, (at, expires_ms));
-        if self.by_key.len() > 2 * self.swept_len.max(Self::SWEEP_FLOOR) {
-            self.by_key.retain(|_, (_, expires_ms)| *expires_ms > now_ms);
-            self.swept_len = self.by_key.len();
+        self.earliest_expiry_ms = self.earliest_expiry_ms.min(expires_ms);
+        self.sweep_if_due(now_ms);
+    }
+
+    /// Sweeps expired ones once their number has doubled since the last
+    /// sweep, or [`Self::SWEEP_INTERVAL_MS`] after it, so that a burst does
+    /// not stay once expired; then gives back most of the memory they held.
+    /// Before any has expired, it does nothing.
+    fn sweep_if_due(&mut self, now_ms: i64) {
+        // A clock set back counts the minute from now.
+        self.swept_at_ms = self.swept_at_ms.min(now_ms);
+        let len = self.by_key.len();
+        let grown = len > 2 * self.swept_len.max(Self::SWEEP_FLOOR);
+        let stale = len > Self::SWEEP_FLOOR && now_ms >= self.swept_at_ms.saturating_add(Self::SWEEP_INTERVAL_MS);
+        if (!grown && !stale) || now_ms < self.earliest_expiry_ms {
+            return;
         }
+        self.by_key.retain(|_, (_, expires_ms)| *expires_ms > now_ms);
+        self.earliest_expiry_ms = Self::earliest(&self.by_key);
+        if self.by_key.capacity() > 4 * self.by_key.len().max(Self::SWEEP_FLOOR) {
+            self.by_key.shrink_to(2 * self.by_key.len());
+        }
+        self.swept_len = self.by_key.len();
+        self.swept_at_ms = now_ms;
     }
 }
 
@@ -218,8 +253,9 @@ impl SqliteBroker {
         let memory = Memory::new(broadcaster, presenter, config, clock.clone());
         let loaded = loader::load(&memory, config, options, clock.as_ref())?;
         let opened = store::open_side(&options.path).and_then(|conn| {
-            let kept = store::load_revocations(&conn, units::now_millis(clock.as_ref()))?;
-            Ok((conn, KeptRevocations::new(kept)))
+            let now_ms = units::now_millis(clock.as_ref());
+            let kept = store::load_revocations(&conn, now_ms)?;
+            Ok((conn, KeptRevocations::new(kept, now_ms)))
         });
         let (revocations, kept_revocations) = opened.map_err(|e| BrokerError {
             message: format!("failed to open the SQLite database {}: {e}", options.path.display()),
@@ -229,6 +265,7 @@ impl SqliteBroker {
             options.queue_max_bytes,
             persister::BATCH_SIZE,
         ));
+        let file_lock = loaded.db.lock.clone();
         let persister =
             Persister::new(loaded.db, queue.clone(), config, clock.clone(), observer.clone(), Timing::standard());
         Ok(Self {
@@ -240,7 +277,8 @@ impl SqliteBroker {
             report: loaded.report,
             writer: Mutex::new(Writer::Ready(Box::new(persister))),
             session_writes: Mutex::new(()),
-            revocations: Mutex::new(Some(revocations)),
+            revocations: Arc::new(Mutex::new(Some(revocations))),
+            file_lock: Mutex::new(Some(file_lock)),
             kept_revocations: Mutex::new(Some(kept_revocations)),
             clock,
         })
@@ -289,7 +327,7 @@ impl SqliteBroker {
         self.queue.close(deadline);
         let path = self.path.display().to_string();
         let ended = |clean: bool| if clean { Ending::Clean } else { Ending::Unclean };
-        match std::mem::replace(&mut *lock(&self.writer), Writer::Stopped) {
+        let ending = match std::mem::replace(&mut *lock(&self.writer), Writer::Stopped) {
             Writer::Stopped => Ending::AlreadyStopped,
             Writer::Ready(persister) => ended(persister.finish(deadline)),
             Writer::Running { done, thread } => match done.recv_timeout(budget + FINISH_GRACE) {
@@ -309,11 +347,30 @@ impl SqliteBroker {
                     Ending::WriterDied
                 }
             },
-        }
+        };
+        // A writer still running (timed out) keeps the lock until it ends.
+        lock(&self.file_lock).take();
+        ending
     }
 
     fn enqueue(&self, op: WriteOp) {
         self.queue.push_with_drops(op, |kind| self.observer.dropped(kind));
+    }
+}
+
+/// Records in the file that session deletes are lost (those the writer held
+/// when it panicked, and every one dropped since), so a start within
+/// `until_ms` restores no session: through the revocations connection, or a
+/// connection of its own once the broker has closed that one.
+fn record_writer_panic(side: &Mutex<Option<rusqlite::Connection>>, path: &std::path::Path, until_ms: i64) {
+    let side = lock(side);
+    let recorded = match side.as_ref() {
+        Some(conn) => store::mark_sessions_dropped(conn, until_ms),
+        None => store::open_side(path).and_then(|conn| store::mark_sessions_dropped(&conn, until_ms)),
+    };
+    if let Err(e) = recorded {
+        log_error!(log(), "failed to record the lost SQLite session deletes; the next start may restore deleted sessions",
+            "path" => path.display().to_string(), "error" => e.to_string());
     }
 }
 
@@ -322,6 +379,8 @@ impl Drop for SqliteBroker {
     /// as after a crash: nothing more is written and the next start rotates
     /// the epoch.
     fn drop(&mut self) {
+        // Closed before the persister's last close, as in `stop`.
+        lock(&self.revocations).take();
         self.queue.close(Instant::now());
     }
 }
@@ -340,21 +399,34 @@ impl Broker for SqliteBroker {
         Broker::start(&self.memory)?;
         let (done, finished) = mpsc::channel();
         let path = self.path.display().to_string();
+        let (queue, observer) = (self.queue.clone(), self.observer.clone());
+        let (side, file, clock, sessions_ttl) =
+            (self.revocations.clone(), self.path.clone(), self.clock.clone(), self.config.sessions_ttl);
+        let file_lock = lock(&self.file_lock).clone();
         let thread = std::thread::Builder::new()
             .name("cabby-sqlite".into())
-            .spawn(move || match catch_unwind(AssertUnwindSafe(|| persister.run())) {
-                Ok(clean) => {
-                    let _ = done.send(clean);
+            .spawn(move || {
+                match catch_unwind(AssertUnwindSafe(|| persister.run())) {
+                    Ok(clean) => {
+                        let _ = done.send(clean);
+                    }
+                    Err(panic) => {
+                        let why = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_owned());
+                        log_error!(log(), "the SQLite writer panicked; nothing more is written to the database",
+                            "path" => path, "error" => why);
+                        queue.abandon(|kind| observer.dropped(kind));
+                        observer.queue_size(0);
+                        let until_ms = units::session_horizon(units::now_millis(clock.as_ref()), sessions_ttl);
+                        record_writer_panic(&side, &file, until_ms);
+                    }
                 }
-                Err(panic) => {
-                    let why = panic
-                        .downcast_ref::<&str>()
-                        .map(|s| (*s).to_owned())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".to_owned());
-                    log_error!(log(), "the SQLite writer panicked; nothing more is written to the database",
-                        "path" => path, "error" => why);
-                }
+                // Released last: after a panic (the persister's copy went as
+                // it unwound), once the record above is written.
+                drop(file_lock);
             })
             .map_err(|e| BrokerError { message: format!("failed to start the SQLite writer: {e}") })?;
         *writer = Writer::Running { done: finished, thread };
@@ -455,12 +527,16 @@ impl Broker for SqliteBroker {
     }
 
     /// Read from memory ([`SqliteBroker::kept_revocations`]), under its
-    /// lock, which writes hold only to update it.
+    /// lock, which writes hold only to update it (reads may sweep it).
     fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
-        match lock(&self.kept_revocations).as_ref() {
+        match lock(&self.kept_revocations).as_mut() {
             // Without any, the identifiers need no hashing.
             Some(kept) if kept.by_key.is_empty() => Ok(None),
-            Some(kept) => Ok(kept.get(&revocation_key(identifiers), units::now_millis(self.clock.as_ref()))),
+            Some(kept) => {
+                let now_ms = units::now_millis(self.clock.as_ref());
+                kept.sweep_if_due(now_ms);
+                Ok(kept.get(&revocation_key(identifiers), now_ms))
+            }
             None => Err(BrokerError {
                 message: format!("failed to read remote disconnects from SQLite, cause: {}", shut_down()),
             }),
@@ -734,7 +810,7 @@ mod tests {
     /// has doubled since its last sweep, and keeps the live ones.
     #[test]
     fn kept_revocations_sweep_expired_ones_as_they_grow() {
-        let mut kept = KeptRevocations::new(vec![("live".to_owned(), 1, 1_000)]);
+        let mut kept = KeptRevocations::new(vec![("live".to_owned(), 1, 1_000)], 0);
         let floor = KeptRevocations::SWEEP_FLOOR;
         for i in 1..2 * floor {
             kept.set(format!("old-{i}"), 1, 10, 5);
@@ -744,6 +820,78 @@ mod tests {
         kept.set("late".to_owned(), 2, 1_000, 20);
         assert_eq!(2, kept.by_key.len(), "swept: {:?}", kept.by_key.keys().collect::<Vec<_>>());
         assert_eq!((Some(1), Some(2)), (kept.get("live", 20), kept.get("late", 20)));
+    }
+
+    /// The copy restores read also sweeps expired revocations a minute after
+    /// its last sweep, on a write or a read, without waiting for their number
+    /// to double, and gives back the memory they held: a burst of remote
+    /// disconnects does not stay in memory once it has expired.
+    #[test]
+    fn kept_revocations_sweep_expired_ones_a_minute_after_the_last_sweep() {
+        let burst = 4 * KeptRevocations::SWEEP_FLOOR;
+        let mut kept = KeptRevocations::new((0..burst).map(|i| (format!("burst-{i}"), 1, 10)).collect(), 0);
+        kept.set("live".to_owned(), 1, 120_000, 20);
+        let capacity = kept.by_key.capacity();
+        assert_eq!(burst + 1, kept.by_key.len(), "live when written");
+
+        kept.sweep_if_due(59_999);
+        assert_eq!(burst + 1, kept.by_key.len(), "not a minute yet");
+        assert_eq!(0, kept.swept_at_ms);
+        kept.sweep_if_due(60_000);
+        assert_eq!(vec![&"live".to_owned()], kept.by_key.keys().collect::<Vec<_>>(), "swept");
+        assert!(kept.by_key.capacity() < capacity / 4, "{} of {capacity}", kept.by_key.capacity());
+        assert_eq!(Some(1), kept.get("live", 60_000));
+    }
+
+    /// Before any has expired, a due sweep does nothing (it would visit
+    /// every entry and keep them all).
+    #[test]
+    fn kept_revocations_are_not_swept_before_one_expires() {
+        let mut kept = KeptRevocations::new(Vec::new(), 0);
+        for i in 0..4 * KeptRevocations::SWEEP_FLOOR {
+            kept.set(format!("k-{i}"), 1, 120_000 + i64::try_from(i).unwrap(), 1_000);
+        }
+        assert_eq!(0, kept.swept_at_ms, "grown, but none expired");
+        kept.sweep_if_due(119_999);
+        assert_eq!(0, kept.swept_at_ms, "a minute later, none expired");
+        kept.sweep_if_due(120_000);
+        assert_eq!((120_000, 4 * KeptRevocations::SWEEP_FLOOR - 1), (kept.swept_at_ms, kept.by_key.len()));
+        assert_eq!(120_001, kept.earliest_expiry_ms);
+    }
+
+    /// With the clock set back, the next sweep is due a minute after the
+    /// time it was set to.
+    #[test]
+    fn kept_revocations_sweep_a_minute_after_a_clock_set_back() {
+        let burst = 4 * KeptRevocations::SWEEP_FLOOR;
+        let mut kept = KeptRevocations::new((0..burst).map(|i| (format!("b-{i}"), 1, 10)).collect(), 3_600_000);
+        kept.sweep_if_due(20);
+        assert_eq!(burst, kept.by_key.len(), "not a minute yet");
+        kept.sweep_if_due(60_020);
+        assert!(kept.by_key.is_empty());
+    }
+
+    /// A read of the remote disconnects sweeps the expired ones too, a
+    /// minute after the last sweep.
+    #[test]
+    fn a_restore_sweeps_expired_remote_disconnects_a_minute_after_the_last_sweep() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        let now_ms = units::now_millis(clock.as_ref());
+        // As loaded at open.
+        let burst = (0..2 * KeptRevocations::SWEEP_FLOOR).map(|i| (format!("burst-{i}"), 1, now_ms + 10)).collect();
+        *lock(&broker.kept_revocations) = Some(KeptRevocations::new(burst, now_ms));
+        broker.record_revocation("live", AT).unwrap();
+        let kept = || lock(&broker.kept_revocations).as_ref().unwrap().by_key.len();
+        assert_eq!(2 * KeptRevocations::SWEEP_FLOOR + 1, kept());
+
+        clock.advance(Duration::from_millis(59_999));
+        assert_eq!(Some(AT), broker.revoked_at("live").unwrap());
+        assert_eq!(2 * KeptRevocations::SWEEP_FLOOR + 1, kept(), "not a minute yet");
+        clock.advance(Duration::from_millis(1));
+        assert_eq!(Some(AT), broker.revoked_at("live").unwrap());
+        assert_eq!(1, kept(), "swept");
     }
 
     /// Pins D-084: a write the file does not commit is an error, and
@@ -972,6 +1120,81 @@ mod tests {
         assert_eq!(2, broker.history_since("s", 0).unwrap().unwrap_or_default().len(), "live history is unaffected");
     }
 
+    /// Pins D-224: a session deleted while the write queue is full of
+    /// session commits is gone from the file too: the next start does not
+    /// restore it.
+    #[test]
+    fn deviation_d224_a_session_deleted_on_a_full_queue_is_not_restored_after_a_restart() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        broker.commit_session("a", &Bytes(b"a".to_vec())).unwrap();
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        let mut options = SqliteOptions::new(dir.db());
+        options.queue_capacity = 2;
+        let observer = Arc::new(Recording::default());
+        let broker = SqliteBroker::open(None, None, &Config::new(), &options, clock.clone(), observer.clone()).unwrap();
+        assert!(broker.restore_session("a").unwrap().is_some(), "loaded");
+        // Not started: nothing drains the queue.
+        broker.delete_session("a").unwrap();
+        for sid in ["b", "c", "d"] {
+            broker.commit_session(sid, &Bytes(sid.as_bytes().to_vec())).unwrap();
+        }
+        assert_eq!(vec![OpKind::SessionCommit], observer.dropped(), "the commit of b");
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert_eq!(None, broker.restore_session("a").unwrap(), "deleted");
+        assert!(broker.restore_session("d").unwrap().is_some(), "the newest commit is kept");
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+    }
+
+    /// Pins D-224: past their own bound (`queue_capacity` deletes), the
+    /// oldest session delete is dropped and reported; the file then may
+    /// hold a session the broker deleted, so the next start restores none.
+    /// The start after that restores sessions again.
+    #[test]
+    fn deviation_d224_after_a_dropped_session_delete_the_next_start_restores_no_session() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        for sid in ["a", "b", "c"] {
+            broker.commit_session(sid, &Bytes(sid.as_bytes().to_vec())).unwrap();
+        }
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        let mut options = SqliteOptions::new(dir.db());
+        options.queue_capacity = 2;
+        let observer = Arc::new(Recording::default());
+        let broker = SqliteBroker::open(None, None, &Config::new(), &options, clock.clone(), observer.clone()).unwrap();
+        // Not started: nothing drains the queue.
+        for sid in ["a", "b", "c"] {
+            broker.delete_session(sid).unwrap();
+        }
+        assert_eq!(vec![OpKind::SessionCommit], observer.dropped(), "the delete of a");
+        broker.commit_session("d", &Bytes(b"d".to_vec())).unwrap();
+        assert!(broker.shutdown_within(Duration::from_secs(5)), "the epoch is kept");
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert_eq!(Previous::Clean, broker.report().previous);
+        assert_eq!(0, broker.report().sessions);
+        for sid in ["a", "d"] {
+            assert_eq!(None, broker.restore_session(sid).unwrap(), "{sid}");
+        }
+        broker.commit_session("e", &Bytes(b"e".to_vec())).unwrap();
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert!(broker.restore_session("e").unwrap().is_some(), "restored again");
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+    }
+
     #[test]
     fn announce_names_the_file_and_the_settings() {
         let dir = TempDir::new();
@@ -1044,25 +1267,136 @@ mod tests {
         assert_eq!(Ending::AlreadyStopped, broker.stop(Duration::ZERO));
     }
 
-    #[test]
-    fn a_writer_that_panicked_is_reported_as_such() {
-        let dir = TempDir::new();
-        let clock = TestClock::new();
-        let broker = open(&dir, &clock);
+    /// Writes session `kept` to the file at `dir` in a run that stops cleanly.
+    fn with_kept_session(dir: &TempDir, clock: &Arc<TestClock>) {
+        let broker = open(dir, clock);
+        broker.commit_session("kept", &Bytes(b"kept".to_vec())).unwrap();
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+    }
+
+    /// A broker on the file at `dir` whose writer panics at its first tick
+    /// (`on_finish`: in its final flush), with session `a` queued; `observer`
+    /// counts its drops.
+    fn panicking(dir: &TempDir, clock: &Arc<TestClock>, observer: Arc<Recording>, on_finish: bool) -> SqliteBroker {
+        let broker =
+            SqliteBroker::open(None, None, &Config::new(), &SqliteOptions::new(dir.db()), clock.clone(), observer)
+                .unwrap();
         if let Writer::Ready(persister) = &mut *lock(&broker.writer) {
-            persister.panic_on_tick = true;
+            persister.panic_on_tick = !on_finish;
+            persister.panic_on_finish = on_finish;
         }
+        broker.commit_session("a", &Bytes(b"a".to_vec())).unwrap();
         broker.start().unwrap();
-        // Waits for the panic (its first tick), so stop() can't race it.
+        broker
+    }
+
+    /// Waits until the writer thread of `broker` has ended.
+    fn wait_for_the_panic(broker: &SqliteBroker) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !matches!(&*lock(&broker.writer), Writer::Running { thread, .. } if thread.is_finished()) {
             assert!(Instant::now() < deadline, "the writer did not panic");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Pins D-224: once the writer has panicked, writes are dropped and
+    /// counted, queued ones included, and the next start restores no
+    /// session.
+    #[test]
+    fn a_writer_that_panicked_is_reported_as_such() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        with_kept_session(&dir, &clock);
+        let observer = Arc::new(Recording::default());
+        let broker = panicking(&dir, &clock, observer.clone(), false);
+        wait_for_the_panic(&broker);
+
+        // Nothing takes ops any more: they are dropped, queued or late.
+        assert_eq!(0, broker.queue.len());
+        broker.delete_session("a").unwrap();
+        assert_eq!(0, broker.queue.len());
+        assert_eq!(1, broker.queue.sessions_dropped());
+        assert_eq!(vec![OpKind::SessionCommit, OpKind::SessionCommit], observer.dropped(), "the commit and the delete");
 
         assert_eq!(Ending::WriterDied, broker.stop(Duration::from_secs(5)));
         drop(broker);
-        assert_eq!(Previous::Unclean, open(&dir, &clock).report().previous);
+        let broker = open(&dir, &clock);
+        assert_eq!(Previous::Unclean, broker.report().previous);
+        assert_eq!(None, broker.restore_session("kept").unwrap(), "the file may hold deleted sessions");
+    }
+
+    /// Pins D-224: the writer's panic is recorded in the file at once: a
+    /// server that then ends without stopping (killed, say) restores no
+    /// session at its next start either. Until the broker stops, the file
+    /// stays locked.
+    #[test]
+    fn a_writer_panic_is_recorded_before_the_broker_stops() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        with_kept_session(&dir, &clock);
+        let broker = panicking(&dir, &clock, Arc::new(Recording::default()), false);
+        wait_for_the_panic(&broker);
+        assert!(
+            matches!(files::acquire_lock(&dir.db(), Duration::from_millis(100)), Err(files::LockError::Held)),
+            "the file stays locked"
+        );
+
+        drop(broker);
+        assert_eq!(None, open(&dir, &clock).restore_session("kept").unwrap(), "the file may hold deleted sessions");
+    }
+
+    /// Pins D-224: a writer that panics in its final flush, which the stop
+    /// started, is recorded too.
+    #[test]
+    fn a_writer_panic_in_the_final_flush_is_recorded() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        with_kept_session(&dir, &clock);
+        let broker = panicking(&dir, &clock, Arc::new(Recording::default()), true);
+        assert_eq!(Ending::WriterDied, broker.stop(Duration::from_secs(5)));
+        drop(broker);
+        assert_eq!(None, open(&dir, &clock).restore_session("kept").unwrap(), "the file may hold deleted sessions");
+    }
+
+    /// Pins D-224: a dropped session delete is recorded while the broker
+    /// runs, also when nothing else is written (a queue without room).
+    #[test]
+    fn a_dropped_session_delete_is_recorded_while_the_broker_runs() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        let mut options = SqliteOptions::new(dir.db());
+        options.queue_capacity = 0;
+        let broker =
+            SqliteBroker::open(None, None, &Config::new(), &options, clock.clone(), Arc::new(Recording::default()))
+                .unwrap();
+        broker.start().unwrap();
+        broker.delete_session("a").unwrap();
+        let reader = rusqlite::Connection::open(dir.db()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store::meta_get(&reader, "sessions_dropped").unwrap().is_none() {
+            assert!(Instant::now() < deadline, "not recorded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+    }
+
+    /// Pins D-224: session deletes the final flush could not write (no time
+    /// left) are recorded as lost.
+    #[test]
+    fn session_deletes_the_final_flush_does_not_write_are_recorded() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        with_kept_session(&dir, &clock);
+        let observer = Arc::new(Recording::default());
+        let broker = SqliteBroker::open(
+            None,
+            None,
+            &Config::new(),
+            &SqliteOptions::new(dir.db()),
+            clock.clone(),
+            observer.clone(),
+        )
+        .unwrap();
+        broker.delete_session("kept").unwrap();
+        assert!(!broker.shutdown_within(Duration::ZERO), "nothing written");
+        assert_eq!(vec![OpKind::SessionCommit], observer.dropped(), "the delete");
+        drop(broker);
+        assert_eq!(None, open(&dir, &clock).restore_session("kept").unwrap(), "the file still has it");
     }
 
     #[test]

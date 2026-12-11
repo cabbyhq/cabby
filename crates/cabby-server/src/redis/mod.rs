@@ -165,10 +165,14 @@ impl RedisConfig {
     /// Whether connections (to Redis, or to the Sentinel nodes with
     /// [`Self::sentinel_tls`]) use TLS without verifying the server's certificate.
     pub fn tls_verification_skipped(&self) -> bool {
-        let used = self.connect_spec().ok().map(|spec| {
-            spec.tls.is_some() || matches!(spec.topology, connect::Topology::Sentinel { tls: Some(_), .. })
-        });
-        !self.tls_verify && used.unwrap_or_else(|| self.tls_requested())
+        let insecure = |tls: &Option<connect::TlsSpec>| tls.as_ref().is_some_and(|t| t.insecure);
+        match self.connect_spec() {
+            Ok(spec) => {
+                insecure(&spec.tls)
+                    || matches!(&spec.topology, connect::Topology::Sentinel { tls, .. } if insecure(tls))
+            }
+            Err(_) => !self.tls_verify && self.tls_requested(),
+        }
     }
 
     /// Whether some URL asks for TLS but connections to Redis do not use it: the
@@ -259,7 +263,8 @@ impl RedisConfig {
         // `sentinel_tls` (D-115: upstream's Sentinel connections are plain).
         let sentinel = self.is_sentinel();
         let sentinel_tls = sentinel && self.sentinel_tls;
-        let tls_spec = if options.tls.is_some() || sentinel_tls { Some(self.tls_spec()?) } else { None };
+        let tls_spec =
+            if options.tls.is_some() || sentinel_tls { Some(self.tls_spec(parsed.skip_verify)?) } else { None };
         if let (Some(tls), Some(spec)) = (options.tls.as_mut(), tls_spec.as_ref()) {
             tls.insecure_skip_verify = spec.insecure;
             tls.root_cas = spec.root_pem.is_some();
@@ -317,10 +322,11 @@ impl RedisConfig {
         Ok((options, spec))
     }
 
-    /// The TLS settings of connections that use TLS: verification, the CA and
-    /// the client certificate (upstream fills `TLSConfig` with them).
-    fn tls_spec(&self) -> Result<connect::TlsSpec, RedisError> {
-        let mut spec = connect::TlsSpec { insecure: !self.tls_verify, ..Default::default() };
+    /// The TLS settings of connections that use TLS: verification (off with
+    /// `tls_verify = false` or the deciding URL's `skip_verify`, D-223), the
+    /// CA and the client certificate (upstream fills `TLSConfig` with them).
+    fn tls_spec(&self, skip_verify: bool) -> Result<connect::TlsSpec, RedisError> {
+        let mut spec = connect::TlsSpec { insecure: !self.tls_verify || skip_verify, ..Default::default() };
 
         // Load CA certificate for server verification if configured
         if !self.tls_ca_cert_path.is_empty() {
@@ -646,6 +652,50 @@ mod tls_warning_tests {
         let mut c = config("rediss://h", "");
         c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned();
         assert!(c.tls_verification_skipped() && !c.tls_request_unused());
+    }
+
+    /// Pins D-223: `skip_verify` in the URL whose scheme turns TLS on (the
+    /// first of `--redis_url`, or of `--redis_sentinels`) turns verification
+    /// off for the connections that use TLS, whatever `tls_verify` says; it
+    /// is reported as unverified TLS. A `skip_verify` that is false, or in a
+    /// URL that does not decide, changes nothing.
+    #[test]
+    fn deviation_d223_skip_verify_in_the_url_turns_verification_off() {
+        for (url, sentinels, sentinel_tls, skipped) in [
+            ("rediss://h:6380?skip_verify=true", "", false, true),
+            ("rediss://h:6380?skip_verify", "", false, true),
+            ("rediss://h:6380?skip_verify=false", "", false, false),
+            ("rediss://a:7000?skip_verify=true,rediss://b:7001", "", false, true),
+            ("rediss://a:7000,rediss://b:7001?skip_verify=true", "", false, false),
+            ("redis://mymaster", "rediss://s1:26379?skip_verify=true", false, true),
+            ("redis://mymaster", "rediss://s1:26379?skip_verify=true", true, true),
+            ("rediss://s1:26379?master_set=mymaster&skip_verify=true", "", false, true),
+            ("redis://h:6379?skip_verify=true", "", false, false),
+        ] {
+            let what = format!("{url} {sentinels} sentinel_tls={sentinel_tls}");
+            let mut c = RedisConfig {
+                url: url.to_owned(),
+                sentinels: sentinels.to_owned(),
+                sentinel_tls,
+                ..RedisConfig::new()
+            };
+            assert!(c.tls_verify, "on by default");
+            let spec = c.connect_spec().unwrap();
+            let sentinel_nodes = match &spec.topology {
+                Topology::Sentinel { tls, .. } => tls.as_ref().map(|t| t.insecure),
+                _ => None,
+            };
+            let insecure = Some(skipped);
+            if spec.tls.is_some() {
+                assert_eq!(insecure, spec.tls.as_ref().map(|t| t.insecure), "{what}");
+                let options = c.to_client_options().unwrap();
+                assert_eq!(insecure, options.tls.map(|t| t.insecure_skip_verify), "{what}");
+            }
+            if sentinel_tls {
+                assert_eq!(insecure, sentinel_nodes, "{what}");
+            }
+            assert_eq!(skipped, c.tls_verification_skipped(), "{what}");
+        }
     }
 }
 

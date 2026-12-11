@@ -158,13 +158,17 @@ logged at debug level (`dropped a message that does not belong on its channel`) 
 `failed_broadcast_msg_total`. `cabby_internal_cmd` carries remote commands and messages for any
 stream (D-212).
 
-`NOTIFY` payloads must stay under 8000 bytes. A message larger than 7500 bytes (after its
-envelope) is stored in `cabby_pubsub_overflow` for 60 seconds and the notification carries the
-row's ID; receivers read it from there. A node deletes expired rows every 30 seconds, so a node
-that falls more than 60 seconds behind skips such a message (with a warning). It does so on a
-connection of its own, opened at the first sweep, 10000 rows per statement for at most 10
-seconds per sweep, skipping rows another session has locked (the sweep of another node), so
-publishing and reading never wait for it.
+`NOTIFY` payloads must stay under 8000 bytes. A message larger than 7500 bytes (after its envelope)
+is stored in `cabby_pubsub_overflow` for 60 seconds and the notification carries the row's ID and,
+for a stream message or whisper, the stream (names up to 1024 bytes, without a NUL; Cabby 0.6
+ignores it, and a notification from Cabby 0.6, without it, is read as before); receivers read the
+row, except a node that does not deliver that stream, which skips it without reading (D-226). Each
+read is a round trip, made one at a time in the order notifications arrive, so a node delivers a few
+thousand spilled messages a second at most (about 0.2 ms each to a local server). A node deletes
+expired rows every 30 seconds, so a node that falls more than 60 seconds behind skips such a message
+(with a warning). It does so on a connection of its own, opened at the first sweep, 10000 rows per
+statement for at most 10 seconds per sweep, skipping rows another session has locked (the sweep of
+another node), so publishing and reading never wait for it.
 
 The task reading the `LISTEN` connection hands each notification on at once, also while a
 `LISTEN`, `UNLISTEN` or heartbeat on that connection is waiting for its answer. Each node keeps

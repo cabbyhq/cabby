@@ -12,9 +12,12 @@
 //! message, `{"t":"c","m":<command>}` for a remote command. `NOTIFY` payloads
 //! must stay under 8000 bytes, so an envelope larger than
 //! [`INLINE_LIMIT`] is stored in `<prefix>pubsub_overflow` (for 60 seconds)
-//! and the notification carries its row: `{"t":"ref","id":123}`. Receivers
-//! read the row; a background task deletes expired rows, in batches, on a
-//! connection of its own.
+//! and the notification carries its row and, for a stream message or whisper
+//! whose stream name is at most [`REF_STREAM_LIMIT`] bytes and has no NUL
+//! (which Postgres text cannot hold), its stream:
+//! `{"t":"ref","id":123,"s":"chat_42"}`. Receivers read the row, unless the
+//! stream is one of the shard's that they do not deliver; a background task
+//! deletes expired rows, in batches, on a connection of its own.
 //!
 //! As with Redis and NATS, a node receives its own publications through
 //! pub/sub: the broker publishes, and every node, this one included, delivers
@@ -33,6 +36,7 @@
 //! meanwhile are read from a broker whose history all servers share and
 //! delivered (D-146).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -55,6 +59,9 @@ use super::{Metrics, Names, OVERFLOW, PgError, PostgresConfig, SHARDS, limit_tex
 
 /// The largest envelope sent inline (bytes); larger ones spill over.
 pub const INLINE_LIMIT: usize = 7500;
+/// The longest stream name (bytes) a spilled envelope's notification
+/// carries; even with every byte escaped it stays below `NOTIFY`'s 8000.
+pub const REF_STREAM_LIMIT: usize = 1024;
 /// Publications that may wait for Postgres before callers are held back (as
 /// the Redis publisher, D-040).
 pub const QUEUE_CAPACITY: usize = 1024;
@@ -89,8 +96,8 @@ const POOL_SIZE: usize = 2;
 pub enum Envelope<'a> {
     /// A stream message or a remote command (the pub/sub JSON).
     Inline(&'a [u8]),
-    /// An overflow row.
-    Ref(i64),
+    /// An overflow row, with its stream when the notification names it.
+    Ref { id: i64, stream: Option<Cow<'a, str>> },
 }
 
 #[derive(serde::Deserialize)]
@@ -100,6 +107,17 @@ struct RawEnvelope<'a> {
     m: Option<&'a RawValue>,
     #[serde(default)]
     id: Option<i64>,
+    #[serde(borrow, default)]
+    s: Option<Cow<'a, str>>,
+}
+
+/// One publication in the publisher's queue: the channel, the envelope and,
+/// for an envelope that spills over, the stream its notification names.
+#[derive(Debug)]
+struct Publication {
+    channel: String,
+    envelope: String,
+    stream: Option<String>,
 }
 
 /// Encodes a stream message (`"s"`) or remote command (`"c"`) envelope.
@@ -113,9 +131,18 @@ pub fn encode(kind: &str, message_json: &[u8]) -> String {
     out
 }
 
-/// The notification for a spilled envelope.
-pub fn reference(id: i64) -> String {
-    format!("{{\"t\":\"ref\",\"id\":{id}}}")
+/// The notification for a spilled envelope (the publisher's statement
+/// writes the same JSON, spaced as `json_build_object` spaces it).
+pub fn reference(id: i64, stream: Option<&str>) -> String {
+    serde_json::json!({"t": "ref", "id": id, "s": stream}).to_string()
+}
+
+/// The stream a spilled `envelope`'s notification names: `stream`, unless
+/// the envelope goes inline, the name is longer than [`REF_STREAM_LIMIT`],
+/// or it has a NUL (Postgres would refuse it as text, and the publication
+/// with it). Without one, receivers read the row.
+fn ref_stream(stream: Option<&str>, envelope: &str) -> Option<String> {
+    stream.filter(|s| s.len() <= REF_STREAM_LIMIT && !s.contains('\0') && spills(envelope)).map(str::to_owned)
 }
 
 /// Whether an envelope must spill over.
@@ -128,7 +155,7 @@ pub fn decode(payload: &str) -> Result<Envelope<'_>, String> {
     let env: RawEnvelope<'_> = serde_json::from_str(payload).map_err(|e| e.to_string())?;
     match (env.t, env.m, env.id) {
         ("s" | "c", Some(m), _) => Ok(Envelope::Inline(m.get().as_bytes())),
-        ("ref", _, Some(id)) => Ok(Envelope::Ref(id)),
+        ("ref", _, Some(id)) => Ok(Envelope::Ref { id, stream: env.s }),
         (t, _, _) => Err(format!("unknown envelope type {t:?}")),
     }
 }
@@ -140,7 +167,7 @@ fn log_publish(log: &Logger, channel: &str, msg: Published<'_>) {
 
 struct Running {
     listener: Listener,
-    tx: mpsc::Sender<(String, String)>,
+    tx: mpsc::Sender<Publication>,
     stop: CancellationToken,
     /// Asks the publisher to send what is queued, then stop.
     drain: CancellationToken,
@@ -245,12 +272,16 @@ impl PostgresSubscriber {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn publish(&self, channel: String, msg: Published<'_>, envelope: String) {
+    /// Queues `envelope` for `channel`; `stream` is the stream of a stream
+    /// message or whisper, which a spilled envelope's notification names.
+    fn publish(&self, channel: String, msg: Published<'_>, envelope: String, stream: Option<&str>) {
         log_publish(&self.log, &channel, msg);
+        let stream = ref_stream(stream, &envelope);
         // Publishing may wait for room in the queue: not under the lock.
         let tx = self.running().as_ref().map(|r| r.tx.clone());
         if let Some(tx) = tx {
-            let _ = backpressure::send_blocking(&tx, (channel, envelope), connect::runtime(), None);
+            let publication = Publication { channel, envelope, stream };
+            let _ = backpressure::send_blocking(&tx, publication, connect::runtime(), None);
         }
     }
 
@@ -318,7 +349,8 @@ impl Dispatcher {
             };
             match decode(&payload) {
                 Ok(Envelope::Inline(json)) => self.deliver(&channel, json),
-                Ok(Envelope::Ref(id)) => match self.fetch(id).await {
+                Ok(Envelope::Ref { stream: Some(stream), .. }) if self.not_delivered_here(&channel, &stream) => {}
+                Ok(Envelope::Ref { id, .. }) => match self.fetch(id).await {
                     Ok(Some(full)) => match decode(&full) {
                         Ok(Envelope::Inline(json)) => self.deliver(&channel, json),
                         _ => {
@@ -343,6 +375,14 @@ impl Dispatcher {
 
     fn subscribed(&self, stream: &str) -> bool {
         self.subscriptions.lock().unwrap_or_else(PoisonError::into_inner).streams.contains(stream)
+    }
+
+    /// Whether a spilled message for `stream` on `channel` would not be
+    /// delivered: a stream of that shard not subscribed here. Its row is not
+    /// read. Anything else (a stream of another shard, the commands
+    /// channel) is read and handled as before.
+    fn not_delivered_here(&self, channel: &str, stream: &str) -> bool {
+        self.names.shard_of(channel) == Some(shard(stream)) && !self.subscribed(stream)
     }
 
     /// Upstream `handleMessage`: stream messages for local streams and
@@ -377,13 +417,13 @@ impl Dispatcher {
 /// unsent: that batch, counted whole as a batch that times out is, and what
 /// is still queued.
 struct Unsent {
-    rx: mpsc::Receiver<(String, String)>,
+    rx: mpsc::Receiver<Publication>,
     batch: usize,
     count: Arc<AtomicUsize>,
 }
 
 impl Unsent {
-    fn new(rx: mpsc::Receiver<(String, String)>, count: Arc<AtomicUsize>) -> Self {
+    fn new(rx: mpsc::Receiver<Publication>, count: Arc<AtomicUsize>) -> Self {
         Self { rx, batch: 0, count }
     }
 }
@@ -471,14 +511,20 @@ async fn publish_loop(
             pool.discard(&conn);
             continue;
         }
-        let sends = batch.iter().map(|(channel, envelope)| {
+        let sends = batch.iter().map(|Publication { channel, envelope, stream }| {
             let conn = conn.clone();
             let spill = spills(envelope);
             if spill {
                 metrics.spillover();
             }
-            let sql = if spill { &spill_sql } else { &notify_sql };
-            async move { conn.query(sql, &[channel, envelope]).await.map(drop) }
+            let (notify_sql, spill_sql) = (&notify_sql, &spill_sql);
+            async move {
+                if spill {
+                    conn.query(spill_sql, &[channel, envelope, stream]).await.map(drop)
+                } else {
+                    conn.query(notify_sql, &[channel, envelope]).await.map(drop)
+                }
+            }
         });
         let started = std::time::Instant::now();
         let results = tokio::time::timeout_at(deadline, futures_util::future::join_all(sends)).await;
@@ -616,7 +662,7 @@ impl Subscriber for PostgresSubscriber {
         let notify_sql = "SELECT pg_notify($1, $2)".to_owned();
         let spill_sql = format!(
             "WITH o AS (INSERT INTO {overflow} (payload, expires_at) VALUES ($2, NOW() + INTERVAL '{OVERFLOW_TTL_SECS} seconds') RETURNING id) \
-             SELECT pg_notify($1, '{{\"t\":\"ref\",\"id\":' || id || '}}') FROM o"
+             SELECT pg_notify($1, json_build_object('t', 'ref', 'id', id, 's', $3::text)::text) FROM o"
         );
         // The publish connection opens now, alongside the LISTEN connection, so
         // the first broadcast doesn't wait for a connection.
@@ -730,13 +776,13 @@ impl Subscriber for PostgresSubscriber {
     fn broadcast(&self, msg: &StreamMessage) {
         cabby_core::pubsub::stream_publication(msg, |published, json| {
             let kind = if matches!(published, Published::Command(_)) { "c" } else { "s" };
-            self.publish(self.names.stream_channel(&msg.stream), published, encode(kind, &json));
+            self.publish(self.names.stream_channel(&msg.stream), published, encode(kind, &json), Some(&msg.stream));
         });
     }
 
     fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
         let envelope = encode("c", &cabby_core::gojson::to_vec(cmd));
-        self.publish(self.names.command_channel(), Published::Command(cmd), envelope);
+        self.publish(self.names.command_channel(), Published::Command(cmd), envelope, None);
     }
 
     /// Registers the stream and, for a shard's first stream, asks the
@@ -835,7 +881,7 @@ mod tests {
         let pool = Pool::new(spec, "test", 1, metrics.clone());
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         for i in 0..5 {
-            tx.try_send(("c".to_owned(), format!("m{i}"))).unwrap();
+            tx.try_send(Publication { channel: "c".to_owned(), envelope: format!("m{i}"), stream: None }).unwrap();
         }
         let drain = CancellationToken::new();
         let log = super::super::logger("pubsub");
@@ -874,7 +920,7 @@ mod tests {
         let pool = Pool::new(spec, "test", 1, metrics.clone());
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         for i in 0..MAX_BATCH + 3 {
-            tx.try_send(("c".to_owned(), format!("m{i}"))).unwrap();
+            tx.try_send(Publication { channel: "c".to_owned(), envelope: format!("m{i}"), stream: None }).unwrap();
         }
         let (drain, unsent) = (CancellationToken::new(), Arc::new(AtomicUsize::new(0)));
         let log = super::super::logger("pubsub");
@@ -943,6 +989,65 @@ mod tests {
         );
     }
 
+    /// Pins D-226: the notification of a spilled message names its stream,
+    /// and a node does not read the overflow row of a stream of the shard
+    /// that it does not deliver: the messages after it do not wait for that
+    /// read (here, on a server that never answers).
+    #[test]
+    fn deviation_d226_a_spilled_message_for_a_stream_not_delivered_here_is_not_read() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = PostgresConfig {
+            url: format!("postgres://u@{}/db?sslmode=disable", silent.local_addr().unwrap()),
+            ..PostgresConfig::new()
+        };
+        let delivered = Arc::new(Delivered::default());
+        let mut dispatcher = dispatcher(Arc::clone(&delivered), &["chat"]);
+        dispatcher.pool = Pool::new(
+            Arc::new(ConnectSpec::from_config(&config, "--pubsub=postgres").unwrap()),
+            "test",
+            1,
+            Metrics::register(Arc::new(crate::metrics::Metrics::new(Vec::new(), 0))),
+        );
+        let other = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
+            .find(|s| shard(s) == shard("chat"))
+            .unwrap();
+        let on = names().stream_channel("chat");
+        let (tx, rx) = mpsc::channel(8);
+        let stop = CancellationToken::new();
+        connect::runtime().spawn(dispatcher.run(rx, stop.clone()));
+        tx.try_send((on.clone(), reference(1, Some(&other)))).unwrap();
+        tx.try_send((on, encode("s", &message("chat")))).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while delivered.0.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.cancel();
+        assert_eq!(vec!["message chat"], *delivered.0.lock().unwrap());
+    }
+
+    /// Pins D-226: only a spilled message for a stream of the channel's
+    /// shard that is not subscribed here goes unread; one on the commands
+    /// channel, for a stream of another shard, or without a stream (Cabby
+    /// 0.6) is read.
+    #[test]
+    fn deviation_d226_only_a_stream_of_the_shard_not_subscribed_here_goes_unread() {
+        let dispatcher = dispatcher(Arc::new(Delivered::default()), &["chat"]);
+        let n = names();
+        let same = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
+            .find(|s| shard(s) == shard("chat"))
+            .unwrap();
+        let elsewhere = std::iter::successors(Some("far".to_owned()), |s| Some(format!("{s}_")))
+            .find(|s| shard(s) != shard("chat"))
+            .unwrap();
+        let on = n.stream_channel("chat");
+        assert!(dispatcher.not_delivered_here(&on, &same));
+        assert!(!dispatcher.not_delivered_here(&on, "chat"), "subscribed here");
+        assert!(!dispatcher.not_delivered_here(&on, &elsewhere), "another shard");
+        assert!(!dispatcher.not_delivered_here(&n.command_channel(), &same), "the commands channel");
+        assert_eq!(Ok(Envelope::Ref { id: 1, stream: None }), decode("{\"t\":\"ref\",\"id\":1}"), "no stream: read");
+    }
+
     /// Pins D-212: a shard's channel carries the messages and whispers of
     /// its streams only; a message or whisper of a stream of another shard,
     /// and any remote command (a whisper command that does not decode
@@ -1007,11 +1112,28 @@ mod tests {
         let env = encode("s", format!("\"{at_limit}x\"").as_bytes());
         assert!(spills(&env));
 
-        let r = reference(123);
-        assert_eq!("{\"t\":\"ref\",\"id\":123}", r);
-        assert_eq!(Ok(Envelope::Ref(123)), decode(&r));
-        // The notification itself stays far below PostgreSQL's 8000-byte limit.
-        assert!(reference(i64::MAX).len() < 8000);
+        let r = reference(123, None);
+        assert_eq!("{\"id\":123,\"s\":null,\"t\":\"ref\"}", r);
+        assert_eq!(Ok(Envelope::Ref { id: 123, stream: None }), decode(&r));
+        // As Cabby 0.6 writes it.
+        assert_eq!(Ok(Envelope::Ref { id: 123, stream: None }), decode("{\"t\":\"ref\",\"id\":123}"));
+        // As the publisher's statement writes it (`json_build_object`).
+        let r = "{\"t\" : \"ref\", \"id\" : 7, \"s\" : \"chat\\u0001\"}";
+        assert_eq!(Ok(Envelope::Ref { id: 7, stream: Some("chat\u{1}".into()) }), decode(r));
+    }
+
+    /// A spilled envelope's notification names a stream of at most
+    /// [`REF_STREAM_LIMIT`] bytes without a NUL; an envelope that goes
+    /// inline needs none.
+    #[test]
+    fn a_spilled_notification_names_streams_it_can_carry() {
+        let spilled = "x".repeat(INLINE_LIMIT + 1);
+        let longest = "s".repeat(REF_STREAM_LIMIT);
+        assert_eq!(Some(longest.clone()), ref_stream(Some(&longest), &spilled));
+        assert_eq!(None, ref_stream(Some(&format!("{longest}s")), &spilled), "too long");
+        assert_eq!(None, ref_stream(Some("a\0b"), &spilled), "a NUL");
+        assert_eq!(None, ref_stream(Some("chat"), "{}"), "inline");
+        assert_eq!(None, ref_stream(None, &spilled), "a remote command");
     }
 
     #[test]

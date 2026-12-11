@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 467
+      "cases": 472
     },
     "translation": {
       "reviewed": 919,
@@ -28174,6 +28174,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d071_postgres_trimming_to_the_history_limit_reads_through_the_index",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d084_postgres_keeps_the_later_remote_disconnect",
       "relation": "regression",
       "links": [
@@ -28205,6 +28214,24 @@
       "relation": "regression",
       "links": [
         "ef995afb:broker/memory_test.go#TestMemory_FromOffset/With_current_epoch"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d225_postgres_a_prune_that_waits_for_a_restart_keeps_it",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::postgres_test::deviation_d225_postgres_an_expired_stream_written_before_its_prune_starts_again",
+      "relation": "regression",
+      "links": [
+        "ef995afb:broker/memory_test.go#TestMemory_Expire"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -31365,6 +31392,24 @@
       "relation": "regression",
       "links": [
         "ef995afb:pubsub/redis_test.go#TestRedisCommon/Subscribe_-_Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "pubsub::postgres_test::deviation_d226_postgres_a_spilled_message_for_a_stream_named_with_a_nul_is_delivered",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "pubsub::postgres_test::deviation_d226_postgres_a_spilled_message_for_the_longest_named_stream_is_delivered",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
