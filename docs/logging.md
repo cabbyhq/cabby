@@ -5,8 +5,7 @@ and context attributes (`nodeid`, `context=…`, `sid=…`, `component=hub`, `pr
 …). This page describes how logging is wired and lists every log call site of the Go
 reference (anycable/anycable@26a1a703, 1.6.21; Go line numbers are that commit's) with its
 Cabby counterpart. AnyCable 1.6.22 (ef995afb) added one call site, listed with its line at
-that commit, and changed the text of the `?pi=` warning. It closes review finding H7
-(`docs/review/2026-11-fable-review.md`).
+that commit, and changed the text of the `?pi=` warning. It closes review finding H7.
 
 ## How it works
 

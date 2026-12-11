@@ -1,5 +1,4 @@
-//! Log output (review finding H7, `docs/review/2026-11-fable-review.md`;
-//! coverage in `docs/logging.md`). The same client script runs against the server
+//! Log output (review finding H7; coverage in `docs/logging.md`). The same client script runs against the server
 //! at the default level and with `--debug`; the server's log lines, normalised
 //! (timestamps, `nodeid`, session ids, ports, epochs) and compared as a multiset,
 //! must equal the lines Go prints. Lines tied to recorded deviations are left

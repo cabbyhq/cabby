@@ -1,5 +1,4 @@
-//! Pub/sub and broker behavior when Redis or NATS misbehave (independent review
-//! of November 2026, `docs/review/2026-11-fable-review.md`): a stalled server
+//! Pub/sub and broker behavior when Redis or NATS misbehave: a stalled server
 //! (H2), NATS without JetStream (H3), Redis Cluster (H6, M9). They run against
 //! both servers; Go is the reference.
 //!

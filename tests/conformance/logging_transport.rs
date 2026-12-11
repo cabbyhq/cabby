@@ -1,7 +1,6 @@
-//! Log lines of the pub/sub, broadcaster and broker layers (review finding H7,
-//! `docs/review/2026-11-fable-review.md`): the same records as Go, with the same
-//! levels, messages, attributes and context attributes. They run against both
-//! servers; Go is the reference.
+//! Log lines of the pub/sub, broadcaster and broker layers (review finding H7):
+//! the same records as Go, with the same levels, messages, attributes and context
+//! attributes. They run against both servers; Go is the reference.
 //!
 //! Lines are compared without the timestamp and the `nodeid` attribute; error
 //! texts that come from the client libraries (Go's vs Rust's) are not compared.
