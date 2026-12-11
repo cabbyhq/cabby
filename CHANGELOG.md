@@ -69,7 +69,7 @@ Differences from the AnyCable Go server are listed by ID in
   Cable, Pusher and SSE connections, an SSE request being bounded on its own; Durable Streams reads
   are not limited. A refused subscription gets `reject_subscription`, or
   `pusher:subscription_error` with status 429; an SSE request goes on with its other
-  subscriptions. Other refused commands get nothing and count in `failed_client_msg_total`; a
+  subscriptions, and one disconnected mid-batch subscribes nothing more and is answered 429. Other refused commands get nothing and count in `failed_client_msg_total`; a
   refused Pusher client event gets `pusher:error` 4301. `3 × burst` refusals by one bucket within
   10 s disconnect the client with `rate_limited`, free to reconnect, counted in
   `disconnects_total{reason="rate_limited"}`. Settings that are no limit though they look set are

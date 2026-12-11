@@ -1259,7 +1259,7 @@ impl Handler {
         // the remote disconnect, and ends, without subscriptions.
         if session.is_closed() {
             log(Level::Debug, "session closed while authenticating", &ids, &[]);
-            respond_closed(&conn, w, CLOSED_SESSION_WAIT);
+            respond_closed(&conn, w, 200, CLOSED_SESSION_WAIT);
             return None;
         }
 
@@ -1276,6 +1276,14 @@ impl Handler {
 
         for cmd in cmds {
             match self.node.try_subscribe(&session, cmd) {
+                // Refused by a per-connection limit and disconnected by its
+                // overrun (D-200): the rest of the batch is not subscribed,
+                // and the response carries what the session sent.
+                Err(_) if session.is_closed() => {
+                    log(Level::Debug, "session closed by its rate limits", &ids, &[]);
+                    respond_closed(&conn, w, 429, CLOSED_SESSION_WAIT);
+                    return None;
+                }
                 // Refused by a per-connection limit: the client got
                 // `reject_subscription`, and the request goes on with its
                 // other subscriptions (D-200).
@@ -1360,14 +1368,15 @@ impl Handler {
     }
 }
 
-/// The response of a session closed while it was authenticated: `200`, with
-/// what the session sent. The remote disconnect's event comes before its
+/// The response of a session closed while it was authenticated (`200`), or
+/// by the overrun of its rate limits (`429`, D-200): `status`, with what the
+/// session sent. The remote disconnect's event comes before its
 /// close, but a session closed from another thread (the hub's) may not have
 /// it yet: the response ends once the close reaches `conn`, or after
 /// `limit`. It starts first, so that what the session could not add to a
 /// full backlog, and its close, go on (the writable handler).
-fn respond_closed(conn: &Connection, w: &SharedResponseWriter, limit: Duration) {
-    lock_writer(w).write_header(200);
+fn respond_closed(conn: &Connection, w: &SharedResponseWriter, status: u16, limit: Duration) {
+    lock_writer(w).write_header(status);
     conn.established();
     conn.wait_closed(limit);
 }
@@ -1452,7 +1461,7 @@ mod tests {
             })
         };
         let started = Instant::now();
-        respond_closed(&conn, &w, CLOSED_WAIT);
+        respond_closed(&conn, &w, 200, CLOSED_WAIT);
         let waited = started.elapsed();
         let sent = writes.lock().unwrap().concat();
         responded.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1484,7 +1493,7 @@ mod tests {
         assert!(!conn.try_write(&[disconnect()]).unwrap(), "refused, parked");
 
         let started = Instant::now();
-        respond_closed(&conn, &w, CLOSED_WAIT);
+        respond_closed(&conn, &w, 200, CLOSED_WAIT);
         let waited = started.elapsed();
         assert!(writes.lock().unwrap().concat().ends_with("x\n\ndisconnect\n\n"));
         assert!(waited < CLOSED_WAIT / 2, "not the limit: {waited:?}");
@@ -1504,7 +1513,7 @@ mod tests {
                 let conn = conn.clone();
                 tokio::spawn(async move {
                     let started = Instant::now();
-                    respond_closed(&conn, &w, CLOSED_WAIT);
+                    respond_closed(&conn, &w, 200, CLOSED_WAIT);
                     started.elapsed()
                 })
             };

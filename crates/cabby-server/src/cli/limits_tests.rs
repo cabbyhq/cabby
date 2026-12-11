@@ -605,17 +605,32 @@ fn deviation_d200_sse_out_of_tokens() {
 }
 
 /// Pins D-200: an SSE request whose refusals overrun its bucket mid-batch is
-/// disconnected with `rate_limited`, counted once.
+/// disconnected with `rate_limited`, counted once: the rest of the batch is
+/// not subscribed, and the response is `429` with what the session sent,
+/// its disconnect last.
 #[test]
 fn deviation_d200_an_sse_batch_that_overruns() {
     let served = Served::new(Limits { max_subscriptions: None, commands: burst(1), whispers: None });
-    let batch: Vec<Value> = ["s", "t", "u", "v", "w"].map(|name| subscribe(&stream(name))).into();
+    let batch: Vec<Value> = ["s", "t", "u", "v", "w", "x"].map(|name| subscribe(&stream(name))).into();
     let (status, mut r) = open(served.addr, "POST", "/events", &sse_batch(&batch));
-    assert_eq!(200, status);
-    read_until(&mut r, "event: confirm_subscription");
-    read_until(&mut r, "event: reject_subscription");
-    read_until(&mut r, "event: reject_subscription");
-    read_until(&mut r, r#""reason":"rate_limited","reconnect":true"#);
+    assert_eq!(429, status);
+    // Up to the end of the chunked body.
+    let mut rest = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(r.read_line(&mut line).unwrap() > 0, "EOF before the end of the body: {rest}");
+        if line == "0\r\n" {
+            break;
+        }
+        rest.push_str(&line);
+    }
+    let events: Vec<&str> = rest.lines().filter_map(|line| line.strip_prefix("event: ")).collect();
+    assert_eq!(
+        vec!["welcome", "confirm_subscription", "reject_subscription", "reject_subscription", "disconnect"],
+        events,
+        "{rest}"
+    );
+    assert!(rest.contains(r#""reason":"rate_limited","reconnect":true"#), "{rest}");
     served.no_sessions();
     assert_counted(&served.metrics, Some(DisconnectReason::RateLimited));
 }

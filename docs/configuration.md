@@ -765,7 +765,8 @@ What a client gets when a limit refuses an operation:
   no limit. A client event gets `pusher:error` with code 4301 and counts in
   `failed_client_msg_total`.
 - **SSE:** a subscription gets `reject_subscription`, and the request goes on with its other
-  subscriptions.
+  subscriptions; once the refusals disconnect it (below), the rest of its batch is not
+  subscribed, and it is answered `429 Too Many Requests` with what it got, the disconnect last.
 
 A connection refused `3 × burst` times by one bucket within 10 s of its first refusal there is
 disconnected: it gets the disconnect message with reason `rate_limited` and `reconnect: true`
