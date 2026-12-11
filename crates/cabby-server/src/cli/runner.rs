@@ -120,9 +120,8 @@ pub struct Runner {
     /// its file clean (everything it assigned is persisted) and the next start
     /// keeps the epoch.
     startup_cleanup: Option<Arc<dyn Shutdownable>>,
-    /// Whether the broadcast adapters were set (flag, variable or file)
-    /// rather than left at the default or filled in by a preset.
-    broadcast_adapters_set: bool,
+    /// The records of [`startup_warnings`] not logged yet.
+    startup_warnings: Vec<StartupWarning>,
 }
 
 /// Who runs the node's endpoints: [`Runner::serve`], which stops the main
@@ -174,7 +173,7 @@ impl Runner {
             node_broker: None,
             pusher_controller: None,
             startup_cleanup: None,
-            broadcast_adapters_set: false,
+            startup_warnings: Vec::new(),
         };
         r.check_and_set_defaults(options)?;
         Ok(r)
@@ -203,7 +202,7 @@ impl Runner {
         match logger {
             None => {
                 crate::metrics::init_logger(&self.config.log.log_format, &self.config.log.log_level)
-                    .map_err(|e| decorate(e, "failed to initialize default logger"))?;
+                    .map_err(|e| decorate(e, LOGGER_FAILED))?;
                 crate::metrics::set_log_attrs(vec![Attr::new("nodeid", LogValue::String(self.config.id.clone()))]);
             }
             Some(LogSink::Discard) => crate::metrics::discard_logs(),
@@ -224,28 +223,11 @@ impl Runner {
                 ],
             );
         }
-        self.broadcast_adapters_set = broadcast_adapters_set(&self.config);
-        let c = &mut self.config;
-        let (redis, nats) = (c.redis.clone(), c.nats.clone());
-        // Only detected presets depend on it (D-139): skip the lookup otherwise.
-        let nats_server_found = presets.is_empty() || c.user_presets.is_some() || crate::enats::server_binary_found();
-        let embedding_skipped = c
-            .load_presets_with(&env, nats_server_found)
-            .map_err(|e| decorate(e, "failed to load configuration presets"))?;
-        if embedding_skipped {
-            crate::metrics::log(
-                Level::Warn,
-                EMBEDDED_NATS_SKIPPED,
-                &[Attr::new("context", LogValue::String("config".into()))],
-            );
-        }
-        refresh_copy(&mut c.redis_broadcast.redis, &redis, &c.redis);
-        refresh_copy(&mut c.legacy_redis_broadcast.redis, &redis, &c.redis);
-        refresh_copy(&mut c.redis_pubsub.redis, &redis, &c.redis);
-        refresh_copy(&mut c.nats_broadcast.nats, &nats, &c.nats);
-        refresh_copy(&mut c.nats_pubsub.nats, &nats, &c.nats);
+        let prepared = apply_presets(&mut self.config, &env)?;
+        self.startup_warnings = startup_warnings(&self.config, &prepared);
+        self.log_startup_warnings(Stage::Presets);
 
-        server::set_defaults(ServerDefaults::from(&c.server));
+        server::set_defaults(ServerDefaults::from(&self.config.server));
 
         if self.name.is_empty() {
             return Err(assertion_failed("Name is blank, specify WithName()"));
@@ -260,7 +242,7 @@ impl Runner {
             return Err(assertion_failed("Subscriber is blank, specify WithSubscriber()"));
         }
 
-        self.metrics = Arc::new(self.init_metrics().map_err(|e| decorate(e, "failed to initialize metrics writer"))?);
+        self.metrics = Arc::new(new_metrics(&self.config)?);
         Ok(())
     }
 
@@ -286,15 +268,6 @@ impl Runner {
         }
         self.broker_factory = Some(source);
         Ok(())
-    }
-
-    fn init_metrics(&self) -> Result<Metrics, crate::metrics::MetricsError> {
-        let config = crate::metrics::Config::from(&self.config.metrics);
-        let m = Metrics::from_config_with_server_host(&config, &self.config.server.host)?;
-        if config.statsd.enabled() {
-            m.register_writer(Arc::new(StatsdWriter::new(config.statsd.clone(), config.tags.clone())));
-        }
-        Ok(m)
     }
 
     /// The runner's metrics (upstream `Instrumenter()`).
@@ -329,9 +302,7 @@ impl Runner {
 
     fn serve(&mut self) -> Result<(), CliError> {
         // Before anything starts (D-066).
-        check_pusher_secret(&self.config)?;
-        let app = &self.config.app;
-        drain::validate(app.shutdown_delay, app.shutdown_drain_window, app.shutdown_timeout)?;
+        check_before_start(&self.config, self.built_adapters())?;
         let _guard = self.runtime.enter();
         let procs = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         self.announce_debug_mode();
@@ -346,62 +317,12 @@ impl Runner {
 
         if let Some(path) = &self.config.config_file_path {
             log_info(&format!("Using configuration from file: {}", path.display()));
-            if !self.config.unknown_config_keys.is_empty() {
-                crate::metrics::log(
-                    Level::Warn,
-                    &format!(
-                        "Unknown keys in configuration file (ignored): {}",
-                        self.config.unknown_config_keys.join(", ")
-                    ),
-                    &[],
-                );
-            }
         }
-        for note in &self.config.startup_notes {
-            let (level, message, attrs) = note_record(note);
-            crate::metrics::log(level, &message, &attrs);
-        }
-
-        let context = || [Attr::new("context", LogValue::String("config".into()))];
-        for warning in allowed_origins_warnings(&self.config) {
-            crate::metrics::log(Level::Warn, &warning, &context());
-        }
-        if let Some(warning) = redis_broadcast_warning(&self.config) {
-            crate::metrics::log(Level::Warn, &warning, &context());
-        }
-        if let Some(warning) = live_only_broadcast_warning(&self.config) {
-            crate::metrics::log(live_only_level(self.broadcast_adapters_set), &warning, &context());
-        }
-        if let Some(warning) = redis_channel_prefix_warning(&self.config) {
-            crate::metrics::log(Level::Warn, warning, &context());
-        }
-        for warning in stream_stall_timeout_warnings(&self.config) {
-            crate::metrics::log(Level::Warn, &warning, &context());
-        }
-        if let Some(warning) = self.config.streams.shared_key_warning() {
-            crate::metrics::log(Level::Warn, &warning, &context());
-        }
-        for warning in crate::node::Limits::warnings(&self.config.app) {
-            crate::metrics::log(Level::Warn, &warning, &context());
-        }
-
-        if let Some((warning, config_context)) = access_warning(&self.config) {
-            let attrs = if config_context { context().to_vec() } else { Vec::new() };
-            crate::metrics::log(Level::Warn, &warning, &attrs);
-        }
-
-        for warning in redis_tls_warnings(&self.config) {
-            crate::metrics::log(Level::Warn, &warning, &[]);
-        }
-        if let Some((level, note)) = redis_sentinel_tls_note(&self.config) {
-            crate::metrics::log(level, note, &[]);
-        }
+        self.log_startup_warnings(Stage::Start);
 
         // Before the node, whose HTTP broadcast endpoint may share its port.
         let c = self.config.clone();
-        let ws_server = server::for_port(&c.server.port.to_string()).map_err(|e| {
-            decorate(e, &format!("failed to initialize WebSocket server at {}:{}", c.server.host, c.server.port))
-        })?;
+        let ws_server = server::for_port(&c.server.port.to_string()).map_err(|e| decorate(e, &ws_server_failed(&c)))?;
         let node = self.build_node(Hosting::Served)?;
         let metrics_server = self.mount_metrics()?;
 
@@ -525,22 +446,19 @@ impl Runner {
             vec![Arc::new(ShutdownFn(move || n.shutdown(&ctx.get()).map_err(|e| CliError(e.0))))]
         };
 
-        let subscriber = self.new_subscriber(&node).map_err(|e| decorate(e, "couldn't configure pub/sub"))?;
+        let subscriber = self.new_subscriber(&node).map_err(|e| decorate(e, PUBSUB_FAILED))?;
 
         let (runner_broker, node_broker) =
-            self.new_broker(&node, &subscriber).map_err(|e| decorate(e, "failed to initialize broker"))?;
+            self.new_broker(&node, &subscriber).map_err(|e| decorate(e, BROKER_FAILED))?;
         log_info(&runner_broker.announce());
         node.set_broker(node_broker.clone());
         node.set_sessions_ttl(Duration::from_secs(u64::try_from(self.config.broker.sessions_ttl).unwrap_or(0)));
         self.node_broker = Some(node_broker);
 
+        check_disconnector(&self.config)?;
         let disconnector: Arc<dyn Disconnector> = if self.config.disconnector_disabled {
             Arc::new(NoopDisconnectQueue)
         } else {
-            self.config
-                .disconnect_queue
-                .validate()
-                .map_err(|e| decorate(CliError(e), "failed to initialize disconnector"))?;
             Arc::new(DisconnectQueue::new(node.clone(), &self.config.disconnect_queue))
         };
         {
@@ -550,7 +468,7 @@ impl Runner {
                 .spawn(move || {
                     let _ = d.run();
                 })
-                .map_err(|e| decorate(e, "failed to initialize disconnector"))?;
+                .map_err(|e| decorate(e, DISCONNECTOR_FAILED))?;
         }
         node.set_disconnector(disconnector);
 
@@ -582,13 +500,9 @@ impl Runner {
             // Whether its step goes with the listeners' steps.
             let mut with_listeners = hosting == Hosting::Embedded;
             if self.config.broadcasts("http") {
-                let metrics_port = shared_metrics_endpoint(&self.metrics).map(|e| e.port);
-                match http_broadcast_listener(&self.config, metrics_port) {
-                    BroadcastListener::Shared { ignored } => {
-                        if let Some(warning) = ignored {
-                            let attrs = [Attr::new("context", LogValue::String("config".into()))];
-                            crate::metrics::log(Level::Warn, &warning, &attrs);
-                        }
+                self.log_startup_warnings(Stage::Broadcasters);
+                match http_broadcast_listener(&self.config, shared_metrics_port(&self.config)) {
+                    BroadcastListener::Shared { .. } => {
                         // The other endpoint's server, with its host, before
                         // the broadcast endpoint asks for the port.
                         server::for_port(&self.config.http_broadcast.port.to_string())
@@ -605,7 +519,7 @@ impl Runner {
                 BroadcastersSource::Custom(factory) => factory(handler as Arc<dyn BroadcastHandler>, &self.config),
                 BroadcastersSource::Default => self.default_broadcasters(handler),
             }
-            .map_err(|e| decorate(e, "couldn't configure broadcasters"))?;
+            .map_err(|e| decorate(e, BROADCASTERS_FAILED))?;
             for broadcaster in broadcasters {
                 broadcaster.start().map_err(|e| decorate(e, "failed to start broadcaster"))?;
                 if !broadcaster.is_http_endpoint() {
@@ -681,6 +595,25 @@ impl Runner {
     fn announce_debug_mode(&self) {
         if self.config.log.debug {
             crate::metrics::log(Level::Debug, "🔧 🔧 🔧 Debug mode is on 🔧 🔧 🔧", &[]);
+        }
+    }
+
+    /// Logs the records of [`startup_warnings`] for `stage`.
+    fn log_startup_warnings(&mut self, stage: Stage) {
+        let (now, later) = std::mem::take(&mut self.startup_warnings).into_iter().partition(|w| w.stage == stage);
+        self.startup_warnings = later;
+        for record in now {
+            crate::metrics::log(record.level, &record.message, &record.attrs);
+        }
+    }
+
+    /// The adapters the runner builds itself rather than through a factory
+    /// of the embedding application.
+    fn built_adapters(&self) -> BuiltAdapters {
+        BuiltAdapters {
+            pubsub: !matches!(self.subscriber_factory, Some(SubscriberSource::Custom(_))),
+            broker: !matches!(self.broker_factory, Some(BrokerSource::Custom(_))),
+            broadcasters: matches!(self.broadcasters_factory, Some(BroadcastersSource::Default)),
         }
     }
 
@@ -792,7 +725,7 @@ impl Runner {
                         )
                         .map_err(|e| CliError(e.0))?,
                     ),
-                    other => return Err(illegal_argument(&format!("Unsupported subscriber adapter: {other}"))),
+                    other => return Err(unsupported("subscriber", other)),
                 };
                 let redis =
                     (c.pubsub_adapter == "redis").then(|| crate::redis::or_defaults(c.redis_pubsub.redis.as_ref()));
@@ -866,7 +799,7 @@ impl Runner {
                         )
                         .map_err(|e| CliError(e.message))?,
                     ),
-                    other => return Err(illegal_argument(&format!("Unsupported broker adapter: {other}"))),
+                    other => return Err(unsupported("broker", other)),
                 };
                 Ok((Arc::new(CoreBroker(inner.clone())), inner))
             }
@@ -923,7 +856,7 @@ impl Runner {
                     )
                     .map_err(|e| CliError(e.0))?,
                 ),
-                other => return Err(illegal_argument(&format!("Unsupported broadcast adapter: {other}"))),
+                other => return Err(unsupported("broadcast", other)),
             };
             let http_endpoint = adapter == "http";
             out.push(Arc::new(CoreBroadcaster { inner, events: self.events.clone(), http_endpoint }));
@@ -943,9 +876,12 @@ impl Runner {
         let ws_path = c.pusher.websocket_path();
         let extractor: Option<crate::ws::SharedHeadersExtractor> =
             Some(Arc::new(super::session_options::headers_extractor(&c)));
+        // The WebSocket endpoint's handler has warned about the settings
+        // already (compression); this one shares them.
+        let ws = crate::ws::Config { enable_compression: false, ..c.ws.clone() };
         ws_server.setup_handler(
             &ws_path,
-            crate::pusher::websocket_handler(node.clone(), &c.pusher, &c.ws, extractor, c.broker.presence_ttl),
+            crate::pusher::websocket_handler(node.clone(), &c.pusher, &ws, extractor, c.broker.presence_ttl),
         );
         if let Some(deferred) = &self.pusher_controller {
             deferred.attach(Arc::new(crate::pusher::Controller::new(Some(broker.clone()), c.pusher.clone())));
@@ -1004,13 +940,7 @@ impl Runner {
         .map_err(|e| decorate(format!("failed to initialize API server: {e}"), "failed to start API server"))?;
         api.start().map_err(|e| decorate(e, "failed to start API server"))?;
         srv.setup_handler(&format!("{}/*", c.api.path), server::api_handler(api.clone(), c.api.max_body_size));
-
-        let (level, msg) = api_announcement(
-            &format!("{}{}", srv.address(), c.api.path),
-            api.authenticator().is_enabled(),
-            c.api.add_cors_headers,
-        );
-        crate::metrics::log(level, &msg, &[Attr::new("context", LogValue::String("api".into()))]);
+        self.log_startup_warnings(Stage::Api);
         srv.start_and_announce("API server")
             .map_err(|e| CliError(format!("API HTTP server at {} stopped: {e}", srv.address())))?;
 
@@ -1093,6 +1023,198 @@ fn default_rpc_controller() -> ControllerFactory {
             .map_err(|e| CliError(e.to_string()))?;
         Ok(Arc::new(RpcController::new(controller, server::runtime_handle())) as Arc<dyn Controller>)
     })
+}
+
+/// What applying the presets found out that the startup warnings depend on
+/// ([`apply_presets`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Preparation {
+    /// The broadcast adapters were set (flag, variable or file) rather than
+    /// left at the default or filled in by a preset.
+    pub(crate) broadcast_adapters_set: bool,
+    /// The detected Fly preset left embedded NATS off (D-139).
+    pub(crate) embedded_nats_skipped: bool,
+}
+
+/// Applies the presets for `env` to `c`, as the server does before anything
+/// starts, and refreshes the adapters' copies of `[redis]` and `[nats]`.
+pub(crate) fn apply_presets(c: &mut Config, env: &EnvMap) -> Result<Preparation, CliError> {
+    let broadcast_adapters_set = broadcast_adapters_set(c);
+    let (redis, nats) = (c.redis.clone(), c.nats.clone());
+    // Only detected presets depend on it (D-139): skip the lookup otherwise.
+    let nats_server_found =
+        c.presets(env).is_empty() || c.user_presets.is_some() || crate::enats::server_binary_found();
+    let embedded_nats_skipped =
+        c.load_presets_with(env, nats_server_found).map_err(|e| decorate(e, "failed to load configuration presets"))?;
+    refresh_copy(&mut c.redis_broadcast.redis, &redis, &c.redis);
+    refresh_copy(&mut c.legacy_redis_broadcast.redis, &redis, &c.redis);
+    refresh_copy(&mut c.redis_pubsub.redis, &redis, &c.redis);
+    refresh_copy(&mut c.nats_broadcast.nats, &nats, &c.nats);
+    refresh_copy(&mut c.nats_pubsub.nats, &nats, &c.nats);
+    Ok(Preparation { broadcast_adapters_set, embedded_nats_skipped })
+}
+
+/// When the server logs a record of [`startup_warnings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Once the presets are applied.
+    Presets,
+    /// When the server starts, before its components.
+    Start,
+    /// When the HTTP broadcast endpoint is set up.
+    Broadcasters,
+    /// When the API is mounted.
+    Api,
+    /// Never: the component that has the record logs it when it starts
+    /// (the RPC controller, the WebSocket handler, the HTTP broadcast
+    /// endpoint), embedded or not. Listed for `cabby doctor`.
+    Component,
+}
+
+/// A startup warning, or a record logged with them at another level.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StartupWarning {
+    pub(crate) stage: Stage,
+    pub(crate) level: Level,
+    pub(crate) message: String,
+    pub(crate) attrs: Vec<Attr>,
+}
+
+/// Every startup warning of `c` (with `prepared` from [`apply_presets`]), in
+/// the order the server logs them, with the records logged among them at
+/// other levels. The server logs each at its [`Stage`]; `cabby doctor`
+/// prints the warnings.
+pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<StartupWarning> {
+    let attr = |key, value: &str| Attr::new(key, LogValue::String(value.into()));
+    let context = || vec![attr("context", "config")];
+    let record = |stage, level, message: String, attrs| StartupWarning { stage, level, message, attrs };
+    let warn = |message: String| record(Stage::Start, Level::Warn, message, context());
+    let mut out = Vec::new();
+    if prepared.embedded_nats_skipped {
+        out.push(record(Stage::Presets, Level::Warn, EMBEDDED_NATS_SKIPPED.to_owned(), context()));
+    }
+    if c.config_file_path.is_some() && !c.unknown_config_keys.is_empty() {
+        let message = format!("Unknown keys in configuration file (ignored): {}", c.unknown_config_keys.join(", "));
+        out.push(record(Stage::Start, Level::Warn, message, Vec::new()));
+    }
+    out.extend(c.startup_notes.iter().map(|note| {
+        let (level, message, attrs) = note_record(note);
+        record(Stage::Start, level, message, attrs)
+    }));
+    out.extend(allowed_origins_warnings(c).into_iter().map(warn));
+    out.extend(redis_broadcast_warning(c).map(warn));
+    if let Some(warning) = live_only_broadcast_warning(c) {
+        out.push(record(Stage::Start, live_only_level(prepared.broadcast_adapters_set), warning, context()));
+    }
+    out.extend(redis_channel_prefix_warning(c).map(|w| warn(w.to_owned())));
+    out.extend(stream_stall_timeout_warnings(c).into_iter().map(warn));
+    out.extend(c.streams.shared_key_warning().map(warn));
+    out.extend(crate::node::Limits::warnings(&c.app).into_iter().map(warn));
+    if let Some((warning, config_context)) = access_warning(c) {
+        out.push(record(Stage::Start, Level::Warn, warning, if config_context { context() } else { Vec::new() }));
+    }
+    out.extend(redis_tls_warnings(c).into_iter().map(|w| record(Stage::Start, Level::Warn, w, Vec::new())));
+    if let Some((level, note)) = redis_sentinel_tls_note(c) {
+        out.push(record(Stage::Start, level, note.to_owned(), Vec::new()));
+    }
+    if c.rpc.implementation != "none" && c.rpc.concurrency <= 0 {
+        // Without `context`, as upstream logs it.
+        out.push(record(Stage::Component, Level::Warn, crate::rpc::CONCURRENCY_REVERTED.to_owned(), Vec::new()));
+    }
+    if c.embedded_nats.enabled && c.embedded_nats.takes_anonymous_clients_from_other_hosts() {
+        let attrs = vec![attr("context", "enats")];
+        let message = crate::enats::ANONYMOUS_CLIENTS_FROM_OTHER_HOSTS.to_owned();
+        out.push(record(Stage::Component, Level::Warn, message, attrs));
+    }
+    if c.ws.enable_compression {
+        let attrs = vec![attr("context", "ws")];
+        out.push(record(Stage::Component, Level::Warn, crate::ws::COMPRESSION_NOT_SUPPORTED.to_owned(), attrs));
+    }
+    if c.broadcasts("http")
+        && let BroadcastListener::Shared { ignored: Some(warning) } = http_broadcast_listener(c, shared_metrics_port(c))
+    {
+        out.push(record(Stage::Broadcasters, Level::Warn, warning, context()));
+    }
+    if c.broadcasts("http") {
+        let (level, message) = c.http_broadcast.startup_record(&http_broadcast_url(c));
+        let attrs = vec![attr("context", "broadcast"), attr("provider", "http")];
+        out.push(record(Stage::Component, level, message, attrs));
+    }
+    if api_enabled(c) {
+        let (level, message) = api_record(c);
+        out.push(record(Stage::Api, level, message, vec![attr("context", "api")]));
+    }
+    out
+}
+
+/// One configuration for each startup warning, and a part of its text.
+#[cfg(test)]
+pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)> {
+    let cli = |args: &[&str]| {
+        let args = [&["cabby"], args].concat();
+        super::options::new_config_from_cli(&args, &EnvMap::new(), Vec::new()).expect("valid flags").0
+    };
+    let with = |set: fn(&mut Config)| {
+        let mut c = Config::new();
+        set(&mut c);
+        c
+    };
+    let none = Preparation::default();
+    let chosen = Preparation { broadcast_adapters_set: true, ..none };
+    let skipped = Preparation { embedded_nats_skipped: true, ..none };
+    vec![
+        (Config::new(), skipped, "no nats-server executable was found"),
+        (
+            with(|c| {
+                c.config_file_path = Some("cabby.toml".into());
+                c.unknown_config_keys = vec!["server.bogus".into()];
+            }),
+            none,
+            "Unknown keys in configuration file (ignored): server.bogus",
+        ),
+        (
+            with(|c| {
+                let (cabby, anycable) = ("CABBY_SECRET".into(), "ANYCABLE_SECRET".into());
+                c.startup_notes = vec![StartupNote::EnvConflict { cabby, anycable }];
+            }),
+            none,
+            "both CABBY_SECRET and ANYCABLE_SECRET are set; using CABBY_SECRET",
+        ),
+        (with(|c| c.startup_notes = vec![StartupNote::NoneSecret]), none, "the application secret is \"none\""),
+        (
+            with(|c| c.startup_notes = vec![StartupNote::NoneSecretBase { section: "rpc" }]),
+            none,
+            "SecretBase is \"none\" in the [rpc] section",
+        ),
+        (
+            cli(&["--allowed_origins=FTP://files.example.com"]),
+            none,
+            "allowed_origins entry \"FTP://files.example.com\"",
+        ),
+        (
+            cli(&["--redis_url=redis://redis:6379", "--broadcast_adapter=http"]),
+            none,
+            "Redis is configured but broadcasts are HTTP only",
+        ),
+        (cli(&["--broker=memory", "--broadcast_adapter=http,redis"]), chosen, "are delivered live and not stored"),
+        (cli(&["--broker=redis", "--pubsub=redis", "--redis_broker_key_prefix=app1"]), none, "key prefix separates"),
+        (cli(&["--stream_stall_timeout=-1"]), none, "stream_stall_timeout is -1"),
+        (cli(&["--secret=s3cr3t", "--turbo_streams"]), none, "Turbo Streams"),
+        (cli(&["--max_subscriptions_per_session=-1"]), none, "max_subscriptions_per_session is -1"),
+        (cli(&["--public"]), none, "Server is running in the public mode"),
+        (Config::new(), none, "allowed_origins allows every origin"),
+        (cli(&["--redis_url=rediss://redis:6379", "--redis_tls_verify=false"]), none, "certificate is not verified"),
+        (
+            cli(&["--metrics_port=8090", "--metrics_http=/metrics", "--http_broadcast_host=10.0.0.5"]),
+            none,
+            "--http_broadcast_host is ignored: port 8090 is shared with the metrics endpoint",
+        ),
+        (cli(&["--rpc_concurrency=0"]), none, "RPC concurrency must be positive"),
+        (cli(&["--embed_nats", "--enats_addr=nats://0.0.0.0:4242"]), none, "takes clients without credentials"),
+        (cli(&["--enable_ws_compression"]), none, "WebSocket compression is not supported"),
+        (cli(&["--broadcast_adapter=http"]), none, "Accept broadcast requests at http://127.0.0.1:8090/_broadcast (no"),
+        (cli(&["--api_port=8091"]), none, "Handle API requests at http://localhost:8091/api (no authorization)"),
+    ]
 }
 
 /// The warnings about Redis TLS settings at startup: connections that use TLS
@@ -1278,9 +1400,25 @@ warning",
 const OPEN_API: &str = "anyone who can reach it can broadcast to any stream, disconnect clients and read \
 presence; set --api_secret or --secret to require authorization";
 
-/// The startup record of the API at `url`.
-fn api_announcement(url: &str, authorized: bool, cors: bool) -> (Level, String) {
-    server::endpoint_record(&format!("Handle API requests at {url}"), authorized, cors, OPEN_API)
+/// The startup record of the API: where it is mounted (as
+/// `Runner::start_api_server` mounts it), whether it requires authorization
+/// (its own secret, or one derived from `--secret`) and whether CORS is on.
+fn api_record(c: &Config) -> (Level, String) {
+    let host = if api_on_main_server(c) { &c.server.host } else { &c.api.host };
+    let port = if c.api.port == 0 { c.server.port.to_string() } else { c.api.port.to_string() };
+    let url = format!("{}{}", server::address(c.server.ssl.available(), host, &port), c.api.path);
+    let authorized = c.api.is_secured() || !c.secret.is_empty();
+    server::endpoint_record(&format!("Handle API requests at {url}"), authorized, c.api.add_cors_headers, OPEN_API)
+}
+
+/// Where the HTTP broadcast endpoint is mounted ([`http_broadcast_listener`]).
+fn http_broadcast_url(c: &Config) -> String {
+    let b = &c.http_broadcast;
+    let host = match http_broadcast_listener(c, shared_metrics_port(c)) {
+        BroadcastListener::Shared { .. } => c.server.host.clone(),
+        BroadcastListener::Own(host) => host,
+    };
+    format!("{}{}", server::address(c.server.ssl.available(), &host, &b.port.to_string()), b.path)
 }
 
 /// Upstream's public mode warning.
@@ -1329,6 +1467,14 @@ origin, so pages on any site can open WebSocket connections too (set allowed_ori
 /// by a dedicated metrics server (`--metrics_host`).
 fn shared_metrics_endpoint(metrics: &Metrics) -> Option<&crate::metrics::HttpEndpoint> {
     metrics.http_endpoint().filter(|e| e.dedicated_host.is_none())
+}
+
+/// The port of the Prometheus endpoint `c` serves on the server for its
+/// port ([`shared_metrics_endpoint`] of the metrics made from `c`).
+fn shared_metrics_port(c: &Config) -> Option<i64> {
+    crate::metrics::HttpEndpoint::for_config(&crate::metrics::Config::from(&c.metrics), &c.server.host)
+        .filter(|e| e.dedicated_host.is_none())
+        .map(|e| e.port)
 }
 
 /// Whether the API server runs (upstream `startAPIServer`).
@@ -1500,6 +1646,115 @@ impl Embedded {
         }
         Ok(())
     }
+}
+
+/// The adapters a [`Runner`] builds itself, whose names
+/// [`check_before_start`] checks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuiltAdapters {
+    pub(crate) pubsub: bool,
+    pub(crate) broker: bool,
+    pub(crate) broadcasters: bool,
+}
+
+impl BuiltAdapters {
+    /// Every adapter, as `cabby` builds them.
+    pub(crate) const ALL: Self = Self { pubsub: true, broker: true, broadcasters: true };
+}
+
+const SUBSCRIBER_ADAPTERS: &[&str] = &["", "none", "redis", "nats", "postgres"];
+const BROKER_ADAPTERS: &[&str] = &["", "none", "memory", "nats", "redis", "postgres", "sqlite"];
+const BROADCAST_ADAPTERS: &[&str] = &["http", "redis", "redisx", "nats", "postgres"];
+
+fn unsupported(kind: &str, adapter: &str) -> CliError {
+    illegal_argument(&format!("Unsupported {kind} adapter: {adapter}"))
+}
+
+/// What the server refuses before anything starts, with the errors it would
+/// stop with later: settings that contradict each other and adapters it
+/// cannot build. `cabby doctor` runs the same checks.
+pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(), CliError> {
+    check_pusher_secret(c)?;
+    drain::validate(c.app.shutdown_delay, c.app.shutdown_drain_window, c.app.shutdown_timeout)?;
+    if c.server.ssl.available() {
+        server::check_tls(&c.server.ssl).map_err(|e| decorate(e, &ws_server_failed(c)))?;
+    }
+    let postgres_names =
+        |context| crate::postgres::Names::from_config(&c.postgres).map(drop).map_err(|e| decorate(e, context));
+    if built.pubsub {
+        let context = PUBSUB_FAILED;
+        if !SUBSCRIBER_ADAPTERS.contains(&c.pubsub_adapter.as_str()) {
+            return Err(decorate(unsupported("subscriber", &c.pubsub_adapter), context));
+        }
+        if c.pubsub_adapter == "postgres" {
+            postgres_names(context)?;
+        }
+    }
+    if built.broker {
+        let (adapter, context) = (c.broker.adapter.as_str(), BROKER_FAILED);
+        if !BROKER_ADAPTERS.contains(&adapter) {
+            return Err(decorate(unsupported("broker", adapter), context));
+        }
+        match adapter {
+            "sqlite" => super::sqlite::sqlite_options(c).map(drop).map_err(|e| decorate(e, context))?,
+            "postgres" => postgres_names(context)?,
+            _ => {}
+        }
+    }
+    check_disconnector(c)?;
+    if built.broadcasters {
+        let context = BROADCASTERS_FAILED;
+        if let Some(other) = c.broadcast_adapters.iter().find(|a| !BROADCAST_ADAPTERS.contains(&a.as_str())) {
+            return Err(decorate(unsupported("broadcast", other), context));
+        }
+        if c.broadcasts("postgres") {
+            postgres_names(context)?;
+        }
+    }
+    Ok(())
+}
+
+/// The process logger's settings, which the runner reads first when it is
+/// made (before the presets).
+pub(crate) fn check_log_settings(c: &Config) -> Result<(), CliError> {
+    crate::metrics::log_settings(&c.log.log_format, &c.log.log_level).map(drop).map_err(|e| decorate(e, LOGGER_FAILED))
+}
+
+/// The metrics settings, which the runner reads when it is made (after the
+/// presets, before [`check_before_start`]).
+pub(crate) fn check_metrics_settings(c: &Config) -> Result<(), CliError> {
+    new_metrics(c).map(drop)
+}
+
+const LOGGER_FAILED: &str = "failed to initialize default logger";
+const DISCONNECTOR_FAILED: &str = "failed to initialize disconnector";
+const PUBSUB_FAILED: &str = "couldn't configure pub/sub";
+const BROKER_FAILED: &str = "failed to initialize broker";
+const BROADCASTERS_FAILED: &str = "couldn't configure broadcasters";
+
+/// The runner's metrics, with the StatsD writer when it is enabled; nothing
+/// starts until the metrics run.
+fn new_metrics(c: &Config) -> Result<Metrics, CliError> {
+    let config = crate::metrics::Config::from(&c.metrics);
+    let m = Metrics::from_config_with_server_host(&config, &c.server.host)
+        .map_err(|e| decorate(e, "failed to initialize metrics writer"))?;
+    if config.statsd.enabled() {
+        m.register_writer(Arc::new(StatsdWriter::new(config.statsd.clone(), config.tags.clone())));
+    }
+    Ok(m)
+}
+
+/// The disconnect rate, unless the disconnector is disabled.
+fn check_disconnector(c: &Config) -> Result<(), CliError> {
+    if c.disconnector_disabled {
+        return Ok(());
+    }
+    c.disconnect_queue.validate().map_err(|e| decorate(e, DISCONNECTOR_FAILED))
+}
+
+/// The cause's context when the WebSocket server cannot be made.
+fn ws_server_failed(c: &Config) -> String {
+    format!("failed to initialize WebSocket server at {}:{}", c.server.host, c.server.port)
 }
 
 /// Pusher is mounted only with a secret, its own or the `--secret` fallback (D-066).
@@ -2082,8 +2337,10 @@ mod tests {
     fn the_embedded_websocket_endpoint_serves_on_a_plain_hyper_server() {
         use tungstenite::Message;
 
-        let runner =
-            Runner::new(cli_config(&["cabby", "--public"]), super::super::default_runner_options()).expect("a runner");
+        let mut config = cli_config(&["cabby", "--public"]);
+        // No HTTP broadcast endpoint, which would take its fixed port.
+        config.broadcast_adapters.clear();
+        let runner = Runner::new(config, super::super::default_runner_options()).expect("a runner");
         let embedded = runner.embed().expect("embedded");
         let handler = Arc::new(embedded.websocket_handler());
         let rt = server::runtime_handle();
@@ -2110,6 +2367,38 @@ mod tests {
         ws.send(Message::Ping("are you there".into())).expect("a ping");
         assert_eq!(Message::Pong("are you there".into()), ws.read().expect("its pong"));
         embedded.shutdown(&Context::default().with_timeout(Duration::from_secs(5))).expect("shut down");
+    }
+
+    /// Embedded, the RPC controller and the WebSocket handler log their
+    /// warnings themselves (the runner logs no start stage there). The
+    /// process logger writes to stdout, so a child test process embeds a
+    /// node with `rpc.concurrency = 0` and `ws.enable_compression`, and its
+    /// output has each warning once.
+    #[test]
+    fn an_embedded_node_logs_the_warnings_of_its_components() {
+        const CHILD: &str = "CABBY_TEST_EMBEDDED_WARNINGS";
+        const NAME: &str = "cli::runner::tests::an_embedded_node_logs_the_warnings_of_its_components";
+        if std::env::var_os(CHILD).is_some() {
+            let mut c = cli_config(&["cabby", "--rpc_host=127.0.0.1:1"]);
+            c.rpc.concurrency = 0;
+            c.ws.enable_compression = true;
+            c.broadcast_adapters.clear();
+            let embedded =
+                Runner::new(c, super::super::default_runner_options()).expect("a runner").embed().expect("embedded");
+            let _handler = embedded.websocket_handler();
+            embedded.shutdown(&Context::default().with_timeout(Duration::from_secs(5))).expect("shut down");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .expect("running the child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        for warning in [crate::rpc::CONCURRENCY_REVERTED, crate::ws::COMPRESSION_NOT_SUPPORTED] {
+            assert_eq!(1, stdout.matches(&format!(" WRN {warning}")).count(), "{warning}:\n{stdout}");
+        }
     }
 
     /// Pins D-066: with `--secret` alone, Pusher is mounted with that secret.
@@ -2290,13 +2579,19 @@ can open WebSocket connections too (set allowed_origins to limit them)"
         );
     }
 
-    /// The API's startup record says whether requests need authorization: at
-    /// info level when they do; at warn level when they don't, with what
-    /// anyone who can reach the API can do and the settings that require
-    /// authorization.
+    /// The API's startup record says where it is mounted and whether
+    /// requests need authorization: at info level when they do (its own
+    /// secret, or one derived from `--secret`); at warn level when they
+    /// don't, with what anyone who can reach the API can do and the settings
+    /// that require authorization.
     #[test]
     fn an_api_without_authorization_is_announced_as_a_warning() {
-        const URL: &str = "http://0.0.0.0:8080/api";
+        let config = |args: &[&str]| cli_config(&[&["cabby", "--host=0.0.0.0", "--api_port=8080"], args].concat());
+        let record = |args: &[&str], cors: bool| {
+            let mut c = config(args);
+            c.api.add_cors_headers = cors;
+            api_record(&c)
+        };
         assert_eq!(
             (
                 Level::Warn,
@@ -2304,7 +2599,7 @@ can open WebSocket connections too (set allowed_origins to limit them)"
 broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to require authorization"
                     .to_owned()
             ),
-            api_announcement(URL, false, false)
+            record(&[], false)
         );
         assert_eq!(
             (
@@ -2314,15 +2609,24 @@ reach it can broadcast to any stream, disconnect clients and read presence; set 
 authorization"
                     .to_owned()
             ),
-            api_announcement(URL, false, true)
+            record(&[], true)
         );
-        assert_eq!(
-            (
-                Level::Info,
-                "Handle API requests at http://0.0.0.0:8080/api (authorization required, CORS enabled)".to_owned()
-            ),
-            api_announcement(URL, true, true)
-        );
+        for secret in ["--api_secret=s", "--secret=s"] {
+            assert_eq!(
+                (
+                    Level::Info,
+                    "Handle API requests at http://0.0.0.0:8080/api (authorization required, CORS enabled)".to_owned()
+                ),
+                record(&[secret], true),
+                "{secret}"
+            );
+        }
+        // On a host of its own; on the main server's port when it has none.
+        let mut own_host = config(&[]);
+        own_host.api.host = "127.0.0.1".into();
+        assert!(api_record(&own_host).1.starts_with("Handle API requests at http://127.0.0.1:8080/api "));
+        let main_port = cli_config(&["cabby", "--host=0.0.0.0", "--port=9000", "--public"]);
+        assert!(api_record(&main_port).1.starts_with("Handle API requests at http://0.0.0.0:9000/api "));
     }
 
     /// Pins D-081: TLS without verification (turned off, D-138), and TLS asked
@@ -2587,5 +2891,83 @@ authorization"
         assert!(broadcast_adapters_set(&c));
         assert_eq!(Level::Warn, live_only_level(true));
         assert_eq!(Level::Debug, live_only_level(false));
+    }
+
+    /// Each startup warning, for a configuration that has it, comes from
+    /// [`startup_warnings`] at warn level.
+    #[test]
+    fn every_startup_warning_comes_from_startup_warnings() {
+        for (config, prepared, expected) in startup_warning_cases() {
+            let found = startup_warnings(&config, &prepared);
+            assert!(
+                found.iter().any(|w| w.level == Level::Warn && w.message.contains(expected)),
+                "{expected}: {found:?}"
+            );
+        }
+    }
+
+    /// The records keep their levels and attributes: the live-only warning
+    /// is at debug level for the default adapters, the Sentinel TLS note at
+    /// info level, and a warning from the configuration carries
+    /// `context=config`.
+    #[test]
+    fn startup_records_keep_their_levels_and_attributes() {
+        let records = |args: &[&str], prepared: Preparation| startup_warnings(&cli_config(args), &prepared);
+        let live_only = |prepared| {
+            records(&["cabby", "--broker=memory", "--broadcast_adapter=http,redis"], prepared)
+                .into_iter()
+                .find(|w| w.message.contains("delivered live"))
+                .map(|w| w.level)
+        };
+        assert_eq!(Some(Level::Debug), live_only(Preparation::default()));
+        assert_eq!(
+            Some(Level::Warn),
+            live_only(Preparation { broadcast_adapters_set: true, ..Preparation::default() })
+        );
+        let note = records(&["cabby", "--redis_url=rediss://s1:26379?master_set=mymaster"], Preparation::default())
+            .into_iter()
+            .find(|w| w.message.starts_with("Redis Sentinel connections do not use TLS"))
+            .expect("the Sentinel TLS note");
+        assert_eq!((note.level, note.stage, note.attrs), (Level::Info, Stage::Start, vec![]));
+        let stall = records(&["cabby", "--stream_stall_timeout=-1"], Preparation::default())
+            .into_iter()
+            .find(|w| w.message.starts_with("stream_stall_timeout is -1"))
+            .expect("the stall warning");
+        assert_eq!(stall.attrs, vec![Attr::new("context", LogValue::String("config".into()))]);
+        let skipped =
+            startup_warnings(&Config::new(), &Preparation { embedded_nats_skipped: true, ..Preparation::default() });
+        assert_eq!(skipped[0].stage, Stage::Presets);
+
+        // The records of the components, which log them themselves, with
+        // their attributes; the endpoints' at info level with a secret.
+        let attrs = |pairs: &[(&'static str, &str)]| {
+            pairs.iter().map(|&(k, v)| Attr::new(k, LogValue::String(v.into()))).collect::<Vec<_>>()
+        };
+        let find = |args: &[&str], start: &str| {
+            let found = records(&[&["cabby"], args].concat(), Preparation::default());
+            found.into_iter().find(|w| w.message.starts_with(start)).map(|w| (w.level, w.stage, w.attrs))
+        };
+        let broadcast = attrs(&[("context", "broadcast"), ("provider", "http")]);
+        assert_eq!(
+            Some((Level::Warn, Stage::Component, broadcast.clone())),
+            find(&["--broadcast_adapter=http"], "Accept broadcast requests")
+        );
+        assert_eq!(
+            Some((Level::Info, Stage::Component, broadcast)),
+            find(&["--broadcast_adapter=http", "--broadcast_key=k"], "Accept broadcast requests")
+        );
+        let api = attrs(&[("context", "api")]);
+        assert_eq!(Some((Level::Warn, Stage::Api, api.clone())), find(&["--api_port=8091"], "Handle API requests"));
+        assert_eq!(Some((Level::Info, Stage::Api, api)), find(&["--secret=s"], "Handle API requests"));
+        assert_eq!(None, find(&[], "Handle API requests"), "no API without a port, a secret or the public mode");
+        assert_eq!(
+            Some((Level::Warn, Stage::Component, vec![])),
+            find(&["--rpc_concurrency=0"], crate::rpc::CONCURRENCY_REVERTED)
+        );
+        assert_eq!(None, find(&["--rpc_concurrency=0", "--rpc_impl=none"], crate::rpc::CONCURRENCY_REVERTED));
+        assert_eq!(
+            Some((Level::Warn, Stage::Component, attrs(&[("context", "ws")]))),
+            find(&["--enable_ws_compression"], crate::ws::COMPRESSION_NOT_SUPPORTED)
+        );
     }
 }

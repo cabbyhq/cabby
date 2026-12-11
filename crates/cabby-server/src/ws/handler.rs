@@ -65,7 +65,7 @@ pub fn websocket_handler(
 ) -> WebsocketHandler {
     if config.enable_compression {
         let log = Logger::default().with("context", "ws");
-        log.log(Level::Warn, "WebSocket compression is not supported; connections are not compressed", &[]);
+        log.log(Level::Warn, super::COMPRESSION_NOT_SUPPORTED, &[]);
     }
     WebsocketHandler {
         inner: Arc::new(Inner {

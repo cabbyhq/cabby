@@ -1518,7 +1518,7 @@ mod sqlite;
 
 pub use sqlite::{
     LOCK_TIMEOUT, LoadReport, NoopObserver, OpKind, Previous, QUEUE_CAPACITY, SHUTDOWN_BUDGET, SqliteBroker,
-    SqliteObserver, SqliteOptions,
+    SqliteObserver, SqliteOptions, journal_paths as sqlite_journal_paths, lock_path as sqlite_lock_path,
 };
 
 /// Broker without history, presence or session cache: every call goes straight

@@ -70,6 +70,17 @@ impl HttpConfig {
         !self.secret.is_empty() || !self.secret_base.is_empty()
     }
 
+    /// The startup record of the endpoint at `url`: whether broadcasts need
+    /// authorization and whether CORS is enabled.
+    pub(crate) fn startup_record(&self, url: &str) -> (Level, String) {
+        crate::server::endpoint_record(
+            &format!("Accept broadcast requests at {url}"),
+            self.is_secured(),
+            self.add_cors_headers,
+            OPEN_BROADCAST_ENDPOINT,
+        )
+    }
+
     /// The address the endpoint listens on: `host` when set, else the main
     /// server's `server_host` with a secret, else the loopback address only
     /// (D-211).
@@ -239,17 +250,6 @@ impl HttpBroadcaster {
         Ok(())
     }
 
-    /// The startup record of the endpoint at `url` (once prepared).
-    fn announcement(&self, url: &str) -> (Level, String) {
-        let prepared = self.inner.prepared.read().unwrap_or_else(|e| e.into_inner());
-        crate::server::endpoint_record(
-            &format!("Accept broadcast requests at {url}"),
-            !prepared.auth_header.is_empty(),
-            prepared.cors_hosts.is_some(),
-            OPEN_BROADCAST_ENDPOINT,
-        )
-    }
-
     /// Serves one request and returns the response status (upstream `Handler`).
     pub fn handle(&self, request: &HttpRequest) -> u16 {
         self.handle_full(request).status
@@ -356,16 +356,14 @@ impl Broadcaster for HttpBroadcaster {
     /// if needed (upstream `Start`). Bind errors are returned; `done` is unused
     /// since a listening server does not stop on its own.
     fn start(&self, _done: Sender<BroadcastError>) -> Result<(), BroadcastError> {
-        let (port, path, host, secured) = {
-            let conf = self.inner.conf.lock().unwrap_or_else(|e| e.into_inner());
-            let host = conf.listen_host(&http_server::current_defaults().host).to_owned();
-            (conf.port, conf.path.clone(), host, conf.is_secured())
-        };
+        let conf = self.inner.conf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (port, path, secured) = (conf.port, conf.path.clone(), conf.is_secured());
+        let host = conf.listen_host(&http_server::current_defaults().host).to_owned();
         let (server, own) = http_server::for_host_port(&host, &port.to_string()).map_err(|e| BroadcastError(e.0))?;
         self.prepare()?;
         server.setup_handler(&path, self.http_handler());
 
-        let (level, msg) = self.announcement(&format!("{}{path}", server.address()));
+        let (level, msg) = conf.startup_record(&format!("{}{path}", server.address()));
         log(level, &msg, &[]);
         // Only on a server of its own: on a shared one the host is the other
         // endpoint's, which --http_broadcast_host does not change.
@@ -879,9 +877,7 @@ mod tests {
             config.secret = secret.into();
             config.secret_base = secret_base.into();
             config.add_cors_headers = cors;
-            let broadcaster = HttpBroadcaster::new(Arc::new(Recorder::default()) as Arc<dyn Handler>, &config);
-            broadcaster.prepare().unwrap();
-            broadcaster.announcement("http://0.0.0.0:8090/_broadcast")
+            config.startup_record("http://0.0.0.0:8090/_broadcast")
         };
         assert_eq!(
             (

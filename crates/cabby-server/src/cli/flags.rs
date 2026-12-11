@@ -191,6 +191,8 @@ pub(crate) struct App {
     pub usage: String,
     /// A line printed after the options (empty: none).
     pub footer: String,
+    /// Subcommands (name, usage) the executable runs instead of the server.
+    pub commands: Vec<(String, String)>,
 }
 
 impl App {
@@ -205,6 +207,12 @@ impl App {
         }
         if !self.version.is_empty() {
             out.push_str(&format!("\n\nVERSION:\n   {}", self.version));
+        }
+        if !self.commands.is_empty() {
+            out.push_str("\n\nCOMMANDS:");
+            for (name, usage) in &self.commands {
+                out.push_str(&format!("\n   {name}\t{usage}"));
+            }
         }
 
         let categorized = visible.iter().any(|f| !f.category.is_empty());
@@ -541,9 +549,14 @@ pub(crate) fn apply_env(flags: &[Flag], env: &crate::config::EnvMap, state: &mut
 }
 
 /// Go `FlagSet.Parse` over `args` (without the program name), then urfave
-/// `normalizeFlags`. Parsing stops at the first non-flag argument; the remaining
-/// arguments are ignored (the application takes none).
-pub(crate) fn parse_args(flags: &[Flag], args: &[&str], parsed: &mut Parsed, state: &mut State) -> Result<(), String> {
+/// `normalizeFlags`. Parsing stops at the first non-flag argument; the
+/// arguments from there (after a `--`) are returned.
+pub(crate) fn parse_args<'a>(
+    flags: &[Flag],
+    args: &[&'a str],
+    parsed: &mut Parsed,
+    state: &mut State,
+) -> Result<Vec<&'a str>, String> {
     let mut visited: Vec<&str> = Vec::new();
     let mut rest = args;
 
@@ -556,7 +569,8 @@ pub(crate) fn parse_args(flags: &[Flag], args: &[&str], parsed: &mut Parsed, sta
         if b[1] == b'-' {
             minuses = 2;
             if b.len() == 2 {
-                break; // "--" terminates the flags
+                rest = tail; // "--" terminates the flags
+                break;
             }
         }
         let name = &s[minuses..];
@@ -625,7 +639,7 @@ pub(crate) fn parse_args(flags: &[Flag], args: &[&str], parsed: &mut Parsed, sta
         }
     }
 
-    Ok(())
+    Ok(rest.to_vec())
 }
 
 /// urfave `checkRequiredFlags`.

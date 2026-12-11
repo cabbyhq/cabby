@@ -30,8 +30,8 @@ pub use counter::{Counter, LabeledCounter};
 pub use custom_printer::RubyPrinter;
 pub use gauge::Gauge;
 pub use printer::BasePrinter;
-pub(crate) use printer::log;
 pub use printer::{LogFormat, discard_logs, format_tint, init_logger, install_logger, log_enabled, set_log_attrs};
+pub(crate) use printer::{log, log_settings};
 pub use statsd::StatsdWriter;
 
 /// Default rotation interval (seconds).
@@ -179,6 +179,21 @@ pub struct HttpEndpoint {
     pub dedicated_host: Option<String>,
 }
 
+impl HttpEndpoint {
+    /// Where `config` serves the Prometheus endpoint, with the main server
+    /// bound to `server_host`; `None` when it serves none.
+    pub fn for_config(config: &Config, server_host: &str) -> Option<Self> {
+        config.http_enabled().then(|| {
+            let dedicated = !config.host.is_empty() && config.host != server_host;
+            Self {
+                path: config.http.clone(),
+                port: config.port,
+                dedicated_host: dedicated.then(|| config.host.clone()),
+            }
+        })
+    }
+}
+
 type Registry<T> = ArcSwap<HashMap<String, Arc<T>>>;
 
 /// What the Prometheus endpoint reads (shared with the dedicated server task).
@@ -293,14 +308,7 @@ impl Metrics {
         if let Some(tags) = &config.tags {
             instance.default_tags(tags.clone());
         }
-        if config.http_enabled() {
-            let dedicated = !config.host.is_empty() && config.host != server_host;
-            instance.http = Some(HttpEndpoint {
-                path: config.http.clone(),
-                port: config.port,
-                dedicated_host: dedicated.then(|| config.host.clone()),
-            });
-        }
+        instance.http = HttpEndpoint::for_config(config, server_host);
         Ok(instance)
     }
 

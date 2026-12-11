@@ -39,6 +39,7 @@ use crate::{log_error, log_warn};
 use persister::{Persister, Timing};
 use queue::{WriteOp, WriteQueue};
 
+pub use files::{journal_paths, lock_path};
 pub use loader::{LoadReport, Previous};
 pub use queue::OpKind;
 

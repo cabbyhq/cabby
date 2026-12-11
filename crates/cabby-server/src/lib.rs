@@ -8,6 +8,8 @@ mod client_tls;
 pub mod config;
 pub mod ds;
 pub mod enats;
+#[cfg(unix)]
+mod file_access;
 pub mod healthcheck;
 mod http_client;
 pub mod metrics;

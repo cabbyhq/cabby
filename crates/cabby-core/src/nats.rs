@@ -103,6 +103,17 @@ pub fn servers_without_credentials(servers: &str) -> String {
     shown_servers(servers, |s| crate::utils::redact_refused_listed_url(s, &SERVER_SCHEMES))
 }
 
+/// The host (IPv6 without brackets) and port of each server of the
+/// comma-separated list as the client reads it (the default server for an
+/// empty list, the loopback address for a server without a host), without
+/// scheme or credentials; `None` for one that does not parse.
+pub fn server_endpoints(servers: &str) -> Vec<Option<(String, u16)>> {
+    client::configured_servers(servers)
+        .into_iter()
+        .map(|(server, _)| client::server_addr(server).ok().map(|a| (a.host().to_owned(), a.port())))
+        .collect()
+}
+
 /// The NATS client's default server URL (nats.go `DefaultURL`).
 pub const DEFAULT_URL: &str = "nats://127.0.0.1:4222";
 

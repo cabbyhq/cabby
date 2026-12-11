@@ -245,6 +245,15 @@ impl HttpService {
         Ok(Self { client, secret, breaker: Mutex::new(Breaker::new()) })
     }
 
+    /// Sends `HEAD` to the RPC URL on a connection opened as a call opens
+    /// one, and returns the status of the answer, within `timeout`: whether
+    /// the RPC application answers, without calling it (`cabby doctor`).
+    pub async fn probe(&self, timeout: Duration) -> Result<u16, String> {
+        tokio::time::timeout(timeout, self.client.probe())
+            .await
+            .unwrap_or_else(|_| Err(format!("no HTTP answer within {}", cabby_core::utils::go_duration(timeout))))
+    }
+
     fn breaker_open(&self) -> bool {
         lock(&self.breaker).current(Instant::now()) == CbState::Open
     }
@@ -528,6 +537,34 @@ mod tests {
         addr
     }
 
+    /// A probe sends `HEAD` to the RPC URL and returns the answer's status;
+    /// a closed port fails it with the dial error, a server that does not
+    /// answer within the limit fails it too.
+    #[tokio::test]
+    async fn a_probe_waits_for_an_http_answer() {
+        use tokio::io::AsyncReadExt as _;
+        let service = |addr| HttpService::new(&Config { host: format!("http://{addr}/_anycable"), ..Config::new() });
+        let answering = crate::http_client::dial_error_tests::serve_forever(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert_eq!(Ok(404), service(answering).unwrap().probe(Duration::from_secs(5)).await);
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let err = service(closed).unwrap().probe(Duration::from_secs(5)).await.expect_err("a closed port");
+        assert!(err.starts_with(&format!("dial tcp {closed}: ")), "{err}");
+
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = service(silent.local_addr().unwrap()).unwrap().probe(Duration::from_millis(300)).await;
+        assert_eq!(Err("no HTTP answer within 300ms".to_owned()), err);
+        // The probe that ran out of time closed its connection.
+        let (mut conn, _) = silent.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), conn.read_to_end(&mut buf)).await;
+        assert!(read.is_ok_and(|r| r.is_ok()), "the connection stays open");
+        assert!(buf.starts_with(b"HEAD /_anycable HTTP/1.1"), "{}", String::from_utf8_lossy(&buf));
+    }
+
     /// Pins D-209: an `https://` host follows `tls_verify` without
     /// `enable_tls`: with `tls_verify = false` a server whose certificate is
     /// not trusted is called; with the default, it is refused.
@@ -545,6 +582,22 @@ mod tests {
         assert_eq!(1, unverified.status);
         let err = call(true).await.expect_err("an untrusted certificate is refused by default");
         assert!(matches!(&err, ClientError::Status(s) if s.code == Code::Unauthenticated), "{err}");
+    }
+
+    /// A `/` in the password of an `https://` host ends its authority early:
+    /// the host and port read from it may be part of the password, so a
+    /// failed TLS handshake names neither.
+    #[tokio::test]
+    async fn a_failed_handshake_of_a_url_cut_short_names_no_host() {
+        let addr = serve_self_signed().await;
+        let config = Config { host: format!("https://localhost:{}/x@host/rpc", addr.port()), ..Config::new() };
+        let service = HttpService::new(&config).expect("a service");
+        let probed = service.probe(Duration::from_secs(5)).await.expect_err("an untrusted certificate");
+        assert!(probed.starts_with("tls: the handshake failed (if the URL's password"), "{probed}");
+        let err = service.perform::<protos::CommandResponse>(&Context::default(), "command", b"{}".to_vec()).await;
+        let err = err.expect_err("an untrusted certificate").to_string();
+        assert!(err.contains("tls: the handshake failed"), "{err}");
+        assert!(!err.contains("localhost") && !err.contains(&addr.port().to_string()), "{err}");
     }
 
     /// Pins D-209 for embedders: an `http://` host with TLS on is refused

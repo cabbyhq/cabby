@@ -566,6 +566,22 @@ pub fn migrate(config: &PostgresConfig) -> Result<(), PgError> {
     connect::block_on(async move { schema::prepare(&spec, &names, true, &[], &log).await })
 }
 
+/// Opens a connection for `config` as the adapters open one (`flag` names
+/// the adapter in errors) and runs `SELECT 1`, each within its time limit
+/// ([`connect::CONNECT_TIMEOUT`], [`connect::QUERY_TIMEOUT`]); for
+/// `cabby doctor`. Returns the server as texts show it.
+pub(crate) fn probe(config: &PostgresConfig, flag: &str) -> Result<String, PgError> {
+    let spec = connect::ConnectSpec::from_config(config, flag).map_err(PgError)?;
+    connect::block_on(async move {
+        let client = spec.connect("cabby doctor").await?;
+        tokio::time::timeout(connect::QUERY_TIMEOUT, client.simple_query("SELECT 1"))
+            .await
+            .map_err(|_| no_answer("SELECT 1", connect::QUERY_TIMEOUT, &spec.description))?
+            .map(|_| spec.description.clone())
+            .map_err(|e| PgError(format!("{}: {}", spec.description, spec.shown(limit_text(&e, &[])))))
+    })
+}
+
 /// The adapters' logger (`context=<context> provider=postgres`).
 pub(crate) fn logger(context: &str) -> cabby_core::logger::Logger {
     cabby_core::logger::Logger::default().with("context", context).with("provider", "postgres")

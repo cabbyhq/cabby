@@ -36,6 +36,9 @@ pub use tonic::Code;
 
 /// Comma-separated list of compatible RPC proto versions, sent as `protov` metadata.
 pub const PROTO_VERSIONS: &str = "v1";
+/// The startup warning for a concurrency that is not positive: the
+/// controller uses [`DEFAULT_RPC_CONCURRENCY`] instead.
+pub const CONCURRENCY_REVERTED: &str = "RPC concurrency must be positive, reverted to the default value";
 
 const RETRY_EXHAUSTED_INTERVAL_MS: u64 = 10;
 const RETRY_UNAVAILABLE_INTERVAL_MS: u64 = 100;
@@ -347,16 +350,10 @@ impl fmt::Debug for Controller {
 /// its last `@`; with user info and an `@` in its query, its query values are
 /// masked whole (D-093). Other `host:port` pairs are shown as given.
 pub(crate) fn logged_host(host: &str) -> String {
-    use cabby_core::utils::{listed_scheme_len, redact_refused_listed_url};
-    let schemes = &crate::http_client::SCHEMES;
-    let redacted = host.contains('@')
-        && (listed_scheme_len(host, schemes).is_none() || crate::http_client::may_hold_part_of_a_password(host));
-    let shown = if redacted {
-        redact_refused_listed_url(host, schemes)
-    } else if crate::http_client::query_values_masked(host) {
-        crate::http_client::with_masked_query(host)
-    } else {
-        host.to_owned()
+    let shown = match redacted_host(host) {
+        Some(redacted) => redacted,
+        None if crate::http_client::query_values_masked(host) => crate::http_client::with_masked_query(host),
+        None => host.to_owned(),
     };
     if !shown.contains("://") {
         return shown;
@@ -364,7 +361,21 @@ pub(crate) fn logged_host(host: &str) -> String {
     cabby_core::logger::LogValuer::log_value(&cabby_core::logger::filtered_url(&shown)).to_string()
 }
 
-fn millis(ms: i64) -> Duration {
+/// The RPC host redacted as in error texts, when it may hold part of a
+/// password (D-093): it has an `@` and may hold part of one after its user
+/// info, or no HTTP scheme (another scheme may be part of a password), or
+/// is a `host:port`. `None`: the host holds no part of a password outside
+/// its user info.
+pub(crate) fn redacted_host(host: &str) -> Option<String> {
+    use cabby_core::utils::{listed_scheme_len, redact_refused_listed_url};
+    let schemes = &crate::http_client::SCHEMES;
+    let redacted = host.contains('@')
+        && (listed_scheme_len(host, schemes).is_none() || crate::http_client::may_hold_part_of_a_password(host));
+    redacted.then(|| redact_refused_listed_url(host, schemes))
+}
+
+/// `ms` milliseconds; none when negative.
+pub(crate) fn millis(ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
@@ -383,7 +394,7 @@ impl Controller {
         if capacity <= 0 {
             capacity = DEFAULT_RPC_CONCURRENCY;
             // Upstream logs through the runner's logger here, without `context=rpc`.
-            crate::metrics::log(Level::Warn, "RPC concurrency must be positive, reverted to the default value", &[]);
+            crate::metrics::log(Level::Warn, CONCURRENCY_REVERTED, &[]);
         }
         let barrier = FixedSizeBarrier::new(capacity)?;
 

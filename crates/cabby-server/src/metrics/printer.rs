@@ -85,6 +85,17 @@ fn sync_level(l: &Logger) {
 /// go to stdout in `format` (`text` or `json`), with the same error texts for
 /// unknown values.
 pub fn init_logger(format: &str, level: &str) -> Result<(), MetricsError> {
+    let (format, min) = log_settings(format, level)?;
+    let mut l = logger().write().unwrap_or_else(|e| e.into_inner());
+    l.format = Some(format);
+    l.min = min;
+    l.discard = false;
+    sync_level(&l);
+    Ok(())
+}
+
+/// The log format and the least level logged, as [`init_logger`] reads them.
+pub(crate) fn log_settings(format: &str, level: &str) -> Result<(LogFormat, Level), MetricsError> {
     let min = match level {
         "debug" => Level::Debug,
         "info" => Level::Info,
@@ -103,12 +114,7 @@ pub fn init_logger(format: &str, level: &str) -> Result<(), MetricsError> {
             return Err(MetricsError(format!("unknown log format: {format}.\nAvaialable formats are: text, json")));
         }
     };
-    let mut l = logger().write().unwrap_or_else(|e| e.into_inner());
-    l.format = Some(format);
-    l.min = min;
-    l.discard = false;
-    sync_level(&l);
-    Ok(())
+    Ok((format, min))
 }
 
 /// Sets the attributes prepended to every record (upstream `slog.With(...)` on

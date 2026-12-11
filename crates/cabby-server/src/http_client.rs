@@ -449,14 +449,44 @@ impl HttpClient {
         }
     }
 
-    async fn connect(&self, path: &str) -> Result<SendRequest<Full<Bytes>>, HttpError> {
+    /// Sends `HEAD` for the base path on a new connection (TCP, and TLS for
+    /// `https`) and returns the status of the answer: whether an HTTP server
+    /// answers there (`cabby doctor`). Errors do not show the URL.
+    pub(crate) async fn probe(&self) -> Result<u16, String> {
+        let stream = self.dial().await.map_err(|(cause, _)| cause)?;
+        let (mut sender, conn) = http1::Builder::new()
+            .title_case_headers(true)
+            .handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| e.to_string())?;
+        let request = self.request(&Method::HEAD, "", &[], Bytes::new()).map_err(|_| "invalid request".to_owned())?;
+        let connection = tokio::spawn(conn);
+        let answered = sender.send_request(request).await.map(|r| r.status().as_u16()).map_err(|e| e.to_string());
+        connection.abort();
+        answered
+    }
+
+    /// A connection to the origin; on failure, why, and whether TLS failed.
+    /// When the URL may hold part of a password (D-093), the host and port
+    /// read from it may be part of it: the reason names neither, and tells
+    /// how to write such a password.
+    async fn dial(&self) -> Result<ClientStream, (String, bool)> {
         let o = &self.origin;
-        let stream = ClientStream::connect(&o.host, o.port, self.tls.as_ref()).await.map_err(|e| {
+        ClientStream::connect(&o.host, o.port, self.tls.as_ref()).await.map_err(|e| {
             let text = e.to_string();
             let tls = text.starts_with("tls:");
-            let cause = if tls { text } else { format!("dial tcp {}:{}: {}", o.host, o.port, go_dial_error(&e)) };
-            self.error(path, &cause, tls)
-        })?;
+            let reason = match (tls, o.hidden) {
+                (true, false) => text,
+                (true, true) => format!("tls: the handshake failed{CUT_SHORT_HINT}"),
+                (false, false) => format!("dial tcp {}:{}: {}", o.host, o.port, go_dial_error(&e)),
+                (false, true) => format!("dial tcp: {}{CUT_SHORT_HINT}", go_dial_error(&e)),
+            };
+            (reason, tls)
+        })
+    }
+
+    async fn connect(&self, path: &str) -> Result<SendRequest<Full<Bytes>>, HttpError> {
+        let stream = self.dial().await.map_err(|(cause, tls)| self.error(path, &cause, tls))?;
         let (sender, conn) = http1::Builder::new()
             .title_case_headers(true)
             .handshake(TokioIo::new(stream))
@@ -500,6 +530,9 @@ async fn reap(pool: Weak<Mutex<Pool>>, timeout: Duration) {
         tokio::time::sleep_until(next).await;
     }
 }
+
+/// Ends the connection errors of a URL that may hold part of a password.
+const CUT_SHORT_HINT: &str = " (if the URL's password holds a `/`, `?` or `#`, percent-encode them: %2F, %3F, %23)";
 
 /// Go's text of a failed TCP connect (`connect: connection refused`): the
 /// syscall name and the lowercase errno string, without Rust's `(os error N)`.
@@ -666,6 +699,21 @@ pub(crate) mod dial_error_tests {
         let err = client.post("connect", &[], bytes::Bytes::new()).await.unwrap_err();
         assert_no_credentials("the request error", &err.message);
         assert_no_credentials("the request error's Debug", &format!("{err:?}"));
+    }
+
+    /// A `/`, `?` or `#` in a password ends the authority early: the host
+    /// and port read from the URL may be part of the password, so the dial
+    /// and TLS errors of a request name neither.
+    #[tokio::test]
+    async fn dial_errors_of_a_url_cut_short_name_no_host() {
+        let limit = std::time::Duration::from_secs(5);
+        for raw in ["http://127.0.0.1:1/Zp9L@host/rpc", "https://127.0.0.1:1#Zp9L@host/rpc"] {
+            let origin = super::Origin::parse(raw).unwrap();
+            let client = super::HttpClient::new(origin, None, 1, limit, Some(limit));
+            let err = client.post("connect", &[], bytes::Bytes::new()).await.unwrap_err().message;
+            assert!(err.contains("dial tcp: ") && err.contains("percent-encode them"), "{raw}: {err}");
+            assert!(!err.contains("127.0.0.1:1") && !err.contains("Zp9L"), "{raw}: {err}");
+        }
     }
 
     /// A server answering every request on every connection with `response`.

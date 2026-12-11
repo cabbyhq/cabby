@@ -69,6 +69,10 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 /// `ANYCABLE_*` name; a test checks that each one is named here.
 const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
+/// The `doctor` subcommand in `--help` (run by the `cabby` executable).
+const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
+(cabby doctor [global options]); exits 1 if a check fails";
+
 const SERVER: &str = "SERVER:";
 const SSL: &str = "SSL:";
 const BROADCAST: &str = "BROADCASTING:";
@@ -140,6 +144,20 @@ pub fn parse_tags(s: &str) -> Result<std::collections::HashMap<String, String>, 
         .collect()
 }
 
+/// The error for an argument after the flags: a subcommand takes none, and
+/// comes before the flags (other arguments are ignored, as upstream ignores
+/// them).
+fn misplaced_argument(app: &App, command: Option<&str>, rest: &[&str]) -> Option<String> {
+    let first = *rest.first()?;
+    match command {
+        Some(name) => Some(format!("unexpected argument {}: {} {name} [global options]", go_quote(first), app.name)),
+        None if app.commands.iter().any(|(name, _)| name == first) => {
+            Some(format!("put {first} first: {} {first} [global options]", app.name))
+        }
+        None => None,
+    }
+}
+
 /// Builds the configuration from command-line `args` (`args[0]` is the program
 /// name), configuration files and `env` (upstream `NewConfigFromCLI`). Usage,
 /// version, `--print-config` output and deprecation warnings go to stdout.
@@ -179,7 +197,6 @@ pub fn new_config_from_cli_with(
     if let Some(path) = &discovered {
         flag_args.extend(["--config-path", path.as_str()]);
     }
-    flag_args.extend(args.iter().skip(1));
 
     let mut state = State { c: Config::new(), ..Default::default() };
     let mut flags = definitions(&state.c);
@@ -190,11 +207,16 @@ pub fn new_config_from_cli_with(
         version: crate::version::label(),
         usage: "Cabby, a real-time server for Rails and beyond".to_owned(),
         footer: ENV_FOOTER.to_owned(),
+        commands: vec![("doctor".to_owned(), DOCTOR_USAGE.to_owned())],
     };
 
     for opt in opts {
         match opt {
-            CliOption::Name(name) => app.name = name,
+            // An embedding application's executable runs no `cabby` subcommand.
+            CliOption::Name(name) => {
+                app.name = name;
+                app.commands.clear();
+            }
             CliOption::Version(version) => app.version = version,
             CliOption::UsageHeader(usage) => app.usage = usage,
             CliOption::CustomOptions(custom) => flags.extend(custom.into_iter().map(|f| Flag {
@@ -203,6 +225,10 @@ pub fn new_config_from_cli_with(
             })),
         }
     }
+
+    // A subcommand comes first (`cabby doctor [global options]`).
+    let command = args.get(1).copied().filter(|a| app.commands.iter().any(|(name, _)| name == a));
+    flag_args.extend(args.iter().skip(if command.is_some() { 2 } else { 1 }));
 
     // urfave App.Setup
     if app.name.is_empty() {
@@ -236,8 +262,12 @@ pub fn new_config_from_cli_with(
         Ok(parsed) => parsed,
         Err(err) => return usage_error(&mut emit, err),
     };
-    if let Err(err) = flags::parse_args(&flags, &flag_args, &mut parsed, &mut state) {
-        return usage_error(&mut emit, err);
+    let rest = match flags::parse_args(&flags, &flag_args, &mut parsed, &mut state) {
+        Ok(rest) => rest,
+        Err(err) => return usage_error(&mut emit, err),
+    };
+    if let Some(err) = misplaced_argument(&app, command, &rest) {
+        return Err(CliError(err));
     }
     let non_flag_conflicts = NON_FLAG_ENV
         .iter()
@@ -1783,11 +1813,49 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("\n   SERVER:\n\n"), "{out}");
+        assert!(out.contains("\n\nCOMMANDS:\n   doctor  check the configuration and the services it uses"), "{out}");
         assert!(!out.to_lowercase().contains("anycable-go"), "{out}");
         let (res, _) = run(&["-h", "--help"], &[]);
         assert_eq!(res.unwrap_err().0, "Cannot use two forms of the same flag: h help");
         let (_, out) = run(&["--turbo_rails_key=k"], &[]);
         assert!(out.contains("and will be removed in a future release of Cabby.\n"), "{out}");
+    }
+
+    /// The help of an embedding application's executable, named with
+    /// `CliOption::Name`, lists no `cabby` subcommand.
+    #[test]
+    fn an_embedder_help_lists_no_subcommand() {
+        let mut out = Vec::new();
+        let options = vec![CliOption::Name("myapp".into())];
+        let res = new_config_from_cli_to(&["myapp", "--help"], &EnvMap::new(), options, &mut out);
+        assert!(res.unwrap().1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("NAME:\n   myapp - "), "{out}");
+        assert!(!out.contains("COMMANDS:"), "{out}");
+    }
+
+    /// Pins D-221: a subcommand comes first and takes no arguments; elsewhere its name
+    /// is an error, other arguments after the flags are ignored, and an
+    /// embedding application has no subcommand.
+    #[test]
+    fn deviation_d221_a_subcommand_comes_first_and_takes_no_arguments() {
+        let parse = |args: &[&str], opts| new_config_from_cli_to(args, &EnvMap::new(), opts, &mut Vec::new());
+        let doctor = parse(&["cabby", "doctor", "--ignore-config-path", "--port=1"], vec![]).unwrap();
+        assert_eq!((1, false), (doctor.0.server.port, doctor.1));
+        for (args, error) in [
+            (&["cabby", "--ignore-config-path", "doctor"][..], "put doctor first: cabby doctor [global options]"),
+            (&["cabby", "--port=1", "doctor", "--port=2"][..], "put doctor first: cabby doctor [global options]"),
+            (
+                &["cabby", "doctor", "--port=1", "extra", "--port=2"][..],
+                "unexpected argument \"extra\": cabby doctor [global options]",
+            ),
+            (&["cabby", "doctor", "--", "doctor"][..], "unexpected argument \"doctor\": cabby doctor [global options]"),
+        ] {
+            assert_eq!(error, parse(args, vec![]).unwrap_err().0, "{args:?}");
+        }
+        assert!(parse(&["cabby", "--ignore-config-path", "extra"], vec![]).is_ok(), "other arguments are ignored");
+        let embedder = parse(&["myapp", "--ignore-config-path", "doctor"], vec![CliOption::Name("myapp".into())]);
+        assert!(embedder.is_ok(), "an embedder has no subcommand");
     }
 
     #[test]

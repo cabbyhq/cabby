@@ -822,6 +822,13 @@ fn join_host_port(host: &str, port: &str) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
+/// The address a server on `host` and `port` announces: `http://host:port`,
+/// or `https://` with TLS.
+pub(crate) fn address(secured: bool, host: &str, port: &str) -> String {
+    let scheme = if secured { "https://" } else { "http://" };
+    format!("{scheme}{}", join_host_port(host, port))
+}
+
 impl HttpServer {
     /// Upstream `NewServer(host, port, ssl, maxConn)`: TLS when `ssl` has both a
     /// certificate and a key.
@@ -950,8 +957,7 @@ impl HttpServer {
 
     /// `scheme://host:port` as configured (upstream `Address`).
     pub fn address(&self) -> String {
-        let scheme = if self.tls.is_some() { "https://" } else { "http://" };
-        format!("{scheme}{}", self.addr)
+        address(self.tls.is_some(), &self.host, &self.port)
     }
 
     /// Whether the server uses TLS.
@@ -1220,6 +1226,12 @@ fn bound_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
     socket.set_reuse_address(true)?;
     socket.bind(&addr.into())?;
     Ok(socket)
+}
+
+/// Loads the certificate and key as a server with `ssl` does when it is
+/// made, and drops them.
+pub(crate) fn check_tls(ssl: &SslConfig) -> Result<(), ServerError> {
+    load_tls(ssl).map(drop)
 }
 
 fn load_tls(ssl: &SslConfig) -> Result<TlsAcceptor, ServerError> {

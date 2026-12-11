@@ -27,8 +27,15 @@ pub(super) fn sibling(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-pub(super) fn lock_path(db: &Path) -> PathBuf {
+/// The broker's lock file, next to the database path as given.
+pub fn lock_path(db: &Path) -> PathBuf {
     sibling(db, ".lock")
+}
+
+/// SQLite's write-ahead log and shared memory, next to the database file
+/// (SQLite follows a link to it).
+pub fn journal_paths(db: &Path) -> [PathBuf; 2] {
+    [sibling(db, "-wal"), sibling(db, "-shm")]
 }
 
 /// Creates the database's parent directory, and missing ancestors, with mode

@@ -101,7 +101,7 @@ pub const ATTEMPTS_EXCEEDED: &str = "failed to reconnect to NATS: attempts excee
 /// The URLs of the comma-separated server list, each with how errors and logs
 /// show it ([`super::listed_servers`]); [`DEFAULT_URL`] when the list has none
 /// (nats.go connects to its `DefaultURL` then).
-fn configured_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
+pub(super) fn configured_servers(servers: &str) -> Vec<(&str, Option<Shown>)> {
     let configured: Vec<_> = super::listed_servers(servers).into_iter().filter(|(s, _)| !s.is_empty()).collect();
     if configured.is_empty() { vec![(DEFAULT_URL, None)] } else { configured }
 }
@@ -138,7 +138,7 @@ pub fn server_addrs(servers: &str) -> Result<Vec<ServerAddr>, NatsError> {
 
 /// A URL of the server list as the client reads it: `nats://` when it has no
 /// scheme, the loopback address when it has no host ([`with_local_host`]).
-fn server_addr(server: &str) -> std::io::Result<ServerAddr> {
+pub(super) fn server_addr(server: &str) -> std::io::Result<ServerAddr> {
     with_local_host(server).parse()
 }
 
@@ -288,7 +288,7 @@ async fn connect_watched(
     let delay_log = log.clone();
     let events = ConnectionEvents { log, servers: config.servers.clone(), client: Arc::clone(&client_slot), catch_up };
     let disconnected = Arc::new(AtomicBool::new(false));
-    let mut options = ConnectOptions::new()
+    let options = ConnectOptions::new()
         .retry_on_initial_connect()
         .max_reconnects(max_reconnects(config.max_reconnect_attempts))
         .reconnect_delay_callback(move |attempt| {
@@ -303,13 +303,37 @@ async fn connect_watched(
             events.on_event(&event, &disconnected);
             std::future::ready(())
         });
-    if config.dont_randomize_servers {
-        options = options.retain_servers_order();
-    }
-    options = with_url_credentials(options, &config.servers);
-    let client = Arc::new(options.connect(addrs).await.map_err(|e| NatsError(e.to_string()))?);
+    let client = Arc::new(server_options(options, config).connect(addrs).await.map_err(|e| NatsError(e.to_string()))?);
     let _ = client_slot.set(Arc::downgrade(&client));
     Ok(client)
+}
+
+/// `options` with the server order and the credentials of `config`.
+fn server_options(options: ConnectOptions, config: &NatsConfig) -> ConnectOptions {
+    let options = if config.dont_randomize_servers { options.retain_servers_order() } else { options };
+    with_url_credentials(options, &config.servers)
+}
+
+/// How long [`probe`] waits for a server (async-nats' default connection
+/// timeout).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connects to a server of `config` as [`connect`] does (the same URLs,
+/// credentials and order) but once, without retrying, and waits for the
+/// server's answer to a `PING`; the connection is closed after. Everything
+/// takes at most `timeout`.
+pub async fn probe(config: &NatsConfig, timeout: Duration) -> Result<(), NatsError> {
+    let addrs = server_addrs(&config.servers)?;
+    let options = server_options(ConnectOptions::new().connection_timeout(timeout), config);
+    let no_answer = || NatsError(format!("no answer within {}", go_duration(timeout)));
+    let round_trip = async {
+        let client = options.connect(addrs).await.map_err(|e| match e.kind() {
+            async_nats::ConnectErrorKind::TimedOut => no_answer(),
+            _ => NatsError(e.to_string()),
+        })?;
+        client.flush().await.map_err(|e| NatsError(e.to_string()))
+    };
+    tokio::time::timeout(timeout, round_trip).await.unwrap_or_else(|_| Err(no_answer()))
 }
 
 /// How often a client that servers refuse for its credentials logs it.
@@ -1170,6 +1194,23 @@ mod tests {
             let _ = closed_tx.send(());
         });
         (port, connected, closed)
+    }
+
+    /// A probe connects once and closes its connection after the server's
+    /// `PONG`; a closed port fails it at once, without retrying.
+    #[test]
+    fn a_probe_connects_once_and_closes() {
+        let (port, connected, closed) = one_client_server();
+        let config = NatsConfig { servers: format!("nats://127.0.0.1:{port}"), ..NatsConfig::new() };
+        assert_eq!(Ok(()), block_on(async move { probe(&config, PROBE_TIMEOUT).await }));
+        connected.recv_timeout(Duration::from_secs(1)).expect("the probe got its PONG");
+        assert_eq!(Ok(()), closed.recv_timeout(Duration::from_secs(5)), "the connection is closed");
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = NatsConfig { servers: format!("nats://127.0.0.1:{port}"), ..NatsConfig::new() };
+        let started = Instant::now();
+        assert!(block_on(async move { probe(&config, PROBE_TIMEOUT).await }).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     /// Dropping the last handle of a connected client, without draining it,

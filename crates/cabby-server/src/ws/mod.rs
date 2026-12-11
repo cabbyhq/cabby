@@ -83,6 +83,10 @@ pub(crate) fn default_max_pending_size() -> u64 {
     DEFAULT_MAX_PENDING_SIZE
 }
 
+/// The startup warning for `enable_compression`, which is accepted but not
+/// negotiated.
+pub const COMPRESSION_NOT_SUPPORTED: &str = "WebSocket compression is not supported; connections are not compressed";
+
 /// WebSocket connection settings (upstream `ws.Config`, TOML table `[ws]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
@@ -92,6 +96,8 @@ pub struct Config {
     pub max_message_size: i64,
     pub write_timeout: i64,
     pub max_pending_size: u64,
+    /// Accepted but not negotiated: each handler built with it warns
+    /// ([`COMPRESSION_NOT_SUPPORTED`]).
     pub enable_compression: bool,
     /// Not part of the TOML section (upstream tag `toml:"-"`).
     pub allowed_origins: String,

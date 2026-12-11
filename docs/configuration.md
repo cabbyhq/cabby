@@ -28,6 +28,13 @@ pub/sub and broadcasts) off, logs a warning and starts: each Machine then runs a
 alone without the warning, or `--presets=none` to turn the preset off. `--presets=fly` or
 `--embed_nats` without `nats-server` stops the server (deviation D-139).
 
+## Checking a configuration
+
+`cabby doctor [flags]` reads the configuration as the server does, checks each service it uses
+(RPC, Redis, PostgreSQL, NATS, the SQLite path) and prints the startup warnings, without starting
+the server. `doctor` comes before the flags. It exits with 1 if a check fails. See
+[`doctor.md`](doctor.md).
+
 ## Configuration file
 
 `--config-path <file>` names the file. Without it, Cabby loads the first of these that exists:

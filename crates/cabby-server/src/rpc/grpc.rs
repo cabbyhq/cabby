@@ -123,6 +123,13 @@ fn system_resolver() -> Resolver {
 /// take (or its backoff, if longer); then it has failed.
 const MIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The HTTP/2 client connection preface, then an empty SETTINGS frame
+/// (RFC 9113, section 3.4).
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+
+/// The type of a SETTINGS frame, the first frame an HTTP/2 server sends.
+const HTTP2_SETTINGS: u8 = 0x4;
+
 /// How long reconnecting pauses after a panic.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -363,6 +370,47 @@ impl GrpcClient {
                 stop: CancellationToken::new(),
             }),
         })
+    }
+
+    /// Opens a connection to each configured backend as the client does
+    /// (TCP and TLS, its name resolved as a connection attempt resolves it),
+    /// sends the HTTP/2 preface and waits for the server's SETTINGS frame,
+    /// then closes it: whether the RPC application can be reached, without
+    /// calling it (`cabby doctor`). Every backend answers within `limit`, or
+    /// the probe fails.
+    pub async fn probe(&self, limit: Duration) -> Result<(), String> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tower::ServiceExt as _;
+
+        let inner = &self.inner;
+        let deadline = tokio::time::Instant::now() + limit;
+        for t in &inner.targets {
+            let s = inner.subchannel(t, None);
+            let connector = Inner::connector(&s, &Arc::new(State::default()), &inner.tls);
+            let answered = async {
+                let mut conn = connector.oneshot(http::Uri::from_static("http://probe")).await?.into_inner();
+                conn.write_all(HTTP2_PREFACE).await?;
+                let mut header = [0; 9];
+                conn.read_exact(&mut header).await?;
+                if header[3] == HTTP2_SETTINGS {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "the server does not speak HTTP/2"))
+                }
+            };
+            match tokio::time::timeout_at(deadline, answered).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(format!("{} closed the connection without an HTTP/2 answer", s.authority));
+                }
+                Ok(Err(e)) => return Err(e.to_string()),
+                Err(_) => {
+                    let limit = cabby_core::utils::go_duration(limit);
+                    return Err(format!("no HTTP/2 answer from {} within {limit}", s.authority));
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn stub(&self) -> Result<Stub<Channel>, ClientError> {
@@ -829,6 +877,58 @@ mod tests {
             let addr = *current.lock().expect("lock");
             Box::pin(async move { Ok(vec![addr]) })
         })
+    }
+
+    /// A listener that answers each connection with an HTTP/2 SETTINGS frame
+    /// (`answer`) or with nothing, keeping it open; and how many it accepted.
+    fn answering(listener: TcpListener, answer: &'static [u8]) -> Backend {
+        use tokio::io::AsyncWriteExt as _;
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        let task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Ok((mut c, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = c.write_all(answer).await;
+                conns.push(c);
+            }
+        });
+        Backend { addr, accepts, task }
+    }
+
+    /// A probe opens a connection to each backend and waits for its HTTP/2
+    /// SETTINGS frame; a closed port fails it with the dial error, a server
+    /// that does not answer within the limit or answers something else
+    /// fails it too.
+    #[tokio::test]
+    async fn a_probe_waits_for_every_backend_to_answer_in_http2() {
+        const SETTINGS: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+        let limit = Duration::from_secs(5);
+        let bind = || async { TcpListener::bind("127.0.0.1:0").await.expect("bind") };
+        let (a, b) = (answering(bind().await, SETTINGS), answering(bind().await, SETTINGS));
+        let probe = |host: String, limit| async move {
+            GrpcClient::new(&Config { host, ..Config::new() }).expect("client").probe(limit).await
+        };
+        assert_eq!(Ok(()), probe(format!("grpc-list://{},{}", a.addr, b.addr), limit).await);
+        for backend in [&a, &b] {
+            assert_eq!(1, backend.accepts.load(Ordering::SeqCst), "{}", backend.addr);
+        }
+
+        let closed = bind().await.local_addr().expect("addr");
+        let err = probe(format!("grpc-list://{},{closed}", a.addr), limit).await.expect_err("a closed port");
+        assert!(err.contains(&format!("dial tcp {closed}: ")), "{err}");
+        assert_eq!(1, err.matches("dial tcp").count(), "each cause once: {err}");
+
+        let silent = backend().await;
+        let started = std::time::Instant::now();
+        let err = probe(silent.addr.to_string(), Duration::from_millis(300)).await.expect_err("no answer");
+        assert_eq!(format!("no HTTP/2 answer from {} within 300ms", silent.addr), err);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+        let http1 = answering(bind().await, b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        let err = probe(http1.addr.to_string(), limit).await.expect_err("HTTP/1.1");
+        assert_eq!("the server does not speak HTTP/2", err);
     }
 
     /// H1 (independent review): when the backend

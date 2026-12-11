@@ -17,6 +17,20 @@ Differences from the AnyCable Go server are listed by ID in
   alert rules (RPC errors, broker reconnect loops and errors, failed remote disconnect writes,
   disconnect spikes, clients dropping to zero), with unit tests. CI checks them with `promtool` and
   checks that every metric they use is exported and that every exported metric is documented.
+- `cabby doctor [flags]` reads the configuration as the server does (flags, variables, the
+  configuration file, presets), runs the checks the server runs before it starts (adapters, log
+  and metrics settings, TLS certificate, Postgres names, disconnect rate), checks each service it
+  uses and prints the startup warnings, without starting the server: the RPC application (gRPC:
+  each backend's HTTP/2 answer within 5 s; HTTP: the status of a `HEAD` within the request
+  timeout, a 5xx status failing; no call), Redis (single, Sentinel or Cluster, `PING`),
+  PostgreSQL (`SELECT 1`), NATS (`PING`; servers that are the embedded server are not probed, but
+  their credentials are read), the embedded NATS settings and its `nats-server` executable, and
+  the SQLite database path (the file and its journal and lock files readable and writable, the
+  directories they go in writable, a link followed as SQLite follows it; `:memory:` fails). One
+  line per check (`ok` or `fail` with the reason; no credentials, the RPC host without its
+  query), then a `warn` line for each warning the server logs at startup; exit code 1 when a
+  check fails. The checks run at the same time. `doctor` comes first; `--help` lists it
+  ([`docs/doctor.md`](docs/doctor.md)).
 - [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
   `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
   gets no reply; unsubscribing leaves a presence channel at once, disconnecting after
@@ -102,6 +116,20 @@ Differences from the AnyCable Go server are listed by ID in
   `presence = false` under `[streams]`, so that either loads back.
   Affected: servers with `--streams_presence=false` whose clients use presence on public streams;
   remove the setting (presence is on by default) to keep it (D-219).
+- Settings the server refuses when it builds its parts stop it before it starts anything, with
+  their error and without the start-up lines: an unsupported `--broker`, `--pubsub` or
+  `--broadcast_adapter` name, `--broker=sqlite` without a path, a `--disconnect_rate` out of
+  range, a `--postgres_schema`, `--postgres_table_prefix` or `--postgres_channel` that is not a
+  valid name (with a Postgres adapter), and an `--ssl_cert` and `--ssl_key` that can't be loaded
+  (deviation D-222).
+- `doctor` comes first: after a flag (`cabby --config-path=cabby.toml doctor`, also
+  `cabby --help doctor`) it is an error, `put doctor first` (deviation D-221).
+- With Pusher enabled, the warning that WebSocket compression is not supported is logged once.
+- Errors of HTTP RPC calls to a `--rpc_host` URL whose password holds a `/`, `?` or `#` name no
+  host or port in their connection reasons (`dial tcp: …`, `tls: the handshake failed`), and say
+  to percent-encode those characters.
+- The embedded NATS server's `nats-server` is looked up on `PATH` among the files this process's
+  user may run.
 - **Breaking:** credentials in a `--nats_servers` URL that can't be read, an escape that isn't one
   (`%zz`), escapes that don't decode to UTF-8 text, a tab or a line break, stop the start, with an
   error that names the server without them. Before, credentials were ignored, and such a URL

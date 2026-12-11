@@ -85,7 +85,8 @@ and [building from source](docs/development.md#build-from-source).
 - **Security and operations:** JWT, signed streams, presence, [Prometheus metrics](docs/metrics.md)
   with a [Grafana dashboard and alert rules](docs/monitoring/README.md)
 
-Configuration: [`docs/configuration.md`](docs/configuration.md). Pusher clients:
+Configuration: [`docs/configuration.md`](docs/configuration.md); check one, and the services it
+uses, with [`cabby doctor`](docs/doctor.md). Pusher clients:
 [`docs/pusher.md`](docs/pusher.md). Compatibility and migrating from
 AnyCable: [`docs/compatibility.md`](docs/compatibility.md). Building and testing:
 [`docs/development.md`](docs/development.md). Third-party licenses:

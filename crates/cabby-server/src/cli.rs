@@ -7,6 +7,7 @@ use cabby_core::common::{Controller, RemoteCommandMessage, StreamMessage};
 use crate::config::Config;
 
 mod adapters;
+mod doctor;
 mod drain;
 mod flags;
 #[cfg(test)]
@@ -22,6 +23,7 @@ mod session_options;
 mod signals;
 mod sqlite;
 
+pub use doctor::doctor;
 pub use options::{ConfigSearch, new_config_from_cli, new_config_from_cli_to, new_config_from_cli_with, parse_tags};
 pub use runner::{Embedded, Runner};
 pub use session_options::{

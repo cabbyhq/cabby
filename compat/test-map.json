@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 461
+      "cases": 467
     },
     "translation": {
       "reviewed": 919,
@@ -29120,6 +29120,60 @@
       "relation": "regression",
       "links": [
         "ef995afb:node/broker_integration_test.go#TestIntegrationHistory_Memory/Subscribe_+_History"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::doctor::a_service_that_never_answers_fails_at_its_limit",
+      "relation": "regression",
+      "links": [
+        "ef995afb:cli/cli_test.go#TestCliConfig"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::doctor::an_unreachable_service_fails_its_check_alone",
+      "relation": "regression",
+      "links": [
+        "ef995afb:cli/cli_test.go#TestCliConfig"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::doctor::doctor_passes_against_the_configured_services",
+      "relation": "regression",
+      "links": [
+        "ef995afb:cli/cli_test.go#TestCliConfig"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::doctor::doctor_prints_the_warnings_the_server_logs",
+      "relation": "regression",
+      "links": [
+        "ef995afb:cli/cli_test.go#TestCliConfig"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::doctor::startup_warnings_are_printed_and_do_not_fail_doctor",
+      "relation": "regression",
+      "links": [
+        "ef995afb:cli/cli_test.go#TestCliConfig"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::doctor::the_server_logs_its_startup_records_in_order",
+      "relation": "regression",
+      "links": [
+        "ef995afb:cli/cli_test.go#TestCliConfig"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"

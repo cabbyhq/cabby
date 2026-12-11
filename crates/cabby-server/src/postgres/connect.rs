@@ -657,6 +657,13 @@ impl ConnectSpec {
         self.open(app, Some(sink)).await
     }
 
+    /// An error text of the server as texts show it: with what it quotes
+    /// left out when the description is hidden, as a quoted user or database
+    /// may be part of the password (D-210).
+    pub(crate) fn shown(&self, text: String) -> String {
+        if self.hidden { sanitize(&text) } else { text }
+    }
+
     async fn open(&self, app: &str, sink: Option<Arc<dyn ListenSink>>) -> Result<(Client, Ended), PgError> {
         let mut config = self.config.clone();
         config.application_name(truncate(app, super::MAX_IDENTIFIER));
@@ -671,8 +678,7 @@ impl ConnectSpec {
                 PgError(format!("timed out after {} connecting to {}", seconds(CONNECT_TIMEOUT), self.description))
             })?
             .map_err(|e| {
-                let error = if self.hidden { sanitize(&error_text(&e)) } else { error_text(&e) };
-                PgError(format!("failed to connect to {}: {error}", self.description))
+                PgError(format!("failed to connect to {}: {}", self.description, self.shown(error_text(&e))))
             })?;
         let ended = Ended::default();
         let end = ended.clone();

@@ -13,7 +13,7 @@ mod response_writer;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use http_server::{STALL_WRITE_TIMEOUTS, SocketReads};
+pub(crate) use http_server::{STALL_WRITE_TIMEOUTS, SocketReads, address, check_tls};
 #[cfg(test)]
 pub(crate) use http_server::{STREAM_SEND_BUFFER, SendBuffer, TestConn};
 pub use mounts::{api_handler, metrics_handler};

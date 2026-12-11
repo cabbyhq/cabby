@@ -206,13 +206,11 @@ impl Config {
     }
 
     /// Whether the server takes clients without credentials on an address
-    /// that other hosts may reach (not a loopback one).
-    fn takes_anonymous_clients_from_other_hosts(&self) -> bool {
-        !matches!(required_credentials(&self.service_addr), Ok(Some(_)))
-            && parse_host_port(&self.service_addr).is_ok_and(|(host, _)| {
-                !(host.eq_ignore_ascii_case("localhost")
-                    || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
-            })
+    /// that other hosts may reach (not a loopback one). Credentials that
+    /// can't be read stop its start instead.
+    pub(crate) fn takes_anonymous_clients_from_other_hosts(&self) -> bool {
+        matches!(required_credentials(&self.service_addr), Ok(None))
+            && parse_host_port(&self.service_addr).is_ok_and(|(host, _)| !is_loopback_host(&host))
     }
 
     pub fn to_toml(&self) -> String {
@@ -288,6 +286,11 @@ const SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `shutdown` (and the watchdog) waits for a graceful exit before
 /// killing the server.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The warning when the server takes clients without credentials on an
+/// address that is not a loopback one (D-217).
+pub const ANONYMOUS_CLIENTS_FROM_OTHER_HOSTS: &str = "the embedded NATS server takes clients without credentials on an \
+address other hosts may reach; put a token in --enats_addr (nats://<token>@host:port) for clients to present";
 const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// `host` and `port` of a `scheme://[user@]host:port` address (upstream
@@ -314,11 +317,17 @@ pub(crate) fn parse_host_port(addr: &str) -> Result<(String, Option<u16>), Enats
     Ok((host.to_owned(), port))
 }
 
+/// Whether `host` names the loopback interface: `localhost` (any case) or a
+/// loopback address.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// The host this process connects to for a server listening on `host`: a
 /// server listening on every interface (an empty host, nats-server's default,
 /// or an unspecified address: `0.0.0.0`, `::`, `0:0::0`) is reached on the
 /// loopback address.
-fn connect_host(host: &str) -> &str {
+pub(crate) fn connect_host(host: &str) -> &str {
     match host.parse::<std::net::IpAddr>() {
         _ if host.is_empty() => "127.0.0.1",
         Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => "127.0.0.1",
@@ -642,16 +651,29 @@ pub fn server_binary_found() -> bool {
     bin.is_absolute() || find_executable(&bin, std::env::var_os("PATH").as_deref()).is_some()
 }
 
+/// The `nats-server` executable [`Service::start`] would run
+/// ([`server_binary`]), checked: an executable file at the path a variable
+/// of [`SERVER_BINARY_ENV`] names or next to the running executable, or one
+/// on `PATH`.
+pub fn server_executable() -> Option<PathBuf> {
+    let bin = server_binary();
+    if bin.components().count() > 1 {
+        is_executable(&bin).then_some(bin)
+    } else {
+        find_executable(&bin, std::env::var_os("PATH").as_deref())
+    }
+}
+
 /// The first executable file named `name` in the directories of `path` (a
 /// `PATH` value), as a command without a slash is looked up.
 fn find_executable(name: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     std::env::split_paths(path?).map(|dir| dir.join(name)).find(|p| is_executable(p))
 }
 
+/// A file this process's effective user may run.
 #[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    p.is_file() && crate::file_access::may_access(p, rustix::fs::Access::EXEC_OK)
 }
 
 #[cfg(not(unix))]
@@ -962,11 +984,7 @@ impl Service {
         }
         self.watch();
         if self.config.takes_anonymous_clients_from_other_hosts() {
-            log_warn!(
-                self.log,
-                "the embedded NATS server takes clients without credentials on an address other hosts may reach; \
-                 put a token in --enats_addr (nats://<token>@host:port) for clients to present"
-            );
+            log_warn!(self.log, ANONYMOUS_CLIENTS_FROM_OTHER_HOSTS);
         }
         // Upstream waits for JetStream in the background (`go WaitJetStreamReady`),
         // only logging the outcome.
@@ -1448,8 +1466,8 @@ mod tests {
         assert_eq!(configured_server_binary(env(&[])), None);
     }
 
-    /// D-139: the `PATH` lookup finds the first executable `nats-server` and
-    /// skips a file of that name that can't be run.
+    /// D-139: the `PATH` lookup finds the first `nats-server` this process
+    /// may run and skips a file of that name that it can't run.
     #[test]
     fn path_lookup_finds_an_executable_nats_server() {
         use std::os::unix::fs::PermissionsExt;
@@ -1473,6 +1491,11 @@ mod tests {
         assert_eq!(find_executable(name, Some(&path(&[&empty, &plain]))), None);
         assert_eq!(find_executable(name, Some(&path(&[&root.join("missing")]))), None);
         assert_eq!(find_executable(name, None), None);
+        // Executable by others, not by its owner, which this process is.
+        if !rustix::process::geteuid().is_root() {
+            std::fs::set_permissions(plain.join("nats-server"), std::fs::Permissions::from_mode(0o611)).unwrap();
+            assert_eq!(find_executable(name, Some(&path(&[&plain, &runnable]))), Some(runnable.join("nats-server")));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1858,14 +1881,20 @@ mod tests {
             "nats://[::]:4222",
             "nats://10.0.0.5:4222",
             "nats://fly-local-6pn:4222",
-            "nats://@0.0.0.0:4222",
-            "nats://:pw@0.0.0.0:4222",
         ] {
             assert!(open(addr), "{addr}");
         }
-        for addr in
-            ["nats://127.0.0.1:4222", "nats://localhost:4222", "nats://[::1]:4222", "nats://s3cr3t@0.0.0.0:4222"]
-        {
+        // Credentials, or credentials that can't be read, which stop the
+        // start before the warning.
+        for addr in [
+            "nats://127.0.0.1:4222",
+            "nats://localhost:4222",
+            "nats://LocalHost:4222",
+            "nats://[::1]:4222",
+            "nats://s3cr3t@0.0.0.0:4222",
+            "nats://@0.0.0.0:4222",
+            "nats://:pw@0.0.0.0:4222",
+        ] {
             assert!(!open(addr), "{addr}");
         }
     }

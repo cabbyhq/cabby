@@ -20,6 +20,9 @@ fn main() -> ExitCode {
     let env: EnvMap = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
         .collect();
+    // `cabby doctor [global options]`: the configuration as the server reads
+    // it, checked instead of served (the parser takes the subcommand first).
+    let doctor = args.get(1) == Some(&"doctor");
 
     let config = match cli::new_config_from_cli(&args, &env, vec![]) {
         Err(err) => {
@@ -30,6 +33,11 @@ fn main() -> ExitCode {
         Ok((_, true)) => return ExitCode::SUCCESS,
         Ok((config, false)) => config,
     };
+    if doctor {
+        // Not locked while the checks run: they may log.
+        let passed = cli::doctor(config, &env, &mut std::io::stdout());
+        return if passed { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
 
     match cli::run(config) {
         Ok(()) => ExitCode::SUCCESS,
