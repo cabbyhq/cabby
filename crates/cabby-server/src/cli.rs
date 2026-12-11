@@ -122,6 +122,12 @@ pub trait BroadcastHandler: Send + Sync {
 pub trait Broadcaster: Shutdownable {
     fn start(&self) -> Result<(), CliError>;
     fn is_fanout(&self) -> bool;
+    /// Whether it is the HTTP broadcast endpoint, which listens for requests
+    /// (Cabby): on a port of its own it stops with the other listeners,
+    /// before the node (D-201).
+    fn is_http_endpoint(&self) -> bool {
+        false
+    }
 }
 
 /// Upstream `pubsub.Handler`: receives messages from the pub/sub subscriber.

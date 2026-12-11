@@ -473,7 +473,8 @@ impl Runner {
 
     /// Puts `before` (the delay and the drain), then the shutdown of the main
     /// server, then those of the API and Pusher API servers on their own
-    /// ports, ahead of the other steps: we MUST first stop accepting new
+    /// ports, ahead of the other steps (the first of which stops the HTTP
+    /// broadcast endpoint on a port of its own, see [`Runner::build_node`]): we MUST first stop accepting new
     /// connections and requests, then gracefully disconnect active clients,
     /// so that no request reaches a node or a broker being shut down.
     fn stop_listeners_first(&mut self, before: Arc<dyn Shutdownable>, main: Arc<HttpServer>) {
@@ -561,7 +562,12 @@ impl Runner {
         subscriber.runner.start().map_err(|e| decorate(e, "failed to start subscriber"))?;
         runner_broker.start().map_err(|e| decorate(e, "failed to start broker"))?;
 
+        // The HTTP broadcast endpoint on a port of its own stops before the
+        // node, as the other listeners do (D-201); on a shared port, with the
+        // server it shares.
+        let mut listener_steps: Vec<Arc<dyn Shutdownable>> = Vec::new();
         if let Some(source) = self.broadcasters_factory.take() {
+            let mut own_http_port = false;
             if self.config.broadcasts("http") {
                 let metrics_port = shared_metrics_endpoint(&self.metrics).map(|e| e.port);
                 match http_broadcast_listener(&self.config, metrics_port) {
@@ -575,7 +581,10 @@ impl Runner {
                         server::for_port(&self.config.http_broadcast.port.to_string())
                             .map_err(|e| decorate(e, "failed to initialize the HTTP broadcast server"))?;
                     }
-                    BroadcastListener::Own(host) => self.config.http_broadcast.host = host,
+                    BroadcastListener::Own(host) => {
+                        self.config.http_broadcast.host = host;
+                        own_http_port = true;
+                    }
                 }
             }
             let handler = Arc::new(NodeHandler(node.clone()));
@@ -586,7 +595,11 @@ impl Runner {
             .map_err(|e| decorate(e, "couldn't configure broadcasters"))?;
             for broadcaster in broadcasters {
                 broadcaster.start().map_err(|e| decorate(e, "failed to start broadcaster"))?;
-                node_shutdownables.push(broadcaster);
+                if own_http_port && broadcaster.is_http_endpoint() {
+                    listener_steps.push(broadcaster);
+                } else {
+                    node_shutdownables.push(broadcaster);
+                }
             }
         }
 
@@ -599,7 +612,10 @@ impl Runner {
 
         // Shared services, such as embedded NATS, must outlive the components using them.
         node_shutdownables.append(&mut self.shutdownables);
-        self.shutdownables = node_shutdownables;
+        // Listeners first, also when embedded; `serve` puts the main server
+        // and the API servers ahead of them (`stop_listeners_first`).
+        listener_steps.append(&mut node_shutdownables);
+        self.shutdownables = listener_steps;
 
         self.announce_go_pools();
         self.node = Some(node.clone());
@@ -882,7 +898,8 @@ impl Runner {
                 ),
                 other => return Err(illegal_argument(&format!("Unsupported broadcast adapter: {other}"))),
             };
-            out.push(Arc::new(CoreBroadcaster { inner, events: self.events.clone() }));
+            let http_endpoint = adapter == "http";
+            out.push(Arc::new(CoreBroadcaster { inner, events: self.events.clone(), http_endpoint }));
         }
         Ok(out)
     }
@@ -1786,47 +1803,74 @@ mod tests {
         assert!(metrics_server.stopped(), "the metrics server is shut down");
     }
 
-    /// Pins D-201: the servers of the API and the Pusher API on their own
-    /// ports stop right after the main server, before the node and the
-    /// broker: no request reaches a node being shut down. Before, they
-    /// stopped after the broker and pub/sub.
+    /// Pins D-201: the servers of the API, the Pusher API and the HTTP
+    /// broadcast endpoint on their own ports stop right after the main
+    /// server, before the node and the broker: no request reaches a node
+    /// being shut down. Before, they stopped after the node (the broadcast
+    /// endpoint) or after the broker and pub/sub (the API servers). Embedded
+    /// (no main server), the broadcast endpoint's step is the first.
     #[test]
     fn deviation_d201_the_api_servers_stop_before_the_node() {
         let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let (main_port, api_port, pusher_port) = (free_port(), free_port(), free_port());
-        let c = cli_config(&[
-            "cabby",
-            "--host=127.0.0.1",
-            &format!("--port={main_port}"),
-            &format!("--api_port={api_port}"),
-            "--pusher_app_id=a",
-            "--pusher_app_key=k",
-            "--pusher_secret=s",
-            &format!("--pusher_api_port={pusher_port}"),
-        ]);
-        let options = vec![
-            RunnerOption::Name("Cabby".into()),
-            RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(NullController)))),
-            RunnerOption::DefaultBroker,
-            RunnerOption::DefaultSubscriber,
+        let accepts = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        let options = || {
+            vec![
+                RunnerOption::Name("Cabby".into()),
+                RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(NullController)))),
+                RunnerOption::DefaultBroker,
+                RunnerOption::DefaultSubscriber,
+                RunnerOption::DefaultBroadcaster,
+            ]
+        };
+        let broadcasts = |port: u16| ["--broadcast_adapter=http".to_owned(), format!("--http_broadcast_port={port}")];
+
+        let (main_port, api_port, pusher_port, broadcast_port) = (free_port(), free_port(), free_port(), free_port());
+        let mut args = vec![
+            "cabby".to_owned(),
+            "--host=127.0.0.1".to_owned(),
+            format!("--port={main_port}"),
+            format!("--api_port={api_port}"),
+            "--pusher_app_id=a".to_owned(),
+            "--pusher_app_key=k".to_owned(),
+            "--pusher_secret=s".to_owned(),
+            format!("--pusher_api_port={pusher_port}"),
         ];
-        let mut runner = Runner::new(c, options).expect("a runner");
+        args.extend(broadcasts(broadcast_port));
+        let mut runner =
+            Runner::new(cli_config(&args.iter().map(String::as_str).collect::<Vec<_>>()), options()).expect("a runner");
         let node = runner.build_node().expect("the node starts");
         let main = server::for_port(&main_port.to_string()).expect("the main server");
         runner.mount_pusher(&node, &main).expect("the Pusher API server starts");
         runner.start_api_server(&node).expect("the API server starts");
         runner.stop_listeners_first(Arc::new(ShutdownFn(|| Ok(()))), main);
 
-        let accepts = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
-        assert!(accepts(api_port) && accepts(pusher_port), "both listen");
+        let listeners =
+            [(api_port, "the API"), (pusher_port, "the Pusher API"), (broadcast_port, "the HTTP broadcast")];
+        for (port, what) in listeners {
+            assert!(accepts(port), "{what} server listens");
+        }
         for step in runner.shutdownables() {
             if node.is_shutting_down() {
-                assert!(!accepts(api_port), "the API server stopped before the node");
-                assert!(!accepts(pusher_port), "the Pusher API server stopped before the node");
+                for (port, what) in listeners {
+                    assert!(!accepts(port), "{what} server stopped before the node");
+                }
             }
             step.shutdown().expect("a shutdown step");
         }
         assert!(node.is_shutting_down());
+
+        let broadcast_port = free_port();
+        let args: Vec<String> = ["cabby".to_owned()].into_iter().chain(broadcasts(broadcast_port)).collect();
+        let mut embedded =
+            Runner::new(cli_config(&args.iter().map(String::as_str).collect::<Vec<_>>()), options()).expect("a runner");
+        embedded.run_node().expect("the node starts");
+        assert!(accepts(broadcast_port), "the HTTP broadcast server listens");
+        let steps = embedded.shutdownables();
+        steps[0].shutdown().expect("the first step");
+        assert!(!accepts(broadcast_port), "the first step stops the HTTP broadcast server");
+        for step in &steps[1..] {
+            step.shutdown().expect("a shutdown step");
+        }
     }
 
     /// An embedded start that fails after the SQLite broker opened its file

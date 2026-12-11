@@ -385,6 +385,8 @@ impl core_broker::Broker for NodeBroker {
 pub(super) struct CoreBroadcaster {
     pub(super) inner: Arc<dyn core_broadcast::Broadcaster>,
     pub(super) events: Events,
+    /// The HTTP broadcast endpoint (see [`Broadcaster::is_http_endpoint`]).
+    pub(super) http_endpoint: bool,
 }
 
 impl Shutdownable for CoreBroadcaster {
@@ -401,6 +403,10 @@ impl Broadcaster for CoreBroadcaster {
 
     fn is_fanout(&self) -> bool {
         self.inner.is_fanout()
+    }
+
+    fn is_http_endpoint(&self) -> bool {
+        self.http_endpoint
     }
 }
 
