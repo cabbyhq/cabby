@@ -1065,10 +1065,6 @@ impl Node {
         lock(&self.lifecycle).closed
     }
 
-    pub fn admit_new_client(&self) -> bool {
-        true
-    }
-
     /// [`Node::handle_broadcast`] of the JSON of `msg`, without writing and
     /// parsing it: a message with a stream is what that JSON decodes to; one
     /// without goes the JSON way (it is not a stream message).

@@ -8,7 +8,7 @@ use std::time::Duration;
 use cabby_core::logger::{Attr, Level, LogValue};
 
 use crate::config::Config;
-use crate::node::{Connection, DisconnectReason, Node, Session, SessionOption, ping_interval_from_seconds};
+use crate::node::{Connection, Node, Session, SessionOption, ping_interval_from_seconds};
 use crate::server::{DefaultHeadersExtractor, RequestInfo};
 use crate::ws::{self, SessionCallback, SessionHandler, WsConnection};
 
@@ -135,12 +135,6 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
     let settings = SessionSettings::new(c);
     let metrics = node.instrumenter();
     let handler: SessionHandler = Arc::new(move |conn: WsConnection, info: RequestInfo, callback: SessionCallback| {
-        if !node.admit_new_client() {
-            DisconnectReason::MaxConn.count(node.instrumenter().as_ref());
-            ws::close_without_waiting(&conn, ws::CLOSE_TRY_AGAIN_LATER, "Try again later");
-            return Ok(());
-        }
-
         let mut opts = Vec::from(settings.ws.session_options());
         opts.extend(settings.protocol_options(conn.subprotocol()));
         opts.extend(SessionSettings::params_options(&info));
@@ -278,6 +272,12 @@ mod tests {
         /// behind the WebSocket endpoint at `/cable`, which allows the origin
         /// `allowed.test` only.
         fn served(status: Status) -> (Arc<Node>, Arc<Metrics>, Arc<HttpServer>, SocketAddr) {
+            served_with(status, 0)
+        }
+
+        /// [`served`] on a server that holds at most `max_conn` connections
+        /// (0: no cap).
+        fn served_with(status: Status, max_conn: usize) -> (Arc<Node>, Arc<Metrics>, Arc<HttpServer>, SocketAddr) {
             let metrics = Arc::new(Metrics::new(Vec::new(), 0));
             let node = Node::new(
                 crate::node::Config::new(),
@@ -290,7 +290,7 @@ mod tests {
             node.start().expect("node");
             let mut c = Config::new();
             c.ws.allowed_origins = "allowed.test".into();
-            let server = HttpServer::new("127.0.0.1", "0", None, 0).expect("server");
+            let server = HttpServer::new("127.0.0.1", "0", None, max_conn).expect("server");
             server.setup_handler("/cable", default_websocket_handler(node.clone(), &c));
             let addr = start(&server);
             (node, metrics, server, addr)
@@ -299,6 +299,13 @@ mod tests {
         /// A connection upgraded with `origin`, and the handshake's status.
         fn upgrade(addr: SocketAddr, origin: &str) -> (std::net::TcpStream, u16) {
             let mut stream = connect(addr);
+            ask_upgrade(&mut stream, addr, origin);
+            let status = read_response(&mut stream).status;
+            (stream, status)
+        }
+
+        /// Sends the WebSocket upgrade request with `origin` on `stream`.
+        fn ask_upgrade(stream: &mut std::net::TcpStream, addr: SocketAddr, origin: &str) {
             write!(
                 stream,
                 "GET /cable HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -306,8 +313,27 @@ mod tests {
                  Sec-WebSocket-Protocol: actioncable-v1-json\r\nOrigin: {origin}\r\n\r\n"
             )
             .unwrap();
-            let status = read_response(&mut stream).status;
-            (stream, status)
+        }
+
+        /// Pins D-199: with `--max_conn`, a client over the cap waits for a
+        /// free slot, then connects: it is not refused, and no `max_conn`
+        /// disconnect is counted.
+        #[test]
+        fn deviation_d199_a_client_over_max_conn_waits() {
+            let (_node, metrics, server, addr) = served_with(Status::Success, 1);
+            let (first, status) = upgrade(addr, "http://allowed.test");
+            assert_eq!(101, status);
+            let mut second = connect(addr);
+            ask_upgrade(&mut second, addr, "http://allowed.test");
+            second.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let mut byte = [0u8; 1];
+            let waited = second.read(&mut byte).expect_err("no answer while the slot is taken");
+            assert!(matches!(waited.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut), "{waited}");
+            second.set_read_timeout(None).unwrap();
+            drop(first);
+            assert_eq!(101, read_response(&mut second).status);
+            assert_counted(&metrics, None);
+            server.shutdown();
         }
 
         /// Pins D-199: a handshake from an origin that is not allowed counts

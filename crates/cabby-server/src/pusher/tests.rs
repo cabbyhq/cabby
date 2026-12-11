@@ -1173,7 +1173,7 @@ fn deviation_d199_origin() {
         Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))) => assert_eq!(403, resp.status()),
         other => panic!("refused with 403, got {:?}", other.map(|(_, resp)| resp.status())),
     }
-    crate::node::test_support::assert_counted(&app.metrics, Some(DisconnectReason::Origin));
+    crate::node::test_support::assert_counted(&app.metrics, Some(crate::node::DisconnectReason::Origin));
 }
 
 // --- D-204: cache channels ---
