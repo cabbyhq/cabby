@@ -275,6 +275,8 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
+- gRPC RPC over TLS (`--rpc_enable_tls`) sends its requests with the `https` scheme. Before, they
+  named `http`, which a gRPC server or proxy that checks the scheme refuses.
 - StatsD default tags (`--metrics_tags`) holding a character that the `--statsd_tags_format`
   uses to end a tag, the tags or the line (`|`, a line break, the tag separator; with `influxdb`
   and `graphite` also `:`, a space and `=`) are sent with that character as `_`. Before, it was

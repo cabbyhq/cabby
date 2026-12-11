@@ -541,8 +541,11 @@ impl Inner {
         }
     }
 
+    /// The endpoint of `s`: its URI gives requests their `:scheme`, `https`
+    /// over TLS (the connector does the TLS), and their `:authority`.
     fn endpoint(&self, s: &Subchannel) -> Endpoint {
-        Endpoint::from_shared(format!("http://{}", s.authority))
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        Endpoint::from_shared(format!("{scheme}://{}", s.authority))
             .unwrap_or_else(|_| Endpoint::from_static("http://localhost"))
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_while_idle(true)
@@ -1090,6 +1093,26 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(500), listener.accept()).await.is_err());
         client.close();
         new.task.abort();
+    }
+
+    /// Requests over TLS name the `https` scheme (`:scheme` of HTTP/2,
+    /// from the endpoint's URI); plaintext ones `http`.
+    #[tokio::test]
+    async fn requests_over_tls_name_the_https_scheme() {
+        let addr: SocketAddr = "127.0.0.1:50051".parse().unwrap();
+        for (enable_tls, scheme) in [(true, "https"), (false, "http")] {
+            let config = Config { host: "rpc.test:50051".into(), enable_tls, tls_verify: false, ..Config::default() };
+            let client = client_with(
+                &config,
+                counting_resolver(&Arc::new(Mutex::new(addr)), &Arc::default()),
+                Reconnect::default(),
+            );
+            let sub = client.inner.subchannel(&client.inner.targets[0], Some(addr));
+            let endpoint = client.inner.endpoint(&sub);
+            assert_eq!(Some(scheme), endpoint.uri().scheme_str(), "TLS {enable_tls}");
+            assert_eq!(Some("rpc.test:50051"), endpoint.uri().authority().map(|a| a.as_str()));
+            client.close();
+        }
     }
 
     /// TLS to a backend that accepts connections and never answers, with
