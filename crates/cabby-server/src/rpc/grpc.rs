@@ -541,15 +541,18 @@ impl Inner {
         }
     }
 
-    /// The endpoint of `s`: its URI gives requests their `:scheme`, `https`
-    /// over TLS (the connector does the TLS), and their `:authority`.
+    /// The endpoint of `s`. Its URI stays `http://`, so that tonic leaves the
+    /// connection to our connector (which does the TLS) whatever its
+    /// features; requests take their `:scheme` and `:authority` from its
+    /// origin, `https://` over TLS.
     fn endpoint(&self, s: &Subchannel) -> Endpoint {
-        let scheme = if self.tls.is_some() { "https" } else { "http" };
-        Endpoint::from_shared(format!("{scheme}://{}", s.authority))
-            .unwrap_or_else(|_| Endpoint::from_static("http://localhost"))
-            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-            .keep_alive_while_idle(true)
-            .tcp_nodelay(true)
+        let endpoint = Endpoint::from_shared(format!("http://{}", s.authority))
+            .unwrap_or_else(|_| Endpoint::from_static("http://localhost"));
+        let endpoint = match self.tls.as_ref().and_then(|_| format!("https://{}", s.authority).parse().ok()) {
+            Some(origin) => endpoint.origin(origin),
+            None => endpoint,
+        };
+        endpoint.http2_keep_alive_interval(KEEPALIVE_INTERVAL).keep_alive_while_idle(true).tcp_nodelay(true)
     }
 
     /// Opens connections to `s`, and keeps track of their state.
@@ -1095,24 +1098,102 @@ mod tests {
         new.task.abort();
     }
 
-    /// Requests over TLS name the `https` scheme (`:scheme` of HTTP/2,
-    /// from the endpoint's URI); plaintext ones `http`.
+    /// A TLS backend (the certificate of `tests/fixtures`, ALPN `h2`) that
+    /// reads the HTTP/2 connection preface and frames up to the first
+    /// HEADERS frame, and yields the `:scheme` of its static-table index
+    /// (`http` 6, `https` 7), the second field of the block after `:method`
+    /// (the h2 crate writes the pseudo-headers first, method then scheme).
+    async fn scheme_backend() -> (SocketAddr, tokio::task::JoinHandle<String>) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fixture = |name: &str| format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let certs = CertificateDer::pem_file_iter(fixture("server.crt")).unwrap().collect::<Result<Vec<_>, _>>();
+        let key = PrivateKeyDer::from_pem_file(fixture("server.key")).unwrap();
+        let mut config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(certs.unwrap(), key)
+                .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (found, mut schemes) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            // Every connection the client opens; the first request decides.
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, found) = (acceptor.clone(), found.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    let mut preface = [0u8; 24];
+                    if tls.read_exact(&mut preface).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", &preface);
+                    // An empty SETTINGS frame, then the ACK of the client's.
+                    let _ = tls.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0]).await;
+                    loop {
+                        let mut head = [0u8; 9];
+                        if tls.read_exact(&mut head).await.is_err() {
+                            return;
+                        }
+                        let len = usize::from(head[0]) << 16 | usize::from(head[1]) << 8 | usize::from(head[2]);
+                        let mut payload = vec![0u8; len];
+                        tls.read_exact(&mut payload).await.expect("a frame payload");
+                        if head[3] != 1 {
+                            continue;
+                        }
+                        let (flags, mut block) = (head[4], &payload[..]);
+                        if flags & 0x8 != 0 {
+                            block = &block[1..block.len() - usize::from(block[0])];
+                        }
+                        if flags & 0x20 != 0 {
+                            block = &block[5..];
+                        }
+                        assert_eq!(0x83, block[0], "`:method POST` first: {block:02x?}");
+                        let _ = found.send(match block[1] {
+                            0x86 => "http".to_owned(),
+                            0x87 => "https".to_owned(),
+                            other => format!("not indexed: {other:#04x}"),
+                        });
+                        // Held open: the request gets no answer.
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let first = tokio::spawn(async move {
+            let scheme = schemes.recv().await.expect("a request");
+            task.abort();
+            scheme
+        });
+        (addr, first)
+    }
+
+    /// Requests over TLS name the `https` scheme (HTTP/2 `:scheme`): the
+    /// endpoint's URI is `http://`, its origin `https://`. Plaintext
+    /// endpoints have no other origin.
     #[tokio::test]
     async fn requests_over_tls_name_the_https_scheme() {
-        let addr: SocketAddr = "127.0.0.1:50051".parse().unwrap();
-        for (enable_tls, scheme) in [(true, "https"), (false, "http")] {
-            let config = Config { host: "rpc.test:50051".into(), enable_tls, tls_verify: false, ..Config::default() };
-            let client = client_with(
-                &config,
-                counting_resolver(&Arc::new(Mutex::new(addr)), &Arc::default()),
-                Reconnect::default(),
-            );
-            let sub = client.inner.subchannel(&client.inner.targets[0], Some(addr));
-            let endpoint = client.inner.endpoint(&sub);
-            assert_eq!(Some(scheme), endpoint.uri().scheme_str(), "TLS {enable_tls}");
-            assert_eq!(Some("rpc.test:50051"), endpoint.uri().authority().map(|a| a.as_str()));
-            client.close();
-        }
+        let (addr, scheme) = scheme_backend().await;
+        let config = Config { host: "rpc.test:50051".into(), enable_tls: true, tls_verify: false, ..Config::default() };
+        let resolver = counting_resolver(&Arc::new(Mutex::new(addr)), &Arc::default());
+        let client = client_with(&config, resolver, Reconnect::default());
+        let calling = tokio::spawn({
+            let client = GrpcClient { inner: Arc::clone(&client.inner) };
+            async move { client.connect(&Context::default(), protos::ConnectionRequest::default()).await }
+        });
+        assert_eq!(
+            "https",
+            tokio::time::timeout(Duration::from_secs(10), scheme).await.expect("in time").expect("the backend")
+        );
+        let sub = client.inner.subchannel(&client.inner.targets[0], Some(addr));
+        assert_eq!(Some("http"), client.inner.endpoint(&sub).uri().scheme_str());
+        calling.abort();
+        client.close();
     }
 
     /// TLS to a backend that accepts connections and never answers, with
