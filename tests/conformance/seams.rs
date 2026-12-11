@@ -5,8 +5,8 @@
 //! window with a dedicated API port and the health probe (D-201); the origin
 //! policy on SSE, SSE batches and Durable Streams, and CORS preflights
 //! (D-207, D-208). Every case checks that the server logged no panic. The
-//! quick ones (limits, origins) repeat their load after a warm-up and check
-//! that the server's memory and threads did not grow meanwhile.
+//! quick ones (limits, origins) repeat their load and check that, once the
+//! server has warmed up, its memory and threads do not grow.
 //! Cabby only: the Go arm is not observable.
 
 use std::net::SocketAddr;
@@ -42,8 +42,13 @@ struct Usage {
     threads: usize,
 }
 
+/// How often a case runs its load before the server counts as warmed up:
+/// the allocator keeps some of what it frees until its pools settle.
+const WARM_UP: usize = 50;
 /// How often a case repeats its load after the warm-up.
 const REPEATS: usize = 100;
+/// How often (in rounds) the server's footprint is sampled, for the report.
+const SAMPLE_EVERY: usize = 25;
 /// More memory than after the warm-up the repeated load may leave behind.
 const RSS_SLACK_KIB: u64 = 8 * 1024;
 /// More threads than after the warm-up the repeated load may leave behind.
@@ -72,21 +77,28 @@ impl Usage {
     }
 }
 
-/// Runs `load` once to warm `sut` up, then [`REPEATS`] times more, and
-/// asserts that the server then holds no more than after the warm-up, plus
-/// the slack (waiting up to 15 s, past the 10 s a blocking pool keeps an
-/// idle worker).
+/// Runs `load` [`WARM_UP`] times to warm `sut` up, then [`REPEATS`] times
+/// more, and asserts that the server then holds no more than after the
+/// warm-up, plus the slack (waiting up to 15 s, past the 10 s a blocking pool
+/// keeps an idle worker). A failure shows the footprint every
+/// [`SAMPLE_EVERY`] rounds.
 fn assert_no_growth(sut: &Sut, mut load: impl FnMut()) {
-    load();
-    let warm = Usage::of(sut.process.pid());
-    (0..REPEATS).for_each(|_| load());
+    let pid = sut.process.pid();
+    let mut samples = vec![(0, Usage::of(pid))];
+    for round in 1..=WARM_UP + REPEATS {
+        load();
+        if round == WARM_UP || round % SAMPLE_EVERY == 0 {
+            samples.push((round, Usage::of(pid)));
+        }
+    }
+    let warm = samples.iter().find(|(round, _)| *round == WARM_UP).expect("the warm-up's sample").1;
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let now = Usage::of(sut.process.pid());
+        let now = Usage::of(pid);
         if now.rss_kib <= warm.rss_kib + RSS_SLACK_KIB && now.threads <= warm.threads + THREAD_SLACK {
             return;
         }
-        assert!(Instant::now() < deadline, "the server holds {now:?} after {REPEATS} repeats, {warm:?} before");
+        assert!(Instant::now() < deadline, "the server holds {now:?} after the repeats; by round: {samples:?}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -140,7 +152,7 @@ fn sse_events(stream: &mut EventStream) -> Vec<(String, Value)> {
 
 /// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_with_multiple_subscriptions
 /// regression-for: encoders/json_test.go#TestJSONEncoder/.Decode
-/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. 100 more rounds of the same leave the server's memory and threads where they were.
+/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. After 50 more rounds of the same to warm the server up, 100 more leave its memory and threads where they were.
 /// note: not_observable on Go: per-connection limits are Cabby deviations.
 #[test]
 fn limits_bound_sse_batches_and_deep_pings() {
@@ -468,7 +480,7 @@ const DISALLOWED: &str = "https://other.example.net";
 /// regression-for: sse/handler_test.go#TestSSEHandler/headers_+_CORS
 /// regression-for: ds/handler_test.go#TestDSHandler_GET
 /// regression-for: ws/handler_test.go#TestCheckOrigin
-/// note: Deviations D-207 and D-208 on one server with `--allowed_origins=app.example.com`, SSE and Durable Streams: a disallowed `Origin` is answered `403` with no body on SSE `GET`, SSE `POST /events` (a `text/plain` batch), Durable Streams `GET` and `HEAD`, as a WebSocket upgrade is, each counted in `disconnects_total{reason="origin"}` and `rejected_clients_total`; so is a request without `Origin` marked `Sec-Fetch-Site: cross-site`, while one with neither header is served. A preflight from the allowed origin gets `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` and each endpoint's methods and headers (Durable Streams: `X-Signed`, `If-None-Match` and its exposed headers too); a preflight from a disallowed origin is answered `200` without them. 100 more rounds after the first leave the server's memory and threads where they were.
+/// note: Deviations D-207 and D-208 on one server with `--allowed_origins=app.example.com`, SSE and Durable Streams: a disallowed `Origin` is answered `403` with no body on SSE `GET`, SSE `POST /events` (a `text/plain` batch), Durable Streams `GET` and `HEAD`, as a WebSocket upgrade is, each counted in `disconnects_total{reason="origin"}` and `rejected_clients_total`; so is a request without `Origin` marked `Sec-Fetch-Site: cross-site`, while one with neither header is served. A preflight from the allowed origin gets `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials: true` and each endpoint's methods and headers (Durable Streams: `X-Signed`, `If-None-Match` and its exposed headers too); a preflight from a disallowed origin is answered `200` without them. After 50 rounds to warm the server up, 100 more leave its memory and threads where they were.
 /// note: not_observable on Go: the origin checks of SSE and Durable Streams are Cabby deviations.
 #[test]
 fn origins_on_sse_batches_durable_streams_and_preflights() {
