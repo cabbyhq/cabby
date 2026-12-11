@@ -408,13 +408,13 @@ sessions go with the server.
   counts these refusals. The SQLite broker reads its remote disconnects from the file when it
   starts: one kept with something other than a time refuses every restore of its identifiers, as a
   remote disconnect (logged at start), and a file it cannot read stops the start.
-- A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker
-  before the endpoint answers 201. A write that fails is made once more; when that fails too, it
-  is counted in `failed_revocation_writes_total` (the server's own writes, as it handles the command and
-  after a cache write that raced with it, count apart), delivered all the same, and the endpoint
-  answers 503: the sessions are disconnected now, every server records the disconnect
-  and writes it again, but it is not kept across restarts. A server that restarts before one of
-  those writes succeeds restores the sessions again.
+- A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker before
+  the endpoint answers 201. A write that fails is made once more; when that fails too, it is counted
+  in `failed_revocation_writes_total` (the server's own writes, as it handles the command and after
+  a cache write that raced with it, count apart), delivered all the same, and the endpoint answers
+  503: the sessions are disconnected now, every server records the disconnect and writes it again,
+  but it is not kept across restarts. A server that restarts before one of those writes succeeds
+  restores the sessions again.
 - A remote disconnect that arrives through a broadcast adapter (Redis, Redis Streams, NATS,
   Postgres) is written by every server that handles it: the server queues the write, then
   disconnects the sessions. The write keeps the later time, so the repeats are harmless. These

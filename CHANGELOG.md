@@ -112,8 +112,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 - The help texts of `sqlite_dropped_total` and its per-kind counters name every drop they count:
   queue overflow, writes that arrive once the writer has stopped (shutdown or a panic), writes still
-  queued after a writer panic, and a final write that did not finish; `sqlite_dropped_session_commit_total` counts
-  session deletes too ([`docs/metrics.md`](docs/metrics.md)).
+  queued after a writer panic, and a final write that did not finish;
+  `sqlite_dropped_session_commit_total` counts session deletes too
+  ([`docs/metrics.md`](docs/metrics.md)).
 - `--help` describes `--print-config` as `Print configuration, secrets included, and exit`: the
   printed file holds the secrets as set, so that it loads back
   ([`docs/configuration.md`](docs/configuration.md#configuration-file)).
