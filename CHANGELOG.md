@@ -110,6 +110,10 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- The help texts of `sqlite_dropped_total` and its per-kind counters name every drop they count:
+  queue overflow, writes that arrive or are still queued once the writer has stopped (shutdown or a
+  panic), and a final write that did not finish; `sqlite_dropped_session_commit_total` counts
+  session deletes too ([`docs/metrics.md`](docs/metrics.md)).
 - `--help` describes `--print-config` as `Print configuration, secrets included, and exit`: the
   printed file holds the secrets as set, so that it loads back
   ([`docs/configuration.md`](docs/configuration.md#configuration-file)).
@@ -402,9 +406,10 @@ Differences from the AnyCable Go server are listed by ID in
   as it was (D-214).
 - A remote disconnect that the broker fails to keep is written once more, also before the HTTP
   broadcast endpoint or the API answers; when that fails too, it is counted in the new
-  `failed_revocation_writes_total`. A cache write that raced with a remote
-  disconnect also writes the remote disconnect to the broker again, once for the sessions of one
-  identifiers written together, so the broker keeps it as long as the server does (D-215).
+  `failed_revocation_writes_total`, once per write path on each server. A cache write that raced
+  with a remote disconnect also writes the remote disconnect to the broker again, once for the
+  sessions of one identifiers written together, so the broker keeps it as long as the server does
+  (D-215).
 - A pub/sub reader no longer waits for room in the remote-commands pool (D-203): when 256 remote
   disconnects are in progress and 128 more wait, as when sessions wait for a broker that does not
   answer while they disconnect, further remote disconnects join a queue that holds one of each

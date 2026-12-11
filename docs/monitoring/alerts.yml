@@ -92,9 +92,11 @@ groups:
           summary: "Cabby {{ $labels.instance }} drops Disconnect calls"
           description: "disconnect_queue_discarded_total increased in the last 10 minutes."
 
-      # A remote disconnect could not be written to the broker (after one more attempt). Every
-      # server that handles it writes it, so one disconnect can count on several servers. This
-      # server still refuses those restores until it restarts; other servers may not.
+      # A remote disconnect could not be written to the broker (after one more attempt). Each
+      # write path counts on each server: the HTTP broadcast endpoint's or the API's, and every
+      # server's own as it handles the command, so one disconnect can count twice on one server
+      # and once on each other. This server still refuses those restores until it restarts;
+      # other servers may not.
       - alert: CabbyRevocationWriteFailures
         expr: increase(anycable_go_failed_revocation_writes_total[10m]) > 0
         labels:
@@ -202,7 +204,8 @@ groups:
           summary: "Cabby {{ $labels.instance }}: SQLite broker batch writes fail"
           description: "sqlite_write_errors_total has risen in every 5-minute window for 10 minutes: check the disk."
 
-      # SQLite broker: writes dropped because the queue was full; those writes are lost.
+      # SQLite broker: writes dropped because the queue was full, because the writer had stopped
+      # (shutdown or a panic), or because the final write did not finish; those writes are lost.
       - alert: CabbySqliteWritesDropped
         expr: increase(anycable_go_sqlite_dropped_total[10m]) > 0
         labels:

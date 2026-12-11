@@ -20,6 +20,8 @@ pub(super) const DROPPED: &str = "sqlite_dropped_total";
 pub(super) const DROPPED_HISTORY: &str = "sqlite_dropped_history_total";
 pub(super) const DROPPED_SESSION_TOUCH: &str = "sqlite_dropped_session_touch_total";
 pub(super) const DROPPED_SESSION_COMMIT: &str = "sqlite_dropped_session_commit_total";
+/// When the drop counters count, as their help texts say it.
+const DROP_CAUSES: &str = ": on queue overflow, on arrival or still queued once the writer stopped (shutdown or a panic), or by a final write that did not finish";
 
 /// The least time the final write gets, even when the shutdown timeout is
 /// already used up, so a slow shutdown still gets one try at a clean file. If
@@ -52,12 +54,16 @@ impl MetricsObserver {
         metrics.register_gauge(QUEUE_SIZE, "The number of SQLite broker writes waiting to be persisted");
         metrics.register_gauge(BATCH_WRITE_MS, "The duration of the last SQLite broker batch write (milliseconds)");
         metrics.register_counter(WRITE_ERRORS, "The total number of failed SQLite broker batch writes");
-        metrics.register_counter(DROPPED, "The total number of SQLite broker writes dropped on queue overflow");
-        metrics.register_counter(DROPPED_HISTORY, "The total number of history writes dropped on queue overflow");
-        metrics
-            .register_counter(DROPPED_SESSION_TOUCH, "The total number of session touches dropped on queue overflow");
-        metrics
-            .register_counter(DROPPED_SESSION_COMMIT, "The total number of session commits dropped on queue overflow");
+        metrics.register_counter(DROPPED, &format!("The total number of SQLite broker writes dropped{DROP_CAUSES}"));
+        metrics.register_counter(DROPPED_HISTORY, &format!("The total number of history writes dropped{DROP_CAUSES}"));
+        metrics.register_counter(
+            DROPPED_SESSION_TOUCH,
+            &format!("The total number of session touches dropped{DROP_CAUSES}"),
+        );
+        metrics.register_counter(
+            DROPPED_SESSION_COMMIT,
+            &format!("The total number of session commits and deletes dropped{DROP_CAUSES}"),
+        );
         Self(metrics)
     }
 }
@@ -160,6 +166,10 @@ mod tests {
         assert_eq!(0, m.counter(DROPPED_SESSION_TOUCH).unwrap().value());
         assert_eq!(1, m.counter(DROPPED_SESSION_COMMIT).unwrap().value());
         assert!(m.prometheus().contains("anycable_go_sqlite_queue_size 7"), "{}", m.prometheus());
+        let help = "# HELP anycable_go_sqlite_dropped_session_commit_total The total number of session commits and \
+                    deletes dropped: on queue overflow, on arrival or still queued once the writer stopped (shutdown \
+                    or a panic), or by a final write that did not finish\n";
+        assert!(m.prometheus().contains(help), "{}", m.prometheus());
     }
 
     #[test]

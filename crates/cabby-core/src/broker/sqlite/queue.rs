@@ -41,7 +41,8 @@ pub(crate) enum WriteOp {
     SessionDelete { sid: String },
 }
 
-/// The kind of a [`WriteOp`] (what an overflow dropped).
+/// The kind of a [`WriteOp`] (what a drop is counted as): session deletes
+/// count as [`OpKind::SessionCommit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OpKind {
     History,

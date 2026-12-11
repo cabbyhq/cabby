@@ -32,7 +32,7 @@ Set the job name in `CabbyDown` to your scrape job's. With `--metrics_namespace=
 | `CabbyRedisBrokerErrors`, `CabbyPostgresErrors` | over 0.1/s failed operations for 5 min | critical |
 | `CabbyPostgresMessagesLost` | any pub/sub message unpublished, or any received message dropped, in 10 min | warning |
 | `CabbySqliteWriteErrors` | batch writes fail in every 5 min window for 10 min (they are retried) | warning |
-| `CabbySqliteWritesDropped` | any write dropped on queue overflow in 10 min | warning |
+| `CabbySqliteWritesDropped` | any write dropped (queue overflow, writer stopped, unfinished final write) in 10 min | warning |
 
 Thresholds are starting points; tune them to your traffic. The `Failing` warnings fire with the
 `Errors` alerts in a full outage; an Alertmanager inhibit rule (`Cabby*Errors` muting the matching

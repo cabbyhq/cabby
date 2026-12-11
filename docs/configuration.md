@@ -410,7 +410,8 @@ sessions go with the server.
   remote disconnect (logged at start), and a file it cannot read stops the start.
 - A remote disconnect sent to the HTTP broadcast endpoint or the API is written to the broker
   before the endpoint answers 201. A write that fails is made once more; when that fails too, it
-  is counted in `failed_revocation_writes_total`, delivered all the same, and the endpoint
+  is counted in `failed_revocation_writes_total` (the server's own write as it handles the command
+  counts apart), delivered all the same, and the endpoint
   answers 503: the sessions are disconnected now, every server records the disconnect
   and writes it again, but it is not kept across restarts. A server that restarts before one of
   those writes succeeds restores the sessions again.
