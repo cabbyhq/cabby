@@ -86,6 +86,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- `--streams_presence=false` turns presence off for public `$pubsub` streams too: a `join` or a
+  `presence` command on one is then answered as on a signed stream without presence. Before,
+  public streams always had presence. Public streams still always take whispers (D-219).
 - **Breaking:** credentials in a `--nats_servers` URL that can't be read, an escape that isn't one
   (`%zz`), escapes that don't decode to UTF-8 text, a tab or a line break, stop the start, with an
   error that names the server without them. Before, credentials were ignored, and such a URL

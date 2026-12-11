@@ -1555,9 +1555,12 @@ fn signed_streams_flags(c: &Config) -> Vec<Flag> {
                 "While upgrading from Cabby 0.5: also send whispers in the form Cabby 0.5 servers deliver (Cabby only)",
                 |s, v| s.c.app.whisper_compat_0_5 = v,
             )),
-            bool_flag("streams_presence", st.presence, "Enable presence for signed pub/sub streams", |s, v| {
-                s.c.streams.presence = v
-            }),
+            bool_flag(
+                "streams_presence",
+                st.presence,
+                "Enable presence for pub/sub streams, public ones included",
+                |s, v| s.c.streams.presence = v,
+            ),
             bool_flag("turbo_streams", st.turbo, "Enable Turbo Streams support", |s, v| s.c.streams.turbo = v),
             bool_flag("cable_ready", st.cable_ready, "Enable Cable Ready support", |s, v| s.c.streams.cable_ready = v),
             hidden(str_flag("turbo_rails_key", "", "[Deprecated]", |s, v| s.turbo_rails_key = v)),

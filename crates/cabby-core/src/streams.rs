@@ -226,12 +226,9 @@ impl StreamsController {
                 return Err(ControllerError::new("public streams can't use the names of authorized Pusher channels"));
             }
 
-            Ok(SubscribeRequest {
-                stream_name,
-                signed_stream_name,
-                whisper: whispers || public_stream,
-                presence: presence || public_stream,
-            })
+            // A public stream always takes whispers; presence follows the
+            // setting, as for a signed one (D-219).
+            Ok(SubscribeRequest { stream_name, signed_stream_name, whisper: whispers || public_stream, presence })
         };
 
         Self::new(&conf.secret, Box::new(resolver))
@@ -450,6 +447,19 @@ mod tests {
             (Config { pubsub_channel: String::new(), ..conf(Some(""), None) }, "no $pubsub channel"),
         ] {
             assert_eq!(None, quiet.shared_key_warning(), "{why}");
+        }
+    }
+
+    /// Pins D-219: a public stream has presence unless `presence` is off
+    /// (`--streams_presence=false`), as a signed one; it always has whispers.
+    #[test]
+    fn deviation_d219_public_streams_follow_the_presence_setting() {
+        let public = serde_json::json!({"channel": "$pubsub", "stream_name": "room"}).to_string();
+        for presence in [true, false] {
+            let conf = Config { public: true, presence, whisper: false, ..Config::new() };
+            let (request, _) = StreamsController::for_config(&conf).verified_stream(&public).unwrap();
+            assert_eq!(presence, request.presence, "presence {presence}");
+            assert!(request.whisper, "presence {presence}");
         }
     }
 

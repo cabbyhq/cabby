@@ -451,8 +451,9 @@ along with accepting every connection and taking broadcasts without a key.
 A public stream is readable by anyone who can name it. There is one namespace of stream names:
 a public subscriber of `chat_42` receives everything broadcast to `chat_42`, whatever channel or
 signed name the stream was meant for (a Turbo Streams name, an application channel's stream),
-live and from its history. Public subscribers always have whispers and presence: they can
-whisper to each other, and join a stream's presence under any id and info they choose. A whisper
+live and from its history. Public subscribers always have whispers, and have presence unless
+`--streams_presence=false`: they can whisper to each other, and join a stream's presence under
+any id and info they choose (D-219). A whisper
 reaches only the stream's subscriptions that take whispers (see [Whispers](#whispers)), so it
 does not reach a Turbo Streams or CableReady subscriber or an application channel without
 whispers on that stream.
@@ -474,8 +475,8 @@ signed `$pubsub` subscription gets. So a page that renders such a name (`turbo_s
 CableReady stream) lets its viewer:
 
 - join the stream's `$pubsub` presence under any id and info it chooses, and read the stream's
-  members (presence is on for signed `$pubsub` streams by default; `--streams_presence=false`
-  turns it off);
+  members (presence is on for `$pubsub` streams by default; `--streams_presence=false` turns it
+  off, for public streams too);
 - with `--streams_whisper`, whisper to the stream's subscriptions that take whispers, and receive
   their whispers.
 
