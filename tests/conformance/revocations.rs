@@ -35,7 +35,7 @@ const PAST_THE_MARGIN: Duration = Duration::from_millis(1200);
 const NOT_A_TIME: &str = "not a time";
 
 /// The store a broker keeps its sessions and remote disconnects in.
-enum Store {
+pub(crate) enum Store {
     Redis(RedisScope),
     Cluster { prefix: String },
     Postgres(PgScope),
@@ -44,7 +44,7 @@ enum Store {
 }
 
 impl Store {
-    fn redis(tag: &str) -> Self {
+    pub(crate) fn redis(tag: &str) -> Self {
         Store::Redis(services::redis().scope(tag))
     }
 
@@ -63,7 +63,7 @@ impl Store {
 
     /// A NATS server of its own: the broker's buckets are named the same on
     /// every server. `observer` reads the sessions the servers cache.
-    fn nats() -> Self {
+    pub(crate) fn nats() -> Self {
         let server = NatsServer::start();
         let observer = Nats::new(None, &Config::new(), &NatsConfig { servers: server.url(), ..NatsConfig::new() });
         observer.start().expect("start");
@@ -123,7 +123,7 @@ impl Store {
     /// Waits until the entry of the session `sid` is in the store and no
     /// longer says that the session is connected: its server writes it
     /// again when the session disconnects.
-    fn await_released(&self, sid: &str) {
+    pub(crate) fn await_released(&self, sid: &str) {
         services::wait_until("the session's entry, released by its disconnect", DEADLINE, || {
             self.session(sid).filter(|entry| !entry.contains(r#""live":"#)).map(drop)
         })
@@ -157,6 +157,23 @@ impl Store {
             Store::Nats { server, .. } => {
                 let addr = SocketAddr::from(([127, 0, 0, 1], server.port));
                 nats_publish(addr, &nats_subject(identifiers), value).expect("a KV put");
+            }
+        }
+    }
+
+    /// The time (unix microseconds) the store keeps as the remote disconnect
+    /// of `identifiers`, if any.
+    pub(crate) fn kept(&self, identifiers: &str) -> Option<i64> {
+        match self {
+            Store::Redis(scope) => scope
+                .command(&["GET", &format!("{}:rev:{}", scope.prefix, revocation_key(identifiers))])
+                .ok()?
+                .as_text()?
+                .parse()
+                .ok(),
+            Store::Nats { observer, .. } => observer.revoked_at(identifiers).expect("a read of the bucket"),
+            Store::Cluster { .. } | Store::Postgres(_) | Store::Sqlite(_) => {
+                unimplemented!("not a case of these tests")
             }
         }
     }
@@ -217,7 +234,7 @@ pub(crate) fn identifiers(tag: &str) -> String {
     json!({"user": services::unique(tag)}).to_string()
 }
 
-fn start(store: &Store, fake: &FakeRpc) -> Sut {
+pub(crate) fn start(store: &Store, fake: &FakeRpc) -> Sut {
     start_with(store.args(), fake)
 }
 
@@ -236,7 +253,7 @@ fn start_with(mut args: Vec<String>, fake: &FakeRpc) -> Sut {
 
 /// A session of `sut`, subscribed and gone, with its entry released in the
 /// store: its session ID.
-fn session_gone(store: &Store, sut: &Sut) -> String {
+pub(crate) fn session_gone(store: &Store, sut: &Sut) -> String {
     let (mut client, welcome) = ext::connect(sut, None);
     ext::subscribe(&mut client, &services::unique("chat"));
     let sid = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
@@ -246,14 +263,14 @@ fn session_gone(store: &Store, sut: &Sut) -> String {
 }
 
 /// Restores `prev_sid` on `sut`: the welcome.
-fn restore(sut: &Sut, prev_sid: &str) -> Value {
+pub(crate) fn restore(sut: &Sut, prev_sid: &str) -> Value {
     let (_client, welcome): (CableClient, Value) = ext::connect(sut, Some(prev_sid));
     welcome
 }
 
 /// The remote disconnect of `identifiers`, sent to the HTTP broadcast
 /// endpoint of `sut`: its answer's status.
-fn remote_disconnect(sut: &Sut, identifiers: &str) -> u16 {
+pub(crate) fn remote_disconnect(sut: &Sut, identifiers: &str) -> u16 {
     let addr = SocketAddr::from(([127, 0, 0, 1], sut.broadcast_port));
     let body = json!({"command": "disconnect", "payload": {"identifier": identifiers, "reconnect": true}}).to_string();
     let headers = [("Content-Type", "application/json")];
@@ -262,7 +279,7 @@ fn remote_disconnect(sut: &Sut, identifiers: &str) -> u16 {
 
 /// Restores `prev_sid` on `sut` and asserts the restore is refused for a
 /// remote disconnect: the client is authenticated again, with a new session.
-fn assert_refused_as_disconnected(sut: &Sut, fake: &FakeRpc, prev_sid: &str) {
+pub(crate) fn assert_refused_as_disconnected(sut: &Sut, fake: &FakeRpc, prev_sid: &str) {
     let connects = fake.call_count(Method::Connect);
     let welcome = restore(sut, prev_sid);
     assert_eq!(None, welcome["restored"].as_bool(), "{welcome}");

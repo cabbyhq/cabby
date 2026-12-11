@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 455
+      "cases": 460
     },
     "translation": {
       "reviewed": 919,
@@ -30481,6 +30481,55 @@
         "ef995afb:rpc/rpc_test.go#TestWaitTimeout/Subscribe_times_out_waiting_for_a_slot"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::seams::drain_with_a_dedicated_api_port_and_health",
+      "relation": "regression",
+      "links": [
+        "ef995afb:features/shutdown.testfile#scenario",
+        "ef995afb:server/health_handler_test.go#TestHealthHandler"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::seams::limits_bound_sse_batches_and_deep_pings",
+      "relation": "regression",
+      "links": [
+        "ef995afb:encoders/json_test.go#TestJSONEncoder/.Decode",
+        "ef995afb:sse/handler_test.go#TestSSEHandler/POST_request_with_multiple_subscriptions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::seams::nats_remote_disconnect_over_http_is_kept_before_the_answer",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::seams::origins_on_sse_batches_durable_streams_and_preflights",
+      "relation": "regression",
+      "links": [
+        "ef995afb:ds/handler_test.go#TestDSHandler_GET",
+        "ef995afb:sse/handler_test.go#TestSSEHandler/headers_+_CORS",
+        "ef995afb:ws/handler_test.go#TestCheckOrigin"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::seams::redis_remote_disconnect_over_http_is_kept_before_the_answer",
+      "relation": "regression",
+      "links": [
+        "ef995afb:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {

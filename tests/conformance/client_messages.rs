@@ -21,7 +21,7 @@ fn connect(sut: &Sut) -> CableClient {
 
 /// A `message` command whose `data` makes the whole document `depth` levels deep
 /// (the command object is the first level).
-fn nested_message(depth: usize) -> String {
+pub(crate) fn nested_message(depth: usize) -> String {
     let identifier = json!({"channel": "$pubsub", "stream_name": "deep"}).to_string();
     let inner = depth - 1;
     format!(
@@ -66,7 +66,7 @@ fn messages_nested_up_to_go_limit_are_processed() {
 /// counted was listed and had not begun to exit when its `stat` was read, after
 /// the listing ended, so all of them were running at once when it ended.
 #[cfg(target_os = "linux")]
-fn running_threads_named(pid: u32, name: &str) -> usize {
+pub(crate) fn running_threads_named(pid: u32, name: &str) -> usize {
     const PF_EXITING: u64 = 0x4;
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return 0 };
     let tasks: Vec<_> = tasks.filter_map(Result::ok).map(|t| t.path()).collect();
