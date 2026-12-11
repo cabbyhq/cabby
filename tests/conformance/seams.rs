@@ -336,7 +336,7 @@ fn api_publish(port: u16) -> Option<u16> {
 
 /// regression-for: features/shutdown.testfile#scenario
 /// regression-for: server/health_handler_test.go#TestHealthHandler
-/// note: Deviation D-201 with a dedicated API port (`--api_port`) and the health probe: after SIGTERM with `--shutdown_delay=2 --shutdown_drain_window=3 --shutdown_timeout=12`, health answers `503` `Shutting down` and `cabby-healthcheck` fails during the delay, a client still connects then, and the main port refuses connections once the delay is over; the API port answers every publish `201` until the node shuts down, past the last session's close; the 21 sessions each get `server_restart` with `reconnect: true` within the window, spread over it, and the process exits cleanly before the shutdown timeout.
+/// note: Deviation D-201 with a dedicated API port (`--api_port`) and the health probe: after SIGTERM with `--shutdown_delay=2 --shutdown_drain_window=3 --shutdown_timeout=12`, health answers `503` `Shutting down` from when the server has taken the signal and `cabby-healthcheck` fails during the delay, a client still connects then, and the main port refuses connections once the delay is over; the API port answers every publish `201` until the node shuts down, past the last session's close; the 21 sessions each get `server_restart` with `reconnect: true` within the window, spread over it, and the process exits cleanly before the shutdown timeout.
 /// note: not_observable on Go: the drain window is a Cabby deviation.
 #[test]
 fn drain_with_a_dedicated_api_port_and_health() {
@@ -356,6 +356,11 @@ fn drain_with_a_dedicated_api_port_and_health() {
     let signalled = Instant::now();
     let status = std::process::Command::new("kill").args(["-TERM", &sut.process.pid().to_string()]).status();
     assert!(status.expect("kill").success(), "SIGTERM sent");
+    // The server takes the signal a moment after it is sent: a health
+    // check in between still answers 200. The polls start once it has.
+    let taken = || health(port).filter(|(status, _)| *status == 503).map(drop);
+    cabby_testkit::services::wait_until("health answering 503", SHUTDOWN_DELAY, taken)
+        .unwrap_or_else(|e| panic!("{e:#}"));
     let done = Arc::new(AtomicBool::new(false));
     let healths = poll(signalled, &done, move || health(port));
     let publishes = poll(signalled, &done, move || api_publish(api_port));
