@@ -152,7 +152,7 @@ fn sse_events(stream: &mut EventStream) -> Vec<(String, Value)> {
 
 /// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_with_multiple_subscriptions
 /// regression-for: encoders/json_test.go#TestJSONEncoder/.Decode
-/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. After 50 more rounds of the same to warm the server up, 100 more leave its memory and threads where they were.
+/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response, answered `429` with those events, with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. After 50 more rounds of the same to warm the server up, 100 more leave its memory and threads where they were.
 /// note: not_observable on Go: per-connection limits are Cabby deviations.
 #[test]
 fn limits_bound_sse_batches_and_deep_pings() {
@@ -179,7 +179,10 @@ fn limits_bound_sse_batches_and_deep_pings() {
     // footprint only, as a stall under load may refill a token.
     let round = |exact: bool| {
         let mut response = EventStream::open(sut.addr(), "POST", "/events", &[], Some(batch.as_bytes())).expect("POST");
-        assert_eq!(200, response.status);
+        // Disconnected mid-batch by its overrun: 429. A token that comes back
+        // during a repeat may spare it the overrun: 200.
+        let statuses: &[u16] = if exact { &[429] } else { &[429, 200] };
+        assert!(statuses.contains(&response.status), "status {}", response.status);
         let events = sse_events(&mut response);
         let mut client = cable_client(&sut);
         for _ in 0..BURST + 3 * BURST {
