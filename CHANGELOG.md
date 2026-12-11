@@ -15,12 +15,13 @@ spreads reconnects over a rolling replacement, `disconnects_total{reason}`, and 
 which checks a configuration and the services it uses. With the Redis, Postgres, SQLite and NATS
 brokers, remote disconnects are written to the broker, so a server that restarts does not restore
 the sessions they closed. Every metric is documented, with a Grafana dashboard and Prometheus alert
-rules in [`docs/monitoring/`](docs/monitoring/). Some defaults change: without a broadcast secret
-the HTTP broadcast endpoint listens on `127.0.0.1` only, a server on `0.0.0.0` accepts IPv6
+rules in [`docs/monitoring/`](docs/monitoring/README.md). Some defaults change: without a broadcast
+secret the HTTP broadcast endpoint listens on `127.0.0.1` only, a server on `0.0.0.0` accepts IPv6
 connections too, SSE and Durable Streams requests from an origin `--allowed_origins` does not allow
 get `403`, and the Pusher REST API serves only its event, batch and users paths. The new limits and
 the drain window are off by default. The entries marked **Breaking** say who is affected and how to
-keep the old behavior.
+keep the old behavior, and the **Upgrade step** entry says what Postgres setups with
+`--postgres_auto_migrate=false` create first.
 
 ### Added
 
