@@ -409,7 +409,8 @@ fn deviation_d146_many_streams_are_caught_up() {
         }
     };
     let mut by_stream: std::collections::BTreeMap<String, Vec<(u64, u64)>> = std::collections::BTreeMap::new();
-    // Receives until the client has `count` messages in all.
+    // Receives until the client has `count` messages in all: the number of
+    // streams it has messages of.
     let mut receive_until = |count: usize| {
         let deadline = std::time::Instant::now() + RECEIVE_DEADLINE;
         while by_stream.values().map(Vec::len).sum::<usize>() < count && std::time::Instant::now() < deadline {
@@ -423,13 +424,14 @@ fn deviation_d146_many_streams_are_caught_up() {
                 by_stream.entry(stream).or_default().push((r.data["n"].as_u64().unwrap_or_default(), r.offset));
             }
         }
+        by_stream.len()
     };
     // Every stream has a position on B before the cut: a stream whose first
     // message has not reached B when its pub/sub connection breaks has none,
     // and is not caught up (D-146).
     wait_subscribed();
     send_all(1);
-    receive_until(STREAMS);
+    assert_eq!(STREAMS, receive_until(STREAMS), "message 1 on every stream before the cut");
     let link = t.link();
     link.cut();
     (2..=4).for_each(send_all);
@@ -437,11 +439,12 @@ fn deviation_d146_many_streams_are_caught_up() {
     link.mend();
     wait_subscribed();
     send_all(5);
-    receive_until(STREAMS * 5);
-    assert_eq!(STREAMS, by_stream.len());
+    assert_eq!(STREAMS, receive_until(STREAMS * 5));
     for (stream, got) in by_stream {
         assert_eq!(vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)], got, "{stream}");
     }
+    let output = t.b.process.output();
+    assert!(!output.contains("streams without a known position were not caught up"), "B's output:\n{output}");
 }
 
 /// B's broker reaches Redis through `broker_proxy`, its pub/sub through
