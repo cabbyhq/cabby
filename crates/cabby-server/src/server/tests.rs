@@ -758,6 +758,19 @@ fn a_connection_cap_too_large_to_count_starts_the_server() {
     }
 }
 
+/// A graceful shutdown returns once the listener is closed: right after it,
+/// a connection is refused, every time (the accept loop is not left to stop
+/// at its next poll).
+#[test]
+fn a_graceful_shutdown_returns_once_the_listener_is_closed() {
+    for _ in 0..50 {
+        let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        let addr = start(&server);
+        runtime_handle().block_on(server.shutdown_graceful(IO_DEADLINE)).expect("shut down");
+        assert!(TcpStream::connect(addr).is_err(), "no longer listening");
+    }
+}
+
 #[test]
 fn shuts_down_gracefully() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();

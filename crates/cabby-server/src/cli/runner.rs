@@ -474,9 +474,10 @@ impl Runner {
     /// Puts `before` (the delay and the drain), then the shutdown of the main
     /// server, then those of the API and Pusher API servers on their own
     /// ports, ahead of the other steps (the first of which stops the HTTP
-    /// broadcast endpoint on a port of its own, see [`Runner::build_node`]): we MUST first stop accepting new
-    /// connections and requests, then gracefully disconnect active clients,
-    /// so that no request reaches a node or a broker being shut down.
+    /// broadcast endpoint on a port of its own, see [`Runner::build_node`]):
+    /// we MUST first stop accepting new connections and requests, then
+    /// gracefully disconnect active clients, so that no request reaches a
+    /// node or a broker being shut down.
     fn stop_listeners_first(&mut self, before: Arc<dyn Shutdownable>, main: Arc<HttpServer>) {
         let mut first = vec![before, self.server_shutdown(main)];
         first.append(&mut self.listener_shutdownables);
@@ -596,7 +597,15 @@ impl Runner {
             for broadcaster in broadcasters {
                 broadcaster.start().map_err(|e| decorate(e, "failed to start broadcaster"))?;
                 if own_http_port && broadcaster.is_http_endpoint() {
-                    listener_steps.push(broadcaster);
+                    // Its server stops as the others do, waiting for its
+                    // listener and its requests within the time left.
+                    let srv =
+                        server::for_port(&self.config.http_broadcast.port.to_string()).map_err(|e| CliError(e.0))?;
+                    let stop_server = self.server_shutdown(srv);
+                    listener_steps.push(Arc::new(ShutdownFn(move || {
+                        stop_server.shutdown()?;
+                        broadcaster.shutdown()
+                    })));
                 } else {
                     node_shutdownables.push(broadcaster);
                 }
@@ -1811,7 +1820,8 @@ mod tests {
     /// (no main server), the broadcast endpoint's step is the first.
     #[test]
     fn deviation_d201_the_api_servers_stop_before_the_node() {
-        let free_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Reserved ports, below the ephemeral range: no other test's server
+        // or connection takes one while this test holds it.
         let accepts = |port: u16| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
         let options = || {
             vec![
@@ -1822,12 +1832,16 @@ mod tests {
                 RunnerOption::DefaultBroadcaster,
             ]
         };
+        let config = |args: &[String]| {
+            let all: Vec<&str> =
+                ["cabby", "--host=127.0.0.1"].into_iter().chain(args.iter().map(String::as_str)).collect();
+            cli_config(&all)
+        };
         let broadcasts = |port: u16| ["--broadcast_adapter=http".to_owned(), format!("--http_broadcast_port={port}")];
 
-        let (main_port, api_port, pusher_port, broadcast_port) = (free_port(), free_port(), free_port(), free_port());
+        let ports = cabby_bench::ports::reserve_n::<4>();
+        let [main_port, api_port, pusher_port, broadcast_port] = ports.each_ref().map(cabby_bench::ports::Port::get);
         let mut args = vec![
-            "cabby".to_owned(),
-            "--host=127.0.0.1".to_owned(),
             format!("--port={main_port}"),
             format!("--api_port={api_port}"),
             "--pusher_app_id=a".to_owned(),
@@ -1836,8 +1850,7 @@ mod tests {
             format!("--pusher_api_port={pusher_port}"),
         ];
         args.extend(broadcasts(broadcast_port));
-        let mut runner =
-            Runner::new(cli_config(&args.iter().map(String::as_str).collect::<Vec<_>>()), options()).expect("a runner");
+        let mut runner = Runner::new(config(&args), options()).expect("a runner");
         let node = runner.build_node().expect("the node starts");
         let main = server::for_port(&main_port.to_string()).expect("the main server");
         runner.mount_pusher(&node, &main).expect("the Pusher API server starts");
@@ -1859,15 +1872,13 @@ mod tests {
         }
         assert!(node.is_shutting_down());
 
-        let broadcast_port = free_port();
-        let args: Vec<String> = ["cabby".to_owned()].into_iter().chain(broadcasts(broadcast_port)).collect();
-        let mut embedded =
-            Runner::new(cli_config(&args.iter().map(String::as_str).collect::<Vec<_>>()), options()).expect("a runner");
+        let port = cabby_bench::ports::reserve();
+        let mut embedded = Runner::new(config(&broadcasts(port.get())), options()).expect("a runner");
         embedded.run_node().expect("the node starts");
-        assert!(accepts(broadcast_port), "the HTTP broadcast server listens");
+        assert!(accepts(port.get()), "the HTTP broadcast server listens");
         let steps = embedded.shutdownables();
         steps[0].shutdown().expect("the first step");
-        assert!(!accepts(broadcast_port), "the first step stops the HTTP broadcast server");
+        assert!(!accepts(port.get()), "the first step stops the HTTP broadcast server");
         for step in &steps[1..] {
             step.shutdown().expect("a shutdown step");
         }

@@ -53,7 +53,9 @@
 //!   `tls.Config{MinVersion: tls.VersionTLS12}`), handshakes bounded by 5s.
 //! * **Shutdown.** [`HttpServer::shutdown`] stops accepting and asks idle and
 //!   in-flight HTTP connections to close gracefully; [`HttpServer::shutdown_graceful`]
-//!   also waits for them, with a deadline, counting a connection from its accept
+//!   also waits for the listener to close (the accept loop prefers the
+//!   cancellation to a connection waiting in the backlog) and for them, with a
+//!   deadline, counting a connection from its accept
 //!   (so a TLS handshake in progress is waited for). Upgraded connections are not tracked
 //!   (as Go's hijacked connections are not): the node closes its sessions.
 //!   [`HttpServer::shutdown_token`] is upstream `ShutdownCtx`, for long-running
@@ -775,6 +777,9 @@ struct Inner {
     /// Cancelled when the server stops accepting connections: with
     /// `shutdown` (its parent), or before it ([`HttpServer::stop_accepting`]).
     accepting: CancellationToken,
+    /// Cancelled once the accept loop of a started server has ended and its
+    /// listener is closed.
+    listener_closed: CancellationToken,
     active: Arc<Active>,
 }
 
@@ -836,6 +841,7 @@ impl HttpServer {
                 Inner {
                     routes: ArcSwap::from_pointee(Vec::new()),
                     accepting: shutdown.child_token(),
+                    listener_closed: CancellationToken::new(),
                     shutdown,
                     active: Arc::default(),
                 }
@@ -904,7 +910,10 @@ impl HttpServer {
         // A cap above what a semaphore counts (about 2^61) is no cap in practice.
         let limit = (self.max_conn > 0).then(|| Arc::new(Semaphore::new(self.max_conn.min(Semaphore::MAX_PERMITS))));
         let addr = self.addr.clone();
+        // Dropped once `accept_loop` has returned, its listener with it.
+        let closed = inner.listener_closed.clone().drop_guard();
         runtime_handle().spawn(async move {
+            let _closed = closed;
             match TcpListener::from_std(listener) {
                 Ok(listener) => accept_loop(listener, inner, tls, limit, idle_timeout, stream_stall_timeout).await,
                 Err(e) => log(
@@ -1004,11 +1013,17 @@ impl HttpServer {
         self.inner.shutdown.cancel();
     }
 
-    /// [`HttpServer::shutdown`], then waits up to `timeout` for open HTTP
-    /// connections to finish (upstream `Shutdown(ctx)`).
+    /// [`HttpServer::shutdown`], then waits up to `timeout` for the listener
+    /// of a started server to close (no connection is accepted once this
+    /// returns) and for open HTTP connections to finish (upstream
+    /// `Shutdown(ctx)`).
     pub async fn shutdown_graceful(&self, timeout: Duration) -> Result<(), ServerError> {
         self.shutdown();
         let deadline = tokio::time::Instant::now() + timeout;
+        let deadline_exceeded = || ServerError("context deadline exceeded".to_owned());
+        if self.running() && tokio::time::timeout_at(deadline, self.inner.listener_closed.cancelled()).await.is_err() {
+            return Err(deadline_exceeded());
+        }
         loop {
             // Created before the count is read: `notify_waiters` wakes every
             // `Notified` created before it, polled yet or not, so a last
@@ -1018,7 +1033,7 @@ impl HttpServer {
                 return Ok(());
             }
             if tokio::time::timeout_at(deadline, idle).await.is_err() {
-                return Err(ServerError("context deadline exceeded".to_owned()));
+                return Err(deadline_exceeded());
             }
         }
     }
@@ -1238,11 +1253,15 @@ async fn accept_loop(
         let permit = match &limit {
             None => None,
             Some(sem) => tokio::select! {
+                biased;
                 () = inner.accepting.cancelled() => return,
                 p = Arc::clone(sem).acquire_owned() => p.ok(),
             },
         };
+        // Biased: once the server stops accepting, no connection waiting in
+        // the backlog is taken.
         let accepted = tokio::select! {
+            biased;
             () = inner.accepting.cancelled() => return,
             a = listener.accept() => a,
         };
@@ -1261,6 +1280,7 @@ async fn accept_loop(
                 backoff = (backoff * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
                 log(Level::Debug, "accept failed", &[Attr::new("error", LogValue::String(e.to_string()))]);
                 tokio::select! {
+                    biased;
                     () = inner.accepting.cancelled() => return,
                     () = tokio::time::sleep(backoff) => continue,
                 }

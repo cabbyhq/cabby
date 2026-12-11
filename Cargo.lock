@@ -315,6 +315,7 @@ dependencies = [
  "async-nats",
  "base64",
  "bytes",
+ "cabby-bench",
  "cabby-core",
  "cabby-mruby-sys",
  "futures-util",
