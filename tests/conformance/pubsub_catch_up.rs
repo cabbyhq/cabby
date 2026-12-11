@@ -386,7 +386,7 @@ fn deviation_d146_an_epoch_changed_meanwhile_is_followed() {
 
 /// regression-for: pubsub/redis_test.go#TestRedisReconnect
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
-/// note: Deviation D-146: one client on B subscribed to 40 streams; 3 messages to each stream while B's pub/sub connection is down; once it is back, one more to each: every stream's messages arrive once, in offset order. not_observable on Go: AnyCable rejects --broker=redis.
+/// note: Deviation D-146: one client on B subscribed to 40 streams, which gets one message on each before B's pub/sub connection is cut; 3 messages to each stream while it is down; once it is back, one more to each: every stream's messages arrive once, in offset order. not_observable on Go: AnyCable rejects --broker=redis.
 #[test]
 fn deviation_d146_many_streams_are_caught_up() {
     const STREAMS: usize = 40;
@@ -398,34 +398,46 @@ fn deviation_d146_many_streams_are_caught_up() {
         let ack = client.receive_within(RECEIVE_DEADLINE).expect("subscription reply");
         assert_eq!(Some("confirm_subscription"), ack["type"].as_str(), "{ack}");
     }
+    let wait_subscribed = || {
+        for stream in &streams {
+            t.scope.wait_numsub(stream, 1, RECEIVE_DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
+        }
+    };
     let send_all = |n: usize| {
         for stream in &streams {
             order::http_broadcast(&t.a, stream, &order::data("a", 0, n));
         }
     };
+    let mut by_stream: std::collections::BTreeMap<String, Vec<(u64, u64)>> = std::collections::BTreeMap::new();
+    // Receives until the client has `count` messages in all.
+    let mut receive_until = |count: usize| {
+        let deadline = std::time::Instant::now() + RECEIVE_DEADLINE;
+        while by_stream.values().map(Vec::len).sum::<usize>() < count && std::time::Instant::now() < deadline {
+            let Ok(m) = client.receive_within(RECEIVE_DEADLINE) else { break };
+            if m.get("message").is_some() {
+                let stream = serde_json::from_str::<serde_json::Value>(m["identifier"].as_str().unwrap_or_default())
+                    .ok()
+                    .and_then(|i| i["stream_name"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let r = order::received(&m);
+                by_stream.entry(stream).or_default().push((r.data["n"].as_u64().unwrap_or_default(), r.offset));
+            }
+        }
+    };
+    // Every stream has a position on B before the cut: a stream whose first
+    // message has not reached B when its pub/sub connection breaks has none,
+    // and is not caught up (D-146).
+    wait_subscribed();
     send_all(1);
+    receive_until(STREAMS);
     let link = t.link();
     link.cut();
     (2..=4).for_each(send_all);
     std::thread::sleep(REFUSED_FOR);
     link.mend();
-    for stream in &streams {
-        t.scope.wait_numsub(stream, 1, RECEIVE_DEADLINE).unwrap_or_else(|e| panic!("{e:#}"));
-    }
+    wait_subscribed();
     send_all(5);
-    let mut by_stream: std::collections::BTreeMap<String, Vec<(u64, u64)>> = std::collections::BTreeMap::new();
-    let deadline = std::time::Instant::now() + RECEIVE_DEADLINE;
-    while by_stream.values().map(Vec::len).sum::<usize>() < STREAMS * 5 && std::time::Instant::now() < deadline {
-        let Ok(m) = client.receive_within(RECEIVE_DEADLINE) else { break };
-        if m.get("message").is_some() {
-            let stream = serde_json::from_str::<serde_json::Value>(m["identifier"].as_str().unwrap_or_default())
-                .ok()
-                .and_then(|i| i["stream_name"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let r = order::received(&m);
-            by_stream.entry(stream).or_default().push((r.data["n"].as_u64().unwrap_or_default(), r.offset));
-        }
-    }
+    receive_until(STREAMS * 5);
     assert_eq!(STREAMS, by_stream.len());
     for (stream, got) in by_stream {
         assert_eq!(vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5)], got, "{stream}");
