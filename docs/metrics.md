@@ -93,7 +93,7 @@ With `--norpc` none of these exists. No RPC latency metric is exported.
 | `restored_sessions_total` | counter | sessions | Sessions restored from the session cache |
 | `failed_session_restores_total` | counter | sessions | Restores asked for that did not happen |
 | `failed_session_restores_revocation_store_total` | counter | sessions | Of those, restores refused because the broker could not tell its remote disconnects |
-| `failed_revocation_writes_total` | counter | writes | Writes of a remote disconnect to the broker that failed, each after one more attempt: the HTTP broadcast endpoint's and the API's, and each server's own as it handles the command, so one disconnect counts once per path on each server |
+| `failed_revocation_writes_total` | counter | writes | Writes of a remote disconnect to the broker that failed, each after one more attempt: the HTTP broadcast endpoint's or the API's, or each server's own, as it handles the command and again after a cache write that raced with it, so one disconnect counts once per path that fails on each server |
 
 Details in [Recovery metrics](configuration.md#recovery-metrics).
 
@@ -120,7 +120,7 @@ Each set exists only with its broker or adapter. Details for Redis and PostgreSQ
 | `sqlite_queue_size` | gauge | writes | Writes waiting to be persisted (`--broker=sqlite`) |
 | `sqlite_batch_write_ms` | gauge | ms | Duration of the last batch write |
 | `sqlite_write_errors_total` | counter | batches | Failed batch writes |
-| `sqlite_dropped_total` | counter | writes | Writes dropped, all kinds: on queue overflow, on arrival or still queued once the writer stopped (shutdown, or a writer panic), or by a final write that did not finish in time |
+| `sqlite_dropped_total` | counter | writes | Writes dropped, all kinds: on queue overflow, on arrival once the writer stopped (shutdown or a writer panic), still queued after a writer panic, or by a final write that did not finish in time |
 | `sqlite_dropped_history_total` | counter | writes | Of those, history writes |
 | `sqlite_dropped_session_touch_total` | counter | writes | Of those, session touches |
 | `sqlite_dropped_session_commit_total` | counter | writes | Of those, session commits and session deletes |

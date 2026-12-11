@@ -131,8 +131,9 @@ pub const METRICS_FAILED_RESTORES: &str = "failed_session_restores_total";
 pub const METRICS_FAILED_RESTORES_REVOCATION_STORE: &str = "failed_session_restores_revocation_store_total";
 /// Writes of a remote disconnect to the broker that failed, each after one
 /// more attempt (D-084, D-215): the HTTP broadcast endpoint's or the API's,
-/// and the server's own as it handles the command, so one disconnect counts
-/// once per write path.
+/// or the server's own, as it handles the command and again after a cache
+/// write that raced with it; one disconnect counts once per write path that
+/// fails.
 pub const METRICS_FAILED_REVOCATION_WRITES: &str = "failed_revocation_writes_total";
 
 /// Client connections the server refused or closed, by [`DisconnectReason`]

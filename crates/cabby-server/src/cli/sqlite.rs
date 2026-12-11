@@ -21,7 +21,8 @@ pub(super) const DROPPED_HISTORY: &str = "sqlite_dropped_history_total";
 pub(super) const DROPPED_SESSION_TOUCH: &str = "sqlite_dropped_session_touch_total";
 pub(super) const DROPPED_SESSION_COMMIT: &str = "sqlite_dropped_session_commit_total";
 /// When the drop counters count, as their help texts say it.
-const DROP_CAUSES: &str = ": on queue overflow, on arrival or still queued once the writer stopped (shutdown or a panic), or by a final write that did not finish";
+const DROP_CAUSES: &str = ": on queue overflow, on arrival once the writer stopped (shutdown or a panic), still queued \
+                           after a writer panic, or by a final write that did not finish";
 
 /// The least time the final write gets, even when the shutdown timeout is
 /// already used up, so a slow shutdown still gets one try at a clean file. If
@@ -167,8 +168,8 @@ mod tests {
         assert_eq!(1, m.counter(DROPPED_SESSION_COMMIT).unwrap().value());
         assert!(m.prometheus().contains("anycable_go_sqlite_queue_size 7"), "{}", m.prometheus());
         let help = "# HELP anycable_go_sqlite_dropped_session_commit_total The total number of session commits and \
-                    deletes dropped: on queue overflow, on arrival or still queued once the writer stopped (shutdown \
-                    or a panic), or by a final write that did not finish\n";
+                    deletes dropped: on queue overflow, on arrival once the writer stopped (shutdown or a panic), \
+                    still queued after a writer panic, or by a final write that did not finish\n";
         assert!(m.prometheus().contains(help), "{}", m.prometheus());
     }
 

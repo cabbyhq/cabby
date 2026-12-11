@@ -847,7 +847,9 @@ impl Node {
         );
         m.register_counter(
             METRICS_FAILED_REVOCATION_WRITES,
-            "The total number of writes of a remote disconnect to the broker that failed, each after one more attempt: the HTTP broadcast endpoint's or the API's, and the server's own as it handles the command",
+            "The total number of writes of a remote disconnect to the broker that failed, each after one more \
+             attempt: the HTTP broadcast endpoint's or the API's, or the server's own, as it handles the command \
+             and again after a cache write that raced with it",
         );
     }
 

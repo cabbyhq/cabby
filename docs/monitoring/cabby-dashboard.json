@@ -2223,7 +2223,7 @@
       "type": "timeseries",
       "id": 39,
       "title": "SQLite write errors and drops",
-      "description": "Failed batch writes (kept and retried) and writes dropped on queue overflow.",
+      "description": "Failed batch writes (kept and retried) and dropped writes: on queue overflow, on arrival once the writer stopped, still queued after a writer panic, or by a final write that did not finish.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2310,7 +2310,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(${namespace}_sqlite_dropped_session_commit_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dropped commits {{instance}}",
+          "legendFormat": "dropped commits and deletes {{instance}}",
           "range": true
         }
       ]

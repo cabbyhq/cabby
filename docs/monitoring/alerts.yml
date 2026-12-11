@@ -93,10 +93,10 @@ groups:
           description: "disconnect_queue_discarded_total increased in the last 10 minutes."
 
       # A remote disconnect could not be written to the broker (after one more attempt). Each
-      # write path counts on each server: the HTTP broadcast endpoint's or the API's, and every
-      # server's own as it handles the command, so one disconnect can count twice on one server
-      # and once on each other. This server still refuses those restores until it restarts;
-      # other servers may not.
+      # write path that fails counts on each server: the HTTP broadcast endpoint's or the API's,
+      # and every server's own, as it handles the command and again after a cache write that
+      # raced with it, so one disconnect can count more than once on one server and on several
+      # servers. This server still refuses those restores until it restarts; other servers may not.
       - alert: CabbyRevocationWriteFailures
         expr: increase(anycable_go_failed_revocation_writes_total[10m]) > 0
         labels:
