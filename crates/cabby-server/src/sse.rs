@@ -1276,12 +1276,19 @@ impl Handler {
         let Started { session, conn, ids, mut guard, .. } = started;
         let status = |code: u16| lock_writer(w).write_header(code);
 
-        for cmd in cmds {
-            // Closed meanwhile (a remote disconnect, the server stopping):
-            // the response carries what the session got, and ends.
-            if session.is_closed() {
+        // Closed meanwhile (a remote disconnect, the server stopping), before
+        // a command or after the last: the response carries what the session
+        // got, and ends.
+        let closed = || {
+            let closed = session.is_closed();
+            if closed {
                 log(Level::Debug, "session closed while subscribing", &ids, &[]);
                 respond_closed(&conn, w, 200, CLOSED_SESSION_WAIT);
+            }
+            closed
+        };
+        for cmd in cmds {
+            if closed() {
                 return None;
             }
             match self.node.try_subscribe(&session, cmd) {
@@ -1298,8 +1305,9 @@ impl Handler {
                 // other subscriptions (D-200).
                 Err(_) => {}
                 Ok(Ok(Some(res))) if res.status == Status::Success => {}
-                // Its result skipped, the session closed during the call: the
-                // next round answers.
+                // Its result skipped, the session closed during the call:
+                // answered as closed, before the next command or after the
+                // last.
                 Ok(Ok(None)) if session.is_closed() => {}
                 Ok(Ok(Some(_))) => {
                     log(Level::Debug, "subscription rejected", &ids, &[]);
@@ -1322,6 +1330,9 @@ impl Handler {
                     return None;
                 }
             }
+        }
+        if closed() {
+            return None;
         }
 
         {
@@ -1380,9 +1391,9 @@ impl Handler {
     }
 }
 
-/// The response of a session closed while it was authenticated (`200`), or
-/// by the overrun of its rate limits (`429`, D-200): `status`, with what the
-/// session sent. The remote disconnect's event comes before its
+/// The response of a session closed while it was authenticated or while
+/// its subscriptions were made (`200`, D-213, D-200), or by the overrun of
+/// its rate limits (`429`, D-200): `status`, with what the session sent. The remote disconnect's event comes before its
 /// close, but a session closed from another thread (the hub's) may not have
 /// it yet: the response ends once the close reaches `conn`, or after
 /// `limit`. It starts first, so that what the session could not add to a

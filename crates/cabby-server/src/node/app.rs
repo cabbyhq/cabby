@@ -1962,7 +1962,9 @@ impl Node {
     /// Charges a subscribe its command token and holds it to the subscription
     /// cap (a subscription the session has is left to the subscribe to
     /// refuse). The client gets the rejection of a refused one:
-    /// `reject_subscription`, or `pusher:subscription_error` with status 429.
+    /// `reject_subscription`, or `pusher:subscription_error` with status 429;
+    /// a session the refusal disconnected, or closed already, gets nothing
+    /// more (its writer stops at the close).
     fn admit_subscription(&self, s: &Arc<Session>, id: &str) -> Result<(), Refusal> {
         let admitted = self.charge(s, Bucket::Command).and_then(|()| match self.limits.max_subscriptions {
             Some(max) if !s.subscriptions().admits(id, max) => Err(Refusal::TooManySubscriptions),
@@ -1971,6 +1973,9 @@ impl Node {
         if let Err(why) = admitted {
             log_debug!(s.logger(), "subscription refused",
                 "identifier" => filtered_identifier(id).log_value(), "reason" => why.text());
+            if s.is_closed() {
+                return admitted;
+            }
             match s.is_pusher().then(|| crate::pusher::refused_subscription_frame(id, why.text())).flatten() {
                 Some(frame) => s.send_frame(frame),
                 None => s.send_json_transmission(&rejection_message(id)),

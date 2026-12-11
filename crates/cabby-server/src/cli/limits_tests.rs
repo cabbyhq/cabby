@@ -20,7 +20,7 @@ use tungstenite::{ClientRequestBuilder, WebSocket};
 
 use super::session_options::default_websocket_handler;
 use crate::config::Config;
-use crate::metrics::Metrics;
+use crate::metrics::{Instrumenter, Metrics};
 use crate::node::test_support::{Auth, assert_counted, wait_until};
 use crate::node::{
     self, Bucket, Clock, DisconnectReason, LegacySubscriber, Limits, METRICS_FAILED_COMMAND_RECEIVED, Node, NodeOption,
@@ -113,6 +113,23 @@ impl<C: Controller> Controller for Counting<C> {
     }
 }
 
+/// Metrics that count the gauge increments, and drop everything else.
+struct GaugeIncrements(Arc<AtomicUsize>);
+
+impl Instrumenter for GaugeIncrements {
+    fn counter_increment(&self, _name: &str) {}
+    fn counter_add(&self, _name: &str, _value: u64) {}
+    fn gauge_increment(&self, _name: &str) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn gauge_decrement(&self, _name: &str) {}
+    fn gauge_set(&self, _name: &str, _value: u64) {}
+    fn register_counter(&self, _name: &str, _desc: &str) {}
+    fn register_gauge(&self, _name: &str, _desc: &str) {}
+    fn register_labeled_counter(&self, _: &str, _: &str, _: &'static str, _: &'static [&'static str]) {}
+    fn labeled_counter_increment(&self, _name: &str, _value: &str) {}
+}
+
 /// A node with `limits` behind every client endpoint: `/cable` (Action
 /// Cable), the Pusher path, `/events` (SSE) and `/ds/*` (Durable Streams).
 /// Connections are authenticated; public streams and Pusher channels can be
@@ -123,6 +140,8 @@ struct Served {
     metrics: Arc<Metrics>,
     /// The `$pubsub` controller (public streams).
     pubsub: Arc<Counting<StreamsController>>,
+    /// The times the SSE endpoint counted an active client.
+    sse_clients: Arc<AtomicUsize>,
     addr: SocketAddr,
     server: Arc<HttpServer>,
 }
@@ -191,13 +210,18 @@ impl Served {
             &pusher_conf.websocket_path(),
             pusher::websocket_handler(node.clone(), &pusher_conf, &ws::Config::new(), None, 15),
         );
-        server.setup_handler("/events", sse::handler(node.clone(), None, shutdown.clone(), None, &sse::Config::new()));
+        let sse_clients = Arc::new(AtomicUsize::new(0));
+        let sse_metrics = Arc::new(GaugeIncrements(sse_clients.clone()));
+        server.setup_handler(
+            "/events",
+            sse::handler(node.clone(), Some(sse_metrics), shutdown.clone(), None, &sse::Config::new()),
+        );
         server.setup_handler(
             "/ds/*",
             ds::handler(node.clone(), broker, Some(streams), None, shutdown, None, &ds_conf).unwrap(),
         );
         let addr = start(&server);
-        Self { node, limits, metrics, pubsub, addr, server }
+        Self { node, limits, metrics, pubsub, sse_clients, addr, server }
     }
 
     /// The one session connected, once it is.
@@ -697,27 +721,31 @@ fn deviation_d200_an_sse_batch_that_overruns() {
 }
 
 /// Pins D-200: an SSE session closed during its batch (here by a remote
-/// disconnect while its first subscribe is handled) gets `200` with what it
-/// got, its disconnect last; the rest of the batch is not subscribed.
+/// disconnect while its first subscribe is handled, the last one or not)
+/// gets `200` with what it got, its disconnect last, and is never an active
+/// SSE client; the rest of the batch is not subscribed.
 #[test]
 fn deviation_d200_an_sse_session_closed_during_its_batch() {
-    let served = Served::new(Limits { max_subscriptions: None, commands: burst(5), whispers: None });
-    let node = Arc::downgrade(&served.node);
-    let hook: OnSubscribe = Box::new(move |sid| {
-        let node = node.upgrade().expect("the node");
-        let session = node.hub().sessions().into_iter().find(|s| s.get_id() == sid).expect("the session");
-        let reason = DisconnectReason::Remote.label();
-        session.disconnect_with_message(&cabby_core::common::DisconnectMessage::new(reason, false), reason);
-    });
-    assert!(served.pubsub.on_subscribe.set(hook).is_ok());
-    let batch: Vec<Value> = ["s", "t", "u"].map(|name| subscribe(&stream(name))).into();
-    let (status, mut r) = open(served.addr, "POST", "/events", &sse_batch(&batch));
-    assert_eq!(200, status);
-    let rest = read_body(&mut r);
-    let events: Vec<&str> = rest.lines().filter_map(|line| line.strip_prefix("event: ")).collect();
-    assert_eq!(vec!["welcome", "disconnect"], events, "{rest}");
-    assert_eq!(1, served.pubsub.subscribes.load(Ordering::SeqCst), "the rest of the batch is not subscribed");
-    served.no_sessions();
+    for names in [&["s"][..], &["s", "t", "u"]] {
+        let served = Served::new(Limits { max_subscriptions: None, commands: burst(5), whispers: None });
+        let node = Arc::downgrade(&served.node);
+        let hook: OnSubscribe = Box::new(move |sid| {
+            let node = node.upgrade().expect("the node");
+            let session = node.hub().sessions().into_iter().find(|s| s.get_id() == sid).expect("the session");
+            let reason = DisconnectReason::Remote.label();
+            session.disconnect_with_message(&cabby_core::common::DisconnectMessage::new(reason, false), reason);
+        });
+        assert!(served.pubsub.on_subscribe.set(hook).is_ok());
+        let batch: Vec<Value> = names.iter().map(|name| subscribe(&stream(name))).collect();
+        let (status, mut r) = open(served.addr, "POST", "/events", &sse_batch(&batch));
+        assert_eq!(200, status, "{names:?}");
+        let rest = read_body(&mut r);
+        let events: Vec<&str> = rest.lines().filter_map(|line| line.strip_prefix("event: ")).collect();
+        assert_eq!(vec!["welcome", "disconnect"], events, "{names:?}: {rest}");
+        assert_eq!(1, served.pubsub.subscribes.load(Ordering::SeqCst), "{names:?}: the rest is not subscribed");
+        assert_eq!(0, served.sse_clients.load(Ordering::SeqCst), "{names:?}: never an active SSE client");
+        served.no_sessions();
+    }
 }
 
 /// Pins D-200: an unsubscribe of a subscription the session holds, and a
