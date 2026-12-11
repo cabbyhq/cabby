@@ -860,8 +860,11 @@ and so does the HTTP broadcast endpoint when it uses the main port, which it doe
 secret and no `--http_broadcast_port` (without a secret it listens on `127.0.0.1:8090`). The
 servers of `--api_port` and `--pusher_api_port`, and the HTTP broadcast endpoint on a port of its
 own, keep serving through the delay and the window, and stop right after the main port's server,
-before the server closes the sessions left and stops its broker; the one of `--metrics_port` stops
-last.
+before the server closes the sessions left and stops its broker. Each waits for its open requests
+within what is left of `--shutdown_timeout`, which the steps after it then do not have. An endpoint
+on one of those ports stops with it: `/metrics` on the port of `--api_port` or
+`--pusher_api_port`, for one. The server of `--metrics_port` stops last; an HTTP broadcast endpoint
+on that port stops after the server has closed the sessions left, and stops `/metrics` with it.
 
 The drain closes the sessions open when it starts. A client still connecting then (its connect
 call to the application, or a session restore, in progress) or an upgrade accepted just before

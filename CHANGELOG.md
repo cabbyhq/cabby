@@ -66,12 +66,13 @@ Differences from the AnyCable Go server are listed by ID in
   take a token when there is one and are never refused), and `--whisper_rate` and
   `--whisper_burst` its whispers and Pusher client events, with token buckets of one token per
   operation. Each has a `CABBY_*` variable only and an `[app]` key. The limits apply to Action
-  Cable, Pusher and SSE connections, an SSE request being bounded on its own; Durable Streams reads
-  are not limited. A refused subscription gets `reject_subscription`, or
+  Cable, Pusher and SSE connections, an SSE request being bounded on its own; Durable Streams
+  reads are not limited. A refused subscription gets `reject_subscription`, or
   `pusher:subscription_error` with status 429; an SSE request goes on with its other
-  subscriptions, and one disconnected mid-batch subscribes nothing more and is answered 429. Other refused commands get nothing and count in `failed_client_msg_total`; a
-  refused Pusher client event gets `pusher:error` 4301. `3 × burst` refusals by one bucket within
-  10 s disconnect the client with `rate_limited`, free to reconnect, counted in
+  subscriptions, and one disconnected mid-batch subscribes nothing more and is answered 429. Other
+  refused commands get nothing and count in `failed_client_msg_total`; a refused Pusher client
+  event gets `pusher:error` 4301. `3 × burst` refusals by one bucket within 10 s disconnect the
+  client with `rate_limited`, free to reconnect, counted in
   `disconnects_total{reason="rate_limited"}`. Settings that are no limit though they look set are
   warned of at start-up (D-200,
   [`docs/configuration.md`](docs/configuration.md#per-connection-limits)).
@@ -89,9 +90,11 @@ Differences from the AnyCable Go server are listed by ID in
 - `--help` describes `--print-config` as `Print configuration, secrets included, and exit`: the
   printed file holds the secrets as set, so that it loads back
   ([`docs/configuration.md`](docs/configuration.md#configuration-file)).
-- `--streams_presence=false` turns presence off for public `$pubsub` streams too: a `join` or a
-  `presence` command on one is then answered as on a signed stream without presence. Before,
-  public streams always had presence. Public streams still always take whispers (D-219).
+- **Breaking:** `--streams_presence=false` turns presence off for public `$pubsub` streams too: a
+  `join` or a `presence` command on one is then answered as on a signed stream without presence.
+  Before, public streams always had presence. Public streams still always take whispers.
+  Affected: servers with `--streams_presence=false` whose clients use presence on public streams;
+  remove the setting (presence is on by default) to keep it (D-219).
 - **Breaking:** credentials in a `--nats_servers` URL that can't be read, an escape that isn't one
   (`%zz`), escapes that don't decode to UTF-8 text, a tab or a line break, stop the start, with an
   error that names the server without them. Before, credentials were ignored, and such a URL
