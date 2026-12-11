@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::metrics::{Instrumenter, Metrics, PROMETHEUS_NAMESPACE};
+use crate::metrics::{CABBY_NAMESPACE, Instrumenter, Metrics, PROMETHEUS_NAMESPACE};
 use crate::node::{self, DisconnectReason, Node, NodeOption};
 
 /// The source files whose non-test code registers metrics: the parts
@@ -90,23 +90,36 @@ fn exported() -> BTreeMap<String, String> {
 /// its tables, in backticks, without labels (`disconnects_total{reason}`), and
 /// the second.
 fn documented(doc: &str) -> BTreeMap<String, String> {
-    doc.lines()
+    let rows: Vec<(String, String)> = doc
+        .lines()
         .filter_map(|l| {
             let mut cells = l.strip_prefix("| `")?.split('|');
             let name = cells.next()?.split('`').next()?;
             let name = name.split('{').next().unwrap_or(name);
             Some((name.to_owned(), cells.next()?.trim().to_owned()))
         })
-        .collect()
+        .collect();
+    let documented: BTreeMap<String, String> = rows.iter().cloned().collect();
+    assert_eq!(rows.len(), documented.len(), "a metric has two rows in docs/metrics.md");
+    documented
 }
 
-/// The metric names in `text` (PromQL expressions, or any text around them),
-/// without the namespace: every `anycable_go_<name>` that is not part of a
-/// longer word, so `rate(...)`, `increase(...)` and label matchers around it
-/// do not matter.
-fn metric_names(text: &str) -> BTreeSet<String> {
+/// The reasons the `reason` paragraph of `docs/metrics.md` lists: the names
+/// in backticks after its colon, up to its first parenthesis.
+fn documented_reasons(doc: &str) -> BTreeSet<String> {
+    let start = doc.find("`reason` is always one of").expect("the reason paragraph");
+    let list = &doc[start..];
+    let list = &list[list.find(':').unwrap()..list.find('(').unwrap()];
+    list.split('`').skip(1).step_by(2).map(str::to_owned).collect()
+}
+
+/// The metric names in `text` (PromQL expressions, or any text around them)
+/// in `namespace`, without it: every `<namespace>_<name>` that is not part of
+/// a longer word, so `rate(...)`, `increase(...)` and label matchers around it
+/// do not matter. The dashboard's `${namespace}` is the default namespace.
+fn metric_names(text: &str, namespace: &str) -> BTreeSet<String> {
     let text = text.replace("${namespace}", PROMETHEUS_NAMESPACE);
-    let prefix = format!("{PROMETHEUS_NAMESPACE}_");
+    let prefix = format!("{namespace}_");
     let ident = |c: char| c == '_' || c.is_ascii_alphanumeric();
     text.match_indices(&prefix)
         .filter(|(i, _)| !text[..*i].ends_with(ident))
@@ -167,8 +180,8 @@ fn every_exported_metric_is_documented_with_its_type_and_every_documented_one_ex
     assert!(not_exported.is_empty(), "in docs/metrics.md but not exported: {not_exported:?}");
     let wrong_type: Vec<_> = exported.iter().filter(|(n, t)| documented[*n] != **t).collect();
     assert!(wrong_type.is_empty(), "documented with another type: {wrong_type:?}");
-    let missing: Vec<_> = DisconnectReason::LABELS.iter().filter(|r| !doc.contains(&format!("`{r}`"))).collect();
-    assert!(missing.is_empty(), "reasons missing from docs/metrics.md: {missing:?}");
+    let labels: BTreeSet<String> = DisconnectReason::LABELS.iter().map(|r| (*r).to_owned()).collect();
+    assert_eq!(labels, documented_reasons(&doc), "the reasons docs/metrics.md lists");
 }
 
 #[test]
@@ -179,8 +192,10 @@ fn the_dashboard_and_the_alert_rules_use_exported_metrics_only() {
         if path.ends_with(".json") {
             text = dashboard_strings(&text);
         }
-        let names = metric_names(&text);
+        let names = metric_names(&text, PROMETHEUS_NAMESPACE);
         assert!(!names.is_empty(), "{path} names no metric");
+        let other = metric_names(&text, CABBY_NAMESPACE);
+        assert!(other.is_empty(), "{path} names metrics in the cabby namespace: {other:?}");
         let unknown: Vec<_> = names.iter().filter(|n| !exported.contains_key(*n)).collect();
         assert!(unknown.is_empty(), "{path} uses metrics the server does not export: {unknown:?}");
         let reasons: Vec<_> =
@@ -190,14 +205,22 @@ fn the_dashboard_and_the_alert_rules_use_exported_metrics_only() {
 }
 
 /// The non-test code of a Rust source file: up to its first inline test
-/// module (`#[cfg(test)]` then `mod name {`); an out-of-line `mod name;`
-/// declaration does not end it.
+/// module (`#[cfg(test)]`, then `mod name {` with any visibility); an
+/// out-of-line `mod name;` declaration does not end it.
 fn non_test_code(source: &str) -> &str {
-    let marker = "\n#[cfg(test)]\nmod ";
+    let marker = "\n#[cfg(test)]\n";
+    let inline_module = |line: &str| {
+        let item = line.trim_end();
+        let item = item.strip_prefix("pub").map_or(item, |rest| {
+            let rest = rest.trim_start();
+            rest.strip_prefix('(').and_then(|r| r.split_once(')')).map_or(rest, |(_, r)| r).trim_start()
+        });
+        item.starts_with("mod ") && item.ends_with('{')
+    };
     let end = source
         .match_indices(marker)
         .map(|(i, _)| i)
-        .find(|i| source[i + marker.len()..].lines().next().is_some_and(|l| l.trim_end().ends_with('{')))
+        .find(|i| source[i + marker.len()..].lines().next().is_some_and(inline_module))
         .unwrap_or(source.len());
     &source[..end]
 }
@@ -240,6 +263,9 @@ fn every_file_that_registers_metrics_is_covered() {
 fn test_modules_end_the_non_test_code() {
     let source = "a\n#[cfg(test)]\nmod x_tests;\nb\n#[cfg(test)]\nmod tests {\nc\n}\n";
     assert_eq!("a\n#[cfg(test)]\nmod x_tests;\nb", non_test_code(source));
+    let source = "a\n#[cfg(test)]\npub(crate) mod x_tests;\nb\n#[cfg(test)]\npub(crate) mod support {\nc\n}\n";
+    assert_eq!("a\n#[cfg(test)]\npub(crate) mod x_tests;\nb", non_test_code(source));
+    assert_eq!("a", non_test_code("a\n#[cfg(test)]\npub mod tests {\n}\n"));
     assert_eq!("a", non_test_code("a"));
 }
 
@@ -250,7 +276,9 @@ fn metric_names_are_read_from_expressions() {
         anycable_go_rpc_error_total / anycable_go_rpc_call_total
         not_anycable_go_this the `anycable_go_` prefix"#;
     let want = ["failed_revocation_writes_total", "rpc_call_total", "rpc_error_total"];
-    assert_eq!(BTreeSet::from(want.map(str::to_owned)), metric_names(text));
+    assert_eq!(BTreeSet::from(want.map(str::to_owned)), metric_names(text, PROMETHEUS_NAMESPACE));
+    let typo = "rate(cabby_rpc_call_total[5m]) with --metrics_namespace=cabby, or `cabby_`";
+    assert_eq!(BTreeSet::from(["rpc_call_total".to_owned()]), metric_names(typo, CABBY_NAMESPACE));
 
     let reasons = reason_values(r#"x{reason="no_pong"} y{reason=~"origin|too_slow"} z{reason!="a", reason!~"b|c"}"#);
     let want = ["a", "b", "c", "no_pong", "origin", "too_slow"];
@@ -258,6 +286,6 @@ fn metric_names_are_read_from_expressions() {
 
     let json = r#"{"targets": [{"expr": "rate(${namespace}_disconnects_total{reason=\"no_pong\"}[5m])"}]}"#;
     let strings = dashboard_strings(json);
-    assert_eq!(BTreeSet::from(["disconnects_total".to_owned()]), metric_names(&strings));
+    assert_eq!(BTreeSet::from(["disconnects_total".to_owned()]), metric_names(&strings, PROMETHEUS_NAMESPACE));
     assert_eq!(BTreeSet::from(["no_pong".to_owned()]), reason_values(&strings));
 }

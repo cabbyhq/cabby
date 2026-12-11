@@ -33,7 +33,7 @@ which move as clients come and go.
 | `ds_poll_clients_num` | gauge | clients | Open Durable Streams long-poll reads (with `--ds`) |
 | `ds_sse_clients_num` | gauge | clients | Open Durable Streams SSE reads (with `--ds`) |
 | `ds_requests_total` | counter | requests | Durable Streams GET reads that passed authorization; HEAD is not counted (with `--ds`) |
-| `ds_poll_requests_total` | counter | requests | Durable Streams long-poll requests (with `--ds`) |
+| `ds_poll_requests_total` | counter | requests | Durable Streams long-poll reads that waited for messages; one answered at once from history is not counted (with `--ds`) |
 | `ds_sse_requests_total` | counter | requests | Durable Streams SSE requests (with `--ds`) |
 
 ## Disconnects and rejections
@@ -93,7 +93,7 @@ With `--norpc` none of these exists. No RPC latency metric is exported.
 | `restored_sessions_total` | counter | sessions | Sessions restored from the session cache |
 | `failed_session_restores_total` | counter | sessions | Restores asked for that did not happen |
 | `failed_session_restores_revocation_store_total` | counter | sessions | Of those, restores refused because the broker could not tell its remote disconnects |
-| `failed_revocation_writes_total` | counter | disconnects | Remote disconnects the broker failed to keep, after one more attempt |
+| `failed_revocation_writes_total` | counter | writes | Writes of a remote disconnect to the broker that failed, each after one more attempt: the HTTP broadcast endpoint's, and each server's own as it handles the command, so one disconnect counts once per path on each server |
 
 Details in [Recovery metrics](configuration.md#recovery-metrics).
 
@@ -116,7 +116,7 @@ Each set exists only with its broker or adapter. Details for Redis and PostgreSQ
 | `postgres_claimed_broadcasts_total` | counter | broadcasts | Broadcasts claimed from the outbox table |
 | `postgres_broadcast_retries_total` | counter | broadcasts | Outbox broadcasts retried after the node failed to handle them |
 | `postgres_unpublished_total` | counter | messages | Pub/sub messages not published (send failed, or shutdown stopped waiting) |
-| `postgres_dropped_total` | counter | messages | Received messages dropped because the node was not keeping up |
+| `postgres_dropped_total` | counter | messages | Messages received from Postgres (pub/sub or the broadcast adapter) dropped because the node was not keeping up |
 | `sqlite_queue_size` | gauge | writes | Writes waiting to be persisted (`--broker=sqlite`) |
 | `sqlite_batch_write_ms` | gauge | ms | Duration of the last batch write |
 | `sqlite_write_errors_total` | counter | batches | Failed batch writes |

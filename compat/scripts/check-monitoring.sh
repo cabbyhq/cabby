@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Checks docs/monitoring: the alert rules with promtool (`check rules`, then the unit tests in
-# alerts.test.yml), and the Grafana dashboard's structure with jq. promtool comes from the
-# pinned Prometheus release, checksum-verified, kept in target/tools. Needs curl, jq, tar and
-# sha256sum or shasum. That every metric they use is exported is checked by a cabby-server unit
+# alerts.test.yml), the Grafana dashboard's expressions with promtool and its structure with
+# jq. promtool comes from the pinned Prometheus release, checksum-verified, kept in
+# target/tools. Needs curl, jq, tar and sha256sum or shasum. That every metric they use is exported is checked by a cabby-server unit
 # test (`metrics_docs_tests`).
 set -euo pipefail
 version=3.16.0
@@ -23,23 +23,33 @@ esac
 name="prometheus-${version}.${os}-${arch}"
 tools="${root}/target/tools"
 promtool="${tools}/${name}/promtool"
+# Downloaded and extracted in a temporary directory, removed on exit; promtool is moved into
+# place only once verified, so an interrupted run leaves nothing half-written behind.
+tmp="${TMPDIR:-/tmp}"
+work="$(mktemp -d "${tmp%/}/check-monitoring.XXXXXX")"
+trap 'rm -rf "${work}"' EXIT
 if [ ! -x "${promtool}" ]; then
-  mkdir -p "${tools}"
-  tarball="${tools}/${name}.tar.gz"
-  curl -fsSL --retry 3 -o "${tarball}" \
+  tarball="${work}/${name}.tar.gz"
+  curl -fsSL --retry 3 --connect-timeout 20 --max-time 600 -o "${tarball}" \
     "https://github.com/prometheus/prometheus/releases/download/v${version}/${name}.tar.gz"
   have="$( (command -v sha256sum >/dev/null && sha256sum "${tarball}" || shasum -a 256 "${tarball}") | cut -d' ' -f1)"
   if [ "${have}" != "${sum}" ]; then
-    rm -f "${tarball}"
     echo "check-monitoring.sh: ${name}.tar.gz has sha256 ${have}, expected ${sum}" >&2
     exit 1
   fi
-  tar -xzf "${tarball}" -C "${tools}" "${name}/promtool"
-  rm -f "${tarball}"
+  tar -xzf "${tarball}" -C "${work}" "${name}/promtool"
+  mkdir -p "${tools}/${name}"
+  mv -f "${work}/${name}/promtool" "${promtool}"
 fi
 
 "${promtool}" check rules "${dir}/alerts.yml"
 (cd "${dir}" && "${promtool}" test rules alerts.test.yml)
+# The dashboard's expressions parse: each one, its variables filled in, as a recording rule.
+jq '{groups: [{name: "dashboard", rules: [.panels[] | select(.type != "row") | .id as $id | .targets[]
+  | {record: "dashboard:panel_\($id)_\(.refId)",
+     expr: (.expr | gsub("\\$\\{namespace\\}"; "anycable_go") | gsub("\\$__rate_interval"; "1m")
+       | gsub("\\$job|\\$instance"; ".*"))}]}]}' "${dir}/cabby-dashboard.json" > "${work}/dashboard-rules.json"
+"${promtool}" check rules "${work}/dashboard-rules.json" >/dev/null
 
 # Each line the filter prints is a problem.
 problems="$(jq -r '

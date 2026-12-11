@@ -4,7 +4,8 @@ rule_files:
 evaluation_interval: 1m
 tests:
   # 10% of 1 call/s fail: fires once the 5 minutes of `for` have passed; 2% does not, nor
-  # 50% of a call a minute (fewer than 5 errors in 5 minutes).
+  # half of 1 call a minute, nor 1 error a minute of 2 calls: 4 errors in the window,
+  # extrapolated to 5.0, are not more than 5.
   - interval: 1m
     input_series:
       - series: 'anycable_go_rpc_call_total{instance="a"}'
@@ -19,6 +20,10 @@ tests:
         values: '0+1x20'
       - series: 'anycable_go_rpc_error_total{instance="c"}'
         values: '0+0.5x20'
+      - series: 'anycable_go_rpc_call_total{instance="d"}'
+        values: '0+2x20'
+      - series: 'anycable_go_rpc_error_total{instance="d"}'
+        values: '0+1x20'
     alert_rule_test:
       - eval_time: 3m
         alertname: CabbyRpcErrorRate
@@ -81,27 +86,44 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical, instance: a}
             exp_annotations:
-              summary: "Cabby a failed to keep a remote disconnect"
+              summary: "Cabby a failed to write a remote disconnect to the broker"
               description: "failed_revocation_writes_total increased: check the broker."
       - eval_time: 20m
         alertname: CabbyRevocationWriteFailures
         exp_alerts: []
 
-  # A Redis reconnect every minute is a loop; one in 10 minutes is not.
+  # 4 Redis reconnects in 10 minutes fire; 3 do not (read as 3.33: the window holds 9 minutes
+  # of samples, extrapolated to 10).
   - interval: 1m
     input_series:
       - series: 'anycable_go_redis_broker_reconnects_total{instance="a"}'
-        values: '0+1x20'
+        values: '10x5 11 12 13 14x13'
       - series: 'anycable_go_redis_broker_reconnects_total{instance="b"}'
-        values: '0x9 1x11'
+        values: '10x5 11 12 13x14'
     alert_rule_test:
-      - eval_time: 15m
+      - eval_time: 12m
         alertname: CabbyRedisBrokerReconnecting
         exp_alerts:
           - exp_labels: {severity: critical, instance: a}
             exp_annotations:
               summary: "Cabby a: Redis broker reconnects repeatedly"
-              description: "redis_broker_reconnects_total rose by more than 3 in 10 minutes."
+              description: "redis_broker_reconnects_total rose by 4 or more in 10 minutes."
+
+  # The same for Postgres LISTEN reconnects.
+  - interval: 1m
+    input_series:
+      - series: 'anycable_go_postgres_reconnects_total{instance="a"}'
+        values: '10x5 11 12 13 14x13'
+      - series: 'anycable_go_postgres_reconnects_total{instance="b"}'
+        values: '10x5 11 12 13x14'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: CabbyPostgresReconnecting
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: a}
+            exp_annotations:
+              summary: "Cabby a: Postgres reconnects repeatedly"
+              description: "postgres_reconnects_total rose by 4 or more in 10 minutes."
 
   # A Postgres that stays down on a quiet node: one error every 30 s. The persistence warning
   # fires; the 0.1/s critical alert does not.
@@ -123,3 +145,179 @@ tests:
       - eval_time: 20m
         alertname: CabbyPostgresErrors
         exp_alerts: []
+
+  # Redis: one error every 30 s fires the persistence warning only; 0.2 errors/s fire both.
+  - interval: 30s
+    input_series:
+      - series: 'anycable_go_redis_broker_errors_total{instance="a"}'
+        values: '0+1x60'
+      - series: 'anycable_go_redis_broker_errors_total{instance="b"}'
+        values: '0+6x60'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CabbyRedisBrokerFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: Redis broker operations keep failing"
+              description: "redis_broker_errors_total has risen in every 5-minute window for 10 minutes."
+          - exp_labels: {severity: warning, instance: b}
+            exp_annotations:
+              summary: "Cabby b: Redis broker operations keep failing"
+              description: "redis_broker_errors_total has risen in every 5-minute window for 10 minutes."
+      - eval_time: 20m
+        alertname: CabbyRedisBrokerErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: b}
+            exp_annotations:
+              summary: "Cabby b: Redis broker operations fail"
+              description: "redis_broker_errors_total above 0.1/s for 5 minutes."
+
+  # Postgres: 0.2 errors/s fire the critical alert.
+  - interval: 30s
+    input_series:
+      - series: 'anycable_go_postgres_errors_total{instance="a"}'
+        values: '0+6x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CabbyPostgresErrors
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: a}
+            exp_annotations:
+              summary: "Cabby a: Postgres operations fail"
+              description: "postgres_errors_total above 0.1/s for 5 minutes."
+
+  # A failed scrape for 2 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="cabby", instance="a"}'
+        values: '1 1 0x10'
+      - series: 'up{job="cabby", instance="b"}'
+        values: '1x12'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CabbyDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CabbyDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: cabby, instance: a}
+            exp_annotations:
+              summary: "Cabby a is not scraped"
+              description: "The /metrics scrape has failed for 2 minutes."
+
+  # Wait timeouts and SQLite write errors that go on fire after 10 minutes; a burst of two,
+  # 15 s apart, does not fire at all (it would have with 5 minutes of `for`).
+  - interval: 15s
+    input_series:
+      - series: 'anycable_go_rpc_wait_timeout_total{instance="a"}'
+        values: '0+1x80'
+      - series: 'anycable_go_rpc_wait_timeout_total{instance="b"}'
+        values: '0x8 1 2x71'
+      - series: 'anycable_go_sqlite_write_errors_total{instance="a"}'
+        values: '0+1x80'
+      - series: 'anycable_go_sqlite_write_errors_total{instance="b"}'
+        values: '0x8 1 2x71'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: CabbyRpcWaitTimeouts
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: CabbySqliteWriteErrors
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CabbyRpcWaitTimeouts
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: RPC calls time out waiting for a slot"
+              description: "rpc_wait_timeout_total keeps increasing: raise --rpc_concurrency or speed up the application."
+      - eval_time: 15m
+        alertname: CabbySqliteWriteErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: SQLite broker batch writes fail"
+              description: "sqlite_write_errors_total has risen in every 5-minute window for 10 minutes: check the disk."
+
+  # 0.2 slow-client disconnects/s for 10 minutes fire; 0.05/s do not.
+  - interval: 1m
+    input_series:
+      - series: 'anycable_go_disconnected_slow_clients_total{instance="a"}'
+        values: '0+12x20'
+      - series: 'anycable_go_disconnected_slow_clients_total{instance="b"}'
+        values: '0+3x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CabbySlowClientDisconnects
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a disconnects slow clients"
+              description: "disconnected_slow_clients_total above 0.1/s for 10 minutes."
+
+  # Counters where any rise alerts at once: a rises, b stays at 0.
+  - interval: 1m
+    input_series:
+      - series: 'anycable_go_disconnect_queue_discarded_total{instance="a"}'
+        values: '0 0 1x10'
+      - series: 'anycable_go_disconnect_queue_discarded_total{instance="b"}'
+        values: '0x12'
+      - series: 'anycable_go_failed_session_restores_revocation_store_total{instance="a"}'
+        values: '0 0 1x10'
+      - series: 'anycable_go_failed_session_restores_revocation_store_total{instance="b"}'
+        values: '0x12'
+      - series: 'anycable_go_sqlite_dropped_total{instance="a"}'
+        values: '0 0 1x10'
+      - series: 'anycable_go_sqlite_dropped_total{instance="b"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CabbyDisconnectQueueDiscards
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a drops Disconnect calls"
+              description: "disconnect_queue_discarded_total increased in the last 10 minutes."
+      - eval_time: 4m
+        alertname: CabbyRevocationStoreUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a cannot read remote disconnects from the broker"
+              description: "failed_session_restores_revocation_store_total increased: check the broker."
+      - eval_time: 4m
+        alertname: CabbySqliteWritesDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: SQLite broker writes dropped"
+              description: "sqlite_dropped_total increased in the last 10 minutes."
+
+  # Postgres messages lost: unpublished (a) or dropped (b) each fire; c loses none.
+  - interval: 1m
+    input_series:
+      - series: 'anycable_go_postgres_unpublished_total{instance="a"}'
+        values: '0 0 1x10'
+      - series: 'anycable_go_postgres_dropped_total{instance="a"}'
+        values: '0x12'
+      - series: 'anycable_go_postgres_unpublished_total{instance="b"}'
+        values: '0x12'
+      - series: 'anycable_go_postgres_dropped_total{instance="b"}'
+        values: '0 0 5x10'
+      - series: 'anycable_go_postgres_unpublished_total{instance="c"}'
+        values: '0x12'
+      - series: 'anycable_go_postgres_dropped_total{instance="c"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CabbyPostgresMessagesLost
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: Postgres messages lost"
+              description: "postgres_unpublished_total or postgres_dropped_total increased in the last 10 minutes."
+          - exp_labels: {severity: warning, instance: b}
+            exp_annotations:
+              summary: "Cabby b: Postgres messages lost"
+              description: "postgres_unpublished_total or postgres_dropped_total increased in the last 10 minutes."

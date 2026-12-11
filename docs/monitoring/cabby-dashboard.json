@@ -175,7 +175,7 @@
       "type": "stat",
       "id": 3,
       "title": "Unique clients",
-      "description": "clients_uniq_num, all instances",
+      "description": "clients_uniq_num summed over instances: an identifier connected to several nodes counts once per node",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -227,7 +227,7 @@
       "type": "stat",
       "id": 4,
       "title": "Streams",
-      "description": "broadcast_streams_num, all instances",
+      "description": "broadcast_streams_num summed over instances: a stream with subscribers on several nodes counts once per node",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -383,7 +383,7 @@
       "type": "stat",
       "id": 7,
       "title": "RPC errors",
-      "description": "rpc_error_total / rpc_call_total (0 when there are no calls)",
+      "description": "rpc_error_total / rpc_call_total (0 when there are no calls; empty with --norpc)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -425,7 +425,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(${namespace}_rpc_error_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) / (sum(rate(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) > 0) or vector(0)",
+          "expr": "sum(rate(${namespace}_rpc_error_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) / (sum(rate(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])) > 0) or (0 * sum(${namespace}_rpc_call_total{job=~\"$job\", instance=~\"$instance\"}))",
           "legendFormat": "",
           "range": true
         }
@@ -646,7 +646,7 @@
       "type": "timeseries",
       "id": 12,
       "title": "Durable Streams requests",
-      "description": "With --ds only. GET reads that passed authorization; HEAD is not counted.",
+      "description": "With --ds only. GET reads that passed authorization (HEAD is not counted); long-poll reads that waited (not those answered at once from history); SSE reads.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -790,7 +790,7 @@
     {
       "type": "timeseries",
       "id": 15,
-      "title": "Rejections, failed authentications, discarded Disconnect calls",
+      "title": "Rejections, failed authentications, slow clients, discarded Disconnect calls",
       "description": "rejected_clients_total (refused before a session), failed_auths_total (refused by the application), disconnected_slow_clients_total (over --ws_max_pending_size), disconnect_queue_discarded_total.",
       "datasource": {
         "type": "prometheus",
