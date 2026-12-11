@@ -913,7 +913,7 @@ Prometheus metric names start with `anycable_go_`, and the StatsD prefix is `any
 AnyCable. `--metrics_namespace=cabby` (`CABBY_METRICS_NAMESPACE=cabby`, or `namespace = "cabby"`
 under `[metrics]`) names them `cabby_clients_num` and `cabby.clients_num`; a `--statsd_prefix`
 other than the default is kept. `anycable_go` and `cabby` are the only values; another one stops
-the server at startup (deviation D-133).
+the server at startup (deviation D-133). [`metrics.md`](metrics.md) lists every metric.
 
 ## Recovery metrics
 

@@ -82,7 +82,8 @@ and [building from source](docs/development.md#build-from-source).
 - **History and session recovery:** in memory, SQLite, [Redis](docs/redis-broker.md),
   [PostgreSQL](docs/postgres.md) or NATS
 - **Several nodes:** Redis, PostgreSQL or NATS pub/sub
-- **Security and operations:** JWT, signed streams, presence, Prometheus metrics
+- **Security and operations:** JWT, signed streams, presence, [Prometheus metrics](docs/metrics.md)
+  with a [Grafana dashboard and alert rules](docs/monitoring/README.md)
 
 Configuration: [`docs/configuration.md`](docs/configuration.md). Pusher clients:
 [`docs/pusher.md`](docs/pusher.md). Compatibility and migrating from

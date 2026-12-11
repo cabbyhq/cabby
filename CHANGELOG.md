@@ -12,6 +12,11 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- [`docs/metrics.md`](docs/metrics.md) lists every metric with its type, labels, unit and
+  meaning. [`docs/monitoring/`](docs/monitoring/README.md) has a Grafana dashboard and Prometheus
+  alert rules (RPC errors, broker reconnect loops and errors, failed remote disconnect writes,
+  disconnect spikes, clients dropping to zero), with unit tests. CI checks them with `promtool` and
+  checks that every metric they use is exported and that every exported metric is documented.
 - [`docs/pusher.md`](docs/pusher.md) describes Pusher clients: a bad subscription signature gives
   `pusher:error` 4009 on the connection, which stays open; a client event that is not delivered
   gets no reply; unsubscribing leaves a presence channel at once, disconnecting after

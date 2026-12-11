@@ -1,0 +1,168 @@
+# Prometheus alert rules for Cabby (docs/monitoring/README.md).
+#
+# Names use the default `anycable_go_` prefix; with --metrics_namespace=cabby, replace it with
+# `cabby_`. Thresholds are starting points: tune them to your traffic. Every rule is per series
+# (per instance), so one node going wrong alerts on its own.
+groups:
+  - name: cabby
+    rules:
+      # The scrape itself fails: the server is down or /metrics is not reachable. Set the job
+      # name to the one in your scrape config.
+      - alert: CabbyDown
+        expr: up{job="cabby"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }} is not scraped"
+          description: "The /metrics scrape has failed for 2 minutes."
+
+      # Clients all gone: had at least 10 on average over the hour before, none for 5 minutes.
+      - alert: CabbyClientsDroppedToZero
+        expr: |
+          anycable_go_clients_num == 0
+            and avg_over_time(anycable_go_clients_num[1h] offset 10m) >= 10
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }} has no clients"
+          description: "clients_num has been 0 for 5 minutes after averaging at least 10 over the previous hour."
+
+      # More than 5% of RPC calls fail (after their retries) for 5 minutes, with at least
+      # 0.1 calls/s so a single failure on an idle server does not page.
+      - alert: CabbyRpcErrorRate
+        expr: |
+          rate(anycable_go_rpc_error_total[5m])
+            / rate(anycable_go_rpc_call_total[5m]) > 0.05
+          and rate(anycable_go_rpc_call_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: {{ $value | humanizePercentage }} of RPC calls fail"
+          description: "rpc_error_total / rpc_call_total above 5% for 5 minutes: the application is failing or unreachable."
+
+      # Calls wait for an --rpc_concurrency slot until they time out: the application is too
+      # slow for the load, or the concurrency is set too low.
+      - alert: CabbyRpcWaitTimeouts
+        expr: increase(anycable_go_rpc_wait_timeout_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: RPC calls time out waiting for a slot"
+          description: "rpc_wait_timeout_total keeps increasing: raise --rpc_concurrency or speed up the application."
+
+      # Connections refused or closed by the server, for reasons that point to a problem,
+      # above 1 per second for 10 minutes. server_restart and remote are expected events.
+      - alert: CabbyDisconnectSpike
+        expr: |
+          rate(anycable_go_disconnects_total{reason=~"origin|max_conn|auth_failed|too_slow|no_pong|invalid_frame|rate_limited"}[5m]) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: {{ $value | humanize }}/s disconnects for {{ $labels.reason }}"
+          description: "disconnects_total{reason=\"{{ $labels.reason }}\"} above 1/s for 10 minutes."
+
+      # Sessions closed for falling behind, more than 1 every 10 s for 10 minutes: clients on
+      # slow links, or more broadcast traffic than they can take.
+      - alert: CabbySlowClientDisconnects
+        expr: rate(anycable_go_disconnected_slow_clients_total[5m]) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }} disconnects slow clients"
+          description: "disconnected_slow_clients_total above 0.1/s for 10 minutes."
+
+      # Disconnect calls dropped because the disconnect queue was full: the application does
+      # not hear about some disconnects.
+      - alert: CabbyDisconnectQueueDiscards
+        expr: increase(anycable_go_disconnect_queue_discarded_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }} drops Disconnect calls"
+          description: "disconnect_queue_discarded_total increased in the last 10 minutes."
+
+      # A remote disconnect could not be written to the broker (after one more attempt). This
+      # server still refuses those restores until it restarts; other servers may not.
+      - alert: CabbyRevocationWriteFailures
+        expr: increase(anycable_go_failed_revocation_writes_total[10m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }} failed to keep a remote disconnect"
+          description: "failed_revocation_writes_total increased: check the broker."
+
+      # Restores refused because the broker could not answer whether the session was
+      # disconnected remotely: those clients authenticate again.
+      - alert: CabbyRevocationStoreUnavailable
+        expr: increase(anycable_go_failed_session_restores_revocation_store_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }} cannot read remote disconnects from the broker"
+          description: "failed_session_restores_revocation_store_total increased: check the broker."
+
+      # Redis broker: more than 3 reconnects in 10 minutes is a reconnect loop.
+      - alert: CabbyRedisBrokerReconnecting
+        expr: increase(anycable_go_redis_broker_reconnects_total[10m]) > 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Redis broker reconnects repeatedly"
+          description: "redis_broker_reconnects_total rose by more than 3 in 10 minutes."
+
+      # Redis broker: operations fail (timeouts included) more than once every 10 s.
+      - alert: CabbyRedisBrokerErrors
+        expr: rate(anycable_go_redis_broker_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Redis broker operations fail"
+          description: "redis_broker_errors_total above 0.1/s for 5 minutes."
+
+      # Postgres: more than 3 LISTEN reconnects in 10 minutes is a reconnect loop.
+      - alert: CabbyPostgresReconnecting
+        expr: increase(anycable_go_postgres_reconnects_total[10m]) > 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Postgres reconnects repeatedly"
+          description: "postgres_reconnects_total rose by more than 3 in 10 minutes."
+
+      # Postgres: operations fail more than once every 10 s.
+      - alert: CabbyPostgresErrors
+        expr: rate(anycable_go_postgres_errors_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Postgres operations fail"
+          description: "postgres_errors_total above 0.1/s for 5 minutes."
+
+      # Postgres: messages lost, either not published or dropped on receipt.
+      - alert: CabbyPostgresMessagesLost
+        expr: |
+          increase(anycable_go_postgres_unpublished_total[10m]) > 0
+            or increase(anycable_go_postgres_dropped_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Postgres pub/sub messages lost"
+          description: "postgres_unpublished_total or postgres_dropped_total increased in the last 10 minutes."
+
+      # SQLite broker: a batch write failed, or writes were dropped on queue overflow.
+      - alert: CabbySqliteWritesLost
+        expr: |
+          increase(anycable_go_sqlite_write_errors_total[10m]) > 0
+            or increase(anycable_go_sqlite_dropped_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: SQLite broker writes lost"
+          description: "sqlite_write_errors_total or sqlite_dropped_total increased in the last 10 minutes."

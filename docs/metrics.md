@@ -1,0 +1,138 @@
+# Metrics
+
+Every metric Cabby exports. Counters only go up from 0 at start-up; gauges are current values.
+There are no histograms. A ready-made Grafana dashboard and Prometheus alert rules are in
+[`monitoring/`](monitoring/README.md).
+
+## Names and outputs
+
+| Output | Turned on by | A name looks like |
+|---|---|---|
+| Prometheus | `--metrics_http=/metrics` (`--metrics_port`, `--metrics_host` for a port or server of its own) | `anycable_go_clients_num` |
+| StatsD | `--statsd_host` | `anycable_go.clients_num:12\|g` |
+| Log line | `--metrics_log` | `clients_num=12` |
+
+- The prefix is `anycable_go`; `--metrics_namespace=cabby` makes it `cabby`
+  ([Metrics names](configuration.md#metrics-names)). `--statsd_prefix` replaces the StatsD one.
+- `--metrics_tags` adds its tags to every series (Prometheus labels, StatsD tags).
+- StatsD sends a counter's increase over the interval (`|c`, skipped when 0) and a gauge's value
+  (`|g`).
+- The tables below give names without the prefix.
+
+## Connections
+
+Gauges are refreshed every `--stats_refresh_interval` (5 s), except the SSE and Durable Streams ones,
+which move as clients come and go.
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `clients_num` | gauge | sessions | Authenticated sessions, every transport |
+| `clients_uniq_num` | gauge | identifiers | Distinct connection identifiers among open sessions |
+| `broadcast_streams_num` | gauge | streams | Streams with at least one subscriber |
+| `sse_clients_num` | gauge | clients | Open SSE clients (with `--sse`) |
+| `ds_poll_clients_num` | gauge | clients | Open Durable Streams long-poll reads (with `--ds`) |
+| `ds_sse_clients_num` | gauge | clients | Open Durable Streams SSE reads (with `--ds`) |
+| `ds_requests_total` | counter | requests | Durable Streams HEAD and GET requests (with `--ds`) |
+| `ds_poll_requests_total` | counter | requests | Durable Streams long-poll requests (with `--ds`) |
+| `ds_sse_requests_total` | counter | requests | Durable Streams SSE requests (with `--ds`) |
+
+## Disconnects and rejections
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `disconnects_total{reason}` | counter | connections | Connections the server refused or closed, by `reason` |
+| `rejected_clients_total` | counter | connections | Connections refused before a session started (`origin`, `max_conn`) |
+| `failed_auths_total` | counter | attempts | Authentications that did not succeed |
+| `disconnected_slow_clients_total` | counter | sessions | Sessions closed for falling behind (`--ws_max_pending_size`, write timeout) |
+| `disconnect_queue_size` | gauge | calls | Disconnect calls waiting in the rate-limited queue |
+| `disconnect_queue_discarded_total` | counter | calls | Disconnect calls dropped because that queue was full |
+
+`reason` is always one of nine values, all present from start-up: `origin`, `max_conn`,
+`auth_failed`, `too_slow`, `no_pong`, `invalid_frame`, `rate_limited`, `server_restart`, `remote`
+([Disconnect metrics](configuration.md#disconnect-metrics)). `max_conn` has no source yet. StatsD
+and the log line name a reason `disconnects_total.<reason>` when there are no `--metrics_tags`.
+
+## Messages
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `client_msg_total` | counter | messages | Messages received from clients |
+| `failed_client_msg_total` | counter | messages | Client messages that were not recognized |
+| `server_msg_total` | counter | messages | Messages sent to clients |
+| `failed_server_msg_total` | counter | messages | Messages that could not be sent to clients |
+| `timeout_server_msg_total` | counter | messages | Of those, the ones that hit the write timeout |
+| `data_rcvd_total` | counter | bytes | Bytes received from clients |
+| `data_sent_total` | counter | bytes | Bytes sent to clients |
+| `publications_total` | counter | messages | Broadcasts received from the application |
+| `broadcast_msg_total` | counter | messages | Broadcasts received through pub/sub, for delivery |
+| `remote_commands_total` | counter | commands | Remote commands (such as remote disconnects) received through pub/sub |
+| `failed_broadcast_msg_total` | counter | messages | Broadcasts from the application that were not recognized |
+
+## RPC
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `rpc_call_total` | counter | calls | RPC calls made |
+| `rpc_error_total` | counter | calls | Calls that failed (after their retries) |
+| `rpc_timeout_total` | counter | attempts | Attempts that ran out of time (`DeadlineExceeded`) |
+| `rpc_retries_total` | counter | attempts | Attempts retried (application unavailable or out of capacity) |
+| `rpc_canceled_total` | counter | calls | Calls canceled, for example because the client left |
+| `rpc_wait_timeout_total` | counter | calls | Calls that timed out waiting for an `--rpc_concurrency` slot |
+| `rpc_pending_num` | gauge | calls | Calls waiting for or holding a slot |
+| `grpc_active_conn_num` | gauge | connections | HTTP/2 connections to the application (gRPC only) |
+
+No RPC latency metric is exported.
+
+## History and session recovery
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `history_requests_total` | counter | requests | Client requests for stream history |
+| `rejected_history_requests_total` | counter | requests | History requests that could not be served |
+| `history_msg_total` | counter | messages | Messages sent from history |
+| `restored_sessions_total` | counter | sessions | Sessions restored from the session cache |
+| `failed_session_restores_total` | counter | sessions | Restores asked for that did not happen |
+| `failed_session_restores_revocation_store_total` | counter | sessions | Of those, restores refused because the broker could not tell its remote disconnects |
+| `failed_revocation_writes_total` | counter | disconnects | Remote disconnects the broker failed to keep, after one more attempt |
+
+Details in [Recovery metrics](configuration.md#recovery-metrics).
+
+## Brokers
+
+Each set exists only with its broker or adapter.
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `redis_broker_errors_total` | counter | operations | Failed Redis broker operations, timeouts included (`--broker=redis`) |
+| `redis_broker_timeouts_total` | counter | operations | Redis broker operations that ran out of time |
+| `redis_broker_reconnects_total` | counter | connections | Redis broker connections opened again after a failure |
+| `redis_broker_epoch_rotations_total` | counter | streams | Streams given a new epoch because their state was lost or their Redis changed |
+| `redis_broker_operation_ms` | gauge | ms | Duration of the last Redis broker operation |
+| `postgres_errors_total` | counter | operations | Failed Postgres operations (any Postgres broker, pub/sub or broadcast adapter) |
+| `postgres_query_ms` | gauge | ms | Duration of the last Postgres operation |
+| `postgres_reconnects_total` | counter | connections | `LISTEN` connection reconnects |
+| `postgres_spillover_total` | counter | messages | Pub/sub messages sent through the overflow table |
+| `postgres_claimed_broadcasts_total` | counter | broadcasts | Broadcasts claimed from the outbox table |
+| `postgres_broadcast_retries_total` | counter | broadcasts | Outbox broadcasts retried after the node failed to handle them |
+| `postgres_unpublished_total` | counter | messages | Pub/sub messages not published (send failed, or shutdown stopped waiting) |
+| `postgres_dropped_total` | counter | messages | Received messages dropped because the node was not keeping up |
+| `sqlite_queue_size` | gauge | writes | Writes waiting to be persisted (`--broker=sqlite`) |
+| `sqlite_batch_write_ms` | gauge | ms | Duration of the last batch write |
+| `sqlite_write_errors_total` | counter | batches | Failed batch writes |
+| `sqlite_dropped_total` | counter | writes | Writes dropped on queue overflow, all kinds |
+| `sqlite_dropped_history_total` | counter | writes | Of those, history writes |
+| `sqlite_dropped_session_touch_total` | counter | writes | Of those, session touches |
+| `sqlite_dropped_session_commit_total` | counter | writes | Of those, session commits |
+
+The memory and NATS brokers export no metrics of their own.
+
+## Process
+
+Linux only; 0 on other systems. The names are AnyCable's.
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `mem_sys_bytes` | gauge | bytes | Resident set size (RSS) of the process |
+| `goroutines_num` | gauge | threads | OS threads of the process |
+
+No CPU metric is exported; use the container's or node exporter's.
