@@ -33,7 +33,7 @@ target/release/cabby --public --broadcast_adapter=http --http_broadcast_port=808
 You should see, among others (times are in your local time zone):
 
 ```text
-INF Starting Cabby 0.6.2 (AnyCable 1.6.22 compatible) (pid: …, open file limit: …, gomaxprocs: …)
+INF Starting Cabby 0.7.0 (AnyCable 1.6.22 compatible) (pid: …, open file limit: …, gomaxprocs: …)
 WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can open WebSocket connections too (set allowed_origins to limit them)
 WRN Accept broadcast requests at http://localhost:8080/_broadcast (no authorization): anyone who can reach it can broadcast to any stream and disconnect clients; set --broadcast_key or --secret to require authorization
 INF Handle WebSocket connections at http://localhost:8080/cable
