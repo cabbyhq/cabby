@@ -714,7 +714,7 @@ fn definitions(c: &Config) -> Vec<Flag> {
         Flag::new(
             "print-config",
             Val::Bool(false),
-            "Print configuration and exit",
+            "Print configuration, secrets included, and exit",
             Binding::Plain(Setter::Bool(|s, v| s.print_config = v)),
         ),
     ];
@@ -2232,6 +2232,19 @@ mod tests {
         let (c, _) = new_config_from_cli_to(&args, &EnvMap::new(), vec![], &mut out).unwrap();
         assert_eq!("/data/flag.db", c.sqlite.path);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// `--help` says that `--print-config` writes the secrets: the printed
+    /// file loads back to the same settings.
+    #[test]
+    fn help_says_print_config_writes_the_secrets() {
+        let (_, out) = run(&["--help"], &[]);
+        assert!(
+            out.contains("--print-config") && out.contains("Print configuration, secrets included, and exit"),
+            "{out}"
+        );
+        let (_, printed) = run(&["--print-config", "--secret=s3cr3t-value"], &[]);
+        assert!(printed.contains("secret = \"s3cr3t-value\""), "{printed}");
     }
 
     #[test]

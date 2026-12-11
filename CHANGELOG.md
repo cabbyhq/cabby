@@ -86,6 +86,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- `--help` describes `--print-config` as `Print configuration, secrets included, and exit`: the
+  printed file holds the secrets as set, so that it loads back
+  ([`docs/configuration.md`](docs/configuration.md#configuration-file)).
 - `--streams_presence=false` turns presence off for public `$pubsub` streams too: a `join` or a
   `presence` command on one is then answered as on a signed stream without presence. Before,
   public streams always had presence. Public streams still always take whispers (D-219).

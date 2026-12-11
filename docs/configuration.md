@@ -43,6 +43,9 @@ loaded; the others are ignored, and with `--debug` Cabby logs each one:
 `--ignore-config-path` skips the search. The format and keys are the same for every name;
 `cabby --print-config` prints the current configuration in that format, under a header that
 points to [docs.cabbyhq.com/configuration](https://docs.cabbyhq.com/configuration) (D-135).
+It holds the secrets as they are set (`--secret` and the other keys, passwords in URLs), so that
+it loads back: keep the printed file as private as the settings, and leave it out of logs and
+issue reports, or remove the secrets first.
 
 The printed file loads back to the same settings. String values are TOML basic strings: `"` and
 `\` are escaped, and so are control characters (`\n`, `\t`, `\u0007`) and other characters
