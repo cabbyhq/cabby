@@ -63,7 +63,7 @@ impl Read for Conn {
         // does when the body arrives after it closed; what it sent before is
         // still there to read, and the read returns at once.
         if let Err(e) = self.stream.set_read_timeout(Some(timeout))
-            && e.kind() != io::ErrorKind::InvalidInput
+            && !(cfg!(target_vendor = "apple") && e.kind() == io::ErrorKind::InvalidInput)
         {
             return Err(e);
         }

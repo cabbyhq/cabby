@@ -140,7 +140,7 @@ fn sse_events(stream: &mut EventStream) -> Vec<(String, Value)> {
 
 /// regression-for: sse/handler_test.go#TestSSEHandler/POST_request_with_multiple_subscriptions
 /// regression-for: encoders/json_test.go#TestJSONEncoder/.Decode
-/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`. Each round counts two `rate_limited` disconnects; 100 more rounds after the first leave the server's memory and threads where they were.
+/// note: Deviations D-200 and D-216 on one server (`--max_subscriptions_per_session=1 --client_command_rate=1 --client_command_burst=2`): an SSE `POST /events` with 10 subscribes gets the first confirmed, the second rejected by the cap (its token taken), the next 5 rejected for want of a token, and the 6th refusal (`3 × burst`) ends the response with `rate_limited` instead of a rejection; a WebSocket client sending 8 pings whose `data` nests 10,000 levels has 2 decoded (one token each, each answered `pong`) and the 6 others refused before their decode (logged `deeply nested message refused` with `rate limited`, counted in `failed_client_msg_total`), and is disconnected with `rate_limited`: two `rate_limited` disconnects counted. 100 more rounds of the same leave the server's memory and threads where they were.
 /// note: not_observable on Go: per-connection limits are Cabby deviations.
 #[test]
 fn limits_bound_sse_batches_and_deep_pings() {
@@ -162,12 +162,22 @@ fn limits_bound_sse_batches_and_deep_pings() {
         streams.iter().map(|id| format!("{}\n", json!({"command": "subscribe", "identifier": id}))).collect();
     let deep_ping = nested_message(10_000).replace(r#""command":"message""#, r#""command":"ping""#);
 
-    let mut rounds = 0;
-    assert_no_growth(&sut, || {
-        rounds += 1;
+    // One round. `exact`: what each response holds, which assumes no token
+    // comes back during it (one a second): the repeats check the server's
+    // footprint only, as a stall under load may refill a token.
+    let round = |exact: bool| {
         let mut response = EventStream::open(sut.addr(), "POST", "/events", &[], Some(batch.as_bytes())).expect("POST");
         assert_eq!(200, response.status);
         let events = sse_events(&mut response);
+        let mut client = cable_client(&sut);
+        for _ in 0..BURST + 3 * BURST {
+            client.send_raw(&deep_ping);
+        }
+        if !exact {
+            // Until the disconnect, or the end of the answers.
+            while client.receive_within(DEADLINE).is_ok_and(|m| m != disconnect("rate_limited")) {}
+            return;
+        }
         let of = |name: &str| -> Vec<&str> {
             let named = events.iter().filter(|(e, _)| e == name);
             named.map(|(_, d)| d["identifier"].as_str().unwrap_or_default()).collect()
@@ -178,25 +188,21 @@ fn limits_bound_sse_batches_and_deep_pings() {
         let refused: Vec<&str> = streams[1..1 + 3 * BURST].iter().map(String::as_str).collect();
         assert_eq!(refused, of("reject_subscription"), "{events:?}");
         assert_eq!(Some(&("disconnect".to_owned(), disconnect("rate_limited"))), events.last(), "{events:?}");
-
-        let mut client = cable_client(&sut);
-        for _ in 0..BURST + 3 * BURST {
-            client.send_raw(&deep_ping);
-        }
         // The pings decoded are answered; the refused ones are not.
         let mut answers: Vec<Value> =
             (0..=BURST).map(|_| client.receive_within(DEADLINE).expect("an answer")).collect();
         assert_eq!(Some(disconnect("rate_limited")), answers.pop());
         assert_eq!(vec![json!({"type": "pong"}); BURST], answers);
         assert!(client.wait_for_close(DEADLINE), "the connection is closed");
-    });
+    };
 
-    let refusals = (3 * BURST * rounds) as u64;
+    round(true);
     wait_for("the refused deep pings logged", || {
-        logged(&sut, &["deeply nested message refused", "rate limited"]) == 3 * BURST * rounds
+        logged(&sut, &["deeply nested message refused", "rate limited"]) == 3 * BURST
     });
-    assert_eq!(refusals, metric(&sut, "failed_client_msg_total"));
-    assert_eq!(2 * rounds as u64, metric(&sut, r#"disconnects_total{reason="rate_limited"}"#));
+    assert_eq!(3 * BURST as u64, metric(&sut, "failed_client_msg_total"));
+    assert_eq!(2, metric(&sut, r#"disconnects_total{reason="rate_limited"}"#));
+    assert_no_growth(&sut, || round(false));
     assert_no_panic(&sut.process.output());
 }
 
@@ -220,10 +226,11 @@ fn assert_remote_disconnect_kept_then_refused(store: &Store, tag: &str) {
     assert_eq!(None, store.kept(&ids), "nothing kept before the remote disconnect");
     let sent_at = revocations::unix_now_micros();
     assert_eq!(201, revocations::remote_disconnect(&sut, &ids));
-    // The clock reads milliseconds: the answer came before the next one.
-    let answered_at = revocations::unix_now_micros() + 1_000;
     let kept = store.kept(&ids).expect("kept before the answer");
-    assert!((sent_at - 1_000_000..=answered_at).contains(&kept), "kept {kept}, sent {sent_at}, answered {answered_at}");
+    // The server writes it again when its copy comes back through pub/sub,
+    // so the time kept is no later than now; the clock reads milliseconds.
+    let read_at = revocations::unix_now_micros() + 1_000;
+    assert!((sent_at - 1_000_000..=read_at).contains(&kept), "kept {kept}, sent {sent_at}, read {read_at}");
     assert_eq!(disconnect("remote"), client.receive_within(DEADLINE).expect("the remote disconnect"));
     drop(client);
     assert_eq!(1, metric(&sut, r#"disconnects_total{reason="remote"}"#));
@@ -261,7 +268,8 @@ fn redis_remote_disconnect_over_http_is_kept_before_the_answer() {
 #[test]
 fn redis_remote_disconnect_over_http_not_kept_is_counted() {
     cabby_testkit::redis_broker::rust_only();
-    let sut = revocations::assert_not_kept_still_disconnects(&Store::redis("seam-unkept"), "seam-unkept");
+    let store = Store::redis("seam-unkept");
+    let sut = revocations::assert_not_kept_still_disconnects(&store, "seam-unkept");
     let failed = |level: &str| logged(&sut, &[&format!("{level} failed to keep a remote disconnect"), "context=node"]);
     wait_for("the failed write of the pub/sub copy", || failed("WRN") == 1);
     assert_eq!(1, failed("ERR"), "{}", sut.process.output());
@@ -430,10 +438,16 @@ fn drain_with_a_dedicated_api_port_and_health() {
     assert!(answered > 0, "health answered during the delay");
     assert!(healths.iter().any(|p| p.answer.is_none() && p.started < last), "health refused during the drain");
 
-    // The API port answers every publish until the last session closes, and still answers then.
-    for poll in publishes.iter().filter(|p| p.started <= last) {
+    // The API port answers every publish until the last session closes, and
+    // still answers then; a publish no answer came to must have started
+    // near the end, and no answer is other than 201.
+    for poll in &publishes {
         let at = poll.started.saturating_duration_since(sent);
-        assert_eq!(Some(201), poll.answer, "API publish {at:?} after the signal:\n{output}");
+        if poll.started + TIMING_SLACK <= last {
+            assert_eq!(Some(201), poll.answer, "API publish {at:?} after the signal:\n{output}");
+        } else {
+            assert!(poll.answer.is_none_or(|status| status == 201), "API publish {at:?} after the signal:\n{output}");
+        }
     }
     let last_answer = publishes.iter().filter(|p| p.answer.is_some()).map(|p| p.finished).max();
     assert!(

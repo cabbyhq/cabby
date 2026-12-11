@@ -411,7 +411,8 @@ fn deviation_d084_nats_the_later_remote_disconnect_decides() {
 
 /// A server on `store` that cannot keep a remote disconnect still
 /// disconnects the sessions it ends, and the HTTP broadcast endpoint answers
-/// 503: disconnected now, not kept across restarts. Returns the server.
+/// 503: disconnected now, not kept across restarts. Returns the server, for
+/// its metrics and output: the fake application it asks is gone by then.
 pub(crate) fn assert_not_kept_still_disconnects(store: &Store, tag: &str) -> Sut {
     let ids = identifiers(tag);
     let fake = app(&ids);
