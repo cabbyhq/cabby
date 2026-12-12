@@ -492,6 +492,8 @@ const D210_TEMPLATES: &[(&str, &str)] = &[
     ("postgres", "postgres://db/app?user=alice&password={p}"),
     ("postgres", "postgresql://alice:{p}@db/app?sslmode=disable"),
     ("postgres", "postgres://alice:4821?sslrootcert={p}@db:5432/app"),
+    ("postgres", "host=db user=alice password={p} dbname=app"),
+    ("postgres", "host=db user=alice password='{p}' dbname=app"),
 ];
 
 /// Every text made from an RPC host or a Postgres URL: errors, start log
@@ -609,7 +611,9 @@ fn deviation_d210_no_part_of_a_password_in_rpc_and_postgres_texts() {
     let generated = d210_generated_passwords();
     assert_eq!(14_400, generated.len());
     let mut written: Vec<String> = PASSWORDS.iter().map(|p| (*p).to_owned()).collect();
-    written.extend(["s3cret", "4821/s3cret", "Qx7m@Zp9L/wK4j"].map(str::to_owned));
+    written.extend(
+        ["s3cret", "4821/s3cret", "Qx7m@Zp9L/wK4j", "p@ss/word", "Qx7m Zp9L wK4j", "Qx7m\\'Zp9L"].map(str::to_owned),
+    );
     let mut shown = Vec::new();
     for (kind, template) in D210_TEMPLATES {
         shown.extend(d210_shown_pieces(kind, template, &generated, false));
@@ -630,6 +634,8 @@ fn deviation_d210_postgres_and_rpc_cases_written_out() {
     assert_eq!("***", description("postgres://db/app?user=alice&password=Qx7m@Zp9L&a=wK4j"));
     assert_eq!("db:5432/app", description("postgres://alice:4821/6@s3cret@db:5432/app"));
     assert_eq!("db:5432/app", description("postgres://alice:pw@db:5432/app"));
+    assert_eq!("***", description("postgres://u:p@ss/word@host/db"));
+    assert_eq!("db:5432/app", description("host=db user=alice password='a b' dbname=app"));
     // No user info read (`alice`, port 4821), but the query names a host
     // that may hold the rest of the password.
     assert_eq!("***", description("postgres://alice:4821?host=Zp9LwK4j@db:5432/app"));
