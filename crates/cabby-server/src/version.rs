@@ -9,7 +9,7 @@ pub const ANYCABLE_COMPAT: &str = "1.6.22";
 /// next to `x-anycable-version` (D-131).
 pub const CABBY: &str = env!("CARGO_PKG_VERSION");
 
-/// `0.7.0 (AnyCable 1.6.22 compatible)`: the start line (D-035) and, after the
+/// `0.7.1 (AnyCable 1.6.22 compatible)`: the start line (D-035) and, after the
 /// program name, `--version` (D-059).
 pub fn label() -> String {
     format!("{CABBY} (AnyCable {ANYCABLE_COMPAT} compatible)")
