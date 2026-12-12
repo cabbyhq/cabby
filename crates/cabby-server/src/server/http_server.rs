@@ -75,9 +75,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -571,17 +571,49 @@ pub enum BodyError {
 
 /// Reads a whole request body, at most `limit` bytes (Go `http.MaxBytesReader` + `io.ReadAll`).
 pub async fn read_body(body: Incoming, limit: Option<u64>) -> Result<Bytes, BodyError> {
-    match limit {
-        None => body.collect().await.map(|c| c.to_bytes()).map_err(|e| BodyError::Read(e.to_string())),
-        Some(limit) => {
-            let max = usize::try_from(limit).unwrap_or(usize::MAX);
-            match Limited::new(body, max).collect().await {
-                Ok(c) => Ok(c.to_bytes()),
-                Err(e) if e.is::<LengthLimitError>() => Err(BodyError::TooLarge(limit)),
-                Err(e) => Err(BodyError::Read(e.to_string())),
-            }
+    collect_body(body, limit).await
+}
+
+/// [`read_body`] for any body. A body that arrives as one frame is returned
+/// as it is; a longer one is copied frame by frame into one buffer, sized up
+/// front from the length the body declares (within `limit`), so each frame is
+/// freed once copied and the body is never held twice.
+async fn collect_body<B>(body: B, limit: Option<u64>) -> Result<Bytes, BodyError>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: std::fmt::Display,
+{
+    let max = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    // Without a limit, a declared length reserves nothing ahead of the data.
+    let declared = hyper::body::Body::size_hint(&body).upper().filter(|_| limit.is_some());
+    let expected = declared.map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX).min(max));
+    let mut first = Bytes::new();
+    let mut rest = BytesMut::new();
+    let mut body = std::pin::pin!(body);
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|e| BodyError::Read(e.to_string()))?.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
         }
+        let read = first.len() + rest.len();
+        if let Some(limit) = limit
+            && data.len() > max - read
+        {
+            return Err(BodyError::TooLarge(limit));
+        }
+        if read == 0 {
+            first = data;
+            continue;
+        }
+        if rest.is_empty() {
+            rest.reserve(expected.max(read + data.len()));
+            rest.extend_from_slice(&std::mem::take(&mut first));
+        }
+        rest.extend_from_slice(&data);
     }
+    Ok(if rest.is_empty() { first } else { rest.freeze() })
 }
 
 /// [`read_body`] within `timeout`: a body that has not arrived when it passes
@@ -2152,6 +2184,53 @@ pub(crate) fn socket_options_handler() -> impl Handler {
 mod tests {
     use super::*;
     use crate::server::tests::support::{dual_stack_available, ipv6_available, on_spare_port, reaches};
+    use hyper::body::Frame;
+
+    /// A body of `frames`, read one at a time as from a connection.
+    fn framed<E>(frames: Vec<Result<Frame<Bytes>, E>>) -> impl hyper::body::Body<Data = Bytes, Error = E> {
+        http_body_util::StreamBody::new(futures_util::stream::iter(frames))
+    }
+
+    fn data_frames(parts: &[&'static str]) -> Vec<Result<Frame<Bytes>, Infallible>> {
+        parts.iter().map(|p| Ok(Frame::data(Bytes::from_static(p.as_bytes())))).collect()
+    }
+
+    #[tokio::test]
+    async fn a_body_of_one_frame_is_returned_without_a_copy() {
+        let data = Bytes::from(vec![7u8; 1 << 20]);
+        for limit in [None, Some(1 << 20)] {
+            let read = collect_body(Full::new(data.clone()), limit).await.expect("the body is read");
+            assert_eq!(read.as_ptr(), data.as_ptr(), "limit {limit:?}");
+            assert_eq!(read.len(), data.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_of_several_frames_is_read_whole() {
+        for limit in [None, Some(7)] {
+            let mut frames = data_frames(&["ab", "", "cd", "efg"]);
+            frames.push(Ok(Frame::trailers(http::HeaderMap::new())));
+            assert_eq!(collect_body(framed(frames), limit).await, Ok(Bytes::from_static(b"abcdefg")));
+        }
+        assert_eq!(collect_body(framed(data_frames(&[])), Some(7)).await, Ok(Bytes::new()));
+    }
+
+    #[tokio::test]
+    async fn the_body_limit_applies_to_the_bytes_read() {
+        assert_eq!(
+            collect_body(framed(data_frames(&["abc", "def"])), Some(6)).await,
+            Ok(Bytes::from_static(b"abcdef"))
+        );
+        assert_eq!(collect_body(framed(data_frames(&["abc", "defg"])), Some(6)).await, Err(BodyError::TooLarge(6)));
+        assert_eq!(collect_body(framed(data_frames(&["abcdefg"])), Some(6)).await, Err(BodyError::TooLarge(6)));
+        assert_eq!(collect_body(Full::new(Bytes::from_static(b"abcdefg")), Some(6)).await, Err(BodyError::TooLarge(6)));
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_reports_the_failure() {
+        let frames = vec![Ok(Frame::data(Bytes::from_static(b"ab"))), Err(io::Error::other("reset"))];
+        assert_eq!(collect_body(framed(frames), Some(6)).await, Err(BodyError::Read("reset".into())));
+    }
 
     /// Counts its wakes; its `Arc` count shows whether a waker is still kept.
     struct CountingWaker(AtomicUsize);

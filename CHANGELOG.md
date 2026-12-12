@@ -21,6 +21,10 @@ Differences from the AnyCable Go server are listed by ID in
   again; before, it waited for its next scheduled attempt, often several seconds later. While it
   waits more than a second after a failed connection attempt, it checks once a second whether
   Postgres takes a connection and answers `SELECT 1`.
+- Reading a large request body (broadcasts, the API, Pusher and SSE requests) now holds it in
+  memory once: its parts are copied into one buffer, sized from `Content-Length`, as they arrive.
+  Before, all parts were kept until the end and then copied into a new buffer, so a 1 MiB body
+  briefly took about 2.8 MB; it now takes about 1.4 to 1.8 MB, most of it the body itself.
 
 ## [0.7.0] - 2026-12-12
 
