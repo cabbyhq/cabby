@@ -185,7 +185,9 @@ is a `cabby-bench soak` (RPC-mode connection and subscription churn with broadca
 [`benchmarks.md`](benchmarks.md)) with one fault a third of the way in, in its own container under
 `cabby-bench guard`. The binaries come from `cargo xtask stress build`, the backends from
 `compat/scripts/services.sh` (with `start sentinel` for the Sentinel set), which the script starts
-and leaves running.
+and leaves running. Every container sets `MALLOC_ARENA_MAX=4`, which the server inherits, as
+[`configuration.md`](configuration.md#memory-after-backend-outages-malloc_arena_max) recommends
+where a backend can be unreachable for a while.
 
 ```sh
 compat/scripts/faults.sh                                      # every scenario, 10 minutes each

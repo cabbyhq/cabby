@@ -24,7 +24,8 @@
 # this invocation (never reused from an earlier one), and each scenario's RSS after the fault is
 # judged against it (`--rss-control`); a scenario whose control run failed is skipped and fails.
 # RSS_CONTROL=0 leaves the control runs out, for quick runs: RSS is then judged against RSS when
-# the fault started.
+# the fault started. Every run, control runs included, has MALLOC_ARENA_MAX=4 in its container,
+# which the server inherits (docs/configuration.md, "Memory after backend outages").
 # Results go to OUT (default target/faults/<UTC time>), which one invocation at a time may use:
 # <scenario>.txt (the bench's summary), <scenario>.stderr, <scenario>.csv, <scenario>.guard.json,
 # each written afresh. A signal (INT, TERM, HUP) stops the running scenario and the invocation
@@ -193,7 +194,7 @@ run() {
   echo "faults: ${name} (${DURATION})" >&2
   rm -f "${OUT}/${name}.csv" "${OUT}/${name}.guard.json"
   local code=0
-  docker run --rm --name "${NAME}" --init=false "${DOCKER_LIMITS[@]}" "${docker_flags[@]}" \
+  docker run --rm --name "${NAME}" --init=false "${DOCKER_LIMITS[@]}" "${docker_flags[@]}" -e MALLOC_ARENA_MAX=4 \
     -v "${BIN}:/faults/bin:ro" -v "${OUT}:/out" "${IMAGE}" \
     /faults/bin/cabby-bench guard "${GUARD_LIMITS[@]}" --out "/out/${name}.guard.json" -- \
     /faults/bin/cabby-bench soak --sut /faults/bin/cabby --non-interactive --duration "${DURATION}" \
