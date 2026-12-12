@@ -24,7 +24,7 @@
       "retired": 2
     },
     "rust_only": {
-      "cases": 472
+      "cases": 473
     },
     "translation": {
       "reviewed": 919,
@@ -31313,6 +31313,15 @@
         "ef995afb:pubsub/redis_test.go#TestRedisCommon/Broadcast"
       ],
       "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "pubsub::postgres_test::deviation_d070_postgres_listen_is_back_within_2_s_after_postgres_answers_again",
+      "relation": "regression",
+      "links": [
+        "ef995afb:pubsub/redis_test.go#TestRedisReconnect"
+      ],
+      "reference_status": "unverified",
       "rust_status": "pass"
     },
     {
