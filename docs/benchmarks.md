@@ -115,6 +115,28 @@ A run at three times the churn (211,000 sessions in 20 minutes) levelled off in 
 return to their idle sockets and threads; memory freed stays with the process (52 MB for Cabby, 69
 for AnyCable). Raw results: [`soak`](benchmarks/soak) and [`soak-churn`](benchmarks/soak-churn).
 
+## 24-hour soak with faults
+
+The 0.7.0 release candidate (`74f87e8`) ran for 24 hours on a 2-vCPU DigitalOcean droplet, limited
+to 3 GiB, with the Redis broker: 1,000 clients on 100 streams, 50 broadcasts per second, a quarter
+of the sessions recovering history, and clients leaving and coming back throughout (4.7 million
+sessions). Every 30 minutes a fault ran: Redis frozen for 30 s or its connections cut, the RPC app
+down for 20 s or answering 20% errors for 60 s, or 5% of clients stopping reading (47 in all).
+
+| | |
+|---|---:|
+| Deliveries checked / missing, duplicate or misrouted | 56.7 million / **0** |
+| History recoveries / missing | 4.5 million / **0** |
+| Delivery p50 / p99 | 2.06 / 7.32 ms |
+| Memory after warm-up / end / growth per hour | 31.9 / 54.4 MB / 0.44 MB |
+| Panics, out-of-memory kills | 0 |
+| After the clients left: sessions, threads, sockets | 0, 38 (idle 37), 7 (idle 7) |
+
+45 of the 47 fault windows passed every check. Two failed only the thread check: after the first
+Redis freeze and an RPC outage, worker threads started during the fault stayed while traffic went on
+(up to 151 threads, with no further growth after that). 0.7.1 lets them exit. Raw results, the fault
+schedule and the memory chart: [`soak-24h`](benchmarks/soak-24h).
+
 ## Where Cabby ties or loses
 
 - **OS threads:** more than every other server in every test (82 against 10 for AnyCable with

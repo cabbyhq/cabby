@@ -1,0 +1,9 @@
+date=2026-12-11T14:05:23Z
+cpu=DO-Regular
+kernel=6.8.0-149-generic
+memory=3 GiB
+machine=DigitalOcean droplet, 2 vCPUs, region sgp1, Ubuntu 24.04.5 LTS
+container=--pids-limit 4096 --memory 3072m --memory-swap 3072m --cpus 2 --ulimit nofile=65536:65536 --network bridge --sysctl net.ipv4.tcp_wmem=4096 16384 65536 --sysctl net.ipv4.tcp_rmem=4096 16384 65536 -e MALLOC_ARENA_MAX=4
+guard=--max-threads 2000 --max-rss-mb 2048 --interval 1000ms --timeout 87270s
+flags=--sut /soak/bin/cabby --non-interactive --duration 86400s --warmup 1800s --sample-interval 30s --fault-settle 30s -c 1000 -r 50 --backend-url redis://172.17.0.2:6379/8 --history-share 0.25 --samples-out /out/cabby.csv --fault-schedule redis-freeze@2700s+30s,rpc-5xx=20%@4500s+60s,redis-sever@6300s+10s,rpc-down@8100s+20s,stop-reading=5%@9900s+60s,redis-freeze@11700s+30s,rpc-5xx=20%@13500s+60s,redis-sever@15300s+10s,rpc-down@17100s+20s,stop-reading=5%@18900s+60s,redis-freeze@20700s+30s,rpc-5xx=20%@22500s+60s,redis-sever@24300s+10s,rpc-down@26100s+20s,stop-reading=5%@27900s+60s,redis-freeze@29700s+30s,rpc-5xx=20%@31500s+60s,redis-sever@33300s+10s,rpc-down@35100s+20s,stop-reading=5%@36900s+60s,redis-freeze@38700s+30s,rpc-5xx=20%@40500s+60s,redis-sever@42300s+10s,rpc-down@44100s+20s,stop-reading=5%@45900s+60s,redis-freeze@47700s+30s,rpc-5xx=20%@49500s+60s,redis-sever@51300s+10s,rpc-down@53100s+20s,stop-reading=5%@54900s+60s,redis-freeze@56700s+30s,rpc-5xx=20%@58500s+60s,redis-sever@60300s+10s,rpc-down@62100s+20s,stop-reading=5%@63900s+60s,redis-freeze@65700s+30s,rpc-5xx=20%@67500s+60s,redis-sever@69300s+10s,rpc-down@71100s+20s,stop-reading=5%@72900s+60s,redis-freeze@74700s+30s,rpc-5xx=20%@76500s+60s,redis-sever@78300s+10s,rpc-down@80100s+20s,stop-reading=5%@81900s+60s,redis-freeze@83700s+30s,rpc-5xx=20%@85500s+60s
+cabby=74f87e8 cabby 0.7.0 (AnyCable 1.6.22 compatible)
