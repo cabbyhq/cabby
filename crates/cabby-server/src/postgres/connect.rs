@@ -29,6 +29,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::runtime::Runtime;
 use tokio::sync::{Notify, mpsc};
+use tokio::task::AbortHandle;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{AsyncMessage, Client, Row, Statement};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -650,16 +651,20 @@ impl ConnectSpec {
     /// Opens a command connection named `app` (`application_name`); its I/O
     /// runs on the Postgres runtime.
     pub async fn connect(&self, app: &str) -> Result<Client, PgError> {
-        self.open(app, None).await.map(|(client, _)| client)
+        self.open(app, None).await.map(|(client, ..)| client)
     }
 
     /// Whether Postgres takes a connection named `app` and answers
-    /// `SELECT 1` on it; the connection is closed again.
+    /// `SELECT 1` on it; the connection is closed again, also when the check
+    /// is dropped while it waits for the answer (the task reading the socket
+    /// would wait for it otherwise).
     pub async fn answers(&self, app: &str) -> bool {
-        match self.connect(app).await {
-            Ok(client) => client.simple_query("SELECT 1").await.is_ok(),
-            Err(_) => false,
-        }
+        let Ok((client, _, task)) = self.open(app, None).await else { return false };
+        let task = AbortOnDrop(Some(task));
+        let answered = client.simple_query("SELECT 1").await.is_ok();
+        // Nothing is pending: dropping the client closes the connection.
+        task.disarm();
+        answered
     }
 
     /// Opens a connection whose notifications go straight to `sink` from the
@@ -667,7 +672,7 @@ impl ConnectSpec {
     /// a query on the connection is awaited. [`Ended`] tells when and why the
     /// connection ends.
     pub async fn connect_listening(&self, app: &str, sink: Arc<dyn ListenSink>) -> Result<(Client, Ended), PgError> {
-        self.open(app, Some(sink)).await
+        self.open(app, Some(sink)).await.map(|(client, ended, _)| (client, ended))
     }
 
     /// An error text of the server as texts show it: with what it quotes
@@ -677,7 +682,13 @@ impl ConnectSpec {
         if self.hidden { sanitize(&text) } else { text }
     }
 
-    async fn open(&self, app: &str, sink: Option<Arc<dyn ListenSink>>) -> Result<(Client, Ended), PgError> {
+    /// Opens a connection: its client, its end, and the task reading its
+    /// socket, which runs until the connection ends unless it is aborted.
+    async fn open(
+        &self,
+        app: &str,
+        sink: Option<Arc<dyn ListenSink>>,
+    ) -> Result<(Client, Ended, AbortHandle), PgError> {
         let mut config = self.config.clone();
         config.application_name(truncate(app, super::MAX_IDENTIFIER));
         config.connect_timeout(CONNECT_TIMEOUT);
@@ -695,7 +706,7 @@ impl ConnectSpec {
             })?;
         let ended = Ended::default();
         let end = ended.clone();
-        runtime().spawn(async move {
+        let task = runtime().spawn(async move {
             let _ended = end.token.clone().drop_guard();
             let mut conn = std::pin::pin!(&mut conn);
             while let Some(message) = std::future::poll_fn(|cx| conn.as_mut().poll_message(cx)).await {
@@ -713,7 +724,24 @@ impl ConnectSpec {
                 }
             }
         });
-        Ok((client, ended))
+        Ok((client, ended, task.abort_handle()))
+    }
+}
+
+/// Aborts a task when dropped, unless disarmed first.
+struct AbortOnDrop(Option<AbortHandle>);
+
+impl AbortOnDrop {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
     }
 }
 
@@ -1636,6 +1664,37 @@ mod tests {
         assert_eq!("***", s.description);
         let Err(PgError(err)) = s.connect("cabby").await else { panic!("the server refuses") };
         assert_eq!("failed to connect to ***: FATAL: database \"\u{2026}\" does not exist", err);
+    }
+
+    /// A check cut off while it waits for Postgres's answer closes its
+    /// connection. A server that takes the connection and never answers
+    /// `SELECT 1` stands in for Postgres, and sees the connection end.
+    #[tokio::test]
+    async fn a_check_cut_off_waiting_for_the_answer_closes_its_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut len = [0u8; 4];
+            sock.read_exact(&mut len).await.unwrap();
+            let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+            sock.read_exact(&mut startup).await.unwrap();
+            // AuthenticationOk, ReadyForQuery.
+            sock.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+            // The query, unanswered, until the connection ends.
+            let mut buf = [0u8; 1024];
+            while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        });
+
+        let s = spec(&format!("postgres://u@127.0.0.1:{port}/app?sslmode=disable")).unwrap();
+        let check = tokio::time::timeout(Duration::from_millis(300), s.answers("cabby check")).await;
+        assert!(check.is_err(), "the server does not answer");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the connection ends with the check")
+            .unwrap();
     }
 
     #[test]

@@ -20,7 +20,8 @@ Differences from the AnyCable Go server are listed by ID in
   `--broadcast_adapter=postgres` now comes back within about a second of Postgres answering
   again; before, it waited for its next scheduled attempt, often several seconds later. While it
   waits more than a second after a failed connection attempt, it checks once a second whether
-  Postgres takes a connection and answers `SELECT 1`.
+  Postgres takes a connection and answers `SELECT 1`; a check that gets no answer within the
+  second closes its connection.
 - Reading a large request body (broadcasts, the API, Pusher and SSE requests) no longer keeps all
   of its parts until the end and then copies them into a new buffer: each part is copied into one
   buffer as it arrives and freed. The buffer grows with what has arrived, up to the
