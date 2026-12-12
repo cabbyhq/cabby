@@ -415,6 +415,8 @@ fn rust_server_config(cfg: &ServerConfig) -> rs::server::ServerConfig {
         broker_adapter: cfg.broker_adapter.clone(),
         rpc_host: cfg.rpc_host.clone(),
         tuning: cfg.tuning.clone(),
+        // Upstream mounts every route before its test server listens.
+        wait_for_health: true,
         ..rs::server::ServerConfig::new(crate::sut::sut_binary())
     }
 }

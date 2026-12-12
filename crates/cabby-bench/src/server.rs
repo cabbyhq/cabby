@@ -110,6 +110,12 @@ pub struct ServerConfig {
     pub shutdown_grace: Duration,
     /// Pusher mode: the application the server serves ([`crate::pusher`]).
     pub pusher: Option<PusherApp>,
+    /// Also wait until the health endpoint answers `200` ([`Server::healthy`]).
+    /// Cabby listens on the port the HTTP broadcast endpoint shares as soon as
+    /// the broadcaster starts, and answers the WebSocket path with a 404 until
+    /// it is mounted, just before the health endpoint. Off by default: a
+    /// server without `/health` (Action Cable) would never be ready.
+    pub wait_for_health: bool,
 }
 
 impl ServerConfig {
@@ -125,6 +131,7 @@ impl ServerConfig {
             start_timeout: Duration::from_secs(20),
             shutdown_grace: Duration::from_secs(5),
             pusher: None,
+            wait_for_health: false,
         }
     }
 
@@ -363,7 +370,8 @@ fn capture(mut stream: impl Read + Send + 'static, sink: Arc<Mutex<Captured>>, f
 
 impl Server {
     /// Launches the server on a reserved port ([`crate::ports`]) and waits until
-    /// both the WebSocket and broadcast endpoints accept connections. A server
+    /// both the WebSocket and broadcast endpoints accept connections (and, with
+    /// [`ServerConfig::wait_for_health`], the health endpoint answers). A server
     /// that finds its port taken all the same (by a process that does not
     /// reserve ports) is started again on another port, at most [`ATTEMPTS`]
     /// times, each retry logged to stderr.
@@ -419,7 +427,7 @@ impl Server {
         let server = Self::supervise(child, port, cfg, forward);
         let deadline = Instant::now() + cfg.start_timeout;
         loop {
-            if ports::listening(server.pid, port) {
+            if ports::listening(server.pid, port) && (!cfg.wait_for_health || server.healthy()) {
                 return Ok(server);
             }
             if let Some(status) = server.try_wait() {
@@ -433,8 +441,9 @@ impl Server {
             }
             if Instant::now() >= deadline {
                 let _ = server.kill();
+                let ready = if cfg.wait_for_health { "answer /health with 200" } else { "listen" };
                 return Err(BenchError(format!(
-                    "server {} did not listen on port {port} within {:?}. Output:\n{}",
+                    "server {} did not {ready} on port {port} within {:?}. Output:\n{}",
                     cfg.binary.display(),
                     cfg.start_timeout,
                     server.output_tail()
