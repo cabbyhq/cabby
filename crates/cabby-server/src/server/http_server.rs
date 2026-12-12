@@ -75,7 +75,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
@@ -574,46 +574,80 @@ pub async fn read_body(body: Incoming, limit: Option<u64>) -> Result<Bytes, Body
     collect_body(body, limit).await
 }
 
-/// [`read_body`] for any body. A body that arrives as one frame is returned
-/// as it is; a longer one is copied frame by frame into one buffer, sized up
-/// front from the length the body declares (within `limit`), so each frame is
-/// freed once copied and the body is never held twice.
+/// [`read_body`] for any body.
 async fn collect_body<B>(body: B, limit: Option<u64>) -> Result<Bytes, BodyError>
 where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: std::fmt::Display,
 {
+    buffer_body(body, limit).await.map(BodyBuffer::into_bytes)
+}
+
+/// Reads `body` into a [`BodyBuffer`], at most `limit` bytes.
+async fn buffer_body<B>(body: B, limit: Option<u64>) -> Result<BodyBuffer, BodyError>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: std::fmt::Display,
+{
     let max = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
-    // Without a limit, a declared length reserves nothing ahead of the data.
-    let declared = hyper::body::Body::size_hint(&body).upper().filter(|_| limit.is_some());
-    let expected = declared.map_or(0, |len| usize::try_from(len).unwrap_or(usize::MAX).min(max));
-    let mut first = Bytes::new();
-    let mut rest = BytesMut::new();
+    let declared = hyper::body::Body::size_hint(&body).upper();
+    let expected = declared.map_or(max, |len| usize::try_from(len).unwrap_or(usize::MAX).min(max));
+    let mut buffer = BodyBuffer::default();
     let mut body = std::pin::pin!(body);
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(|e| BodyError::Read(e.to_string()))?.into_data() else {
             continue;
         };
-        if data.is_empty() {
-            continue;
-        }
-        let read = first.len() + rest.len();
         if let Some(limit) = limit
-            && data.len() > max - read
+            && data.len() > max - buffer.len()
         {
             return Err(BodyError::TooLarge(limit));
         }
-        if read == 0 {
-            first = data;
-            continue;
-        }
-        if rest.is_empty() {
-            rest.reserve(expected.max(read + data.len()));
-            rest.extend_from_slice(&std::mem::take(&mut first));
-        }
-        rest.extend_from_slice(&data);
+        buffer.push(data, expected);
     }
-    Ok(if rest.is_empty() { first } else { rest.freeze() })
+    Ok(buffer)
+}
+
+/// A request body as read so far: its first frame as it came, then, from
+/// the second, all of it copied into one buffer, so each frame is freed
+/// once copied and the body is never held twice.
+#[derive(Default)]
+struct BodyBuffer {
+    first: Bytes,
+    rest: Vec<u8>,
+}
+
+impl BodyBuffer {
+    fn len(&self) -> usize {
+        self.first.len() + self.rest.len()
+    }
+
+    /// Adds `data`. The buffer grows to twice what has arrived, or to the
+    /// `expected` length when that is less: a body that arrives in full ends
+    /// in one buffer of its size, and one that stops early holds no more than
+    /// twice what it sent.
+    fn push(&mut self, data: Bytes, expected: usize) {
+        if data.is_empty() {
+            return;
+        }
+        if self.len() == 0 {
+            self.first = data;
+            return;
+        }
+        let needed = self.len() + data.len();
+        if self.rest.capacity() < needed {
+            let target = needed.max(expected.min(needed.saturating_mul(2)));
+            self.rest.reserve_exact(target - self.rest.len());
+        }
+        if self.rest.is_empty() {
+            self.rest.extend_from_slice(&std::mem::take(&mut self.first));
+        }
+        self.rest.extend_from_slice(&data);
+    }
+
+    fn into_bytes(self) -> Bytes {
+        if self.rest.is_empty() { self.first } else { self.rest.into() }
+    }
 }
 
 /// [`read_body`] within `timeout`: a body that has not arrived when it passes
@@ -2213,6 +2247,42 @@ mod tests {
             assert_eq!(collect_body(framed(frames), limit).await, Ok(Bytes::from_static(b"abcdefg")));
         }
         assert_eq!(collect_body(framed(data_frames(&[])), Some(7)).await, Ok(Bytes::new()));
+    }
+
+    /// A body that declares `len` bytes, whatever its frames hold.
+    struct Declared<B>(B, u64);
+
+    impl<B: hyper::body::Body + Unpin> hyper::body::Body for Declared<B> {
+        type Data = B::Data;
+        type Error = B::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Pin::new(&mut self.0).poll_frame(cx)
+        }
+
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            hyper::body::SizeHint::with_exact(self.1)
+        }
+    }
+
+    /// The buffer follows what arrives, not the length a body declares: two
+    /// small frames of a body that declares 1 MiB take a small buffer, and a
+    /// body that arrives in full ends in one buffer of its size.
+    #[tokio::test]
+    async fn a_body_buffer_grows_with_what_arrives() {
+        let declared = 1 << 20;
+        let short = Declared(framed(data_frames(&["abcd", "efgh"])), declared);
+        let buffer = buffer_body(short, Some(declared)).await.expect("the body is read");
+        assert!(buffer.rest.capacity() <= 16, "capacity {}", buffer.rest.capacity());
+        assert_eq!(Bytes::from_static(b"abcdefgh"), buffer.into_bytes());
+
+        let chunk = vec![7u8; 64 << 10];
+        let frames = (0..16).map(|_| Ok::<_, Infallible>(Frame::data(Bytes::from(chunk.clone())))).collect();
+        let buffer = buffer_body(Declared(framed(frames), declared), Some(declared)).await.expect("the body is read");
+        assert_eq!((1 << 20, 1 << 20), (buffer.rest.len(), buffer.rest.capacity()));
     }
 
     #[tokio::test]
