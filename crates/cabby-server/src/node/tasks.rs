@@ -62,13 +62,16 @@
 //! taking the RPC slot before a command is scheduled (which needs to know
 //! whether a command will call the controller before running it).
 //!
-//! Workers of both pools that stay idle for [`IDLE_TIMEOUT`] exit.
+//! Workers of both pools that stay idle for [`IDLE_TIMEOUT`] exit. A task goes
+//! to the worker that went idle last ([`IdleWorkers`]), so after a burst the
+//! other workers stay idle and exit while tasks keep coming.
 
+use cabby_core::utils::IdleWorkers;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -91,7 +94,7 @@ pub const TASK_POOL_MAX_WORKERS: usize = 512;
 #[derive(Default)]
 struct State {
     tasks: VecDeque<Task>,
-    idle: usize,
+    idle: IdleWorkers,
     /// Threads holding a seat (busy or idle).
     workers: usize,
     /// Threads that gave their seat up inside [`blocking`].
@@ -104,11 +107,16 @@ struct Pool {
     max: AtomicUsize,
     /// Maximum number of threads without a seat inside [`blocking`].
     max_blocked: usize,
+    /// How long an idle worker waits for work before it exits ([`IDLE_TIMEOUT`]).
+    idle_timeout: Duration,
     state: Mutex<State>,
-    work: Condvar,
 }
 
 impl Pool {
+    fn new(name: &'static str, max: usize, max_blocked: usize) -> Self {
+        Self { name, max: AtomicUsize::new(max), max_blocked, idle_timeout: IDLE_TIMEOUT, state: Mutex::default() }
+    }
+
     fn bounded(&self) -> bool {
         self.max.load(Ordering::Relaxed) != usize::MAX
     }
@@ -127,24 +135,12 @@ fn lock(pool: &Pool) -> MutexGuard<'_, State> {
 
 fn task_pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        name: "cabby-node-task",
-        max: AtomicUsize::new(TASK_POOL_MAX_WORKERS),
-        max_blocked: 0,
-        state: Mutex::default(),
-        work: Condvar::new(),
-    })
+    POOL.get_or_init(|| Pool::new("cabby-node-task", TASK_POOL_MAX_WORKERS, 0))
 }
 
 fn command_pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool {
-        name: "cabby-command",
-        max: AtomicUsize::new(DEFAULT_COMMAND_CONCURRENCY),
-        max_blocked: MAX_BLOCKED,
-        state: Mutex::default(),
-        work: Condvar::new(),
-    })
+    POOL.get_or_init(|| Pool::new("cabby-command", DEFAULT_COMMAND_CONCURRENCY, MAX_BLOCKED))
 }
 
 /// Runs `task` on a task pool thread; it waits for a busy worker only when
@@ -278,12 +274,7 @@ fn submit(pool: &'static Pool, task: Task) {
 /// Hands queued tasks to idle workers, or starts a worker when there are more
 /// tasks than idle workers and a seat is free.
 fn dispatch(pool: &'static Pool, mut state: MutexGuard<'_, State>) {
-    if state.tasks.is_empty() {
-        return;
-    }
-    if state.tasks.len() <= state.idle {
-        drop(state);
-        pool.work.notify_one();
+    if state.tasks.is_empty() || state.idle.wake_one() {
         return;
     }
     if state.workers >= pool.max.load(Ordering::Relaxed) {
@@ -314,21 +305,18 @@ fn worker(pool: &'static Pool) {
                     state.workers -= 1;
                     // This worker may have been woken for a queued task: hand
                     // the wakeup on to another idle worker, or the task waits
-                    // for a busy one (or for an idle timeout).
-                    if !state.tasks.is_empty() && state.idle > 0 {
-                        drop(state);
-                        pool.work.notify_one();
+                    // for a busy one.
+                    if !state.tasks.is_empty() {
+                        state.idle.wake_one();
                     }
                     return;
                 }
                 if let Some(task) = state.tasks.pop_front() {
                     break task;
                 }
-                state.idle += 1;
-                let (s, timeout) = pool.work.wait_timeout(state, IDLE_TIMEOUT).unwrap_or_else(PoisonError::into_inner);
-                state = s;
-                state.idle -= 1;
-                if timeout.timed_out() && state.tasks.is_empty() {
+                let woken;
+                (state, woken) = IdleWorkers::wait(&pool.state, state, |s| &mut s.idle, pool.idle_timeout);
+                if !woken && state.tasks.is_empty() {
                     state.workers -= 1;
                     return;
                 }
@@ -347,13 +335,7 @@ pub(super) struct TestPool(&'static Pool);
 #[cfg(test)]
 impl TestPool {
     pub(super) fn new(name: &'static str, seats: usize) -> Self {
-        Self(Box::leak(Box::new(Pool {
-            name,
-            max: AtomicUsize::new(seats),
-            max_blocked: MAX_BLOCKED,
-            state: Mutex::default(),
-            work: Condvar::new(),
-        })))
+        Self(Box::leak(Box::new(Pool::new(name, seats, MAX_BLOCKED))))
     }
 
     pub(super) fn execute(&self, task: Task) {
@@ -364,10 +346,95 @@ impl TestPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Instant;
 
     fn bounded_pool(name: &'static str, max: usize) -> &'static Pool {
         TestPool::new(name, max).0
+    }
+
+    fn leaked(pool: Pool) -> &'static Pool {
+        Box::leak(Box::new(pool))
+    }
+
+    /// Runs `n` tasks at the same time on `pool`, so it has `n` workers, idle
+    /// once this returns.
+    fn burst(pool: &'static Pool, n: usize) {
+        let all = Arc::new(Barrier::new(n + 1));
+        for _ in 0..n {
+            let all = all.clone();
+            submit(
+                pool,
+                Box::new(move || {
+                    all.wait();
+                }),
+            );
+        }
+        all.wait();
+    }
+
+    /// After a burst, a steady trickle of tasks (one every 10 ms, more often
+    /// than the idle timeout) runs on the worker that went idle last, and the
+    /// other workers reach their idle timeout and exit. Before, idle workers
+    /// took turns, so none stayed idle long enough to exit while tasks kept
+    /// coming. Pinned on pools of the task pool's and the command pool's shape.
+    #[test]
+    fn idle_workers_exit_after_a_burst_while_tasks_keep_coming() {
+        const BURST: usize = 16;
+        const IDLE: Duration = Duration::from_millis(300);
+        let shapes = [
+            ("test-shrink-task", TASK_POOL_MAX_WORKERS, 0),
+            ("test-shrink-command", DEFAULT_COMMAND_CONCURRENCY, MAX_BLOCKED),
+        ];
+        for (name, max, max_blocked) in shapes {
+            let pool = leaked(Pool { idle_timeout: IDLE, ..Pool::new(name, max, max_blocked) });
+            burst(pool, BURST);
+            assert_eq!(BURST, lock(pool).workers, "{name}: one worker per task of the burst");
+            let deadline = Instant::now() + IDLE * 10;
+            let (tx, rx) = mpsc::channel();
+            loop {
+                let tx = tx.clone();
+                submit(pool, Box::new(move || tx.send(()).unwrap()));
+                rx.recv_timeout(Duration::from_secs(5)).expect("the task runs");
+                let workers = lock(pool).workers;
+                if workers <= 2 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{name}: {workers} workers left {:?} after the burst", IDLE * 10);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    /// Tasks submitted from several threads at once to a pool with idle
+    /// workers each run once, on no more workers than its seats.
+    #[test]
+    fn tasks_submitted_at_once_to_idle_workers_each_run_once() {
+        const SEATS: usize = 8;
+        const THREADS: usize = 4;
+        const TASKS: usize = 500;
+        let pool = leaked(Pool::new("test-wakeups", SEATS, MAX_BLOCKED));
+        burst(pool, SEATS);
+        let (tx, rx) = mpsc::channel();
+        let submitters: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for i in 0..TASKS {
+                        let tx = tx.clone();
+                        submit(pool, Box::new(move || tx.send(t * TASKS + i).unwrap()));
+                    }
+                })
+            })
+            .collect();
+        for submitter in submitters {
+            submitter.join().expect("no panic");
+        }
+        let mut ran: Vec<usize> =
+            (0..THREADS * TASKS).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("every task runs")).collect();
+        ran.sort_unstable();
+        assert!(ran.iter().copied().eq(0..THREADS * TASKS), "each task ran once");
+        assert!(lock(pool).workers <= SEATS);
     }
 
     #[test]
@@ -392,13 +459,7 @@ mod tests {
         const TASKS: usize = CAP * 5;
         assert_eq!(TASK_POOL_MAX_WORKERS, task_pool().max.load(Ordering::Relaxed));
         assert_eq!(0, task_pool().max_blocked, "task pool workers never give their thread up");
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            name: "test-task-cap",
-            max: AtomicUsize::new(CAP),
-            max_blocked: 0,
-            state: Mutex::default(),
-            work: Condvar::new(),
-        }));
+        let pool = leaked(Pool::new("test-task-cap", CAP, 0));
         let running = std::sync::Arc::new(AtomicUsize::new(0));
         let peak = std::sync::Arc::new(AtomicUsize::new(0));
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -508,13 +569,7 @@ mod tests {
     /// for it as on a plain bounded pool.
     #[test]
     fn deviation_d036_blocked_tasks_past_the_cap_keep_their_seat() {
-        let pool: &'static Pool = Box::leak(Box::new(Pool {
-            name: "test-blocked-cap",
-            max: AtomicUsize::new(1),
-            max_blocked: 1,
-            state: Mutex::default(),
-            work: Condvar::new(),
-        }));
+        let pool = leaked(Pool::new("test-blocked-cap", 1, 1));
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let release_rx = std::sync::Arc::new(Mutex::new(release_rx));
         let (done_tx, done_rx) = mpsc::channel();
@@ -582,7 +637,7 @@ mod tests {
         loop {
             let (idle, workers) = {
                 let s = lock(pool);
-                (s.idle, s.workers)
+                (s.idle.len(), s.workers)
             };
             if (idle, workers) == (2, 2) {
                 break;

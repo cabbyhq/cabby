@@ -8,6 +8,15 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Idle worker threads of the command, task and hub pools now exit after a burst while traffic
+  continues: work goes to the worker that went idle last, so the others reach their 30 s idle
+  timeout. Before, idle workers took turns, so a pool that grew during a slow RPC app or broker
+  kept its threads for as long as more than a few commands a second arrived.
+
 ## [0.7.0] - 2026-12-12
 
 Cabby 0.7.0 adds per-connection limits on subscriptions, commands and whispers, a drain window that

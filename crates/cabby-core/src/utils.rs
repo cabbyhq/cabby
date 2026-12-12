@@ -5,6 +5,7 @@ pub mod backpressure;
 pub mod blocking;
 mod duration;
 mod gopool;
+mod idle_workers;
 pub mod localtime;
 mod message_verifier;
 mod nanoid;
@@ -17,6 +18,7 @@ pub use gopool::{
     GoPool, PoolInfo, SPAWN_RETRY, ScheduleTimeoutError, Task, WORKER_IDLE_TIMEOUT, WORKER_RESPAWN_THRESHOLD, WorkerId,
     all_pools,
 };
+pub use idle_workers::IdleWorkers;
 pub use localtime::LocalTime;
 pub use message_verifier::{MessageVerifier, VerifierError};
 pub use nanoid::{nanoid, try_nanoid};

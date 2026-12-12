@@ -25,8 +25,9 @@
 //!   buffered while the buffer has room; otherwise [`GoPool::schedule`] blocks.
 //!   Upstream may buffer a task behind busy workers while spawn slots are free;
 //!   Cabby never does, so a burst starts parallel workers sooner.
-//! * Idle workers park on a condition variable and are woken with an explicit token,
-//!   so a schedule wakes exactly one of them and nothing is signalled when no one waits.
+//! * A schedule wakes the worker that went idle last ([`IdleWorkers`]), and nothing is
+//!   signalled when no one waits. The other idle workers stay idle, so after a burst
+//!   they reach their idle timeout and exit while tasks keep coming.
 //!   Thread spawns happen outside the lock.
 //! * After [`WORKER_RESPAWN_THRESHOLD`] tasks a worker hands over to a fresh thread
 //!   (new [`WorkerId`]) and exits, like upstream's goroutine restart; this releases
@@ -54,7 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use super::blocking;
+use super::{IdleWorkers, blocking};
 use crate::log_error;
 use crate::logger::Logger;
 
@@ -120,10 +121,8 @@ struct State {
     starting: usize,
     /// When a worker start last failed.
     failed_start: Option<Instant>,
-    /// Parked workers that have not been handed a wake-up token.
-    idle: usize,
-    /// Wake-up tokens handed to parked workers and not consumed yet.
-    wakeups: usize,
+    /// Workers waiting for a task.
+    idle: IdleWorkers,
     /// Schedulers blocked on a saturated pool.
     blocked: usize,
     /// The pool was dropped: workers drain the queue and exit.
@@ -155,8 +154,6 @@ struct Shared {
     queue_cap: usize,
     idle_timeout: Duration,
     state: Mutex<State>,
-    /// Parked workers wait here.
-    work: Condvar,
     /// Blocked schedulers wait here.
     space: Condvar,
     /// [`GoPool::ensure_worker`] waits here for a worker start under way.
@@ -236,12 +233,10 @@ impl GoPool {
                 workers: 0,
                 starting: 0,
                 failed_start: None,
-                idle: 0,
-                wakeups: 0,
+                idle: IdleWorkers::default(),
                 blocked: 0,
                 closed: false,
             }),
-            work: Condvar::new(),
             space: Condvar::new(),
             start_ended: Condvar::new(),
             #[cfg(test)]
@@ -429,11 +424,9 @@ impl GoPool {
     }
 
     fn place(&self, st: &mut State, task: Task) -> Placement {
-        if st.idle > 0 {
+        if st.idle.wake_one() {
+            // The worker takes the task once the lock is released.
             st.queue.push_back(task);
-            st.idle -= 1;
-            st.wakeups += 1;
-            self.shared.work.notify_one();
             return Placement::Done;
         }
         if st.workers < self.shared.size {
@@ -468,8 +461,8 @@ impl Drop for GoPool {
     fn drop(&mut self) {
         let mut st = lock(&self.shared.state);
         st.closed = true;
+        st.idle.wake_all();
         drop(st);
-        self.shared.work.notify_all();
         self.shared.space.notify_all();
     }
 }
@@ -553,22 +546,12 @@ fn worker(shared: Arc<Shared>, id: WorkerId) {
                 st.workers -= 1;
                 return;
             }
-            st.idle += 1;
-            let deadline = Instant::now() + shared.idle_timeout;
-            while st.wakeups == 0 && !st.closed {
-                let now = Instant::now();
-                if now >= deadline {
-                    // Nobody handed this worker a task: give the slot back and exit.
-                    st.idle -= 1;
-                    st.workers -= 1;
-                    return;
-                }
-                st = shared.work.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-            }
-            if st.wakeups > 0 {
-                st.wakeups -= 1;
-            } else {
-                st.idle -= 1;
+            let woken;
+            (st, woken) = IdleWorkers::wait(&shared.state, st, |s| &mut s.idle, shared.idle_timeout);
+            if !woken {
+                // Nobody handed this worker a task: give the slot back and exit.
+                st.workers -= 1;
+                return;
             }
         };
         drop(st);
@@ -656,6 +639,110 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         pool.schedule(Box::new(move || tx.send(()).unwrap()));
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// Runs `n` tasks at the same time on `pool`, so it has `n` workers, idle
+    /// once this returns.
+    fn burst(pool: &GoPool, n: usize) {
+        let all = Arc::new(std::sync::Barrier::new(n + 1));
+        for _ in 0..n {
+            let all = all.clone();
+            pool.schedule(Box::new(move || {
+                all.wait();
+            }));
+        }
+        all.wait();
+    }
+
+    fn wait_for_workers(shared: &Shared, workers: usize, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&shared.state).workers != workers {
+            assert!(Instant::now() < deadline, "{what}: {} workers left", lock(&shared.state).workers);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// After a burst, a steady trickle of tasks (one every 10 ms, more often
+    /// than the idle timeout) runs on the worker that went idle last, and the
+    /// other workers reach their idle timeout and exit. Before, idle workers
+    /// took turns, so none stayed idle long enough to exit while tasks kept
+    /// coming.
+    #[test]
+    fn idle_workers_exit_after_a_burst_while_tasks_keep_coming() {
+        const BURST: usize = 16;
+        const IDLE: Duration = Duration::from_millis(300);
+        let pool = GoPool::with_idle_timeout("t", 64, IDLE);
+        burst(&pool, BURST);
+        assert_eq!(BURST, lock(&pool.shared.state).workers, "one worker per task of the burst");
+        let deadline = Instant::now() + IDLE * 10;
+        let (tx, rx) = mpsc::channel();
+        loop {
+            let tx = tx.clone();
+            pool.schedule(Box::new(move || tx.send(()).unwrap()));
+            rx.recv_timeout(Duration::from_secs(5)).expect("the task runs");
+            let workers = lock(&pool.shared.state).workers;
+            if workers <= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{workers} workers left {:?} after the burst", IDLE * 10);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Tasks scheduled from several threads at once on a pool with idle
+    /// workers each run once.
+    #[test]
+    fn tasks_scheduled_at_once_on_idle_workers_each_run_once() {
+        const THREADS: usize = 4;
+        const TASKS: usize = 500;
+        let pool = Arc::new(GoPool::new("t", 8));
+        burst(&pool, 8);
+        let (tx, rx) = mpsc::channel();
+        let schedulers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (pool, tx) = (pool.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    for i in 0..TASKS {
+                        let tx = tx.clone();
+                        pool.schedule(Box::new(move || tx.send(t * TASKS + i).unwrap()));
+                    }
+                })
+            })
+            .collect();
+        for scheduler in schedulers {
+            scheduler.join().expect("no panic");
+        }
+        let mut ran: Vec<usize> =
+            (0..THREADS * TASKS).map(|_| rx.recv_timeout(Duration::from_secs(5)).expect("every task runs")).collect();
+        ran.sort_unstable();
+        assert!(ran.iter().copied().eq(0..THREADS * TASKS), "each task ran once");
+    }
+
+    /// Dropping the pool ends its idle workers at once (not after the idle
+    /// timeout), and its busy workers once they ran the queued tasks.
+    #[test]
+    fn dropping_the_pool_ends_its_workers() {
+        let pool = GoPool::new("t", 4);
+        let shared = Arc::clone(&pool.shared);
+        burst(&pool, 4);
+        drop(pool);
+        wait_for_workers(&shared, 0, "idle workers");
+
+        let pool = GoPool::new("t", 1);
+        let shared = Arc::clone(&pool.shared);
+        let (release, released) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel();
+        let started = tx.clone();
+        pool.schedule(Box::new(move || {
+            started.send(()).unwrap();
+            let _ = released.recv();
+        }));
+        rx.recv_timeout(Duration::from_secs(5)).expect("the first task runs");
+        assert!(pool.try_schedule(Box::new(move || tx.send(()).unwrap())).is_ok(), "queued");
+        drop(pool);
+        release.send(()).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).expect("the queued task runs");
+        wait_for_workers(&shared, 0, "busy workers");
     }
 
     /// A pool of one worker, busy until `release` gets a message, with its
