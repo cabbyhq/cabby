@@ -185,7 +185,11 @@ is (0 to 1).
 The `LISTEN` connection is checked with `SELECT 1` every `--postgres_keepalive_interval`, so a
 connection that died without closing is noticed. After any failure Cabby reconnects with backoff
 (250 ms, then about 2, 4, 8, ... seconds, at most 30 s; the delays start over once a
-connection has stayed up for 30 s) and listens again to every channel. The record
+connection has stayed up for 30 s) and listens again to every channel. While it waits more than a
+second after a failed connection attempt, it checks once a second whether Postgres takes a
+connection (named like the `LISTEN` connection, with ` check` appended) and answers `SELECT 1`;
+the first check that succeeds starts the next attempt at once, so the connection comes back within
+about a second of Postgres answering again. The record
 `LISTEN connection lost, reconnecting` gives the reason in `error=`: when the server ended the
 connection, its own message (`FATAL: terminating connection due to administrator command`, an
 idle-session timeout), otherwise what Cabby saw (`connection closed`, a heartbeat timeout).

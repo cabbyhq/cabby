@@ -408,6 +408,41 @@ fn deviation_d070_postgres_heartbeat_timeout_replaces_a_silent_connection() {
     assert_eq!("after", handler.receive().expect("message after the reconnect").data);
 }
 
+/// regression-for: pubsub/redis_test.go#TestRedisReconnect
+/// note: Deviation D-070: the LISTEN connection is closed and Postgres cannot be reached for 10 s (the fault proxy closes new connections at once), long enough for the LISTEN connection to wait several seconds between attempts. Once the proxy accepts connections again, every channel is listened to again within 2 s, and messages flow. The 10 s are the scenario: nothing is expected to happen in them.
+#[test]
+fn deviation_d070_postgres_listen_is_back_within_2_s_after_postgres_answers_again() {
+    let h = Postgres::new();
+    let proxy = FaultProxy::start(h.scope.addr());
+    let handler = TestHandler::new();
+    let s = proxied(&h, &proxy, &handler, Metrics::none());
+    s.0.subscribe("answering");
+    h.wait("answering");
+    let probe = h.probes.lock().unwrap()[0].clone();
+
+    proxy.refuse_new(true);
+    assert_eq!(1, proxy.close_where(h.scope.pubsub_listener().as_bytes()), "the LISTEN connection");
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(!probe.wait_ready(Duration::ZERO), "listening while Postgres cannot be reached");
+    proxy.refuse_new(false);
+    let answering = std::time::Instant::now();
+
+    assert!(probe.wait_ready(WAIT * 3), "not listening again");
+    let back = answering.elapsed();
+    eprintln!("LISTEN back {back:?} after Postgres answers again");
+    assert!(back <= Duration::from_secs(2), "LISTEN back {back:?} after Postgres answers again");
+    s.0.broadcast(&msg("answering", "after"));
+    assert_eq!("after", handler.receive().expect("message after the reconnect").data);
+
+    // The check that found Postgres answering closed its connection.
+    let check = format!("{} check", h.scope.pubsub_listener());
+    let deadline = std::time::Instant::now() + WAIT;
+    while !h.scope.pids(&check).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "a check connection is left open");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// regression-for: pubsub/redis_test.go#TestRedisCommon/Broadcast
 /// note: Deviation D-070: a notification whose overflow row is gone (expired after 60 s, or deleted) is skipped with a warning; later messages are delivered.
 #[test]

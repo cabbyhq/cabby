@@ -6,9 +6,12 @@
 //! needs a direct or session-mode connection (not PgBouncer transaction
 //! pooling). It is checked with `SELECT 1` every `keepalive_interval`, so a
 //! half-open TCP connection is detected; on any failure it reconnects with
-//! backoff and issues `LISTEN` again for every channel. `NOTIFY`, `INSERT`,
-//! `SELECT` and cleanup queries use separate command connections, so they
-//! never wait behind notifications.
+//! backoff and issues `LISTEN` again for every channel. While it waits more
+//! than a second after a failed connection attempt, it checks once a second
+//! whether Postgres takes a connection and answers `SELECT 1`
+//! ([`crate::reconnect`]); the first that does starts the attempt at once.
+//! `NOTIFY`, `INSERT`, `SELECT` and cleanup queries use separate command
+//! connections, so they never wait behind notifications.
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
@@ -32,6 +35,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use tokio_util::sync::CancellationToken;
 
 use super::{Metrics, PgError, PostgresConfig, error_text, limit_text, no_answer, seconds};
+use crate::reconnect::{Wake, wait_for_retry};
 
 /// How long opening a connection may take.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -649,6 +653,15 @@ impl ConnectSpec {
         self.open(app, None).await.map(|(client, _)| client)
     }
 
+    /// Whether Postgres takes a connection named `app` and answers
+    /// `SELECT 1` on it; the connection is closed again.
+    pub async fn answers(&self, app: &str) -> bool {
+        match self.connect(app).await {
+            Ok(client) => client.simple_query("SELECT 1").await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
     /// Opens a connection whose notifications go straight to `sink` from the
     /// task reading the socket (sinks never block), so they keep flowing while
     /// a query on the connection is awaited. [`Ended`] tells when and why the
@@ -1231,6 +1244,62 @@ fn end_sync(st: &mut ListenState, desired: &BTreeSet<String>) -> bool {
     st.desired == *desired
 }
 
+/// The `LISTEN` connection's reconnect schedule.
+#[derive(Default)]
+struct Reconnects {
+    /// Attempts made since the last connection that stayed up.
+    attempt: u32,
+    /// While the attempt in progress was started before it was due, because
+    /// Postgres answered a check: when it was due.
+    early: Option<tokio::time::Instant>,
+}
+
+impl Reconnects {
+    /// When the next attempt is due after a failure at `now`, and whether its
+    /// wait is checked: only after a connection attempt failed (`unreachable`),
+    /// as a connection that was up and was lost says Postgres answers, and a
+    /// check would cut short the backoff of a server that keeps closing
+    /// sessions. An attempt started early that failed before it was due is
+    /// not counted: the wait for it goes on, without checks.
+    fn next(&mut self, now: tokio::time::Instant, unreachable: bool) -> (tokio::time::Instant, bool) {
+        match self.early.take() {
+            Some(due) if now < due => (due, false),
+            _ => {
+                let delay = backoff(self.attempt);
+                self.attempt = self.attempt.saturating_add(1);
+                (now + delay, unreachable)
+            }
+        }
+    }
+
+    /// Waits for the attempt due at `due`, checking whether Postgres answers
+    /// (on a connection named `check`) when `probing`; false when stopping.
+    async fn wait(
+        &mut self,
+        due: tokio::time::Instant,
+        probing: bool,
+        spec: &ConnectSpec,
+        check: &str,
+        stop: &CancellationToken,
+        log: &Logger,
+    ) -> bool {
+        match wait_for_retry(due, stop, probing, || spec.answers(check)).await {
+            Wake::Stop => false,
+            Wake::Due => true,
+            Wake::Answered => {
+                log_info!(log, "Postgres answers, reconnecting the LISTEN connection before the scheduled attempt");
+                self.early = Some(due);
+                true
+            }
+        }
+    }
+}
+
+/// The milliseconds until `due`, for the logs.
+fn millis_until(due: tokio::time::Instant) -> i64 {
+    i64::try_from(due.saturating_duration_since(tokio::time::Instant::now()).as_millis()).unwrap_or(i64::MAX)
+}
+
 async fn listen_loop(
     spec: Arc<ConnectSpec>,
     app: String,
@@ -1240,7 +1309,8 @@ async fn listen_loop(
     log: Logger,
     stop: CancellationToken,
 ) {
-    let mut attempt: u32 = 0;
+    let check = format!("{app} check");
+    let mut reconnects = Reconnects::default();
     let mut ever_connected = false;
     loop {
         let client = tokio::select! {
@@ -1252,14 +1322,12 @@ async fn listen_loop(
             Ok(c) => c,
             Err(e) => {
                 metrics.error();
-                let delay = backoff(attempt);
-                attempt = attempt.saturating_add(1);
-                log_warn!(log, "failed to connect the LISTEN connection, retrying", "error" => e.0, "retry_in_ms" => i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => return,
-                    () = tokio::time::sleep(delay) => continue,
+                let (due, probing) = reconnects.next(tokio::time::Instant::now(), true);
+                log_warn!(log, "failed to connect the LISTEN connection, retrying", "error" => e.0, "retry_in_ms" => millis_until(due));
+                if !reconnects.wait(due, probing, &spec, &check, &stop, &log).await {
+                    return;
                 }
+                continue;
             }
         };
         let connected_at = Instant::now();
@@ -1283,15 +1351,12 @@ async fn listen_loop(
         // Only a connection that stayed up resets the backoff, so a server
         // that closes sessions right after they connect isn't hammered.
         if connected_at.elapsed() >= STABLE_CONNECTION {
-            attempt = 0;
+            reconnects.attempt = 0;
         }
-        let delay = backoff(attempt);
-        attempt = attempt.saturating_add(1);
-        log_error!(log, "LISTEN connection lost, reconnecting", "error" => reason, "retry_in_ms" => i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(delay) => {}
+        let (due, probing) = reconnects.next(tokio::time::Instant::now(), false);
+        log_error!(log, "LISTEN connection lost, reconnecting", "error" => reason, "retry_in_ms" => millis_until(due));
+        if !reconnects.wait(due, probing, &spec, &check, &stop, &log).await {
+            return;
         }
     }
 }
@@ -1804,5 +1869,40 @@ mod tests {
         assert_eq!(Duration::from_millis(250), backoff(0));
         assert!(backoff(1) >= Duration::from_secs(2) && backoff(1) <= Duration::from_secs(3));
         assert!(backoff(30) <= MAX_BACKOFF);
+    }
+
+    /// Each failure counts an attempt and waits by the backoff; only waits
+    /// after a failed connection attempt may be checked (`wait_for_retry`
+    /// checks only those over a second).
+    #[test]
+    fn reconnect_attempts_follow_the_backoff() {
+        let (mut r, now) = (Reconnects::default(), tokio::time::Instant::now());
+        assert_eq!((now + Duration::from_millis(250), false), r.next(now, false));
+        let (due, probing) = r.next(now, true);
+        assert!(probing);
+        assert!((Duration::from_secs(2)..=Duration::from_secs(3)).contains(&(due - now)), "{:?}", due - now);
+        let (due, probing) = r.next(now, false);
+        assert!(!probing, "a lost connection's wait is checked");
+        assert!((Duration::from_secs(4)..=Duration::from_secs(6)).contains(&(due - now)), "{:?}", due - now);
+        assert_eq!(3, r.attempt);
+    }
+
+    /// An attempt Postgres' answer started early is the scheduled one: when
+    /// it fails before it was due, the wait for it goes on without checks and
+    /// nothing more is counted; when it fails later, the next wait follows the
+    /// backoff.
+    #[test]
+    fn an_early_attempt_is_the_scheduled_one() {
+        let now = tokio::time::Instant::now();
+        let due = now + Duration::from_secs(5);
+        let mut r = Reconnects { attempt: 2, early: Some(due) };
+        assert_eq!((due, false), r.next(now + Duration::from_secs(1), true));
+        assert_eq!((2, None), (r.attempt, r.early));
+
+        r.early = Some(due);
+        let (next, probing) = r.next(due, true);
+        assert!(probing);
+        assert!((Duration::from_secs(4)..=Duration::from_secs(6)).contains(&(next - due)), "{:?}", next - due);
+        assert_eq!((3, None), (r.attempt, r.early));
     }
 }

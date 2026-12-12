@@ -16,6 +16,11 @@ Differences from the AnyCable Go server are listed by ID in
   continues: work goes to the worker that went idle last, so the others reach their 30 s idle
   timeout. Before, idle workers took turns, so a pool that grew during a slow RPC app or broker
   kept its threads for as long as more than a few commands a second arrived.
+- After Postgres could not be reached, the `LISTEN` connection of `--pubsub=postgres` and
+  `--broadcast_adapter=postgres` now comes back within about a second of Postgres answering
+  again; before, it waited for its next scheduled attempt, often several seconds later. While it
+  waits more than a second after a failed connection attempt, it checks once a second whether
+  Postgres takes a connection and answers `SELECT 1`.
 
 ## [0.7.0] - 2026-12-12
 

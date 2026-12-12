@@ -19,6 +19,7 @@ pub mod node;
 pub mod postgres;
 pub mod pubsub;
 pub mod pusher;
+mod reconnect;
 pub mod redis;
 pub mod rpc;
 pub mod server;

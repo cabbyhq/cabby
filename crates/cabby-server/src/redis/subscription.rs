@@ -36,20 +36,19 @@
 //! `SUBSCRIBE`s: Redis runs a connection's commands in order), so the
 //! messages missed in between can be delivered (D-146).
 //!
-//! While it waits more than [`PROBE_INTERVAL`] for a reconnect attempt, the
-//! engine checks whether Redis answers (a connection opened as the subscriber's
-//! is, then `PING`): at most one check per interval, one at a time, each within
-//! [`PROBE_BUDGET`]. The first `PONG` starts one early reconnect for that wait
-//! (D-196). It is not counted as an attempt if it ends before the scheduled
-//! one is due and before the primary channel is confirmed: the wait then goes
-//! on, without checks, to the scheduled attempt. Still running when the
-//! scheduled one is due, it is that attempt, and the wait after it (or the
+//! While it waits more than a second for a reconnect attempt, the engine checks
+//! whether Redis answers (a connection opened as the subscriber's is, then
+//! `PING`): at most once a second, one at a time, each within a second
+//! ([`crate::reconnect`]). The first `PONG` starts one early reconnect for that
+//! wait (D-196). It is not counted as an attempt if it ends before the
+//! scheduled one is due and before the primary channel is confirmed: the wait
+//! then goes on, without checks, to the scheduled attempt. Still running when
+//! the scheduled one is due, it is that attempt, and the wait after it (or the
 //! exit, after the last attempt) comes later by as much as it started early:
 //! the engine gives up no sooner than on the schedule. Only the primary
 //! channel's confirmation resets the attempt count.
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -61,11 +60,12 @@ use cabby_core::utils::go_duration;
 use redis::aio::MultiplexedConnection;
 use redis::{PushInfo, PushKind, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::{Instant, Interval, MissedTickBehavior};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::ChannelPrefix;
 use super::connect::{self, ConnectSpec, Signal};
+use crate::reconnect::{Wake, interval, wait_for_retry};
 
 /// How often the subscriber connection is checked with `PING`.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -76,11 +76,6 @@ pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 /// Delay before re-subscribing a channel Redis dropped on its own: avoids a
 /// tight loop if Redis keeps dropping it, and well within D-003's 15 s bound.
 pub(crate) const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
-/// While the engine waits longer than this for a reconnect attempt, it checks
-/// at most this often whether Redis answers (D-196).
-const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-/// How long one such check may take, connection setup and `PING` included.
-const PROBE_BUDGET: Duration = Duration::from_secs(1);
 /// Upstream `batchSubscribeSize`.
 const BATCH_SIZE: usize = 256;
 /// At most this many pushes are applied in one pass (`Session::drain`).
@@ -301,50 +296,6 @@ enum End {
     Lost(String),
 }
 
-/// What ended the wait for a reconnect attempt.
-#[derive(Debug, PartialEq, Eq)]
-enum Wake {
-    /// The engine is stopping.
-    Stop,
-    /// The scheduled attempt is due.
-    Due,
-    /// Redis answered a check first.
-    Answered,
-}
-
-/// Waits until `deadline` (the scheduled reconnect attempt) or until `stop`.
-/// With `probing`, and more than [`PROBE_INTERVAL`] to wait, it also runs
-/// `probe` (whether Redis answers) at most once per interval, one at a time,
-/// each cut off after [`PROBE_BUDGET`], and ends at the first that answers.
-/// Stopping, then the deadline, win over a check in progress, which is dropped
-/// with its connection.
-async fn wait_for_retry<F: Future<Output = bool>>(
-    deadline: Instant,
-    stop: &CancellationToken,
-    probing: bool,
-    mut probe: impl FnMut() -> F,
-) -> Wake {
-    let probing = probing && deadline.saturating_duration_since(Instant::now()) > PROBE_INTERVAL;
-    let due = tokio::time::sleep_until(deadline);
-    tokio::pin!(due);
-    let mut ticks = interval(PROBE_INTERVAL);
-    loop {
-        let check = async {
-            ticks.tick().await;
-            tokio::time::timeout(PROBE_BUDGET, probe()).await.unwrap_or(false)
-        };
-        let answered = tokio::select! {
-            biased;
-            () = stop.cancelled() => return Wake::Stop,
-            () = &mut due => return Wake::Due,
-            answered = check, if probing => answered,
-        };
-        if answered {
-            return Wake::Answered;
-        }
-    }
-}
-
 impl Engine {
     async fn run(mut self) {
         loop {
@@ -453,12 +404,6 @@ struct Session {
     dropped_at: Option<Instant>,
     /// The primary channel's confirmation was logged on this connection.
     announced: bool,
-}
-
-fn interval(period: Duration) -> Interval {
-    let mut i = tokio::time::interval_at(Instant::now() + period, period);
-    i.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    i
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -781,11 +726,13 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use super::*;
+    use crate::reconnect::PROBE_INTERVAL;
     use crate::redis::RedisConfig;
     use crate::redis::sentinel_tests::{Fake, Script, bulk};
 
