@@ -283,10 +283,12 @@ when:
   `anycable_go_` or `cabby_` namespace;
 - the recovery took at most `--max-recovery` (default 5 s, at most `--fault-settle`);
 - the server's median RSS over `post`, from samples every 2 s (`fault_<n>_rss_post_median_mb`), is
-  within 10% of its reference (`fault_<n>_rss_reference`): with `--rss-control`, the control run's
-  median over the same span of its load (`fault_<n>_rss_control_mb`), and a repeat of a fault adds
-  at most 10% to the first one's median; without, RSS when the fault started
-  (`fault_<n>_{pre,post,end}_rss_mb`, with threads and descriptors);
+  at most 10% or 4 MiB, whichever is more, above its reference (`fault_<n>_rss_reference`): with
+  `--rss-control`, the control run's median over the same span of its load
+  (`fault_<n>_rss_control_mb`), and a repeat of a fault adds at most as much to the first one's
+  median; without, RSS when the fault started (`fault_<n>_{pre,post,end}_rss_mb`, with threads and
+  descriptors). The 4 MiB keep a small server (32 MiB right after the warm-up) from failing on a
+  few allocator arenas;
 - it holds at most 2 more backend connections through the proxy than when the fault started
   (`fault_<n>_{pre,post}_backend_connections`);
 - its tasks (`goroutines_num`) at the end of `post` are at most 10% plus 2 above those when the

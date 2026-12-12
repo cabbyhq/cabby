@@ -34,9 +34,9 @@
 //! A window passes ([`WindowReport::failures`]) when the fault was applied, one of
 //! its server counters moved ([`Fault::counters`]), the recovery took at most
 //! `--max-recovery`, the server's RSS after the recovery is within
-//! [`RSS_TOLERANCE`] of its reference ([`RssReference`]), it holds at most
-//! [`BACKEND_SLACK`] more backend connections than when the fault started (through
-//! the proxy), its tasks at the end of `post` are within [`TASK_GROWTH`] (plus
+//! [`RSS_TOLERANCE`] (or [`RSS_FLOOR_MB`] when that is more) of its reference
+//! ([`RssReference`]), it holds at most [`BACKEND_SLACK`] more backend
+//! connections than when the fault started (through the proxy), its tasks at the end of `post` are within [`TASK_GROWTH`] (plus
 //! [`TASK_SLACK`]) of those when the fault started, and, for `stop-reading`, no
 //! other session was closed by the server, the server closed every stalled session,
 //! and the p99 delivery latency of the other clients during the window stayed under
@@ -425,8 +425,13 @@ pub struct WindowReport {
 /// than when the fault started.
 pub const BACKEND_SLACK: u64 = 2;
 
-/// RSS after the recovery may exceed its reference by this share.
+/// RSS after the recovery may exceed its reference by this share, or by
+/// [`RSS_FLOOR_MB`] when that is more.
 pub const RSS_TOLERANCE: f64 = 0.10;
+/// The growth over its reference RSS may always show: a small process (32 MiB
+/// right after the warm-up) gains more than its [`RSS_TOLERANCE`] from a few
+/// allocator arenas alone.
+pub const RSS_FLOOR_MB: f64 = 4.0;
 /// Tasks at the end of `post` may exceed those when the fault started by this
 /// share plus [`TASK_SLACK`].
 pub const TASK_GROWTH: f64 = 0.10;
@@ -460,12 +465,11 @@ impl WindowReport {
         }
         out.extend(self.rss_failure());
         if let (Some(first), Some(median)) = (self.rss_first_repeat_mb, self.rss_post_median_mb)
-            && median > first * (1.0 + RSS_TOLERANCE)
+            && let Some(margin) = rss_excess(median, first)
         {
             out.push(format!(
-                "RSS {median:.1} MiB after this repeat of {}, more than {} above {first:.1} MiB after the first",
-                fault.kind_label(),
-                percent(RSS_TOLERANCE)
+                "RSS {median:.1} MiB after this repeat of {}, more than {margin} above {first:.1} MiB after the first",
+                fault.kind_label()
             ));
         }
         if let Some((pre, post)) = self.backend_connections
@@ -513,19 +517,29 @@ impl WindowReport {
     /// The RSS criterion: the median over `post` against
     /// [`WindowReport::rss_reference`].
     fn rss_failure(&self) -> Option<String> {
-        let tolerance = percent(RSS_TOLERANCE);
         let (reference, what) = match self.rss_reference {
             RssReference::Pre => (self.rss_pre_mb, "when the fault started"),
             RssReference::Control(Some(c)) => (c, "in the control run"),
             RssReference::Control(None) => return Some("the control run has no RSS sample over the same span".into()),
         };
         let Some(median) = self.rss_post_median_mb else { return Some("no RSS sample after the recovery".into()) };
-        (median > reference * (1.0 + RSS_TOLERANCE)).then(|| {
-            format!(
-                "median RSS {median:.1} MiB after the recovery, more than {tolerance} above {reference:.1} MiB {what}"
-            )
+        rss_excess(median, reference).map(|margin| {
+            format!("median RSS {median:.1} MiB after the recovery, more than {margin} above {reference:.1} MiB {what}")
         })
     }
+}
+
+/// The margin RSS `median` exceeds over `reference` (both in MiB), as a failure
+/// names it: [`RSS_TOLERANCE`] of the reference, or [`RSS_FLOOR_MB`] when that is
+/// more; `None` within it.
+fn rss_excess(median: f64, reference: f64) -> Option<String> {
+    let share = reference * RSS_TOLERANCE;
+    let (allowed, margin) = if share >= RSS_FLOOR_MB {
+        (share, percent(RSS_TOLERANCE))
+    } else {
+        (RSS_FLOOR_MB, format!("{RSS_FLOOR_MB} MiB"))
+    };
+    (median > reference + allowed).then_some(margin)
 }
 
 #[cfg(test)]
@@ -667,6 +681,28 @@ mod tests {
         assert_eq!(Vec::<String>::new(), fails(&healed, &freeze), "within --max-recovery");
         let slow = WindowReport { missing_after_clear: 3, recovery: Duration::from_millis(5001), ..ok.clone() };
         assert!(fails(&slow, &freeze)[0].contains("until 5001 ms after the fault ended (3 lost after it)"));
+    }
+
+    #[test]
+    fn small_processes_may_grow_by_the_rss_floor() {
+        let freeze = Fault { kind: FaultKind::Freeze(Backend::Redis), at: secs(60), length: secs(30) };
+        let small = WindowReport {
+            counter_deltas: vec![("redis_broker_reconnects_total", Some(1.0))],
+            rss_pre_mb: 32.0,
+            rss_post_median_mb: Some(36.0),
+            ..Default::default()
+        };
+        let fails = |r: &WindowReport| r.failures(&freeze, &CRITERIA);
+        assert_eq!(Vec::<String>::new(), fails(&small), "4 MiB above 32 MiB, more than 10%");
+        let over = WindowReport { rss_post_median_mb: Some(36.1), ..small.clone() };
+        assert!(
+            fails(&over)[0].contains("more than 4 MiB above 32.0 MiB when the fault started"),
+            "{:?}",
+            fails(&over)
+        );
+        let repeat =
+            WindowReport { rss_reference: RssReference::Control(Some(32.0)), rss_first_repeat_mb: Some(32.0), ..small };
+        assert_eq!(Vec::<String>::new(), fails(&repeat), "a repeat gets the same floor");
     }
 
     #[test]
