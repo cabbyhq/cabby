@@ -8,7 +8,12 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.7.1] - 2026-12-13
+
+Cabby 0.7.1 fixes what the 0.7.0 24-hour soak found: worker threads started during a slow RPC app
+or broker now exit once the burst is over, and the `LISTEN` connection of the Postgres pub/sub and
+broadcast adapter comes back within about a second of Postgres answering again. Large request
+bodies are also held in memory once while they are read. Nothing changes in configuration.
 
 ### Fixed
 
