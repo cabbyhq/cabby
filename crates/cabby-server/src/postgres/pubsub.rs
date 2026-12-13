@@ -454,6 +454,15 @@ impl Waiting {
         self.push(channel, Step::Read { seq, id, stream, row: None });
     }
 
+    /// Messages on `channel` were dropped from here on: one mark for the
+    /// drops after the same notification.
+    fn dropped(&mut self, channel: String) {
+        let marked = self.lanes.get(&channel).and_then(VecDeque::back).is_some_and(|w| matches!(w.step, Step::Dropped));
+        if !marked {
+            self.push(channel, Step::Dropped);
+        }
+    }
+
     fn push(&mut self, channel: String, step: Step) {
         let after = self.next - u64::from(matches!(step, Step::Read { .. }));
         self.lanes.entry(channel).or_default().push_back(Waiter { after, step });
@@ -541,7 +550,7 @@ impl Dispatcher {
         let (later, now): (Vec<usize>, Vec<usize>) =
             shards.into_iter().partition(|n| waiting.lanes.contains_key(&self.names.shard_channel(*n)));
         for n in later {
-            waiting.push(self.names.shard_channel(n), Step::Dropped);
+            waiting.dropped(self.names.shard_channel(n));
         }
         if !now.is_empty() {
             self.read_back(Some(now));
@@ -1366,6 +1375,20 @@ mod tests {
                 Step::Dropped => "dropped".to_owned(),
             })
             .collect()
+    }
+
+    /// Drops after the same notification wait as one mark, behind the
+    /// notifications before them.
+    #[test]
+    fn drops_in_a_row_wait_as_one() {
+        let mut waiting = Waiting::new("cmd".into());
+        waiting.read("a".into(), 1, None);
+        waiting.dropped("a".into());
+        waiting.dropped("a".into());
+        waiting.hold("a".into(), "inline".into());
+        waiting.dropped("a".into());
+        waiting.done("a", 0, Ok(None));
+        assert_eq!(vec!["row 1", "dropped", "inline", "dropped"], ready(&mut waiting, "a"));
     }
 
     /// A command waits for every read before it, on any channel, so that a

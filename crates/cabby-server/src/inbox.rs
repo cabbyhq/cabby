@@ -2,13 +2,14 @@
 //! the task that hands them to the node (D-229).
 //!
 //! Pushing never blocks the connection. A message that finds the queue full
-//! ([`Limits`]) is dropped, and the receiver hears of the drops in order: one
-//! [`Received::Dropped`] per run of drops (a message queued ends a run),
-//! after the messages queued before it and before any queued after it,
-//! naming the channels they came on. A subscriber whose broker keeps a shared history then reads the
-//! dropped messages back from it (`CatchUp::dropped`). Items that are not
-//! messages (a connection's notices) are kept whatever the queue holds and
-//! are not counted.
+//! ([`Limits`]) is dropped, and the receiver hears of the drops in order:
+//! one [`Received::Dropped`] while one is queued and not taken, after the
+//! messages queued before its first drop, naming the channels of every drop
+//! until it is taken (a drop folded into it may come after messages queued
+//! behind it: the catch-up allows for that). A subscriber whose broker
+//! keeps a shared history then reads the dropped messages back from it
+//! (`CatchUp::dropped`). Items that are not messages (a connection's
+//! notices) are kept whatever the queue holds and are not counted.
 //!
 //! A message counts against the message limit from the moment it is queued
 //! until the receiver has handed it over ([`Outbox::handed`]), so messages
@@ -18,12 +19,12 @@
 //! catch-up waits on ([`Backlog`]); both counts only grow (a message queued
 //! once the receiver is gone counts as handed over at once).
 //!
-//! Each push costs four atomic loads and two additions on top of the
+//! Each push costs three atomic loads and two additions on top of the
 //! channel's own work, and each message taken and handed over an atomic
 //! subtraction and an addition; drops take a lock.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -195,7 +196,7 @@ impl Receiving {
             drops: Mutex::default(),
         });
         let warned = Warned { log: self.log.clone(), source: self.source, at: None, unlogged: 0 };
-        (Inbox { tx, state: state.clone(), in_run: AtomicBool::new(false) }, Outbox { rx, state, taken: 0, warned })
+        (Inbox { tx, state: state.clone() }, Outbox { rx, state, taken: 0, warned })
     }
 }
 
@@ -204,8 +205,14 @@ struct State {
     counts: Arc<Counts>,
     /// Bytes of the messages queued and not taken yet.
     bytes: AtomicUsize,
-    /// The drops of each notice queued and not taken yet, oldest first.
-    drops: Mutex<VecDeque<Lost>>,
+    drops: Mutex<Drops>,
+}
+
+#[derive(Default)]
+struct Drops {
+    lost: Lost,
+    /// A notice is queued and not taken yet.
+    noticed: bool,
 }
 
 /// The sending side. Its producer is one task at a time (a connection's
@@ -213,9 +220,6 @@ struct State {
 pub(crate) struct Inbox<T> {
     tx: UnboundedSender<Slot<T>>,
     state: Arc<State>,
-    /// No message was queued since the last notice: further drops are its
-    /// (if it was not taken yet). Only the producer uses it.
-    in_run: AtomicBool,
 }
 
 /// The receiving side.
@@ -250,23 +254,20 @@ impl<T: Item> Inbox<T> {
             counts.handed.0.fetch_add(1, Ordering::AcqRel);
             state.bytes.fetch_sub(size, Ordering::Relaxed);
         }
-        if self.in_run.load(Ordering::Relaxed) {
-            self.in_run.store(false, Ordering::Relaxed);
-        }
         true
     }
 
-    /// Notes a drop on `channel`: in the last notice while no message was
-    /// queued behind it and it was not taken, otherwise in a new one.
+    /// Notes a drop on `channel`; the first one since the last notice was
+    /// taken queues a notice. One notice at a time, so that a queue that
+    /// stays full takes and drops in turn without a notice per message.
     fn lose(&self, channel: Option<&str>) {
         let mut drops = self.state.drops.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.in_run.swap(true, Ordering::Relaxed) || drops.is_empty() {
-            drops.push_back(Lost::default());
+        drops.lost.count += 1;
+        drops.lost.channels.add(channel);
+        if !drops.noticed {
+            drops.noticed = true;
             let _ = self.tx.send(Slot::Dropped);
         }
-        let lost = drops.back_mut().expect("a notice queued");
-        lost.count += 1;
-        lost.channels.add(channel);
     }
 }
 
@@ -316,8 +317,11 @@ impl<T> Outbox<T> {
             }
             Slot::Kept(item) => Received::Item(item),
             Slot::Dropped => {
-                let lost =
-                    self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
+                let lost = {
+                    let mut drops = self.state.drops.lock().unwrap_or_else(PoisonError::into_inner);
+                    drops.noticed = false;
+                    std::mem::take(&mut drops.lost)
+                };
                 self.warned.note(lost.count);
                 Received::Dropped(lost)
             }
@@ -370,7 +374,11 @@ impl Warned {
 
 #[cfg(test)]
 mod tests {
+    use cabby_core::common::StreamMessage;
+    use cabby_core::pubsub::{Dropped, Handler};
+
     use super::*;
+    use crate::pubsub::delivery_support::Missed;
 
     /// A message on channel `.0` (`None`: unknown), of `.1` bytes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +398,7 @@ mod tests {
         Msg(Some("a"), n)
     }
 
-    fn queue(limits: Limits) -> (Receiving, Inbox<Msg>, Outbox<Msg>) {
+    fn queue<T: Item>(limits: Limits) -> (Receiving, Inbox<T>, Outbox<T>) {
         let receiving = Receiving::new(Logger::default(), "tests");
         let (inbox, outbox) = receiving.queue(limits);
         (receiving, inbox, outbox)
@@ -431,19 +439,93 @@ mod tests {
         assert_eq!(0, outbox.len());
     }
 
-    /// A drop after a message queued behind an earlier drop's notice (not
-    /// taken yet) gets a notice of its own, behind that message: the
-    /// receiver hears of each drop after every message queued before it.
+    /// A stream message, queued on the channel named after its stream.
+    struct Live(StreamMessage);
+
+    impl Item for Live {
+        fn size(&self) -> usize {
+            self.0.data.len()
+        }
+
+        fn channel(&self) -> Option<&str> {
+            Some(&self.0.stream)
+        }
+    }
+
+    /// A message of a stream nobody follows.
+    fn elsewhere() -> Live {
+        Live(StreamMessage { stream: "elsewhere".into(), data: "x".into(), offset: 1, ..Default::default() })
+    }
+
+    /// Hands at most `n` items of `outbox` to `missed`'s catch-up, as a
+    /// subscriber does (the messages of [`Missed::STREAM`] only); how many
+    /// drop notices there were.
+    fn hand(outbox: &mut Outbox<Live>, missed: &Missed, n: usize) -> usize {
+        let mut notices = 0;
+        for _ in 0..n {
+            match outbox.try_recv() {
+                Ok(Received::Item(Live(msg))) => {
+                    if &*msg.stream == Missed::STREAM {
+                        Handler::broadcast(missed.catch_up.as_ref(), &msg);
+                    }
+                    outbox.handed(1);
+                }
+                Ok(Received::Dropped(lost)) => {
+                    notices += 1;
+                    match lost.channels.map(Some) {
+                        Some(streams) => missed.catch_up.dropped(Dropped::Streams(&streams)),
+                        None => missed.catch_up.dropped(Dropped::All),
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        notices
+    }
+
+    /// A drop folded into a notice queued before a stream's first message
+    /// (here the queue holds one message) reaches the catch-up before that
+    /// message: the stream has no position then, and once the message gives
+    /// it one, it is read from there, so it still gets every message once,
+    /// in order.
     #[test]
-    fn a_drop_after_a_queued_message_is_noticed_after_it() {
+    fn a_drop_noticed_before_a_streams_first_message_is_read_back() {
+        let missed = Missed::unseen(3, 3);
         let (_, inbox, mut outbox) = queue(Limits::of(1, BYTES));
-        assert!(inbox.push(msg(1)));
-        assert!(!inbox.push(msg(2)));
-        assert_eq!(Ok(Received::Item(msg(1))), outbox.try_recv());
-        outbox.handed(1);
-        assert!(inbox.push(Msg(Some("b"), 3)));
-        assert!(!inbox.push(Msg(Some("b"), 4)));
-        assert_eq!(vec![lost(1, &["a"]), Received::Item(Msg(Some("b"), 3)), lost(1, &["b"])], taken(&mut outbox));
+        assert!(inbox.push(elsewhere()));
+        assert!(!inbox.push(elsewhere()), "noticed");
+        assert_eq!(0, hand(&mut outbox, &missed, 1));
+        assert!(inbox.push(Live(missed.live(1))), "behind the notice");
+        assert!(!inbox.push(Live(missed.live(2))), "folded into the notice, ahead of 1");
+        assert_eq!(1, hand(&mut outbox, &missed, usize::MAX));
+        assert!(inbox.push(Live(missed.live(3))));
+        hand(&mut outbox, &missed, usize::MAX);
+        // 1 handed over, 2 (and 3, held meanwhile) read back.
+        missed.assert_every_message_once(2);
+    }
+
+    /// A hot stream whose messages come twice as fast as they are handed
+    /// over: once the queue is full, it takes and drops in turn. Every
+    /// message reaches the node once, in order (the history keeps them all),
+    /// with one notice for each time the receiver gets through the queue,
+    /// not one per message taken.
+    #[test]
+    fn a_queue_that_stays_full_delivers_every_message_with_few_notices() {
+        const COUNT: u64 = 8000;
+        const QUEUED: usize = 100;
+        let missed = Missed::new(COUNT);
+        let (_, inbox, mut outbox) = queue(Limits::of(QUEUED, BYTES));
+        let mut notices = 0;
+        for offset in 2..=COUNT {
+            let _ = inbox.push(Live(missed.live(offset)));
+            if offset % 2 == 0 {
+                notices += hand(&mut outbox, &missed, 1);
+            }
+        }
+        notices += hand(&mut outbox, &missed, usize::MAX);
+        missed.assert_every_message_once(COUNT as usize);
+        let most = COUNT as usize / QUEUED;
+        assert!(notices <= most, "{notices} notices, at most {most} expected");
     }
 
     /// A message pushed once the receiver is gone counts as received and

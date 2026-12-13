@@ -242,6 +242,11 @@ struct LaneState {
     removed: bool,
     /// Waiting in the seed queue.
     seed_queued: bool,
+    /// Messages were dropped before the stream had a position (a drop can be
+    /// noticed after a message queued behind it): the first message that
+    /// gives it one makes it hold and join the next catch-up of dropped
+    /// messages, and a seed does not give it one.
+    dropped_unseen: bool,
     /// The offsets each of the last [`RECOVERED_KEPT`] reads delivered, per
     /// epoch (inclusive), oldest first: a held or live copy of one of them is
     /// dropped.
@@ -293,11 +298,15 @@ impl LaneState {
                 true
             }
             Some(_) => false,
-            None if !self.removed && self.position != StreamPosition::Unknown => {
-                self.hold = Some(Hold::default());
+            None if self.removed => false,
+            None if self.position == StreamPosition::Unknown => {
+                self.dropped_unseen = true;
+                false
+            }
+            None => {
+                self.hold = Some(Hold { reset_by: Some(Cause::Dropped), ..Hold::default() });
                 true
             }
-            None => false,
         }
     }
 
@@ -790,20 +799,7 @@ impl CatchUp {
             Dropped::Matching(matches) => shared.lanes.matching(matches),
             Dropped::Streams(streams) => streams.iter().filter_map(|s| Some(((*s).into(), shared.lane(s)?))).collect(),
         };
-        let waiting: Vec<_> = lanes.into_iter().filter(|(_, lane)| lane.state().hold_dropped()).collect();
-        if waiting.is_empty() {
-            return;
-        }
-        let mut queue = lock(&shared.queue);
-        if queue.stopped {
-            return;
-        }
-        let first = queue.dropped.is_empty();
-        queue.dropped.extend(waiting);
-        drop(queue);
-        if first {
-            shared.work.notify_all();
-        }
+        shared.queue_dropped(lanes);
     }
 
     /// Lets reads wait for `backlog` (once; the subscriber calls it before it
@@ -850,6 +846,11 @@ impl Handler for CatchUp {
             shared.hand_over(&mut st, held);
         }
         shared.deliver(&mut st, msg);
+        if st.dropped_unseen && st.position != StreamPosition::Unknown {
+            st.dropped_unseen = false;
+            drop(st);
+            shared.join_dropped(&msg.stream, lane);
+        }
     }
 
     /// Commands go to the node. (A whisper, which travels as a command on
@@ -875,6 +876,43 @@ impl Handler for CatchUp {
 impl Shared {
     fn lane(&self, stream: &str) -> Option<Arc<Lane>> {
         self.lanes.get(stream)
+    }
+
+    /// Holds those of `lanes` that dropped messages for the next catch-up
+    /// of dropped messages, under the changes' lock.
+    fn queue_dropped(&self, lanes: Vec<(Box<str>, Arc<Lane>)>) {
+        let waiting: Vec<_> = lanes.into_iter().filter(|(_, lane)| lane.state().hold_dropped()).collect();
+        if waiting.is_empty() {
+            return;
+        }
+        let mut queue = lock(&self.queue);
+        if queue.stopped {
+            return;
+        }
+        let first = queue.dropped.is_empty();
+        queue.dropped.extend(waiting);
+        drop(queue);
+        if first {
+            self.work.notify_all();
+        }
+    }
+
+    /// `lane` dropped messages before it had a position and has one now: it
+    /// holds and joins the next catch-up of dropped messages, or while the
+    /// connection is down the catch-up once it is back.
+    fn join_dropped(&self, stream: &str, lane: Arc<Lane>) {
+        let _change = blocking::lock(&self.changes);
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if self.down.load(Ordering::Acquire) {
+            let mut st = lane.state();
+            if st.hold.is_none() && !st.removed {
+                st.hold = Some(Hold::default());
+            }
+            return;
+        }
+        self.queue_dropped(vec![(stream.into(), lane)]);
     }
 
     /// [`CatchUp::lost`], under the changes' lock.
@@ -1187,7 +1225,11 @@ impl Shared {
                 let mut st = seed.lane.state();
                 // A position read across a loss of the connection may be past messages
                 // missed since: it is read again once the connection is back.
-                if !st.removed && st.position == StreamPosition::Unknown && self.generation_is(generation) {
+                if !st.removed
+                    && !st.dropped_unseen
+                    && st.position == StreamPosition::Unknown
+                    && self.generation_is(generation)
+                {
                     st.position = position;
                     drop(st);
                     answered.push(seed.stream);
@@ -1313,13 +1355,12 @@ impl Shared {
 
     /// Waits until the subscriber handed over the messages it has received
     /// so far (the stream holds those it has not handed over yet), while the
-    /// stream waits for `round`, for at most [`CATCH_UP_DEADLINE`].
+    /// stream waits for `round` and until the round's deadline.
     fn wait_handed(&self, lane: &Lane, round: &Round) {
         let Some(backlog) = self.backlog.get() else { return };
         let received = backlog.received();
-        let until = Instant::now() + self.deadline;
         let mut delay = BACKLOG_WAIT_FIRST;
-        while backlog.handed() < received && Instant::now() < until && lane.state().waits_for(round.id).is_ok() {
+        while backlog.handed() < received && !round.past_deadline() && lane.state().waits_for(round.id).is_ok() {
             if !self.pause(delay) {
                 return;
             }
@@ -1537,6 +1578,21 @@ mod tests {
         p.advance(&StreamMessage::default());
         assert_eq!(StreamPosition::At { epoch: "f".into(), offset: 1 }, p, "a message without a place leaves it");
         assert!(p.precedes(&StreamMessage::default()));
+    }
+
+    /// A hold that drops started is read again for them: a read that finds
+    /// it (one whose hold was let go of meanwhile) does not count it as
+    /// disconnected again. A stream without a position does not hold; it
+    /// joins once it has one.
+    #[test]
+    fn a_hold_started_by_drops_is_read_again_for_them() {
+        let mut st =
+            LaneState { position: StreamPosition::At { epoch: "e".into(), offset: 1 }, ..LaneState::default() };
+        assert!(st.hold_dropped());
+        assert!(matches!(st.waits_for(5), Err(Unread::Superseded(Cause::Dropped))));
+        let mut unseen = LaneState::default();
+        assert!(!unseen.hold_dropped());
+        assert!(unseen.hold.is_none() && unseen.dropped_unseen);
     }
 
     #[test]
