@@ -37,18 +37,22 @@
 //! delivered (D-146).
 //!
 //! Notifications wait for the node in a bounded queue ([`crate::inbox`],
-//! D-229): one that finds [`inbox::CAPACITY`] waiting is dropped and counted
-//! (`postgres_dropped_total`); once the dispatcher takes the notifications
-//! queued before it, the drops are logged (once per run of drops) and the
-//! catch-up reads the dropped messages from the history.
+//! D-229): one that finds it full ([`inbox::CAPACITY`] notifications or
+//! [`inbox::BYTES`]; bytes only when the catch-up is off) is dropped and
+//! counted (`postgres_dropped_total`); once the dispatcher takes the
+//! notifications queued before it, the drops are logged (at most once a
+//! second) and the catch-up reads the dropped messages from the history,
+//! for the streams of the shards they came on.
 //!
 //! The dispatcher reads overflow rows off its path, up to
-//! [`READS_IN_FLIGHT`] at a time: a notification waits only for the reads of
-//! earlier notifications on its own channel (a shard's streams, or the
-//! commands), so each channel's messages reach the node in order and a slow
-//! read holds back its own channel only. At most [`WAITING_LIMIT`]
-//! notifications wait behind reads; beyond that the dispatcher takes no more
-//! from its queue until reads end.
+//! [`READS_IN_FLIGHT`] at a time: a shard's notification waits only for the
+//! reads of earlier notifications on its own channel, so each shard's
+//! messages reach the node in order and a slow read holds back its own
+//! shard only; a command waits for every read before it, so it never
+//! overtakes an earlier message. A row that expired or could not be read
+//! counts as dropped and its stream is read back from the history. At most
+//! [`WAITING_LIMIT`] notifications wait behind reads; beyond that the
+//! dispatcher takes no more from its queue until reads end.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -60,7 +64,7 @@ use std::time::Duration;
 use cabby_core::common::{RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
 use cabby_core::pubsub::{
-    Activations, Carries, CatchUp, Handler, PubSubError, Published, Received, Subscriber, drop_misrouted,
+    Activations, Carries, CatchUp, Dropped, Handler, PubSubError, Published, Received, Subscriber, drop_misrouted,
 };
 use cabby_core::utils::backpressure;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
@@ -318,12 +322,25 @@ impl PostgresSubscriber {
 /// Hands notifications to the dispatcher task, in order, and settles the
 /// streams whose shard is listened to (D-105).
 struct Forward {
-    inbox: Inbox<(String, String)>,
+    inbox: Inbox<Notification>,
     metrics: Metrics,
     names: Names,
     subscriptions: Arc<Mutex<Subscriptions>>,
     activations: Option<Arc<Activations>>,
     catch_up: Arc<CatchUp>,
+}
+
+/// A notification: (channel, payload).
+type Notification = (String, String);
+
+impl inbox::Item for Notification {
+    fn size(&self) -> usize {
+        self.0.len() + self.1.len()
+    }
+
+    fn channel(&self) -> Option<&str> {
+        Some(&self.0)
+    }
 }
 
 impl ListenSink for Forward {
@@ -358,6 +375,7 @@ impl ListenSink for Forward {
 struct Dispatcher {
     /// The node, through the catch-up (D-146).
     node: Arc<CatchUp>,
+    metrics: Metrics,
     pool: Arc<Pool>,
     subscriptions: Arc<Mutex<Subscriptions>>,
     names: Names,
@@ -368,51 +386,81 @@ struct Dispatcher {
 /// An overflow row read: the row's payload, `None` when it expired.
 type Row = Result<Option<String>, PgError>;
 
-/// A notification waiting for the reads before it on its channel.
+/// A notification waiting for the reads before it.
 enum Step {
     /// An inline envelope.
     Payload(String),
-    /// An overflow row, with what its read returned once it has.
-    Read { id: i64, row: Option<Row> },
+    /// An overflow row (`seq`: the order its read was asked for), the stream
+    /// its notification named, and what its read returned once it has.
+    Read { seq: u64, id: i64, stream: Option<String>, row: Option<Row> },
+}
+
+struct Waiter {
+    /// Reads asked for before it: a command waits for all of them.
+    after: u64,
+    step: Step,
 }
 
 /// The notifications waiting for overflow row reads, by channel (see the
 /// module docs).
-#[derive(Default)]
 struct Waiting {
-    lanes: HashMap<String, VecDeque<Step>>,
+    lanes: HashMap<String, VecDeque<Waiter>>,
     /// Notifications in `lanes`.
     count: usize,
-    /// Reads to start, in order.
-    unstarted: VecDeque<(String, i64)>,
+    /// Reads to start, in order: (channel, seq, id).
+    unstarted: VecDeque<(String, u64, i64)>,
+    /// The reads asked for and not done yet.
+    reading: BTreeSet<u64>,
+    /// The next read's `seq`.
+    next: u64,
+    /// The commands channel, which waits behind every read.
+    commands: String,
 }
 
 impl Waiting {
-    /// Whether a notification on `channel` must wait.
+    fn new(commands: String) -> Self {
+        Self {
+            lanes: HashMap::new(),
+            count: 0,
+            unstarted: VecDeque::new(),
+            reading: BTreeSet::new(),
+            next: 0,
+            commands,
+        }
+    }
+
+    /// Whether a notification on `channel` must wait: behind the reads on
+    /// its channel, or for the commands, behind every read.
     fn holds(&self, channel: &str) -> bool {
-        !self.lanes.is_empty() && self.lanes.contains_key(channel)
+        !self.lanes.is_empty()
+            && (self.lanes.contains_key(channel) || (channel == self.commands && !self.reading.is_empty()))
     }
 
     fn hold(&mut self, channel: String, payload: String) {
         self.push(channel, Step::Payload(payload));
     }
 
-    /// Row `id`, notified on `channel`, is to be read.
-    fn read(&mut self, channel: String, id: i64) {
-        self.unstarted.push_back((channel.clone(), id));
-        self.push(channel, Step::Read { id, row: None });
+    /// Row `id`, notified on `channel` (for `stream`, if named), is to be read.
+    fn read(&mut self, channel: String, id: i64, stream: Option<String>) {
+        let seq = self.next;
+        self.next += 1;
+        self.reading.insert(seq);
+        self.unstarted.push_back((channel.clone(), seq, id));
+        self.push(channel, Step::Read { seq, id, stream, row: None });
     }
 
     fn push(&mut self, channel: String, step: Step) {
-        self.lanes.entry(channel).or_default().push_back(step);
+        let after = self.next - u64::from(matches!(step, Step::Read { .. }));
+        self.lanes.entry(channel).or_default().push_back(Waiter { after, step });
         self.count += 1;
     }
 
-    /// The read of row `id` on `channel` returned `row`.
-    fn done(&mut self, channel: &str, id: i64, row: Row) {
+    /// Read `seq` on `channel` returned `row`.
+    fn done(&mut self, channel: &str, seq: u64, row: Row) {
+        self.reading.remove(&seq);
         let waiting = self.lanes.get_mut(channel).and_then(|lane| {
-            lane.iter_mut().find_map(|step| match step {
-                Step::Read { id: read, row: slot @ None } if *read == id => Some(slot),
+            lane.iter_mut().find_map(|w| match &mut w.step {
+                Step::Read { seq: read, row: slot @ None, .. } if *read == seq => Some(slot),
                 _ => None,
             })
         });
@@ -424,71 +472,81 @@ impl Waiting {
     /// The next notification on `channel` that waits no more.
     fn next_ready(&mut self, channel: &str) -> Option<Step> {
         let lane = self.lanes.get_mut(channel)?;
-        if let Step::Read { row: None, .. } = lane.front()? {
+        let front = lane.front()?;
+        let behind_reads = channel == self.commands && self.reading.first().is_some_and(|r| *r < front.after);
+        if behind_reads || matches!(front.step, Step::Read { row: None, .. }) {
             return None;
         }
-        let step = lane.pop_front()?;
+        let waiter = lane.pop_front()?;
         self.count -= 1;
         if lane.is_empty() {
             self.lanes.remove(channel);
         }
-        Some(step)
+        Some(waiter.step)
     }
 }
 
 impl Dispatcher {
-    async fn run(self, mut rx: Outbox<(String, String)>, stop: CancellationToken) {
+    async fn run(self, mut rx: Outbox<Notification>, stop: CancellationToken) {
         let this = &self;
-        let mut waiting = Waiting::default();
+        let mut waiting = Waiting::new(self.names.command_channel());
         let mut reads = FuturesUnordered::new();
         loop {
-            tokio::select! {
+            let handed = tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
                 Some(read) = reads.next(), if !reads.is_empty() => {
-                    let (channel, id, row): (String, i64, Row) = read;
-                    waiting.done(&channel, id, row);
-                    self.flush(&mut waiting, &channel);
+                    let (channel, seq, row): (String, u64, Row) = read;
+                    waiting.done(&channel, seq, row);
+                    let commands = waiting.commands.clone();
+                    self.flush(&mut waiting, &channel) + if channel == commands { 0 } else { self.flush(&mut waiting, &commands) }
                 }
                 received = rx.recv(), if waiting.count < WAITING_LIMIT => match received {
                     None => return,
-                    Some(inbox::Received::Item((channel, payload))) => self.handle(&mut waiting, channel, payload),
-                    Some(inbox::Received::Dropped(0)) => {}
-                    Some(inbox::Received::Dropped(n)) => {
-                        inbox::warn_dropped(&self.log, "Postgres notifications", n);
-                        self.node.dropped();
+                    Some(inbox::Received::Item((channel, payload))) => u64::from(self.handle(&mut waiting, channel, payload)),
+                    Some(inbox::Received::Dropped(lost)) => {
+                        self.read_back(lost.channels.map(|c| self.names.shard_of(c)));
+                        0
                     }
                 },
-            }
+            };
+            rx.handed(handed);
             while reads.len() < READS_IN_FLIGHT
-                && let Some((channel, id)) = waiting.unstarted.pop_front()
+                && let Some((channel, seq, id)) = waiting.unstarted.pop_front()
             {
                 reads.push(async move {
                     let row = this.fetch(id).await;
-                    (channel, id, row)
+                    (channel, seq, row)
                 });
             }
         }
     }
 
-    /// Delivers a notification, or queues it behind the reads on its
-    /// channel; a spilled message is read (unless it would not be delivered
-    /// here).
-    fn handle(&self, waiting: &mut Waiting, channel: String, payload: String) {
+    /// Delivers a notification, or queues it behind the reads it waits for;
+    /// a spilled message is read (unless it would not be delivered here).
+    /// False when it waits.
+    fn handle(&self, waiting: &mut Waiting, channel: String, payload: String) -> bool {
         match decode(&payload) {
-            Ok(Envelope::Inline(json)) if !waiting.holds(&channel) => return self.deliver(&channel, json),
-            Ok(Envelope::Inline(_)) => {}
-            Ok(Envelope::Ref { stream: Some(stream), .. }) if self.not_delivered_here(&channel, &stream) => return,
-            Ok(Envelope::Ref { id, .. }) => return waiting.read(channel, id),
+            Ok(Envelope::Inline(json)) if !waiting.holds(&channel) => self.deliver(&channel, json),
+            Ok(Envelope::Inline(_)) => {
+                waiting.hold(channel, payload);
+                return false;
+            }
+            Ok(Envelope::Ref { stream: Some(stream), .. }) if self.not_delivered_here(&channel, &stream) => {}
+            Ok(Envelope::Ref { id, stream }) => {
+                waiting.read(channel, id, stream.map(Cow::into_owned));
+                return false;
+            }
             Err(e) => {
-                return log_warn!(self.log, "failed to parse pubsub message", "data" => compact_value_bytes(payload.as_bytes()).log_value(), "error" => e);
+                log_warn!(self.log, "failed to parse pubsub message", "data" => compact_value_bytes(payload.as_bytes()).log_value(), "error" => e);
             }
         }
-        waiting.hold(channel, payload);
+        true
     }
 
-    /// Delivers what waits no more on `channel`, in order.
-    fn flush(&self, waiting: &mut Waiting, channel: &str) {
+    /// Delivers what waits no more on `channel`, in order; how many.
+    fn flush(&self, waiting: &mut Waiting, channel: &str) -> u64 {
+        let mut handed = 0;
         while let Some(step) = waiting.next_ready(channel) {
             match step {
                 Step::Payload(payload) => {
@@ -496,23 +554,43 @@ impl Dispatcher {
                         self.deliver(channel, json);
                     }
                 }
-                Step::Read { id, row: Some(row) } => self.deliver_row(channel, id, row),
+                Step::Read { id, stream, row: Some(row), .. } => self.deliver_row(channel, id, stream.as_deref(), row),
                 Step::Read { row: None, .. } => unreachable!("a read still waited for is not ready"),
             }
+            handed += 1;
+        }
+        handed
+    }
+
+    /// Delivers an overflow row's message, or logs why it can't. A row that
+    /// expired or could not be read counts as dropped, and its stream (or
+    /// its channel's streams) is read back from the history.
+    fn deliver_row(&self, channel: &str, id: i64, stream: Option<&str>, row: Row) {
+        match row {
+            Ok(Some(full)) => {
+                return match decode(&full) {
+                    Ok(Envelope::Inline(json)) => self.deliver(channel, json),
+                    _ => {
+                        log_warn!(self.log, "failed to parse pubsub message", "data" => compact_value_bytes(full.as_bytes()).log_value())
+                    }
+                };
+            }
+            Ok(None) => log_warn!(self.log, "spilled pubsub message expired before it was read", "id" => id),
+            Err(e) => log_error!(self.log, "failed to read spilled pubsub message", "id" => id, "error" => e.0),
+        }
+        self.metrics.dropped();
+        match stream {
+            Some(stream) => self.node.dropped(Dropped::Streams(&[stream])),
+            None => self.read_back(self.names.shard_of(channel).map(|n| vec![n])),
         }
     }
 
-    /// Delivers an overflow row's message, or logs why it can't.
-    fn deliver_row(&self, channel: &str, id: i64, row: Row) {
-        match row {
-            Ok(Some(full)) => match decode(&full) {
-                Ok(Envelope::Inline(json)) => self.deliver(channel, json),
-                _ => {
-                    log_warn!(self.log, "failed to parse pubsub message", "data" => compact_value_bytes(full.as_bytes()).log_value())
-                }
-            },
-            Ok(None) => log_warn!(self.log, "spilled pubsub message expired before it was read", "id" => id),
-            Err(e) => log_error!(self.log, "failed to read spilled pubsub message", "id" => id, "error" => e.0),
+    /// Reads back the messages dropped on the channels of `shards` (`None`:
+    /// on the commands channel, which carries any stream's, or on any).
+    fn read_back(&self, shards: Option<Vec<usize>>) {
+        match shards {
+            Some(shards) => self.node.dropped(Dropped::Matching(&|s| shards.contains(&shard(s)))),
+            None => self.node.dropped(Dropped::All),
         }
     }
 
@@ -858,10 +936,14 @@ impl Subscriber for PostgresSubscriber {
             stop.clone(),
         ));
 
-        let (ntx, nrx) = inbox::bounded(inbox::CAPACITY);
         self.catch_up.start();
+        let receiving = inbox::Receiving::new(self.log.clone(), "Postgres notifications");
+        self.catch_up.set_backlog(receiving.backlog());
+        // Bounded by bytes only when nothing reads dropped messages back.
+        let (ntx, nrx) = receiving.queue(inbox::Limits::new(self.catch_up.is_enabled()));
         let dispatcher = Dispatcher {
             node: self.catch_up.clone(),
+            metrics: self.metrics.clone(),
             pool,
             subscriptions: self.subscriptions.clone(),
             names: self.names.clone(),
@@ -1096,6 +1178,14 @@ mod tests {
         Names::from_config(&PostgresConfig { channel: "cabby".into(), ..PostgresConfig::new() }).unwrap()
     }
 
+    /// A queue of notifications holding at most `messages`, and what its
+    /// queues share.
+    fn queue(messages: usize) -> (inbox::Receiving, Inbox<Notification>, Outbox<Notification>) {
+        let receiving = inbox::Receiving::new(Logger::default(), "tests");
+        let (tx, rx) = receiving.queue(inbox::Limits::of(messages, inbox::BYTES));
+        (receiving, tx, rx)
+    }
+
     /// A dispatcher whose node is `delivered`, with `streams` subscribed;
     /// its pool never connects.
     fn dispatcher(delivered: Arc<Delivered>, streams: &[&str]) -> Dispatcher {
@@ -1105,6 +1195,7 @@ mod tests {
             Subscriptions { streams: streams.iter().map(|s| (*s).to_owned()).collect(), ..Default::default() };
         Dispatcher {
             node: CatchUp::new(delivered, Logger::default()),
+            metrics: metrics.clone(),
             pool: Pool::new(spec, "test", 1, metrics),
             subscriptions: Arc::new(Mutex::new(subscriptions)),
             names: names(),
@@ -1162,7 +1253,7 @@ mod tests {
             .find(|s| shard(s) == shard("chat"))
             .unwrap();
         let on = names().stream_channel("chat");
-        let (tx, rx) = inbox::bounded(8);
+        let (_, tx, rx) = queue(8);
         let stop = CancellationToken::new();
         connect::runtime().spawn(dispatcher.run(rx, stop.clone()));
         assert!(tx.push((on.clone(), reference(1, Some(&other)))));
@@ -1176,16 +1267,17 @@ mod tests {
         assert_eq!(vec!["message chat"], *delivered.0.lock().unwrap());
     }
 
-    /// Pins D-229 (Postgres): notifications that find the node's queue full
-    /// are dropped, and the stream they belong to is read from the history
-    /// once the queue is taken: the node gets every message once, in order.
-    /// Here the whole burst arrives before the dispatcher runs.
+    /// Pins D-070: notifications that find the node's queue full are
+    /// dropped, and the streams of the shard they came on are read from the
+    /// history once the queue is taken: the node gets every message once, in
+    /// order. Here the whole burst arrives before the dispatcher runs.
     #[test]
-    fn deviation_d229_postgres_messages_beyond_the_queue_are_read_from_the_history() {
+    fn deviation_d070_notifications_beyond_the_queue_are_read_from_the_history() {
         const BURST: u64 = inbox::CAPACITY as u64 + 1000;
         let missed = Missed::new(BURST);
         let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
-        let (tx, rx) = inbox::bounded(inbox::CAPACITY);
+        let (receiving, tx, rx) = queue(inbox::CAPACITY);
+        missed.catch_up.set_backlog(receiving.backlog());
         let mut dispatcher = dispatcher(Arc::new(Delivered::default()), &[Missed::STREAM]);
         dispatcher.node = missed.catch_up.clone();
         let forward = Forward {
@@ -1197,13 +1289,13 @@ mod tests {
             catch_up: missed.catch_up.clone(),
         };
         let on = names().stream_channel(Missed::STREAM);
-        for offset in 1..=BURST {
+        for offset in 2..=BURST {
             forward.notification(&on, &encode("s", &missed.live_json(offset)));
         }
         let stop = CancellationToken::new();
         connect::runtime().spawn(dispatcher.run(rx, stop.clone()));
 
-        let live = missed.assert_every_message_once(inbox::CAPACITY);
+        let live = missed.assert_every_message_once(inbox::CAPACITY + 1);
         stop.cancel();
         assert_eq!(BURST - live, registry.counter(super::super::DROPPED).unwrap().value(), "drops counted");
     }
@@ -1213,24 +1305,61 @@ mod tests {
     /// wait.
     #[test]
     fn a_channel_keeps_its_order_across_reads() {
-        let mut waiting = Waiting::default();
-        waiting.read("a".into(), 1);
+        let mut waiting = Waiting::new("cmd".into());
+        waiting.read("a".into(), 1, None);
         waiting.hold("a".into(), "inline".into());
-        waiting.read("a".into(), 2);
+        waiting.read("a".into(), 2, None);
         assert!(waiting.holds("a") && !waiting.holds("b"));
-        assert_eq!(vec![("a".to_owned(), 1), ("a".to_owned(), 2)], Vec::from(waiting.unstarted.clone()));
-        waiting.done("a", 2, Ok(Some("second".into())));
+        assert_eq!(vec![("a".to_owned(), 0, 1), ("a".to_owned(), 1, 2)], Vec::from(waiting.unstarted.clone()));
+        waiting.done("a", 1, Ok(Some("second".into())));
         assert!(waiting.next_ready("a").is_none(), "the first read is still out");
-        waiting.done("a", 1, Ok(None));
-        let order: Vec<String> = std::iter::from_fn(|| waiting.next_ready("a"))
+        waiting.done("a", 0, Ok(None));
+        assert_eq!(vec!["row 1", "inline", "row 2"], ready(&mut waiting, "a"));
+        assert!(!waiting.holds("a"));
+        assert_eq!(0, waiting.count);
+    }
+
+    /// What waits no more on `channel`, in order.
+    fn ready(waiting: &mut Waiting, channel: &str) -> Vec<String> {
+        std::iter::from_fn(|| waiting.next_ready(channel))
             .map(|step| match step {
                 Step::Payload(payload) => payload,
                 Step::Read { id, .. } => format!("row {id}"),
             })
-            .collect();
-        assert_eq!(vec!["row 1", "inline", "row 2"], order);
-        assert!(!waiting.holds("a"));
-        assert_eq!(0, waiting.count);
+            .collect()
+    }
+
+    /// A command waits for every read before it, on any channel, so that a
+    /// remote command never overtakes an earlier message; not for reads
+    /// asked for after it.
+    #[test]
+    fn a_command_waits_for_every_read_before_it() {
+        let mut waiting = Waiting::new("cmd".into());
+        assert!(!waiting.holds("cmd"), "nothing to wait for");
+        waiting.read("a".into(), 1, None);
+        assert!(waiting.holds("cmd"));
+        waiting.hold("cmd".into(), "disconnect".into());
+        waiting.read("b".into(), 2, None);
+        assert!(ready(&mut waiting, "cmd").is_empty());
+        waiting.done("a", 0, Ok(None));
+        assert_eq!(vec!["row 1"], ready(&mut waiting, "a"));
+        assert_eq!(vec!["disconnect"], ready(&mut waiting, "cmd"), "the later read on b is still out");
+        assert!(waiting.holds("b") && waiting.holds("cmd"));
+    }
+
+    /// Pins D-070: a spilled message whose row expired or could not be read
+    /// counts as dropped, and its stream is read from the history.
+    #[test]
+    fn deviation_d070_a_spilled_message_not_read_is_read_from_the_history() {
+        let missed = Missed::new(3);
+        let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        let mut dispatcher = dispatcher(Arc::new(Delivered::default()), &[Missed::STREAM]);
+        (dispatcher.node, dispatcher.metrics) = (missed.catch_up.clone(), Metrics::register(registry.clone()));
+        let on = names().stream_channel(Missed::STREAM);
+        dispatcher.deliver_row(&on, 7, Some(Missed::STREAM), Ok(None));
+        dispatcher.deliver(&on, &missed.live_json(3));
+        assert_eq!(1, missed.assert_every_message_once(1), "the first only");
+        assert_eq!(1, registry.counter(super::super::DROPPED).unwrap().value(), "the expired one counted");
     }
 
     /// A spilled message holds back the notifications of its own channel
@@ -1255,7 +1384,7 @@ mod tests {
             1,
             Metrics::register(Arc::new(crate::metrics::Metrics::new(Vec::new(), 0))),
         );
-        let (tx, rx) = inbox::bounded(8);
+        let (receiving, tx, rx) = queue(8);
         let stop = CancellationToken::new();
         connect::runtime().spawn(dispatcher.run(rx, stop.clone()));
         let chat = names().stream_channel("chat");
@@ -1263,12 +1392,15 @@ mod tests {
         assert!(tx.push((chat, encode("s", &message("chat")))));
         assert!(tx.push((names().stream_channel(&elsewhere), encode("s", &message(&elsewhere)))));
 
+        // The notifications are taken in order: once the last one is handed
+        // over, the other two were taken before it, and wait.
+        let backlog = receiving.backlog();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while delivered.0.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        while backlog.handed() < 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(100));
         stop.cancel();
+        assert_eq!((3, 1), (backlog.received(), backlog.handed()));
         assert_eq!(vec![format!("message {elsewhere}")], *delivered.0.lock().unwrap());
     }
 

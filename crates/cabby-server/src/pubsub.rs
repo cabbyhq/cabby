@@ -700,9 +700,10 @@ pub(crate) mod delivery_support {
     }
 
     /// Stream [`Missed::STREAM`], whose messages (offsets `1..=count`, data
-    /// `history`) are all in the broker's history, subscribed on a node
-    /// behind a started catch-up (D-146): what a subscriber hands over goes
-    /// to `catch_up`.
+    /// `history`) are in the broker's history, subscribed on a node behind a
+    /// started catch-up (D-146) that has handed the first one over (so the
+    /// stream has a position): what a subscriber hands over goes to
+    /// `catch_up`.
     pub(crate) struct Missed {
         pub(crate) catch_up: Arc<CatchUp>,
         node: Arc<Recorded>,
@@ -714,8 +715,14 @@ pub(crate) mod delivery_support {
         pub(crate) const STREAM: &'static str = "missed";
 
         pub(crate) fn new(count: u64) -> Self {
+            Self::keeping(count, count)
+        }
+
+        /// [`Missed::new`], with a history that keeps the last `kept`
+        /// messages only.
+        pub(crate) fn keeping(count: u64, kept: u64) -> Self {
             let mut config = Config::new();
-            config.history_limit = usize::try_from(count).unwrap();
+            config.history_limit = usize::try_from(kept).unwrap();
             let broker = Arc::new(Memory::new(None, None, &config, Arc::new(SystemClock)));
             for _ in 0..count {
                 broker.add(Self::STREAM, "history");
@@ -725,7 +732,9 @@ pub(crate) mod delivery_support {
             let catch_up = CatchUp::new(node.clone(), Logger::default());
             catch_up.start();
             catch_up.subscribed(Self::STREAM);
-            Self { catch_up, node, epoch, count }
+            let missed = Self { catch_up, node, epoch, count };
+            Handler::broadcast(missed.catch_up.as_ref(), &missed.live(1));
+            missed
         }
 
         /// The message at `offset`, as pub/sub carries it (data `live`).
@@ -744,20 +753,36 @@ pub(crate) mod delivery_support {
             published(&self.live(offset))
         }
 
-        /// Waits until the node has every message (up to 20 s), and a little
-        /// longer for any repeat; then checks that it got each one once, in
-        /// order, at most `most_live` of them handed over by the subscriber
-        /// (the others read from the history). Returns how many were handed
-        /// over.
-        pub(crate) fn assert_every_message_once(&self, most_live: usize) -> u64 {
-            let all = usize::try_from(self.count).unwrap();
+        /// Waits until the node has the last message (up to 20 s), and a
+        /// little longer for any repeat, then stops the catch-up: what the
+        /// node got.
+        fn got(&self) -> Vec<(u64, String)> {
             let deadline = Instant::now() + Duration::from_secs(20);
-            while self.node.got.lock().unwrap().len() < all && Instant::now() < deadline {
+            while !self.node.got.lock().unwrap().iter().any(|(offset, _)| *offset == self.count)
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(10));
             }
             std::thread::sleep(Duration::from_millis(100));
             self.catch_up.shutdown();
-            let got = self.node.got.lock().unwrap();
+            self.node.got.lock().unwrap().clone()
+        }
+
+        /// Checks that the node got the messages in offset order, each once,
+        /// up to the last (some may be missing: the history no longer had
+        /// them).
+        pub(crate) fn assert_in_order(&self) {
+            let offsets: Vec<u64> = self.got().iter().map(|(offset, _)| *offset).collect();
+            let first_wrong = offsets.windows(2).position(|w| w[0] >= w[1]);
+            assert_eq!(None, first_wrong, "out of order or repeated, at {:?}", first_wrong.map(|i| &offsets[i..i + 2]));
+            assert_eq!(Some(&self.count), offsets.last(), "up to the last");
+        }
+
+        /// Checks that the node got every message once, in order, at most
+        /// `most_live` of them handed over by the subscriber (the others read
+        /// from the history). Returns how many were handed over.
+        pub(crate) fn assert_every_message_once(&self, most_live: usize) -> u64 {
+            let got = self.got();
             let live = got.iter().filter(|(_, data)| data == "live").count();
             assert!(live <= most_live, "{live} messages handed over, at most {most_live} expected");
             let offsets: Vec<u64> = got.iter().map(|(offset, _)| *offset).collect();
