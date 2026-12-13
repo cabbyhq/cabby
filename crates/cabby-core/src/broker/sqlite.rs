@@ -712,6 +712,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::persister::PanicAt;
     use super::testing::{Bytes, Recording, TempDir};
     use super::*;
     use crate::broker::test_clock::{T0, TestClock};
@@ -1276,16 +1277,14 @@ mod tests {
         assert!(broker.shutdown_within(Duration::from_secs(5)));
     }
 
-    /// A broker on the file at `dir` whose writer panics at its first tick
-    /// (`on_finish`: in its final flush), with session `a` queued; `observer`
-    /// counts its drops.
-    fn panicking(dir: &TempDir, clock: &Arc<TestClock>, observer: Arc<Recording>, on_finish: bool) -> SqliteBroker {
+    /// A broker on the file at `dir` whose writer panics `at` its first
+    /// chance, with session `a` queued; `observer` counts its drops.
+    fn panicking(dir: &TempDir, clock: &Arc<TestClock>, observer: Arc<Recording>, at: PanicAt) -> SqliteBroker {
         let broker =
             SqliteBroker::open(None, None, &Config::new(), &SqliteOptions::new(dir.db()), clock.clone(), observer)
                 .unwrap();
         if let Writer::Ready(persister) = &mut *lock(&broker.writer) {
-            persister.panic_on_tick = !on_finish;
-            persister.panic_on_finish = on_finish;
+            persister.panic_at = Some(at);
         }
         broker.commit_session("a", &Bytes(b"a".to_vec())).unwrap();
         broker.start().unwrap();
@@ -1309,7 +1308,7 @@ mod tests {
         let (dir, clock) = (TempDir::new(), TestClock::new());
         with_kept_session(&dir, &clock);
         let observer = Arc::new(Recording::default());
-        let broker = panicking(&dir, &clock, observer.clone(), false);
+        let broker = panicking(&dir, &clock, observer.clone(), PanicAt::Tick);
         wait_for_the_panic(&broker);
 
         // Nothing takes ops any more: they are dropped, queued or late.
@@ -1326,6 +1325,21 @@ mod tests {
         assert_eq!(None, broker.restore_session("kept").unwrap(), "the file may hold deleted sessions");
     }
 
+    /// The batch the writer holds when it panics is counted as dropped, once,
+    /// with the rest. Before, only the ops still queued were counted.
+    #[test]
+    fn a_batch_the_writer_holds_when_it_panics_is_counted_as_dropped() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        let observer = Arc::new(Recording::default());
+        let broker = panicking(&dir, &clock, observer.clone(), PanicAt::Write);
+        wait_for_the_panic(&broker);
+
+        assert_eq!(vec![OpKind::SessionCommit], observer.dropped(), "the commit the writer held");
+        broker.delete_session("a").unwrap();
+        assert_eq!(vec![OpKind::SessionCommit, OpKind::SessionCommit], observer.dropped(), "and the late delete");
+        assert_eq!(Ending::WriterDied, broker.stop(Duration::from_secs(5)));
+    }
+
     /// Pins D-224: the writer's panic is recorded in the file at once: a
     /// server that then ends without stopping (killed, say) restores no
     /// session at its next start either. Until the broker stops, the file
@@ -1334,7 +1348,7 @@ mod tests {
     fn a_writer_panic_is_recorded_before_the_broker_stops() {
         let (dir, clock) = (TempDir::new(), TestClock::new());
         with_kept_session(&dir, &clock);
-        let broker = panicking(&dir, &clock, Arc::new(Recording::default()), false);
+        let broker = panicking(&dir, &clock, Arc::new(Recording::default()), PanicAt::Tick);
         wait_for_the_panic(&broker);
         assert!(
             matches!(files::acquire_lock(&dir.db(), Duration::from_millis(100)), Err(files::LockError::Held)),
@@ -1351,7 +1365,7 @@ mod tests {
     fn a_writer_panic_in_the_final_flush_is_recorded() {
         let (dir, clock) = (TempDir::new(), TestClock::new());
         with_kept_session(&dir, &clock);
-        let broker = panicking(&dir, &clock, Arc::new(Recording::default()), true);
+        let broker = panicking(&dir, &clock, Arc::new(Recording::default()), PanicAt::Finish);
         assert_eq!(Ending::WriterDied, broker.stop(Duration::from_secs(5)));
         drop(broker);
         assert_eq!(None, open(&dir, &clock).restore_session("kept").unwrap(), "the file may hold deleted sessions");

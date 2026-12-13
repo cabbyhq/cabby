@@ -23,6 +23,9 @@ Differences from the AnyCable Go server are listed by ID in
   `--pusher_api_port` equal to `--port` or `--api_port`. The API, Pusher API and metrics endpoints
   on such ports of their own now accept from the same moment as the main server; an HTTP broadcast
   endpoint on a port of its own still accepts as soon as it starts.
+- `sqlite_dropped_total` and its per-kind counters now also count the writes the SQLite writer
+  held when it panicked (the batch it was writing, or retrying after a failed write). Before, only
+  the writes still queued were counted ([`docs/metrics.md`](docs/metrics.md)).
 
 ## [0.7.1] - 2026-12-13
 
