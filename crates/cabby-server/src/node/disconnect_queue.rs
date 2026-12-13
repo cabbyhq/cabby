@@ -286,9 +286,16 @@ impl DisconnectQueue {
         if !context_done(ctx) {
             let calls = InFlight::default();
             let (entered, calling) = (calls.enter(), remaining.clone());
+            // Before each call: the waiter's flag, and the context itself (its
+            // deadline on the system clock), so no call starts once it ended.
+            let (cancel, deadline) = (ctx.cancel.clone(), ctx.deadline.map(tokio::time::Instant::into_std));
             let thread = std::thread::Builder::new().name("cabby-disconnect".into()).spawn(move || {
                 let _entered = entered;
-                calling.make(|| calling.stop.load(Ordering::Relaxed));
+                calling.make(|| {
+                    calling.stop.load(Ordering::Relaxed)
+                        || cancel.is_cancelled()
+                        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                });
             });
             match thread {
                 // The count is final once the thread is done (the wait
