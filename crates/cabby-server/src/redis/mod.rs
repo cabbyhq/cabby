@@ -30,7 +30,7 @@ pub const METRIC_DROPPED: &str = "redis_dropped_total";
 /// subscriber's or the `redis` broadcast adapter's) dropped; counts nothing
 /// without metrics.
 #[derive(Clone, Default)]
-pub(crate) struct DroppedMessages(Option<Arc<dyn crate::metrics::Instrumenter>>);
+pub(crate) struct DroppedMessages(Option<Arc<crate::metrics::Counter>>);
 
 impl DroppedMessages {
     /// Registers [`METRIC_DROPPED`] on `metrics`, unless it is there already.
@@ -41,12 +41,12 @@ impl DroppedMessages {
                 "The total number of messages received from Redis pub/sub dropped because the node was not keeping up",
             );
         }
-        Self(Some(metrics))
+        Self(metrics.counter_handle(METRIC_DROPPED))
     }
 
     pub(crate) fn count(&self) {
-        if let Some(m) = &self.0 {
-            m.counter_increment(METRIC_DROPPED);
+        if let Some(c) = &self.0 {
+            c.inc();
         }
     }
 }

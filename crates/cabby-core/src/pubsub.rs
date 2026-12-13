@@ -13,8 +13,8 @@ mod catch_up;
 
 pub use activations::Activations;
 pub use catch_up::{
-    CATCH_UP_DEADLINE, CatchUp, Generation, HOLD_LIMIT, READERS, SEED_BATCH, SEED_COOLDOWN, SEED_DELAY,
-    SEED_QUEUE_LIMIT, SEED_TRIES,
+    Backlog, CATCH_UP_DEADLINE, CatchUp, DROP_ROUND_SPACING, Dropped, Generation, HOLD_LIMIT, READERS, SEED_BATCH,
+    SEED_COOLDOWN, SEED_DELAY, SEED_QUEUE_LIMIT, SEED_TRIES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

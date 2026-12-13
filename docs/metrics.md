@@ -117,7 +117,7 @@ Each set exists only with its broker or adapter. Details for Redis and PostgreSQ
 | `postgres_claimed_broadcasts_total` | counter | broadcasts | Broadcasts claimed from the outbox table |
 | `postgres_broadcast_retries_total` | counter | broadcasts | Outbox broadcasts retried after the node failed to handle them |
 | `postgres_unpublished_total` | counter | messages | Pub/sub messages not published (send failed, or shutdown stopped waiting) |
-| `postgres_dropped_total` | counter | messages | Messages received from Postgres (pub/sub or the broadcast adapter) dropped because the node was not keeping up; pub/sub reads them back from a shared history ([delivery.md](delivery.md#a-server-that-falls-behind)) |
+| `postgres_dropped_total` | counter | messages | Messages received from Postgres (pub/sub or the broadcast adapter) dropped because the node was not keeping up, and pub/sub overflow rows that expired or could not be read; pub/sub reads them back from a shared history ([delivery.md](delivery.md#a-server-that-falls-behind)) |
 | `sqlite_queue_size` | gauge | writes | Writes waiting to be persisted (`--broker=sqlite`) |
 | `sqlite_batch_write_ms` | gauge | ms | Duration of the last batch write |
 | `sqlite_write_errors_total` | counter | batches | Failed batch writes |

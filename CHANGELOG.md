@@ -37,20 +37,26 @@ Differences from the AnyCable Go server are listed by ID in
   certificate is not verified also follows `skip_verify` in the URL that decides TLS, and the
   warning that connections do not use TLS and the Sentinel note are given again. Before, the first
   followed `--redis_tls_verify` only, and the other two were left out.
-- Redis pub/sub (the subscriber and the `redis` broadcast adapter) keeps at most 8192 received
-  messages waiting for the server; before, messages that came faster than the server delivered
-  them queued without limit. Those that find the queue full are dropped, counted in the new
-  `redis_dropped_total` and logged once per run of drops, and the subscriber reads them back from
-  a broker whose history all servers share (Redis, NATS, Postgres), as after a pub/sub outage:
-  clients get every message once, in order.
+- Redis pub/sub (the subscriber and the `redis` broadcast adapter) bounds the received messages
+  waiting for the server: at most 8192 messages and 64 MiB when the subscriber reads dropped
+  messages back from a broker whose history all servers share (Redis, NATS, Postgres), and 64 MiB
+  only otherwise (the memory and SQLite brokers, the `redis` broadcast adapter), so that a burst of
+  small messages arrives late rather than lost; before, they queued without limit. Messages that
+  do not fit are dropped, counted in the new `redis_dropped_total` and logged at most once a
+  second. The subscriber then reads the streams whose channels they came on from the history,
+  together, at most one such catch-up starting each second: while the history still holds the
+  dropped messages, clients get every message once, in order; otherwise they get what is left, in
+  order.
 - Postgres pub/sub reads back from the history the messages it dropped because the server was not
-  keeping up (its queue of 8192 was full); before, they were only counted and logged. The warning
-  for dropped messages (pub/sub and direct `NOTIFY` broadcasts) is logged once per run of drops,
-  with their count, instead of at the 1st, 2nd, 4th, 8th, ... drop.
-- Postgres pub/sub reads messages stored in the overflow table up to 8 at a time, and a
-  notification waits only for the reads of earlier notifications on its own channel (its stream's
-  shard, or the commands channel); before, each row was read in turn and every notification after
-  it waited.
+  keeping up (for the streams of the shards they came on), and those of overflow rows that expired
+  or could not be read, which now count in `postgres_dropped_total`; before, they were only
+  counted and logged. Its queue holds at most 8192 notifications and 64 MiB (64 MiB only without a
+  shared history, and for direct `NOTIFY` broadcasts). The warning for dropped messages is logged
+  at most once a second, with their count, instead of at the 1st, 2nd, 4th, 8th, ... drop.
+- Postgres pub/sub reads messages stored in the overflow table up to 8 at a time, off the
+  notification path: a shard's notification waits only for the reads of earlier notifications on
+  its shard, and a remote command for every read before it; before, each row was read in turn and
+  every notification after it waited.
 
 ## [0.7.1] - 2026-12-13
 

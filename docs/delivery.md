@@ -125,20 +125,33 @@ NATS connection notices a dead server through the client's pings, and reconnects
 
 ## A server that falls behind
 
-Redis pub/sub and PostgreSQL `LISTEN` hand what they receive to the server through a queue of up
-to 8192 messages per connection, read without waiting for the server (D-229). When messages
-arrive faster than the server delivers them and the queue is full, those that do not fit are
-dropped and counted (`redis_dropped_total`, `postgres_dropped_total`). Once the server has
-delivered the messages queued before them, it logs one warning for the run of drops
-(`the node is not keeping up with Redis pub/sub; dropped messages`, or `... with Postgres
-notifications; ...`, with `dropped=<count>`) and, with a broker whose history all servers share,
-reads the dropped messages back as after an outage: each stream with a known position is read
-from it while the messages arriving meanwhile wait, so clients get every message once, in order.
-The limits of the previous section apply (messages that are not stored, streams without a known
-position). The legacy `redis` broadcast adapter and direct `NOTIFY` broadcasts to the Postgres
-broadcast adapter drop and log the same way; they are not stored, so nothing is read back.
-Subscription changes and the end of a connection are never dropped. NATS has a queue of its own
-([`docs/nats.md`](nats.md#a-node-that-falls-behind)).
+Redis pub/sub and PostgreSQL `LISTEN` hand what they receive to the server through a queue per
+connection, read without waiting for the server (D-229; for PostgreSQL, D-070). With a broker whose
+history all servers share, the queue holds at most 8192 messages and 64 MiB; otherwise (the memory
+and SQLite brokers, the legacy `redis` broadcast adapter, direct `NOTIFY` broadcasts to the Postgres
+broadcast adapter) it holds 64 MiB of messages, however many, so a burst of small messages is
+delivered late rather than lost. One message larger than 64 MiB still fits an empty queue.
+
+When messages arrive faster than the server delivers them and the queue is full, those that do not
+fit are dropped and counted (`redis_dropped_total`, `postgres_dropped_total`). Once the server has
+delivered the messages queued before them, it logs a warning, at most once a second
+(`the node is not keeping up with Redis pub/sub; dropped messages`, or
+`... with Postgres notifications; ...`, with `dropped=<count>`).
+
+With a shared history, the server then reads the dropped messages back: the streams with a known
+position whose channel the drops came on (for PostgreSQL, the streams of that shard; for the
+internal or commands channel, every stream) hold the messages arriving meanwhile and are read from
+their position. Drops that keep coming are read together: at most one such catch-up starts each
+second, and a stream is read once per catch-up. Each read waits until the messages received before
+it were delivered, so a stream's messages reach clients in offset order, each once, while the
+history still holds the dropped ones. Messages the history no longer holds (raise `--history_limit`
+or `--history_ttl`) and messages of streams without a known position are lost, as after an outage.
+Each catch-up logs one line,
+`delivered the pub/sub messages dropped while the node was not keeping up`.
+
+Without a shared history nothing is read back: messages beyond the 64 MiB are lost, and only the
+count and the warning tell of them. Subscription changes and the end of a connection are never
+dropped. NATS has a queue of its own ([`docs/nats.md`](nats.md#a-node-that-falls-behind)).
 
 ## Presence across servers
 

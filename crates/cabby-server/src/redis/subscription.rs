@@ -37,11 +37,13 @@
 //! messages missed in between can be delivered (D-146).
 //!
 //! Pushes wait for the engine in a bounded queue ([`crate::inbox`], D-229):
-//! a message that finds [`inbox::CAPACITY`] messages waiting is dropped and
-//! counted ([`Sink::dropped`]); once the engine takes the messages queued
-//! before it, the drops are logged (once per run of drops) and the
-//! [`CatchUp`], if any, reads the dropped messages from the history.
-//! Subscription changes and the disconnection are never dropped.
+//! a message that finds it full ([`inbox::Limits`]: [`inbox::CAPACITY`]
+//! messages or [`inbox::BYTES`], bytes only without a catch-up that reads
+//! them back) is dropped and counted ([`Sink::dropped`]); once the engine
+//! takes the messages queued before it, the drops are logged (at most once
+//! a second) and the [`CatchUp`], if any, reads the dropped messages from
+//! the history, for the streams whose channels they came on. Subscription
+//! changes and the disconnection are never dropped.
 //!
 //! While it waits more than a second for a reconnect attempt, the engine checks
 //! whether Redis answers (a connection opened as the subscriber's is, then
@@ -62,7 +64,7 @@ use std::time::Duration;
 
 use cabby_core::log_at;
 use cabby_core::logger::{Attr, Level, Logger};
-use cabby_core::pubsub::{Activations, CatchUp};
+use cabby_core::pubsub::{Activations, CatchUp, Dropped};
 use cabby_core::utils::go_duration;
 use redis::aio::{AsyncPushSender, MultiplexedConnection, SendError};
 use redis::{PushInfo, PushKind, Value};
@@ -113,6 +115,20 @@ impl AsyncPushSender for Pushes {
             self.sink.dropped();
         }
         Ok(())
+    }
+}
+
+/// A message push: `[channel, payload]`.
+impl inbox::Item for PushInfo {
+    fn size(&self) -> usize {
+        self.data.iter().map(|v| if let Value::BulkString(b) = v { b.len() } else { 0 }).sum()
+    }
+
+    fn channel(&self) -> Option<&str> {
+        match self.data.first()? {
+            Value::BulkString(b) => std::str::from_utf8(b).ok(),
+            _ => None,
+        }
     }
 }
 
@@ -212,7 +228,11 @@ impl Subscriptions {
     fn start_with(&self, spec: ConnectSpec, sink: Arc<dyn Sink>, on_fatal: Fatal, retry: fn(u32) -> Duration) {
         let Some(rx) = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let shared = Arc::clone(&self.shared);
-        let engine = Engine { shared, spec, sink, on_fatal, rx, attempt: 0, early: None, checks: 0, retry };
+        let receiving = inbox::Receiving::new(shared.settings.log.clone(), "Redis pub/sub");
+        if let Some(c) = &shared.settings.catch_up {
+            c.set_backlog(receiving.backlog());
+        }
+        let engine = Engine { shared, spec, sink, receiving, on_fatal, rx, attempt: 0, early: None, checks: 0, retry };
         connect::runtime().spawn(engine.run());
     }
 
@@ -232,6 +252,18 @@ impl Drop for Subscriptions {
 }
 
 impl Shared {
+    /// Reads back the messages dropped on `channels`: a stream's own
+    /// channel's from that stream, any other's (the primary channel's) from
+    /// every stream.
+    fn read_back(&self, catch_up: &CatchUp, channels: &inbox::Channels) {
+        let settings = &self.settings;
+        let stream_of = |c| if c == settings.primary { None } else { settings.prefix.name_of(c) };
+        match channels.map(stream_of) {
+            Some(streams) => catch_up.dropped(Dropped::Streams(&streams)),
+            None => catch_up.dropped(Dropped::All),
+        }
+    }
+
     fn desired(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
         self.desired.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -290,6 +322,8 @@ struct Engine {
     shared: Arc<Shared>,
     spec: ConnectSpec,
     sink: Arc<dyn Sink>,
+    /// What the connections' queues share (D-229).
+    receiving: inbox::Receiving,
     on_fatal: Fatal,
     rx: UnboundedReceiver<String>,
     attempt: i64,
@@ -332,7 +366,9 @@ impl Engine {
             if self.shared.stop.is_cancelled() {
                 break;
             }
-            let (inbox, pushes) = inbox::bounded(inbox::CAPACITY);
+            // Bounded by bytes only when nothing reads dropped messages back.
+            let reading_back = self.shared.settings.catch_up.as_ref().is_some_and(|c| c.is_enabled());
+            let (inbox, pushes) = self.receiving.queue(inbox::Limits::new(reading_back));
             let push_sender = Pushes { inbox, sink: Arc::clone(&self.sink) };
             let conn = tokio::select! {
                 () = self.shared.stop.cancelled() => break,
@@ -569,11 +605,9 @@ impl Session {
         let shared = &engine.shared;
         let push = match received {
             Received::Item(push) => push,
-            Received::Dropped(0) => return Ok(()),
-            Received::Dropped(n) => {
-                inbox::warn_dropped(&shared.settings.log, "Redis pub/sub", n);
+            Received::Dropped(lost) => {
                 if let Some(c) = &shared.settings.catch_up {
-                    c.dropped();
+                    shared.read_back(c, &lost.channels);
                 }
                 return Ok(());
             }
@@ -585,6 +619,7 @@ impl Session {
                 {
                     engine.sink.message(&channel, payload);
                 }
+                self.pushes.handed(1);
             }
             PushKind::Subscribe => {
                 let Some(channel) = push.data.first().and_then(text) else { return Ok(()) };
@@ -1390,27 +1425,45 @@ mod tests {
         }
     }
 
-    /// Pins D-229: messages Redis sends faster than the engine takes them
-    /// wait in a bounded queue; those beyond it are dropped, and the stream
-    /// they belong to is read from the history once the queue is taken: the
-    /// node gets every message once, in order. Here the whole burst arrives
-    /// while the engine waits for its `PING` after subscribing.
-    #[test]
-    fn deviation_d229_messages_beyond_the_queue_are_read_from_the_history() {
-        const BURST: u64 = 20_000;
+    /// Runs `missed` through an engine whose connection gets, while the
+    /// engine waits for its `PING` after subscribing, the messages after the
+    /// first (handed over already) at once, on the stream's channel, each
+    /// payload its offset.
+    fn burst(missed: Missed, count: u64) -> (Arc<Offsets>, Subscriptions, Fake) {
         let mut reply = format!(">3\r\n{}{}:1\r\n", bulk("subscribe"), bulk("primary"));
-        for offset in 1..=BURST {
-            reply.push_str(&format!(">3\r\n{}{}{}", bulk("message"), bulk("primary"), bulk(&offset.to_string())));
+        for offset in 2..=count {
+            reply.push_str(&format!(">3\r\n{}{}{}", bulk("message"), bulk(Missed::STREAM), bulk(&offset.to_string())));
         }
         let fake = Fake::scripted(Script { replies: vec![("SUBSCRIBE", reply)], ..Script::default() });
-        let sink = Arc::new(Offsets(Missed::new(BURST), AtomicUsize::new(0)));
+        let sink = Arc::new(Offsets(missed, AtomicUsize::new(0)));
         let subscriptions = Subscriptions::new(Settings { catch_up: Some(sink.0.catch_up.clone()), ..settings() });
         subscriptions.subscribe("primary");
         subscriptions.start(spec_for(fake.addr), sink.clone(), Box::new(|_| {}));
+        (sink, subscriptions, fake)
+    }
 
-        let live = sink.0.assert_every_message_once(inbox::CAPACITY);
+    /// Pins D-229: messages Redis sends faster than the engine takes them
+    /// wait in a bounded queue; those beyond it are dropped, and the stream
+    /// whose channel they came on is read from the history once the queue is
+    /// taken: the node gets every message once, in order.
+    #[test]
+    fn deviation_d229_messages_beyond_the_queue_are_read_from_the_history() {
+        const BURST: u64 = 20_000;
+        let (sink, subscriptions, _fake) = burst(Missed::new(BURST), BURST);
+        let live = sink.0.assert_every_message_once(inbox::CAPACITY + 1);
         subscriptions.shutdown(Duration::from_secs(5));
         assert_eq!(BURST - live, sink.1.load(Ordering::Relaxed) as u64, "drops counted");
+    }
+
+    /// Pins D-229: when the history keeps fewer messages than were dropped,
+    /// the messages queued behind the drops go first, then what is left in
+    /// the history: the node gets them in offset order.
+    #[test]
+    fn deviation_d229_a_burst_past_the_history_stays_in_order() {
+        const BURST: u64 = 20_000;
+        let (sink, subscriptions, _fake) = burst(Missed::keeping(BURST, 100), BURST);
+        sink.0.assert_in_order();
+        subscriptions.shutdown(Duration::from_secs(5));
     }
 
     /// An owner dropped without `shutdown` (a server whose start fails after
