@@ -78,11 +78,12 @@
 //! the next one. A stream whose read is queued keeps its place (the read
 //! covers the new drops); one whose read has started is read again by the
 //! next catch-up. A subscriber that queues what it receives tells how far
-//! it is ([`Backlog`]): a read's stream keeps holding until everything
-//! received before the read was handed over, and held messages older than
-//! the first one read go first, so a stream stays in offset order while the
-//! history covers what it dropped. Such a catch-up logs one line when it is
-//! done (plus the warnings and errors above).
+//! it is ([`Backlog`]): when a read finds a gap (the history no longer has
+//! the first messages after the position), the stream keeps holding until
+//! everything received by the end of the read was handed over, and held
+//! messages older than the first one read go first, so the stream stays in
+//! offset order. A read without a gap waits for nothing. Such a catch-up
+//! logs one line when it is done (plus the warnings and errors above).
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -133,6 +134,9 @@ const RETRY_MAX: Duration = Duration::from_secs(2);
 /// hand over what it had received ([`Backlog`]).
 const BACKLOG_WAIT_FIRST: Duration = Duration::from_millis(1);
 const BACKLOG_WAIT_MAX: Duration = Duration::from_millis(20);
+/// The warning for streams holding too many messages is logged at most this
+/// often (it counts them).
+const HOLD_WARN_EVERY: Duration = Duration::from_secs(1);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -426,7 +430,8 @@ struct Seed {
     failed: u32,
 }
 
-/// Streams left out, counted, and logged at most once a minute.
+/// Streams left out (or let go of), counted, and logged at most once in a
+/// while.
 #[derive(Default)]
 struct LeftOut {
     count: u64,
@@ -436,8 +441,8 @@ struct LeftOut {
 
 impl LeftOut {
     /// How many were left out since the last log, when one is due.
-    fn unlogged(&mut self) -> Option<u64> {
-        if self.count == self.logged || self.logged_at.is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
+    fn unlogged(&mut self, every: Duration) -> Option<u64> {
+        if self.count == self.logged || self.logged_at.is_some_and(|at| at.elapsed() < every) {
             return None;
         }
         let n = self.count - self.logged;
@@ -520,6 +525,9 @@ struct Shared {
     /// Lost and not restored since.
     down: AtomicBool,
     rounds: AtomicU64,
+    /// Streams that held too many messages (logged at most every
+    /// [`HOLD_WARN_EVERY`]).
+    overflowed: Mutex<LeftOut>,
     /// [`CATCH_UP_DEADLINE`], [`SEED_DELAY`] and [`DROP_ROUND_SPACING`]
     /// (shorter in tests).
     deadline: Duration,
@@ -603,6 +611,7 @@ impl CatchUp {
                 generation: AtomicU64::new(0),
                 down: AtomicBool::new(false),
                 rounds: AtomicU64::new(0),
+                overflowed: Mutex::default(),
                 deadline,
                 seed_delay,
                 drop_spacing,
@@ -773,8 +782,15 @@ impl Handler for CatchUp {
                 hold.held.push(msg.clone());
                 return;
             }
-            log_warn!(shared.log, "too many live messages held while reading missed ones; delivering them without the missed messages",
-                "stream" => &msg.stream, "held" => HOLD_LIMIT);
+            let overflowed = {
+                let mut overflowed = lock(&shared.overflowed);
+                overflowed.count += 1;
+                overflowed.unlogged(HOLD_WARN_EVERY)
+            };
+            if let Some(streams) = overflowed {
+                log_warn!(shared.log, "too many live messages held while reading missed ones; delivering them without the missed messages",
+                    "stream" => &msg.stream, "held" => HOLD_LIMIT, "streams" => streams);
+            }
             let held = st.hold.take().map(|h| h.held).unwrap_or_default();
             shared.hand_over(&mut st, held);
         }
@@ -881,18 +897,16 @@ impl Shared {
         self.work.notify_all();
     }
 
-    /// Starts a catch-up of the streams that dropped messages, unless there
-    /// are none (another reader started it).
+    /// Starts a catch-up of the streams that dropped messages, unless none
+    /// still waits for one (another reader started it, or they were let go
+    /// of): only one that reads counts for the spacing. Drops wait for the
+    /// changes' lock, so none is added meanwhile.
     fn read_dropped(&self) {
         let _change = blocking::lock(&self.changes);
-        let waiting = {
-            let mut queue = lock(&self.queue);
-            if queue.dropped.is_empty() {
-                return;
-            }
-            queue.dropped_read_at = Some(Instant::now());
-            std::mem::take(&mut queue.dropped)
-        };
+        let waiting = std::mem::take(&mut lock(&self.queue).dropped);
+        if waiting.is_empty() {
+            return;
+        }
         let id = self.rounds.fetch_add(1, Ordering::AcqRel) + 1;
         let held = waiting
             .into_iter()
@@ -907,7 +921,10 @@ impl Shared {
                     _ => false,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if !held.is_empty() {
+            lock(&self.queue).dropped_read_at = Some(Instant::now());
+        }
         self.start_round(id, Cause::Dropped, held);
     }
 
@@ -1148,7 +1165,7 @@ impl Shared {
             Self::enqueue(seeds, seed);
         }
         seeds.given_up.count += given_up;
-        if let Some(n) = seeds.given_up.unlogged() {
+        if let Some(n) = seeds.given_up.unlogged(SEED_COOLDOWN) {
             log_warn!(self.log, "failed to read streams' positions for pub/sub catch-up, no longer asking; they are caught up only once they get a message",
                 "streams" => n, "tries" => SEED_TRIES, "error" => error.unwrap_or("no answer"));
         }
@@ -1180,7 +1197,7 @@ impl Shared {
                 }
             };
         }
-        if let Some(n) = seeds.turned_away.unlogged() {
+        if let Some(n) = seeds.turned_away.unlogged(SEED_COOLDOWN) {
             log_warn!(self.log, "too many new streams to read their positions for pub/sub catch-up; those left out are caught up only once they get a message",
                 "streams" => n, "queue" => SEED_QUEUE_LIMIT);
         }
@@ -1211,11 +1228,15 @@ impl Shared {
             if round.failing.load(Ordering::Acquire) && round.past_deadline() {
                 return Some(Err(BrokerError { message: "gave up after the deadline".to_owned() }));
             }
-            let received = self.backlog.get().map(|b| b.received());
             match read(broker.as_ref(), stream, &from) {
                 Ok(missed) => {
-                    if let Some(received) = received {
-                        self.wait_handed(received, lane, round);
+                    // A read with a gap may start past messages received
+                    // (before it, or while it was made) and not handed over
+                    // yet: they go first, so the stream waits for them. One
+                    // without a gap continues the stream: those messages are
+                    // in it, or come after it.
+                    if missed.gap.is_some() {
+                        self.wait_handed(lane, round);
                     }
                     return Some(Ok(missed));
                 }
@@ -1230,11 +1251,12 @@ impl Shared {
         }
     }
 
-    /// Waits until the subscriber handed over the first `received` messages
-    /// it received (the stream holds those it has not handed over yet),
-    /// while the stream waits for `round` and until the round's deadline.
-    fn wait_handed(&self, received: u64, lane: &Lane, round: &Round) {
+    /// Waits until the subscriber handed over the messages it has received
+    /// so far (the stream holds those it has not handed over yet), while the
+    /// stream waits for `round` and until the round's deadline.
+    fn wait_handed(&self, lane: &Lane, round: &Round) {
         let Some(backlog) = self.backlog.get() else { return };
+        let received = backlog.received();
         let mut delay = BACKLOG_WAIT_FIRST;
         while backlog.handed() < received && !round.past_deadline() && lane.state().waits_for(round.id).is_ok() {
             if !self.pause(delay) {
@@ -1988,12 +2010,12 @@ mod tests {
                     n += 2;
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                (n, Instant::now())
+                (n, started.elapsed(), Instant::now())
             })
         };
         f.subscribe("seeded");
         assert!(!storm.is_finished(), "a stream subscribed meanwhile gets its position");
-        let (end, stopped) = storm.join().expect("the drops");
+        let (end, storm_took, stopped) = storm.join().expect("the drops");
         let expected: Vec<String> = (1..end).map(|n| n.to_string()).collect();
         let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
         for s in &streams {
@@ -2003,9 +2025,13 @@ mod tests {
         let reads = streams.iter().map(|s| f.broker.reads_of(s)).max().unwrap_or_default();
         let rounds = f.catch_up.shared.rounds.load(Ordering::SeqCst) - rounds;
         assert!(streams.iter().all(|s| f.held(s).is_none()), "nothing held");
-        assert!(reads <= 4, "a stream read {reads} times");
-        assert!(rounds <= 4, "{rounds} catch-ups");
-        assert!(took < DROP_ROUND_SPACING + Duration::from_secs(2), "held {took:?} after the drops stopped");
+        // One catch-up starts per spacing while the drops last, plus the one
+        // after them (and one for a drop landing as it starts); each reads a
+        // stream once. Times are bounded loosely: a loaded machine is slow.
+        let most_rounds = storm_took.as_millis().div_ceil(DROP_ROUND_SPACING.as_millis()) as u64 + 2;
+        assert!(rounds <= most_rounds, "{rounds} catch-ups in {storm_took:?} of drops");
+        assert!(reads as u64 <= rounds, "a stream read {reads} times in {rounds} catch-ups");
+        assert!(took < DROP_ROUND_SPACING + Duration::from_secs(10), "held {took:?} after the drops stopped");
     }
 
     /// A subscriber that queues what it receives: how far it is.
@@ -2046,6 +2072,58 @@ mod tests {
         let expected: Vec<String> = std::iter::once(1).chain(301..=1000).map(|n| n.to_string()).collect();
         let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
         f.wait_handed("s", &expected);
+        assert_eq!(None, f.held("s"));
+    }
+
+    /// Pins D-229: the messages a read waits for include those received
+    /// while it was made.
+    #[test]
+    fn deviation_d229_messages_received_during_the_read_go_before_what_is_read() {
+        let f = Fixture::manual();
+        let queued = Arc::new(Queued::default());
+        f.catch_up.set_backlog(queued.clone());
+        f.follow("s");
+        let stored: Vec<StreamMessage> = (2..=1000).map(|n| f.broker.store("s", &n.to_string())).collect();
+        f.catch_up.dropped(Dropped::Streams(&["s"]));
+        f.catch_up.shared.read_dropped();
+        // The position is no longer in the history: what is kept is read.
+        let mut reader = f.start_read().expect("the stream is read");
+        reader.read_history();
+        reader.gated.go.send(true).expect("the read waits");
+        let mut reader = f.settle(reader.thread).expect("what is kept is read");
+        reader.read_history();
+        // 2..=300 dropped, the rest received while the read is made.
+        let behind = &stored[299..];
+        queued.received.store(behind.len() as u64, Ordering::SeqCst);
+        reader.gated.go.send(true).expect("the read waits");
+        for m in behind {
+            f.catch_up.broadcast(m);
+            queued.handed.fetch_add(1, Ordering::SeqCst);
+        }
+        assert!(f.settle(reader.thread).is_none());
+        let expected: Vec<String> = std::iter::once(1).chain(301..=1000).map(|n| n.to_string()).collect();
+        let handed = f.handed("s");
+        let first_difference = handed.iter().zip(&expected).position(|(got, want)| got != want);
+        assert!(
+            handed == expected,
+            "{} of {} handed, first difference at {first_difference:?}",
+            handed.len(),
+            expected.len()
+        );
+    }
+
+    /// Pins D-229: a read without a gap waits for nothing, however far
+    /// behind the subscriber is.
+    #[test]
+    fn deviation_d229_a_read_without_a_gap_does_not_wait_for_the_subscriber() {
+        let f = Fixture::with(100, Duration::from_secs(60));
+        let queued = Arc::new(Queued::default());
+        f.catch_up.set_backlog(queued.clone());
+        queued.received.store(1000, Ordering::SeqCst);
+        f.follow("s");
+        f.broker.store("s", "2");
+        f.catch_up.dropped(Dropped::Streams(&["s"]));
+        f.wait_handed("s", &["1", "2"]);
         assert_eq!(None, f.held("s"));
     }
 

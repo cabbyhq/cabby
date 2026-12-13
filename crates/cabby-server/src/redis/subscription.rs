@@ -1411,12 +1411,23 @@ mod tests {
     }
 
     /// Hands each message to the catch-up as [`Missed`]'s, the payload its
-    /// offset, and counts the drops.
-    struct Offsets(Missed, AtomicUsize);
+    /// offset, and counts the drops; stops at a message, if told to.
+    struct Offsets(Missed, AtomicUsize, Option<Pause>);
+
+    /// The engine stops at message `at` until `go` is set.
+    struct Pause {
+        at: u64,
+        reached: connect::Signal,
+        go: connect::Signal,
+    }
 
     impl Sink for Offsets {
         fn message(&self, _channel: &str, payload: &[u8]) {
             let offset = std::str::from_utf8(payload).unwrap().parse().unwrap();
+            if let Some(pause) = self.2.as_ref().filter(|p| p.at == offset) {
+                pause.reached.set();
+                pause.go.wait(Duration::from_secs(10));
+            }
             cabby_core::pubsub::Handler::broadcast(self.0.catch_up.as_ref(), &self.0.live(offset));
         }
 
@@ -1425,17 +1436,21 @@ mod tests {
         }
     }
 
-    /// Runs `missed` through an engine whose connection gets, while the
-    /// engine waits for its `PING` after subscribing, the messages after the
-    /// first (handed over already) at once, on the stream's channel, each
+    /// Pushes of the messages at `offsets` on the stream's channel, each
     /// payload its offset.
-    fn burst(missed: Missed, count: u64) -> (Arc<Offsets>, Subscriptions, Fake) {
-        let mut reply = format!(">3\r\n{}{}:1\r\n", bulk("subscribe"), bulk("primary"));
-        for offset in 2..=count {
-            reply.push_str(&format!(">3\r\n{}{}{}", bulk("message"), bulk(Missed::STREAM), bulk(&offset.to_string())));
-        }
+    fn pushes(offsets: std::ops::RangeInclusive<u64>) -> String {
+        offsets
+            .map(|offset| format!(">3\r\n{}{}{}", bulk("message"), bulk(Missed::STREAM), bulk(&offset.to_string())))
+            .collect()
+    }
+
+    /// Runs `missed` through an engine whose connection gets, while the
+    /// engine waits for its `PING` after subscribing, the messages from the
+    /// second (the first was handed over already) to `last` at once.
+    fn burst(missed: Missed, last: u64, pause: Option<Pause>) -> (Arc<Offsets>, Subscriptions, Fake) {
+        let reply = format!(">3\r\n{}{}:1\r\n{}", bulk("subscribe"), bulk("primary"), pushes(2..=last));
         let fake = Fake::scripted(Script { replies: vec![("SUBSCRIBE", reply)], ..Script::default() });
-        let sink = Arc::new(Offsets(missed, AtomicUsize::new(0)));
+        let sink = Arc::new(Offsets(missed, AtomicUsize::new(0), pause));
         let subscriptions = Subscriptions::new(Settings { catch_up: Some(sink.0.catch_up.clone()), ..settings() });
         subscriptions.subscribe("primary");
         subscriptions.start(spec_for(fake.addr), sink.clone(), Box::new(|_| {}));
@@ -1449,7 +1464,7 @@ mod tests {
     #[test]
     fn deviation_d229_messages_beyond_the_queue_are_read_from_the_history() {
         const BURST: u64 = 20_000;
-        let (sink, subscriptions, _fake) = burst(Missed::new(BURST), BURST);
+        let (sink, subscriptions, _fake) = burst(Missed::new(BURST), BURST, None);
         let live = sink.0.assert_every_message_once(inbox::CAPACITY + 1);
         subscriptions.shutdown(Duration::from_secs(5));
         assert_eq!(BURST - live, sink.1.load(Ordering::Relaxed) as u64, "drops counted");
@@ -1457,13 +1472,26 @@ mod tests {
 
     /// Pins D-229: when the history keeps fewer messages than were dropped,
     /// the messages queued behind the drops go first, then what is left in
-    /// the history: the node gets them in offset order.
+    /// the history: the node gets them in offset order. Here the engine
+    /// stops halfway through the queue while more messages arrive, so they
+    /// are queued behind the drops.
     #[test]
-    fn deviation_d229_a_burst_past_the_history_stays_in_order() {
-        const BURST: u64 = 20_000;
-        let (sink, subscriptions, _fake) = burst(Missed::keeping(BURST, 100), BURST);
+    fn deviation_d229_messages_queued_behind_the_drops_stay_in_order() {
+        const DROPPED: u64 = 500;
+        const FIRST: u64 = 1 + inbox::CAPACITY as u64 + DROPPED;
+        const LAST: u64 = 12_000;
+        let pause = Pause { at: 4000, reached: connect::Signal::default(), go: connect::Signal::default() };
+        let (sink, subscriptions, fake) = burst(Missed::keeping(LAST, 100), FIRST, Some(pause));
+        let pause = sink.2.as_ref().expect("a pause");
+        assert!(pause.reached.wait(Duration::from_secs(10)), "the engine takes the queue");
+        // Room for these now: they queue behind the drops. (Should some
+        // arrive once the engine goes on, the order holds all the same.)
+        fake.push_all(&pushes(FIRST + 1..=LAST));
+        std::thread::sleep(Duration::from_millis(200));
+        pause.go.set();
         sink.0.assert_in_order();
         subscriptions.shutdown(Duration::from_secs(5));
+        assert_eq!(DROPPED, sink.1.load(Ordering::Relaxed) as u64, "only the first burst's overflow dropped");
     }
 
     /// An owner dropped without `shutdown` (a server whose start fails after
