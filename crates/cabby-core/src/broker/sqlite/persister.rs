@@ -142,7 +142,7 @@ impl ErrorLog {
 /// The batch the writer holds: taken from the queue, not written yet (a
 /// failed one is retried before anything newer). Dropped while the writer
 /// panics, its ops are counted as dropped, as the queue counts those it still
-/// holds.
+/// holds ([`SqliteObserver::dropped`] must not panic).
 struct InHand {
     ops: Vec<WriteOp>,
     observer: Arc<dyn SqliteObserver>,
@@ -283,10 +283,11 @@ impl Persister {
         });
         match written {
             Ok(touched) => {
+                // First: once committed, the batch is never counted as dropped.
+                self.pending.ops.clear();
                 self.observer.batch_written(started.elapsed());
                 self.touched.extend(touched);
                 self.dropped.clear();
-                self.pending.ops.clear();
                 if self.errors.succeeded() {
                     log_info!(log(), "SQLite writes recovered", "path" => self.db.path.display().to_string());
                 }
@@ -727,28 +728,47 @@ mod tests {
         assert_eq!(None, store::meta_get(&conn, "clean_shutdown").unwrap());
     }
 
-    /// A writer that panics while it holds a batch, in a tick or in the final
-    /// flush, counts the batch's ops as dropped, as the queue counts those it
-    /// still holds. Before, they went uncounted.
+    /// A writer that panics while it holds a batch (writing it in a tick or
+    /// in the final flush, or keeping it to retry after a failed write)
+    /// counts the batch's ops as dropped, as the queue counts those it still
+    /// holds. Before, they went uncounted.
     #[test]
     fn a_batch_the_writer_holds_when_it_panics_is_counted_as_dropped() {
-        for in_final_flush in [false, true] {
+        #[derive(Debug, Clone, Copy)]
+        enum Held {
+            Writing,
+            InTheFinalFlush,
+            ToRetry,
+        }
+        for held in [Held::Writing, Held::InTheFinalFlush, Held::ToRetry] {
             let dir = TempDir::new();
+            let path = dir.file("cabby.db");
+            let mut conn = store::open(&path).unwrap();
+            if let Held::ToRetry = held {
+                conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            }
             let queue = Arc::new(WriteQueue::new(100, 1000));
             let observer = Arc::new(Recording::default());
-            let conn = store::open(&dir.file("cabby.db")).unwrap();
             let mut p = persister(&dir, conn, &queue, &observer, &Config::new(), timing(Duration::from_millis(10)));
-            p.panic_at = Some(PanicAt::Write);
             queue.push(history("s", 1));
-            if in_final_flush {
-                queue.close(Instant::now() + Duration::from_secs(5));
+            match held {
+                Held::Writing => p.panic_at = Some(PanicAt::Write),
+                Held::InTheFinalFlush => {
+                    p.panic_at = Some(PanicAt::Write);
+                    queue.close(Instant::now() + Duration::from_secs(5));
+                }
+                Held::ToRetry => {
+                    p.tick();
+                    assert_eq!(1, observer.failures(), "the write failed, the batch is kept");
+                    p.panic_at = Some(PanicAt::Tick);
+                }
             }
 
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || p.run()));
 
-            assert!(ran.is_err(), "the writer panicked");
-            assert_eq!(0, queue.len(), "the op was taken (final flush: {in_final_flush})");
-            assert_eq!(vec![OpKind::History], observer.dropped(), "final flush: {in_final_flush}");
+            assert!(ran.is_err(), "the writer panicked ({held:?})");
+            assert_eq!(0, queue.len(), "the op was taken ({held:?})");
+            assert_eq!(vec![OpKind::History], observer.dropped(), "{held:?}");
         }
     }
 

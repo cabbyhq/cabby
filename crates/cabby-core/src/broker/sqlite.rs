@@ -72,8 +72,10 @@ pub trait SqliteObserver: Send + Sync {
     /// A batch write failed; the batch is kept and retried.
     fn write_failed(&self);
     /// An op of `kind` was dropped: the queue was full, the writer had
-    /// stopped (shutdown or a panic) when it arrived, it was still queued when
-    /// the writer panicked, or the final write did not finish.
+    /// stopped (shutdown or a panic) when it arrived, it was queued or being
+    /// written when the writer panicked, or the final write did not finish.
+    /// Must not panic: it is also called while the writer unwinds from a
+    /// panic, where a second one aborts the process.
     fn dropped(&self, kind: OpKind);
 }
 
