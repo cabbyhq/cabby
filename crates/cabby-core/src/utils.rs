@@ -20,7 +20,7 @@ pub use gopool::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use idle_workers::contention;
-pub use idle_workers::{IdleWorkers, Wakeup};
+pub use idle_workers::{IdleWorkers, Wake, Wakeup, unlock_and_send};
 pub use localtime::LocalTime;
 pub use message_verifier::{MessageVerifier, VerifierError};
 pub use nanoid::{nanoid, try_nanoid};
