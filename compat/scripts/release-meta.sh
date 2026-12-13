@@ -5,7 +5,8 @@
 #                                   version=<v>, prerelease=<true|false> and
 #                                   dated=<true|false> (true only for a heading
 #                                   `## [<v>] - YYYY-MM-DD` with a real date)
-#   release-meta.sh notes <version> prints the CHANGELOG.md section of <version>
+#   release-meta.sh notes <version> prints the CHANGELOG.md section of <version>, with
+#                                   links relative to the repository pointed at the tag
 # A pre-release (0.2.0-rc.1) uses the section of its release (0.2.0).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -51,7 +52,10 @@ case "${1:-}" in
     ;;
   notes)
     version="${2:?usage: release-meta.sh notes <version>}"
-    section "${version%%-*}"
+    # The notes are read on GitHub's release page, where a link relative to the
+    # repository does not resolve: point each one at the file in the tag.
+    section "${version%%-*}" |
+      perl -pe 's{\]\((?!https?://|mailto:|#)([^)\s]+)\)}{](https://github.com/cabbyhq/cabby/blob/v'"$version"'/$1)}g'
     ;;
   *)
     echo "usage: release-meta.sh check <tag> | notes <version>" >&2
