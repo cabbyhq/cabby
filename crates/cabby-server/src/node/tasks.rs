@@ -68,7 +68,7 @@
 //! a task counts until it runs: a task queued meanwhile starts a thread only
 //! when the queued tasks outnumber the workers woken and idle.
 
-use cabby_core::utils::IdleWorkers;
+use cabby_core::utils::{IdleWorkers, Wake, Wakeup, unlock_and_send};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -273,28 +273,50 @@ fn submit(pool: &'static Pool, task: Task) {
     dispatch(pool, state);
 }
 
-/// Hands queued tasks to the workers woken for them and to idle workers, or
-/// starts a worker when there are more tasks than those and a seat is free.
-fn dispatch(pool: &'static Pool, mut state: MutexGuard<'_, State>) {
+/// What [`dispatch`] does for the queued tasks once the lock is released.
+enum Dispatch {
+    /// Nothing: no task is queued, the workers woken before come for them,
+    /// or every seat is taken (the tasks wait their turn).
+    Nothing,
+    /// Send the worker woken for them its wakeup.
+    Wake(Wakeup),
+    /// Start the new worker counted in `State::workers`.
+    Spawn,
+}
+
+/// Decides, under the lock, how the queued tasks get a worker: the workers
+/// woken for them and idle workers first, a new worker when there are more
+/// tasks than those and a seat is free.
+fn plan(pool: &Pool, state: &mut State) -> Dispatch {
     let queued = state.tasks.len();
     if queued == 0 {
-        return;
+        return Dispatch::Nothing;
     }
-    if let Some(wakeup) = state.idle.wake_for(queued) {
-        drop(state);
-        wakeup.send();
-        return;
+    match state.idle.wake_for(queued) {
+        Wake::Covered => Dispatch::Nothing,
+        Wake::Woken(wakeup) => Dispatch::Wake(wakeup),
+        Wake::NoneIdle if state.workers >= pool.max.load(Ordering::Relaxed) => Dispatch::Nothing,
+        Wake::NoneIdle => {
+            state.workers += 1;
+            Dispatch::Spawn
+        }
     }
-    if state.workers >= pool.max.load(Ordering::Relaxed) {
-        // Every seat is taken: the task waits its turn.
-        return;
-    }
-    state.workers += 1;
-    drop(state);
-    let spawned = std::thread::Builder::new().name(pool.name.into()).spawn(move || worker(pool));
-    if spawned.is_err() {
-        // Out of threads: the existing workers (if any) take the task later.
-        lock(pool).workers -= 1;
+}
+
+/// Hands queued tasks to a worker ([`plan`]), waking or starting it once the
+/// lock is released.
+fn dispatch(pool: &'static Pool, mut state: MutexGuard<'_, State>) {
+    match plan(pool, &mut state) {
+        Dispatch::Nothing => {}
+        Dispatch::Wake(wakeup) => unlock_and_send(state, [wakeup]),
+        Dispatch::Spawn => {
+            drop(state);
+            let spawned = std::thread::Builder::new().name(pool.name.into()).spawn(move || worker(pool));
+            if spawned.is_err() {
+                // Out of threads: the existing workers (if any) take the task later.
+                lock(pool).workers -= 1;
+            }
+        }
     }
 }
 
@@ -313,8 +335,9 @@ fn worker(pool: &'static Pool) {
                     state.workers -= 1;
                     // This worker may have been woken for a queued task: hand
                     // the wakeup on to another idle worker (unless the workers
-                    // woken already come for the queued tasks), or the task
-                    // waits for a busy one.
+                    // woken already come for the queued tasks), start a worker
+                    // if the seats were raised meanwhile, or the task waits
+                    // for a busy one.
                     dispatch(pool, state);
                     return;
                 }
@@ -413,22 +436,59 @@ mod tests {
         }
     }
 
-    /// Bursts of short tasks while every core is busy start few workers: a
-    /// task submitted while a worker woken for an earlier one waits to be
-    /// scheduled starts no thread when that worker still comes for it. Before,
-    /// such a task started a thread whenever no other worker was idle, so
-    /// pools grew during bursts on a capped CPU.
+    /// A task submitted while the worker woken for an earlier one has not
+    /// had the lock yet, that earlier task taken by a busy worker, is left to
+    /// the woken worker: the other idle worker stays idle and no worker
+    /// starts. Before, the task woke the other idle worker (or, with none
+    /// left, started one). Pinned on pools of the task pool's and the command
+    /// pool's shape.
     #[test]
-    fn bursts_on_busy_cores_start_few_workers() {
-        use cabby_core::utils::contention;
-        contention::assert_few_workers_on_busy_cores(|| {
+    fn a_task_submitted_while_a_woken_worker_comes_wakes_no_other() {
+        let shapes = [("test-woken-task", TASK_POOL_MAX_WORKERS, 0), ("test-woken-command", 4, MAX_BLOCKED)];
+        for (name, max, max_blocked) in shapes {
+            let pool = leaked(Pool::new(name, max, max_blocked));
+            burst(pool, 2);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut state = loop {
+                let state = lock(pool);
+                if state.idle.len() == 2 {
+                    break state;
+                }
+                drop(state);
+                assert!(Instant::now() < deadline, "{name}: two idle workers");
+                std::thread::yield_now();
+            };
+            state.tasks.push_back(Box::new(|| {}));
+            let Dispatch::Wake(first) = plan(pool, &mut state) else {
+                panic!("{name}: an idle worker is woken for the first task");
+            };
+            // A busy worker takes the first task.
+            drop(state.tasks.pop_front());
+            let (tx, rx) = mpsc::channel();
+            state.tasks.push_back(Box::new(move || tx.send(()).unwrap()));
+            assert!(matches!(plan(pool, &mut state), Dispatch::Nothing), "{name}: left to the woken worker");
+            assert_eq!((2, 1), (state.workers, state.idle.len()), "{name}: (workers, idle workers)");
+            unlock_and_send(state, [first]);
+            rx.recv_timeout(Duration::from_secs(5)).expect("the second task runs");
+        }
+    }
+
+    /// Measures how many workers bursts of short tasks on busy cores start
+    /// on a pool of the command pool's shape (not a check: the numbers depend
+    /// on the machine). Run it with
+    /// `cargo test -p cabby-server --lib node::tasks::tests::bursts_on_busy_cores -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn bursts_on_busy_cores() {
+        cabby_core::utils::contention::print_median_on_busy_cores(|| {
             let pool = leaked(Pool::new("test-busy-cores", DEFAULT_COMMAND_CONCURRENCY, MAX_BLOCKED));
-            contention::bursts(|task| submit(pool, task));
+            cabby_core::utils::contention::bursts(|task| submit(pool, task));
             let workers = lock(pool).workers;
             // No seat left: the idle workers retire once woken.
             pool.max.store(0, Ordering::Relaxed);
-            let wakeups = lock(pool).idle.wake_all();
-            wakeups.into_iter().for_each(cabby_core::utils::Wakeup::send);
+            let mut state = lock(pool);
+            let wakeups = state.idle.wake_all();
+            unlock_and_send(state, wakeups);
             workers
         });
     }

@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use super::{IdleWorkers, Wakeup, blocking};
+use super::{IdleWorkers, Wake, Wakeup, blocking, unlock_and_send};
 use crate::log_error;
 use crate::logger::Logger;
 
@@ -203,15 +203,38 @@ pub struct GoPool {
 
 /// What a scheduling attempt did with the task.
 enum Placement {
-    /// Queued for a woken worker (unparked with the wakeup once the lock is
-    /// released), or buffered.
-    Done(Wakeup),
-    /// Queued, with a new worker counted in `State::workers`: start it.
-    Spawn,
+    /// Queued: [`finish`](Placed::finish) it once the lock is released.
+    Placed(Placed),
     /// Not queued: the queue is full of tasks whose workers could not start.
     /// A new worker is counted for them: start it, then place the task again.
     SpawnFirst(Task),
     Full(Task),
+}
+
+/// A task queued by [`GoPool::place`], and what is left to do once the lock
+/// is released.
+enum Placed {
+    /// Nothing: a worker woken before comes for it, or it is buffered for a
+    /// busy worker.
+    Queued,
+    /// Send the worker woken for it its wakeup.
+    Woken(Wakeup),
+    /// Start the new worker counted in `State::workers` for it.
+    Spawn,
+}
+
+impl Placed {
+    /// Releases the lock, then wakes or starts the worker for the task.
+    fn finish(self, shared: &Arc<Shared>, st: MutexGuard<'_, State>) {
+        match self {
+            Placed::Queued => drop(st),
+            Placed::Woken(wakeup) => unlock_and_send(st, [wakeup]),
+            Placed::Spawn => {
+                drop(st);
+                start_new_worker(shared);
+            }
+        }
+    }
 }
 
 impl GoPool {
@@ -359,14 +382,8 @@ impl GoPool {
             // The longest wait for room: a worker that could not be started
             // is tried again after `SPAWN_RETRY`.
             let retry = match self.place(&mut st, task) {
-                Placement::Done(wakeup) => {
-                    drop(st);
-                    wakeup.send();
-                    return Ok(());
-                }
-                Placement::Spawn => {
-                    drop(st);
-                    start_new_worker(&self.shared);
+                Placement::Placed(placed) => {
+                    placed.finish(&self.shared, st);
                     return Ok(());
                 }
                 Placement::SpawnFirst(t) => {
@@ -411,14 +428,8 @@ impl GoPool {
         let mut st = lock(&self.shared.state);
         loop {
             match self.place(&mut st, task) {
-                Placement::Done(wakeup) => {
-                    drop(st);
-                    wakeup.send();
-                    return Ok(());
-                }
-                Placement::Spawn => {
-                    drop(st);
-                    start_new_worker(&self.shared);
+                Placement::Placed(placed) => {
+                    placed.finish(&self.shared, st);
                     return Ok(());
                 }
                 Placement::SpawnFirst(t) => {
@@ -436,10 +447,15 @@ impl GoPool {
     }
 
     fn place(&self, st: &mut State, task: Task) -> Placement {
-        if let Some(wakeup) = st.idle.wake_for(st.queue.len() + 1) {
+        let placed = match st.idle.wake_for(st.queue.len() + 1) {
+            Wake::Covered => Some(Placed::Queued),
+            Wake::Woken(wakeup) => Some(Placed::Woken(wakeup)),
+            Wake::NoneIdle => None,
+        };
+        if let Some(placed) = placed {
             // A woken worker takes the task once the lock is released.
             st.queue.push_back(task);
-            return Placement::Done(wakeup);
+            return Placement::Placed(placed);
         }
         if st.workers < self.shared.size {
             // Without failed starts, the queue holds at most the tasks of
@@ -453,11 +469,11 @@ impl GoPool {
             // Keep FIFO order: the new worker starts from the front of the
             // queue (and the task stays there if no worker can be started).
             st.queue.push_back(task);
-            return Placement::Spawn;
+            return Placement::Placed(Placed::Spawn);
         }
         if st.queue.len() < self.shared.queue_cap {
             st.queue.push_back(task);
-            return Placement::Done(Wakeup::default());
+            return Placement::Placed(Placed::Queued);
         }
         Placement::Full(task)
     }
@@ -474,8 +490,7 @@ impl Drop for GoPool {
         let mut st = lock(&self.shared.state);
         st.closed = true;
         let wakeups = st.idle.wake_all();
-        drop(st);
-        wakeups.into_iter().for_each(Wakeup::send);
+        unlock_and_send(st, wakeups);
         self.shared.space.notify_all();
     }
 }
@@ -702,15 +717,49 @@ mod tests {
         }
     }
 
-    /// Bursts of short tasks while every core is busy start few workers: a
-    /// task scheduled while a worker woken for an earlier one waits to be
-    /// scheduled starts no thread when that worker still comes for it.
+    /// A pool with `n` idle workers.
+    fn idle_pool(n: usize) -> GoPool {
+        let pool = GoPool::new("t", 4);
+        burst(&pool, n);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&pool.shared.state).idle.len() < n {
+            assert!(Instant::now() < deadline, "{n} idle workers");
+            std::thread::yield_now();
+        }
+        pool
+    }
+
+    /// A task scheduled while the worker woken for an earlier one has not
+    /// had the lock yet, that earlier task taken by a busy worker, is left to
+    /// the woken worker: the other idle worker stays idle and no worker
+    /// starts. Before, the task woke the other idle worker (or, with none
+    /// left, started one).
     #[test]
-    fn bursts_on_busy_cores_start_few_workers() {
-        use crate::utils::contention;
-        contention::assert_few_workers_on_busy_cores(|| {
-            let pool = GoPool::with_idle_timeout("t", 64, Duration::from_secs(5));
-            contention::bursts(|task| pool.schedule(task));
+    fn a_task_scheduled_while_a_woken_worker_comes_wakes_no_other() {
+        let pool = idle_pool(2);
+        let (tx, rx) = mpsc::channel();
+        let mut st = lock(&pool.shared.state);
+        let Placement::Placed(first @ Placed::Woken(_)) = pool.place(&mut st, Box::new(|| {})) else {
+            panic!("an idle worker is woken for the first task");
+        };
+        // A busy worker takes the first task.
+        drop(st.queue.pop_front());
+        let second = pool.place(&mut st, Box::new(move || tx.send(()).unwrap()));
+        assert!(matches!(second, Placement::Placed(Placed::Queued)), "left to the woken worker");
+        assert_eq!((2, 1), (st.workers, st.idle.len()), "(workers, idle workers)");
+        first.finish(&pool.shared, st);
+        rx.recv_timeout(Duration::from_secs(5)).expect("the second task runs");
+    }
+
+    /// Measures how many workers bursts of short tasks on busy cores start
+    /// (not a check: the numbers depend on the machine). Run it with
+    /// `cargo test -p cabby-core --lib gopool::tests::bursts_on_busy_cores -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn bursts_on_busy_cores() {
+        crate::utils::contention::print_median_on_busy_cores(|| {
+            let pool = GoPool::new("t", 64);
+            crate::utils::contention::bursts(|task| pool.schedule(task));
             lock(&pool.shared.state).workers
         });
     }
@@ -776,18 +825,13 @@ mod tests {
     /// woke) and exits, as the pool's other workers do.
     #[test]
     fn a_worker_woken_as_the_pool_is_dropped_runs_its_task_and_exits() {
-        let pool = GoPool::new("t", 4);
+        let pool = idle_pool(2);
         let shared = Arc::clone(&pool.shared);
-        burst(&pool, 2);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while lock(&shared.state).idle.len() < 2 {
-            assert!(Instant::now() < deadline, "two idle workers");
-            std::thread::yield_now();
-        }
         let (tx, rx) = mpsc::channel();
-        let wakeup = match pool.place(&mut lock(&shared.state), Box::new(move || tx.send(()).unwrap())) {
-            Placement::Done(wakeup) => wakeup,
-            _ => panic!("an idle worker takes the task"),
+        let Placement::Placed(Placed::Woken(wakeup)) =
+            pool.place(&mut lock(&shared.state), Box::new(move || tx.send(()).unwrap()))
+        else {
+            panic!("an idle worker takes the task");
         };
         drop(pool);
         wakeup.send();
