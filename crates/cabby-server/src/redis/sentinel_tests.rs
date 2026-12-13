@@ -361,6 +361,13 @@ impl Fake {
         }
     }
 
+    /// Writes `resp` to every open connection, as pushes Redis sends.
+    pub(crate) fn push_all(&self, resp: &str) {
+        for socket in self.seen.sockets.lock().unwrap().values_mut() {
+            let _ = std::io::Write::write_all(socket, resp.as_bytes());
+        }
+    }
+
     /// The connections accepted so far.
     pub(crate) fn connections(&self) -> usize {
         self.seen.connections.load(Ordering::SeqCst)

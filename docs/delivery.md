@@ -142,12 +142,12 @@ With a shared history, the server then reads the dropped messages back: the stre
 position whose channel the drops came on (for PostgreSQL, the streams of that shard; for the
 internal or commands channel, every stream) hold the messages arriving meanwhile and are read from
 their position. Drops that keep coming are read together: at most one such catch-up starts each
-second, and a stream is read once per catch-up. Each read waits until the messages received before
-it were delivered, so a stream's messages reach clients in offset order, each once, while the
-history still holds the dropped ones. Messages the history no longer holds (raise `--history_limit`
-or `--history_ttl`) and messages of streams without a known position are lost, as after an outage.
-Each catch-up logs one line,
-`delivered the pub/sub messages dropped while the node was not keeping up`.
+second, and a stream is read once per catch-up. A stream's messages reach clients in offset order,
+each once, while the history still holds the dropped ones; when it no longer holds them all, the
+read waits until the messages received by then were delivered, so the rest still reach clients in
+offset order. Messages the history no longer holds (raise `--history_limit` or `--history_ttl`) and
+messages of streams without a known position are lost, as after an outage. Each catch-up logs one
+line, `delivered the pub/sub messages dropped while the node was not keeping up`.
 
 Without a shared history nothing is read back: messages beyond the 64 MiB are lost, and only the
 count and the warning tell of them. Subscription changes and the end of a connection are never

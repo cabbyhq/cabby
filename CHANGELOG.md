@@ -65,7 +65,8 @@ Differences from the AnyCable Go server are listed by ID in
   second. The subscriber then reads the streams whose channels they came on from the history,
   together, at most one such catch-up starting each second: while the history still holds the
   dropped messages, clients get every message once, in order; otherwise they get what is left, in
-  order.
+  order. The warning that a stream held too many messages while it was read is logged at most once
+  a second, with how many streams it counts.
 - Postgres pub/sub reads back from the history the messages it dropped because the server was not
   keeping up (for the streams of the shards they came on), and those of overflow rows that expired
   or could not be read, which now count in `postgres_dropped_total`; before, they were only

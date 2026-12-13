@@ -16,9 +16,9 @@
 //! share how many messages it received and handed over ([`Receiving`]),
 //! which its catch-up waits on ([`Backlog`]).
 //!
-//! Each push costs two atomic additions and a load on top of the channel's
-//! own work, and each message taken and handed over two atomic subtractions
-//! or additions; drops take a lock.
+//! Each push costs three atomic loads and two additions on top of the
+//! channel's own work, and each message taken and handed over an atomic
+//! subtraction and an addition; drops take a lock.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -142,19 +142,25 @@ pub(crate) enum Received<T> {
 
 /// How many messages a subscriber received and handed over, across its
 /// connections' queues.
+/// Each on a cache line of its own: the producer adds to one, the receiver
+/// to the other.
 #[derive(Debug, Default)]
 struct Counts {
-    received: AtomicU64,
-    handed: AtomicU64,
+    received: Padded<AtomicU64>,
+    handed: Padded<AtomicU64>,
 }
+
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Padded<T>(T);
 
 impl Backlog for Counts {
     fn received(&self) -> u64 {
-        self.received.load(Ordering::Acquire)
+        self.received.0.load(Ordering::Acquire)
     }
 
     fn handed(&self) -> u64 {
-        self.handed.load(Ordering::Acquire)
+        self.handed.0.load(Ordering::Acquire)
     }
 }
 
@@ -230,15 +236,15 @@ impl<T: Item> Inbox<T> {
         let state = &*self.state;
         let counts = &*state.counts;
         let size = item.size();
-        let received = counts.received.fetch_add(1, Ordering::AcqRel);
+        let received = counts.received.0.load(Ordering::Acquire);
         let queued =
-            usize::try_from(received.saturating_sub(counts.handed.load(Ordering::Acquire))).unwrap_or(usize::MAX);
-        let bytes = state.bytes.fetch_add(size, Ordering::Relaxed);
-        if state.limits.full(queued, bytes, size) {
-            self.unqueue(size);
+            usize::try_from(received.saturating_sub(counts.handed.0.load(Ordering::Acquire))).unwrap_or(usize::MAX);
+        if state.limits.full(queued, state.bytes.load(Ordering::Relaxed), size) {
             self.lose(item.channel());
             return false;
         }
+        counts.received.0.fetch_add(1, Ordering::AcqRel);
+        state.bytes.fetch_add(size, Ordering::Relaxed);
         if self.tx.send(Slot::Message(item, size)).is_err() {
             self.unqueue(size);
         }
@@ -246,7 +252,7 @@ impl<T: Item> Inbox<T> {
     }
 
     fn unqueue(&self, size: usize) {
-        self.state.counts.received.fetch_sub(1, Ordering::AcqRel);
+        self.state.counts.received.0.fetch_sub(1, Ordering::AcqRel);
         self.state.bytes.fetch_sub(size, Ordering::Relaxed);
     }
 
@@ -295,7 +301,8 @@ impl<T> Outbox<T> {
             return;
         }
         self.taken -= n;
-        self.state.counts.handed.fetch_add(n, Ordering::AcqRel);
+        self.state.counts.handed.0.fetch_add(n, Ordering::AcqRel);
+        self.warned.flush(false);
     }
 
     fn take(&mut self, slot: Slot<T>) -> Received<T> {
@@ -330,6 +337,7 @@ impl<T> Drop for Outbox<T> {
             }
         }
         self.handed(self.taken);
+        self.warned.flush(true);
     }
 }
 
@@ -345,7 +353,14 @@ struct Warned {
 impl Warned {
     fn note(&mut self, dropped: u64) {
         self.unlogged += dropped;
-        if self.at.is_some_and(|at| at.elapsed() < WARN_EVERY) {
+        self.flush(false);
+    }
+
+    /// Logs the drops not logged yet, when a line is due (or `now`): those
+    /// within a second of the last line are logged with the next message
+    /// handed over after it, or when the queue goes away.
+    fn flush(&mut self, now: bool) {
+        if self.unlogged == 0 || (!now && self.at.is_some_and(|at| at.elapsed() < WARN_EVERY)) {
             return;
         }
         let source = self.source;
@@ -437,6 +452,26 @@ mod tests {
         assert!(inbox.push(msg(1)), "nobody to receive it: let go of");
         let backlog = receiving.backlog();
         assert_eq!((0, 0), (backlog.received(), backlog.handed()));
+    }
+
+    /// Drops within a second of the last warning are not lost to the log:
+    /// they are logged with a message handed over once a line is due (or
+    /// when the queue goes away).
+    #[test]
+    fn drops_within_a_second_are_logged_later() {
+        let (_, inbox, mut outbox) = queue(Limits::of(1, BYTES));
+        for _ in 0..2 {
+            assert!(inbox.push(msg(1)));
+            assert!(!inbox.push(msg(2)));
+            taken(&mut outbox);
+            outbox.handed(1);
+        }
+        assert_eq!(1, outbox.warned.unlogged, "the second drop waits for its line");
+        assert!(inbox.push(msg(3)));
+        taken(&mut outbox);
+        outbox.warned.at = outbox.warned.at.map(|at| at - WARN_EVERY);
+        outbox.handed(1);
+        assert_eq!(0, outbox.warned.unlogged, "logged with the next message");
     }
 
     /// The bytes queued are bounded too; a message larger than the bound
