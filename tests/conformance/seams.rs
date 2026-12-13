@@ -219,7 +219,10 @@ fn limits_bound_sse_batches_and_deep_pings() {
         // during a repeat may spare it the overrun: 200.
         let statuses: &[u16] = if exact { &[429] } else { &[429, 200] };
         assert!(statuses.contains(&response.status), "status {}", response.status);
-        let events = sse_events(&mut response);
+        // A 429 response ends after its events; a 200 one is a live stream
+        // that does not end (its pings keep it going), so it is let go unread.
+        let events = if response.status == 429 { sse_events(&mut response) } else { Vec::new() };
+        drop(response);
         let mut client = cable_client(&sut);
         for _ in 0..BURST + 3 * BURST {
             client.send_raw(&deep_ping);
