@@ -43,15 +43,19 @@ Differences from the AnyCable Go server are listed by ID in
   other worker was idle, so peak thread counts rose during broadcast fan-out on a capped CPU. A
   woken worker is also unparked once the pool's lock is released, so it no longer wakes up only to
   wait for that lock.
-- The Disconnect calls the shutdown makes for the sessions left now end their wait at the shutdown
-  timeout or a second signal (D-230), also a call that does not return or waits for a free RPC slot
-  (`--rpc_concurrency`): the shutdown goes on to its next steps, and that call and the ones after
-  it are reported as not made (`had no time to invoke Disconnect calls: ~<n>`). Before, such a
-  call held the shutdown past its timeout, and a second signal did not end it.
+- The shutdown now stops waiting for the Disconnect calls still queued in the rate-limited
+  disconnect queue (including that of a session a worker holds for its rate tick) at the shutdown
+  timeout or a second signal (D-230), also while one of them does not return or waits for a free
+  RPC slot (`--rpc_concurrency`): it goes on to its next steps, the calls after that one are not
+  made, and the calls not made, that one included, are reported (`had no time to invoke Disconnect
+  calls: ~<n>`). Before, such a call held the shutdown past its timeout, and a second signal did
+  not end it.
 - The shutdown's drain step (`--shutdown_delay` and `--shutdown_drain_window`) now fails when a
-  second signal or the shutdown timeout cuts it short, or when the window ends with closed
-  sessions left to detach, and `Node::drain` returns whether it finished; the steps after it still
-  run. Before, the step returned `Ok` however it ended.
+  second signal or the shutdown timeout cuts the delay or the drain short; the steps after it still
+  run. A drain cut short logs `WRN drain cut short with sessions left to close or detach` with the
+  sessions not closed yet, the closed ones left to detach and the calls in progress, instead of
+  `drain window over with closed sessions left to detach` (D-201), and `Node::drain` returns how
+  the drain ended. Before, the step returned `Ok` however it ended.
 
 ## [0.7.1] - 2026-12-13
 

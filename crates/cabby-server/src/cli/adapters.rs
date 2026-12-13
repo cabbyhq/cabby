@@ -708,6 +708,7 @@ mod tests {
         }
 
         let res = done.recv_timeout(Duration::from_secs(5));
+        assert!(started.try_recv().is_err(), "the queued call never had a slot");
         release.add_permits(2);
         assert_eq!(Ok(Err(NodeError("had no time to invoke Disconnect calls: ~1".into()))), res);
         assert!(holder.join().expect("the other call").is_ok());

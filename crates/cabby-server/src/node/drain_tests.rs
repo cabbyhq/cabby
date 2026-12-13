@@ -14,7 +14,7 @@ use super::{
 };
 use cabby_core::common::{CommandResult, ConnectResult, ControllerError, Outcome, SessionEnv};
 
-use crate::node::DisconnectReason;
+use crate::node::{DisconnectReason, Drained};
 use crate::rpc::Context;
 
 const WINDOW: Duration = Duration::from_secs(2);
@@ -48,13 +48,13 @@ impl Connection for Written {
 }
 
 /// When each session was seen closed, from `start`, looking every [`TICK`]
-/// until `drain` resolves (`None` for one still open then); and what the
-/// drain returned, whether it finished.
+/// until `drain` resolves (`None` for one still open then); and how the
+/// drain ended.
 async fn close_times(
     sessions: &[Arc<Session>],
     start: Instant,
-    drain: impl std::future::Future<Output = bool>,
-) -> (Vec<Option<Duration>>, bool) {
+    drain: impl std::future::Future<Output = Drained>,
+) -> (Vec<Option<Duration>>, Drained) {
     let mut seen = vec![None; sessions.len()];
     tokio::pin!(drain);
     let mut finished = None;
@@ -94,9 +94,9 @@ async fn sessions_close_at_random_times_within_the_window() {
     sessions.push(f.session_over("written", written.clone(), Vec::new()));
     let start = Instant::now();
 
-    let (times, finished) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
+    let (times, drained) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
 
-    assert!(finished, "every session was closed and detached");
+    assert_eq!(Drained::Finished, drained, "every session was closed and detached");
     assert!(start.elapsed() <= WINDOW, "the drain took {:?}", start.elapsed());
     let times: Vec<Duration> = times.into_iter().map(|t| t.expect("every session is closed")).collect();
     assert!(times.iter().all(|t| *t <= WINDOW), "{times:?}");
@@ -127,7 +127,7 @@ async fn disconnect_calls_skip_the_rate_limited_queue() {
     let start = Instant::now();
     let ctx = Context::default().with_timeout(WINDOW * 2);
 
-    assert!(f.node.drain(WINDOW, &ctx).await, "the drain finished");
+    assert_eq!(Drained::Finished, f.node.drain(WINDOW, &ctx).await);
     assert!(start.elapsed() <= WINDOW);
     f.node.shutdown(&ctx).expect("the shutdown");
 
@@ -193,9 +193,9 @@ async fn sessions_close_on_schedule_whatever_disconnect_takes() {
     sessions.iter().for_each(|s| s.mark_disconnectable(true));
     let start = Instant::now();
 
-    let (times, finished) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
+    let (times, drained) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
 
-    assert!(!finished, "sessions are left to detach");
+    assert!(matches!(drained, Drained::WindowOver { left: 1.., .. }), "sessions are left to detach: {drained:?}");
     let slack = Duration::from_millis(500);
     assert!(start.elapsed() < WINDOW + slack, "the drain took {:?}", start.elapsed());
     let late: Vec<_> = times.iter().filter(|t| t.is_none_or(|t| t > WINDOW + slack)).collect();
@@ -218,7 +218,8 @@ async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
     let f = Fixture::with_config_and_controller(config, controller.clone());
     sessions(&f, N).iter().for_each(|s| s.mark_disconnectable(true));
 
-    assert!(!f.node.drain(Duration::from_millis(300), &Context::default()).await, "sessions are left");
+    let drained = f.node.drain(Duration::from_millis(300), &Context::default()).await;
+    assert!(matches!(drained, Drained::WindowOver { left: 1.., .. }), "sessions are left: {drained:?}");
     let late = f.session("late");
     late.mark_disconnectable(true);
     let before = controller.calls().len();
@@ -259,7 +260,7 @@ async fn a_session_closed_before_its_time_counts_nothing_more() {
     let sessions = sessions(&f, 2);
     sessions[0].disconnect("bye", super::CLOSE_NORMAL_CLOSURE);
 
-    assert!(f.node.drain(WINDOW, &Context::default()).await);
+    assert_eq!(Drained::Finished, f.node.drain(WINDOW, &Context::default()).await);
 
     assert!(sessions[1].is_closed());
     assert_eq!((1, 0), restarts(&f));
@@ -267,7 +268,7 @@ async fn a_session_closed_before_its_time_counts_nothing_more() {
 
 /// The drain stops when its context ends (the shutdown timeout, or a second
 /// signal): the sessions due later stay connected, for the node's shutdown,
-/// and the drain returns then, not finished.
+/// and the drain returns then, cut short with the sessions it did not close.
 #[tokio::test(start_paused = true)]
 async fn the_drain_stops_when_its_context_ends() {
     const N: usize = 100;
@@ -276,11 +277,11 @@ async fn the_drain_stops_when_its_context_ends() {
     let start = Instant::now();
     let ctx = Context::default().with_timeout(WINDOW / 2);
 
-    let (times, finished) = close_times(&sessions, start, f.node.drain(WINDOW, &ctx)).await;
+    let (times, drained) = close_times(&sessions, start, f.node.drain(WINDOW, &ctx)).await;
 
-    assert!(!finished);
     assert_eq!(WINDOW / 2, start.elapsed());
     let closed = times.iter().flatten().count();
+    assert!(matches!(drained, Drained::Cut { open, .. } if open == N - closed), "{drained:?}, {closed} closed");
     assert!((1..N).contains(&closed), "{closed} of {N} closed in the first half of the window");
     assert!(times.iter().flatten().all(|t| *t <= WINDOW / 2), "{times:?}");
     assert_eq!(closed as u64, restarts(&f).0);
@@ -288,7 +289,7 @@ async fn the_drain_stops_when_its_context_ends() {
     let cancelled = Context::default();
     cancelled.cancel.cancel();
     let open = sessions.iter().filter(|s| !s.is_closed()).count();
-    assert!(!f.node.drain(WINDOW, &cancelled).await);
+    assert!(matches!(f.node.drain(WINDOW, &cancelled).await, Drained::Cut { .. }));
     assert_eq!(open, sessions.iter().filter(|s| !s.is_closed()).count(), "a cancelled drain closes nothing");
     assert_eq!(start + WINDOW / 2, Instant::now(), "and returns at once");
 }
@@ -298,6 +299,6 @@ async fn the_drain_stops_when_its_context_ends() {
 async fn a_drain_without_sessions_returns_at_once() {
     let f = Fixture::new();
     let start = Instant::now();
-    assert!(f.node.drain(WINDOW, &Context::default()).await);
+    assert_eq!(Drained::Finished, f.node.drain(WINDOW, &Context::default()).await);
     assert_eq!(start, Instant::now());
 }

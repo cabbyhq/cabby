@@ -82,7 +82,7 @@ pub use tasks::{
 };
 
 pub use activation::ACTIVATION_TIMEOUT;
-pub use app::{AuthOption, Clock, Node, NodeOption, NullController, SystemClock, Ticker, Timer};
+pub use app::{AuthOption, Clock, Drained, Node, NodeOption, NullController, SystemClock, Ticker, Timer};
 pub(crate) use app::{JoiningPusherSocket, Refusal, joining_pusher_socket};
 
 /// A node operation failed (Go `error`), compared by message.
