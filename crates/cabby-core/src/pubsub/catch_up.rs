@@ -134,8 +134,9 @@ const RETRY_MAX: Duration = Duration::from_secs(2);
 /// hand over what it had received ([`Backlog`]).
 const BACKLOG_WAIT_FIRST: Duration = Duration::from_millis(1);
 const BACKLOG_WAIT_MAX: Duration = Duration::from_millis(20);
-/// The warning for streams holding too many messages is logged at most this
-/// often (it counts them).
+/// The warning for holds let go of because they held too many messages is
+/// logged at most this often (it counts them), and with the line of each
+/// catch-up that had any.
 const HOLD_WARN_EVERY: Duration = Duration::from_secs(1);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -452,6 +453,14 @@ impl LeftOut {
     }
 }
 
+/// Holds let go of because they held too many messages.
+#[derive(Default)]
+struct Overflowed {
+    releases: LeftOut,
+    /// The stream of the last one, for the log.
+    stream: Box<str>,
+}
+
 #[derive(Default)]
 struct Queue {
     reads: VecDeque<Read>,
@@ -525,9 +534,9 @@ struct Shared {
     /// Lost and not restored since.
     down: AtomicBool,
     rounds: AtomicU64,
-    /// Streams that held too many messages (logged at most every
-    /// [`HOLD_WARN_EVERY`]).
-    overflowed: Mutex<LeftOut>,
+    /// Holds let go of because they held too many messages (logged at most
+    /// every [`HOLD_WARN_EVERY`], and with the next catch-up's line).
+    overflowed: Mutex<Overflowed>,
     /// [`CATCH_UP_DEADLINE`], [`SEED_DELAY`] and [`DROP_ROUND_SPACING`]
     /// (shorter in tests).
     deadline: Duration,
@@ -782,15 +791,7 @@ impl Handler for CatchUp {
                 hold.held.push(msg.clone());
                 return;
             }
-            let overflowed = {
-                let mut overflowed = lock(&shared.overflowed);
-                overflowed.count += 1;
-                overflowed.unlogged(HOLD_WARN_EVERY)
-            };
-            if let Some(streams) = overflowed {
-                log_warn!(shared.log, "too many live messages held while reading missed ones; delivering them without the missed messages",
-                    "stream" => &msg.stream, "held" => HOLD_LIMIT, "streams" => streams);
-            }
+            shared.warn_overflowed(Some(&msg.stream), HOLD_WARN_EVERY);
             let held = st.hold.take().map(|h| h.held).unwrap_or_default();
             shared.hand_over(&mut st, held);
         }
@@ -1326,6 +1327,26 @@ impl Shared {
             log_error!(self.log, lines.failed,
                 "streams" => r.failed.count, "stream" => r.failed.example(), "error" => r.error.clone().unwrap_or_default());
         }
+        self.warn_overflowed(None, Duration::ZERO);
+    }
+
+    /// Counts a hold let go of on `stream` (if any), and logs those not
+    /// logged yet when the last line is at least `every` old.
+    fn warn_overflowed(&self, stream: Option<&str>, every: Duration) {
+        let due = {
+            let mut overflowed = lock(&self.overflowed);
+            if let Some(stream) = stream {
+                overflowed.releases.count += 1;
+                if *overflowed.stream != *stream {
+                    overflowed.stream = stream.into();
+                }
+            }
+            overflowed.releases.unlogged(every).map(|n| (n, overflowed.stream.clone()))
+        };
+        if let Some((releases, stream)) = due {
+            log_warn!(self.log, "too many live messages held while reading missed ones; delivering them without the missed messages",
+                "stream" => &*stream, "held" => HOLD_LIMIT, "releases" => releases);
+        }
     }
 
     /// Stops the readers and hands every held message over.
@@ -1353,6 +1374,7 @@ impl Shared {
                 self.hand_over(&mut st, hold.held);
             }
         }
+        self.warn_overflowed(None, Duration::ZERO);
     }
 }
 
@@ -1756,9 +1778,13 @@ mod tests {
         }
 
         fn with(history_limit: usize, deadline: Duration) -> Self {
+            Self::logging(history_limit, deadline, Logger::default())
+        }
+
+        fn logging(history_limit: usize, deadline: Duration, log: Logger) -> Self {
             let broker = SharedBroker::new(history_limit);
             let node = Arc::new(Node { broker: Some(broker.clone()), handed: Mutex::default() });
-            let catch_up = CatchUp::with_timing(node.clone(), Logger::default(), deadline, SEED_DELAY_IN_TESTS);
+            let catch_up = CatchUp::with_timing(node.clone(), log, deadline, SEED_DELAY_IN_TESTS);
             catch_up.start();
             assert!(catch_up.is_enabled());
             Self { broker, node, catch_up, gated: None }
@@ -2352,6 +2378,41 @@ mod tests {
         f.broker.unblock("s");
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(HOLD_LIMIT + 2, f.handed("s").len(), "the read delivers nothing more");
+    }
+
+    /// The holds let go of within a second of a warning are counted in a
+    /// later one, at the latest with the catch-up's line.
+    #[test]
+    fn holds_let_go_of_within_a_second_are_logged_later() {
+        crate::logger::captured::install();
+        let log = Logger::root().with("test", "holds-let-go-of");
+        let f = Fixture::logging(100, CATCH_UP_DEADLINE, log);
+        for stream in ["s", "t"] {
+            f.subscribe(stream);
+            f.live(stream, "0");
+            f.broker.block(stream);
+        }
+        f.catch_up.lost();
+        f.restore();
+        wait_until("the reads start", || f.broker.reads_of("s") > 0 && f.broker.reads_of("t") > 0);
+        for stream in ["s", "t"] {
+            for n in 0..=HOLD_LIMIT {
+                f.live(stream, &n.to_string());
+            }
+        }
+        let warnings = || {
+            crate::logger::captured::records(|r| {
+                r.attrs.first().is_some_and(|a| a == "test=holds-let-go-of") && r.level == crate::logger::Level::Warn
+            })
+        };
+        f.broker.unblock("s");
+        f.broker.unblock("t");
+        wait_until("both are logged", || {
+            warnings().iter().filter(|r| r.attrs.iter().any(|a| a == "releases=1")).count() == 2
+        });
+        let last = warnings().pop().expect("a warning");
+        assert!(last.msg.starts_with("too many live messages held"), "{last:?}");
+        assert!(last.attrs.iter().any(|a| a == "stream=t"), "{last:?}");
     }
 
     #[test]

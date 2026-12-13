@@ -174,6 +174,8 @@ struct Shared {
     rx: Mutex<Option<UnboundedReceiver<String>>>,
     stop: CancellationToken,
     finished: Signal,
+    /// What the connections' queues share (D-229).
+    receiving: inbox::Receiving,
 }
 
 type Fatal = Box<dyn Fn(String) + Send + Sync>;
@@ -181,7 +183,9 @@ type Fatal = Box<dyn Fn(String) + Send + Sync>;
 impl Subscriptions {
     pub(crate) fn new(settings: Settings) -> Self {
         let (tx, rx) = unbounded_channel();
+        let receiving = inbox::Receiving::new(settings.log.clone(), "Redis pub/sub");
         let shared = Arc::new(Shared {
+            receiving,
             settings,
             desired: Mutex::new(HashSet::new()),
             live: AtomicBool::new(false),
@@ -228,11 +232,10 @@ impl Subscriptions {
     fn start_with(&self, spec: ConnectSpec, sink: Arc<dyn Sink>, on_fatal: Fatal, retry: fn(u32) -> Duration) {
         let Some(rx) = self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         let shared = Arc::clone(&self.shared);
-        let receiving = inbox::Receiving::new(shared.settings.log.clone(), "Redis pub/sub");
         if let Some(c) = &shared.settings.catch_up {
-            c.set_backlog(receiving.backlog());
+            c.set_backlog(shared.receiving.backlog());
         }
-        let engine = Engine { shared, spec, sink, receiving, on_fatal, rx, attempt: 0, early: None, checks: 0, retry };
+        let engine = Engine { shared, spec, sink, on_fatal, rx, attempt: 0, early: None, checks: 0, retry };
         connect::runtime().spawn(engine.run());
     }
 
@@ -322,8 +325,6 @@ struct Engine {
     shared: Arc<Shared>,
     spec: ConnectSpec,
     sink: Arc<dyn Sink>,
-    /// What the connections' queues share (D-229).
-    receiving: inbox::Receiving,
     on_fatal: Fatal,
     rx: UnboundedReceiver<String>,
     attempt: i64,
@@ -368,7 +369,7 @@ impl Engine {
             }
             // Bounded by bytes only when nothing reads dropped messages back.
             let reading_back = self.shared.settings.catch_up.as_ref().is_some_and(|c| c.is_enabled());
-            let (inbox, pushes) = self.receiving.queue(inbox::Limits::new(reading_back));
+            let (inbox, pushes) = self.shared.receiving.queue(inbox::Limits::new(reading_back));
             let push_sender = Pushes { inbox, sink: Arc::clone(&self.sink) };
             let conn = tokio::select! {
                 () = self.shared.stop.cancelled() => break,
@@ -1426,7 +1427,8 @@ mod tests {
             let offset = std::str::from_utf8(payload).unwrap().parse().unwrap();
             if let Some(pause) = self.2.as_ref().filter(|p| p.at == offset) {
                 pause.reached.set();
-                pause.go.wait(Duration::from_secs(10));
+                // Off the runtime's worker, so the connection keeps reading.
+                tokio::task::block_in_place(|| pause.go.wait(Duration::from_secs(10)));
             }
             cabby_core::pubsub::Handler::broadcast(self.0.catch_up.as_ref(), &self.0.live(offset));
         }
@@ -1484,10 +1486,16 @@ mod tests {
         let (sink, subscriptions, fake) = burst(Missed::keeping(LAST, 100), FIRST, Some(pause));
         let pause = sink.2.as_ref().expect("a pause");
         assert!(pause.reached.wait(Duration::from_secs(10)), "the engine takes the queue");
-        // Room for these now: they queue behind the drops. (Should some
-        // arrive once the engine goes on, the order holds all the same.)
+        // Room for these now: they queue behind the drops. The engine goes
+        // on once all of them are queued, so they are queued before the read
+        // ends (any queued after it would be handed over after it).
         fake.push_all(&pushes(FIRST + 1..=LAST));
-        std::thread::sleep(Duration::from_millis(200));
+        let backlog = subscriptions.shared.receiving.backlog();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while backlog.received() < LAST - 1 - DROPPED {
+            assert!(Instant::now() < deadline, "the second burst queued: {} received", backlog.received());
+            std::thread::sleep(Duration::from_millis(1));
+        }
         pause.go.set();
         sink.0.assert_in_order();
         subscriptions.shutdown(Duration::from_secs(5));
