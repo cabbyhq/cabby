@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::CliError;
 use super::session_options::secs;
-use crate::node::Node;
+use crate::node::{Drained, Node};
 use crate::rpc::Context;
 use crate::server::HttpServer;
 
@@ -27,9 +27,8 @@ pub(super) trait Target {
     /// of its handlers: health, and `/metrics`, HTTP broadcasts or the API
     /// when they share it).
     fn stop_accepting(&self);
-    /// Closes the sessions over `window`, until `ctx` ends; whether every
-    /// one was closed and detached in time.
-    fn drain(&self, window: Duration, ctx: &Context) -> impl Future<Output = bool> + Send;
+    /// Closes the sessions over `window`, until `ctx` ends; how it ended.
+    fn drain(&self, window: Duration, ctx: &Context) -> impl Future<Output = Drained> + Send;
 }
 
 /// `--shutdown_delay` and `--shutdown_drain_window` (0 or less: none).
@@ -45,29 +44,27 @@ impl Timeline {
     }
 
     /// Runs the timeline until the drain is over, or until `ctx` ends (a
-    /// second signal, or the shutdown timeout). Fails when `ctx` cut it
-    /// short, or the drain left sessions to the shutdown.
+    /// second signal, or the shutdown timeout). Fails when `ctx` cuts the
+    /// delay or the drain short; a window that ends with sessions left
+    /// hands them to the shutdown, as planned.
     pub(super) async fn run(self, target: &impl Target, ctx: &Context) -> Result<(), CliError> {
         target.stop_reporting_healthy();
         if ctx.until_done(tokio::time::sleep(self.delay)).await.is_none() {
-            return Err(cut_short(ctx));
+            return Err(CliError(DELAY_CUT_SHORT.into()));
         }
         if self.window.is_zero() {
             return Ok(());
         }
         target.stop_accepting();
-        if target.drain(self.window, ctx).await { Ok(()) } else { Err(cut_short(ctx)) }
+        match target.drain(self.window, ctx).await {
+            cut @ Drained::Cut { .. } => Err(CliError(cut.message().into())),
+            Drained::Finished | Drained::WindowOver { .. } => Ok(()),
+        }
     }
 }
 
-/// Why the timeline did not finish: `ctx` ended (`context canceled`, `context
-/// deadline exceeded`), or else the window did with sessions left.
-fn cut_short(ctx: &Context) -> CliError {
-    CliError(ctx.err().map_or_else(|| DRAIN_UNFINISHED.to_owned(), |e| e.to_string()))
-}
-
-/// The timeline's error when the window ends with sessions left to detach.
-const DRAIN_UNFINISHED: &str = "drain window over with closed sessions left to detach";
+/// The timeline's error when `ctx` ends during the delay.
+const DELAY_CUT_SHORT: &str = "shutdown delay cut short";
 
 /// The least time the delay and the drain window leave the shutdown steps
 /// after them: 20 % of `timeout`, and at least 5 s.
@@ -117,7 +114,7 @@ impl Target for Server {
         self.http.stop_accepting();
     }
 
-    fn drain(&self, window: Duration, ctx: &Context) -> impl Future<Output = bool> + Send {
+    fn drain(&self, window: Duration, ctx: &Context) -> impl Future<Output = Drained> + Send {
         self.node.drain(window, ctx)
     }
 }
@@ -162,22 +159,22 @@ mod tests {
             self.record("listener closed");
         }
 
-        async fn drain(&self, window: Duration, ctx: &Context) -> bool {
+        async fn drain(&self, window: Duration, ctx: &Context) -> Drained {
             self.record("drain");
-            let drained = ctx.until_done(tokio::time::sleep(window)).await.is_some();
+            let slept = ctx.until_done(tokio::time::sleep(window)).await;
             self.record("drained");
-            drained
+            slept.map_or(Drained::Cut { open: 1, left: 0, detaching: 0 }, |()| Drained::Finished)
         }
     }
 
-    /// A target whose drain leaves sessions to the shutdown.
+    /// A target whose drain window ends with sessions left to detach.
     struct LeavesSessions;
 
     impl Target for LeavesSessions {
         fn stop_reporting_healthy(&self) {}
         fn stop_accepting(&self) {}
-        async fn drain(&self, _: Duration, _: &Context) -> bool {
-            false
+        async fn drain(&self, _: Duration, _: &Context) -> Drained {
+            Drained::WindowOver { left: 1, detaching: 1 }
         }
     }
 
@@ -233,28 +230,28 @@ mod tests {
             cancel.cancel();
         });
         let cancelled = Timeline::new(10, 20).run(&target, &ctx).await;
-        assert_eq!(Err(CliError("context canceled".into())), cancelled);
+        assert_eq!(Err(CliError("shutdown delay cut short".into())), cancelled);
         assert_eq!(vec![("unhealthy", Duration::ZERO)], target.steps(start));
         assert_eq!(start + Duration::from_secs(3), Instant::now());
 
         let (target, start) = (Recorded::default(), Instant::now());
         let timed_out =
             Timeline::new(10, 20).run(&target, &Context::default().with_timeout(Duration::from_secs(4))).await;
-        assert_eq!(Err(CliError("context deadline exceeded".into())), timed_out);
+        assert_eq!(Err(CliError("shutdown delay cut short".into())), timed_out);
         assert_eq!(vec![("unhealthy", Duration::ZERO)], target.steps(start));
         assert_eq!(start + Duration::from_secs(4), Instant::now());
     }
 
-    /// A drain that the shutdown timeout ends, or that leaves sessions to
-    /// the shutdown, fails the step. Before, the step returned `Ok`.
+    /// A drain that the shutdown timeout cuts short fails the step. Before,
+    /// the step returned `Ok`. A window that ends with sessions left to
+    /// detach hands them to the shutdown: the step succeeds.
     #[tokio::test(start_paused = true)]
-    async fn a_drain_that_does_not_finish_fails_the_step() {
+    async fn a_drain_cut_short_fails_the_step() {
         let ctx = Context::default().with_timeout(Duration::from_secs(15));
         let timed_out = Timeline::new(10, 20).run(&Recorded::default(), &ctx).await;
-        assert_eq!(Err(CliError("context deadline exceeded".into())), timed_out);
+        assert_eq!(Err(CliError("drain cut short with sessions left to close or detach".into())), timed_out);
 
-        let left = Timeline::new(10, 20).run(&LeavesSessions, &signalled()).await;
-        assert_eq!(Err(CliError("drain window over with closed sessions left to detach".into())), left);
+        assert_eq!(Ok(()), Timeline::new(10, 20).run(&LeavesSessions, &signalled()).await);
     }
 
     /// Pins D-201: the delay plus the window may take the shutdown timeout less 20 % of
@@ -438,7 +435,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(get(served.addr, "/health").starts_with("HTTP/1.1 503 "), "unhealthy during the delay");
 
-        assert_eq!(Ok(()), timeline.join().unwrap(), "every session was closed and detached");
+        assert_eq!(Ok(()), timeline.join().unwrap(), "the drain was not cut short");
         let took = started.elapsed();
         // The delay and the window take 2 s; the rest is headroom for a busy machine.
         assert!(took >= Duration::from_secs(1) && took < Duration::from_secs(10), "the timeline took {took:?}");

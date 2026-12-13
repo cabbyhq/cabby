@@ -2295,11 +2295,15 @@ mod tests {
         runner.shutdown_ctx.set(cancelled);
 
         let steps = runner.shutdownables();
-        assert_eq!(Err(CliError("context canceled".into())), steps[0].shutdown());
+        assert_eq!(Err(CliError("shutdown delay cut short".into())), steps[0].shutdown());
         for step in &steps[1..] {
             let _ = step.shutdown();
         }
-        assert!(std::net::TcpStream::connect(("127.0.0.1", main)).is_err(), "the next steps ran");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect(("127.0.0.1", main)).is_ok() {
+            assert!(Instant::now() < deadline, "the next steps stop the server");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A server held while it starts and whose start then fails shuts down

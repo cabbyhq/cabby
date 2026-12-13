@@ -2,7 +2,7 @@
 //! `node/disconnector.go`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -277,31 +277,62 @@ impl DisconnectQueue {
         // for until `ctx` ends: a call that does not return, or waits for a
         // free RPC slot, holds the shutdown no longer than its deadline or a
         // second signal. The calls left then are not made.
-        let made = Arc::new(AtomicUsize::new(0));
-        let calls = InFlight::default();
-        let (entered, node, counted, call_ctx) = (calls.enter(), self.node.clone(), made.clone(), ctx.clone());
-        std::thread::Builder::new()
-            .name("cabby-disconnect".into())
-            .spawn(move || {
+        let remaining = Arc::new(Remaining {
+            node: self.node.clone(),
+            sessions,
+            made: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        });
+        if !context_done(ctx) {
+            let calls = InFlight::default();
+            let (entered, calling) = (calls.enter(), remaining.clone());
+            let thread = std::thread::Builder::new().name("cabby-disconnect".into()).spawn(move || {
                 let _entered = entered;
-                for session in &sessions {
-                    if context_done(&call_ctx) {
-                        return;
+                calling.make(|| calling.stop.load(Ordering::Relaxed));
+            });
+            match thread {
+                // The count is final once the thread is done (the wait
+                // synchronizes with it); else it is the calls made so far.
+                Ok(_) => {
+                    if !calls.wait_until_done(ctx) {
+                        remaining.stop.store(true, Ordering::Relaxed);
                     }
-                    disconnect_now(&node, session);
-                    counted.fetch_add(1, Ordering::AcqRel);
                 }
-            })
-            .map_err(|e| NodeError(format!("failed to invoke Disconnect calls: {e}")))?;
-        // Final once the thread is done; else the calls made so far.
-        calls.wait_until_done(ctx);
-        let actual = made.load(Ordering::Acquire);
+                // Without a thread of their own, the calls are made here, as
+                // long as `ctx` has not ended before the next one.
+                Err(_) => remaining.make(|| context_done(ctx)),
+            }
+        }
+        let actual = remaining.made.load(Ordering::Relaxed);
 
         log_info!(self.log, "disconnected sessions", "num" => actual);
         if actual == left {
             Ok(())
         } else {
             Err(NodeError(format!("had no time to invoke Disconnect calls: ~{}", left - actual)))
+        }
+    }
+}
+
+/// The Disconnect calls a shutdown makes for the sessions left, in order.
+struct Remaining {
+    node: Weak<Node>,
+    sessions: Vec<Arc<Session>>,
+    /// The calls made.
+    made: AtomicUsize,
+    /// Set when the shutdown stops waiting: no further call is made.
+    stop: AtomicBool,
+}
+
+impl Remaining {
+    /// Makes the calls one by one until `stopped` before one of them.
+    fn make(&self, stopped: impl Fn() -> bool) {
+        for session in &self.sessions {
+            if stopped() {
+                return;
+            }
+            disconnect_now(&self.node, session);
+            self.made.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -780,7 +811,7 @@ mod tests {
     fn deviation_d230_the_shutdown_stops_waiting_for_a_remaining_call_at_its_deadline() {
         let (queue, started, release) = queue_with_held_calls(&["a", "b"]);
         let begun = std::time::Instant::now();
-        let done = shut_down(&queue, Context::default().with_timeout(Duration::from_millis(100)));
+        let done = shut_down(&queue, Context::default().with_timeout(Duration::from_millis(500)));
         started.recv_timeout(Duration::from_secs(5)).expect("the first call started");
 
         let res = done.recv_timeout(Duration::from_secs(5));

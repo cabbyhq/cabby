@@ -590,6 +590,31 @@ fn nothing_to_remove(e: &BrokerError) -> bool {
     )
 }
 
+/// How [`Node::drain`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drained {
+    /// Every session it closed was closed and detached within the window.
+    Finished,
+    /// The window ended with `left` closed sessions not detached yet, and
+    /// `detaching` being detached: they are for the shutdown.
+    WindowOver { left: usize, detaching: usize },
+    /// Its context ended (a second signal, or the shutdown timeout) with
+    /// `open` sessions not closed yet, `left` closed and not detached yet,
+    /// and `detaching` being detached: they are for the shutdown.
+    Cut { open: usize, left: usize, detaching: usize },
+}
+
+impl Drained {
+    /// The text of the outcome, as the drain logs it when it did not finish.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Drained::Finished => "drain finished",
+            Drained::WindowOver { .. } => "drain window over with closed sessions left to detach",
+            Drained::Cut { .. } => "drain cut short with sessions left to close or detach",
+        }
+    }
+}
+
 /// The whole application: hub, broker, controller and disconnector (upstream
 /// `node.Node`).
 pub struct Node {
@@ -946,15 +971,15 @@ impl Node {
     /// through the rate-limited queue: the window spreads them. Sessions that
     /// connect meanwhile, those not detached in time and those left when `ctx`
     /// ends are for [`Node::shutdown`], which also waits for the drain's
-    /// detaching still in progress. Whether the drain finished: every
-    /// session closed and detached before the window and `ctx` ended.
-    pub async fn drain(&self, window: Duration, ctx: &Context) -> bool {
+    /// detaching still in progress. Returns how the drain ended, which it
+    /// logs when it did not finish.
+    pub async fn drain(&self, window: Duration, ctx: &Context) -> Drained {
         let start = tokio::time::Instant::now();
         let end = start + window;
         let mut schedule: Vec<_> =
             self.hub.sessions().iter().map(|s| (random_below(window), Arc::downgrade(s))).collect();
         if schedule.is_empty() {
-            return true;
+            return Drained::Finished;
         }
         schedule.sort_unstable_by_key(|(at, _)| *at);
         lock(&self.lifecycle).draining = true;
@@ -962,15 +987,18 @@ impl Node {
             "num" => schedule.len(), "window" => cabby_core::utils::go_duration(window));
 
         let (closed, mut to_detach) = tokio::sync::mpsc::unbounded_channel::<Arc<Session>>();
+        // The sessions it did not reach before `ctx` ended.
         let close = async move {
-            for (at, s) in schedule {
+            let total = schedule.len();
+            for (i, (at, s)) in schedule.into_iter().enumerate() {
                 if ctx.until_done(tokio::time::sleep_until(start + at)).await.is_none() {
-                    return;
+                    return total - i;
                 }
                 if let Some(s) = s.upgrade().filter(|s| s.close_for_restart()) {
                     let _ = closed.send(s);
                 }
             }
+            0
         };
         let workers = u32::try_from(self.config.shutdown_disconnect_pool_size).unwrap_or(0).max(1);
         let pool = Arc::new(tokio::sync::Semaphore::new(workers as usize));
@@ -988,7 +1016,7 @@ impl Node {
                 }));
             }
         };
-        tokio::join!(close, detach);
+        let (open, ()) = tokio::join!(close, detach);
         let left = {
             let mut left = lock(&self.drain_left);
             while let Ok(s) = to_detach.try_recv() {
@@ -998,16 +1026,25 @@ impl Node {
         };
 
         let acquired = ctx.until_done(tokio::time::timeout_at(end, pool.acquire_many(workers))).await;
-        let finished = matches!(acquired, Some(Ok(Ok(_))));
+        let (cut, all_detached) = (acquired.is_none(), matches!(acquired, Some(Ok(Ok(_)))));
         // The permits taken go back before the count of the detaching in progress.
         drop(acquired);
         let detaching = workers as usize - pool.available_permits();
-        let finished = finished && left == 0;
-        if !finished {
-            log_warn!(self.log, "drain window over with closed sessions left to detach",
-                "num" => left, "detaching" => detaching);
+        let drained = match (cut || open > 0, all_detached && left == 0) {
+            (true, _) => Drained::Cut { open, left, detaching },
+            (false, true) => Drained::Finished,
+            (false, false) => Drained::WindowOver { left, detaching },
+        };
+        match drained {
+            Drained::Finished => {}
+            Drained::WindowOver { left, detaching } => {
+                log_warn!(self.log, drained.message(), "num" => left, "detaching" => detaching);
+            }
+            Drained::Cut { open, left, detaching } => {
+                log_warn!(self.log, drained.message(), "open" => open, "num" => left, "detaching" => detaching);
+            }
         }
-        finished
+        drained
     }
 
     /// The node's logger (upstream unexported field `log`).

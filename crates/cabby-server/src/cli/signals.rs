@@ -232,7 +232,7 @@ mod tests {
     fn a_failed_step_leaves_the_next_ones_run() {
         let ran = Ran::default();
         let failed: Arc<dyn Shutdownable> =
-            Arc::new(super::super::adapters::ShutdownFn(|| Err(CliError("context canceled".into()))));
+            Arc::new(super::super::adapters::ShutdownFn(|| Err(CliError("shutdown delay cut short".into()))));
         let steps = vec![failed, step("next", &ran, false)];
         let harness = Harness::start(steps, ShutdownContext::new(Duration::from_secs(30)));
 
