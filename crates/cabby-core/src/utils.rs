@@ -18,7 +18,9 @@ pub use gopool::{
     GoPool, PoolInfo, SPAWN_RETRY, ScheduleTimeoutError, Task, WORKER_IDLE_TIMEOUT, WORKER_RESPAWN_THRESHOLD, WorkerId,
     all_pools,
 };
-pub use idle_workers::IdleWorkers;
+#[cfg(any(test, feature = "test-support"))]
+pub use idle_workers::contention;
+pub use idle_workers::{IdleWorkers, Wakeup};
 pub use localtime::LocalTime;
 pub use message_verifier::{MessageVerifier, VerifierError};
 pub use nanoid::{nanoid, try_nanoid};

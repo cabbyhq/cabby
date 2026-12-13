@@ -27,8 +27,10 @@
 //!   Cabby never does, so a burst starts parallel workers sooner.
 //! * A schedule wakes the worker that went idle last ([`IdleWorkers`]), and nothing is
 //!   signalled when no one waits. The other idle workers stay idle, so after a burst
-//!   they reach their idle timeout and exit while tasks keep coming.
-//!   Thread spawns happen outside the lock.
+//!   they reach their idle timeout and exit while tasks keep coming. A worker woken for
+//!   a task counts until it runs: a schedule meanwhile wakes or starts another only
+//!   when the queued tasks outnumber the woken workers. Wakeups and thread spawns
+//!   happen outside the lock.
 //! * After [`WORKER_RESPAWN_THRESHOLD`] tasks a worker hands over to a fresh thread
 //!   (new [`WorkerId`]) and exits, like upstream's goroutine restart; this releases
 //!   whatever per-thread state the tasks accumulated.
@@ -55,7 +57,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use super::{IdleWorkers, blocking};
+use super::{IdleWorkers, Wakeup, blocking};
 use crate::log_error;
 use crate::logger::Logger;
 
@@ -201,7 +203,9 @@ pub struct GoPool {
 
 /// What a scheduling attempt did with the task.
 enum Placement {
-    Done,
+    /// Queued for a woken worker (unparked with the wakeup once the lock is
+    /// released), or buffered.
+    Done(Wakeup),
     /// Queued, with a new worker counted in `State::workers`: start it.
     Spawn,
     /// Not queued: the queue is full of tasks whose workers could not start.
@@ -355,7 +359,11 @@ impl GoPool {
             // The longest wait for room: a worker that could not be started
             // is tried again after `SPAWN_RETRY`.
             let retry = match self.place(&mut st, task) {
-                Placement::Done => return Ok(()),
+                Placement::Done(wakeup) => {
+                    drop(st);
+                    wakeup.send();
+                    return Ok(());
+                }
                 Placement::Spawn => {
                     drop(st);
                     start_new_worker(&self.shared);
@@ -403,7 +411,11 @@ impl GoPool {
         let mut st = lock(&self.shared.state);
         loop {
             match self.place(&mut st, task) {
-                Placement::Done => return Ok(()),
+                Placement::Done(wakeup) => {
+                    drop(st);
+                    wakeup.send();
+                    return Ok(());
+                }
                 Placement::Spawn => {
                     drop(st);
                     start_new_worker(&self.shared);
@@ -424,10 +436,10 @@ impl GoPool {
     }
 
     fn place(&self, st: &mut State, task: Task) -> Placement {
-        if st.idle.wake_one() {
-            // The worker takes the task once the lock is released.
+        if let Some(wakeup) = st.idle.wake_for(st.queue.len() + 1) {
+            // A woken worker takes the task once the lock is released.
             st.queue.push_back(task);
-            return Placement::Done;
+            return Placement::Done(wakeup);
         }
         if st.workers < self.shared.size {
             // Without failed starts, the queue holds at most the tasks of
@@ -445,7 +457,7 @@ impl GoPool {
         }
         if st.queue.len() < self.shared.queue_cap {
             st.queue.push_back(task);
-            return Placement::Done;
+            return Placement::Done(Wakeup::default());
         }
         Placement::Full(task)
     }
@@ -461,8 +473,9 @@ impl Drop for GoPool {
     fn drop(&mut self) {
         let mut st = lock(&self.shared.state);
         st.closed = true;
-        st.idle.wake_all();
+        let wakeups = st.idle.wake_all();
         drop(st);
+        wakeups.into_iter().for_each(Wakeup::send);
         self.shared.space.notify_all();
     }
 }
@@ -689,6 +702,19 @@ mod tests {
         }
     }
 
+    /// Bursts of short tasks while every core is busy start few workers: a
+    /// task scheduled while a worker woken for an earlier one waits to be
+    /// scheduled starts no thread when that worker still comes for it.
+    #[test]
+    fn bursts_on_busy_cores_start_few_workers() {
+        use crate::utils::contention;
+        contention::assert_few_workers_on_busy_cores(|| {
+            let pool = GoPool::with_idle_timeout("t", 64, Duration::from_secs(5));
+            contention::bursts(|task| pool.schedule(task));
+            lock(&pool.shared.state).workers
+        });
+    }
+
     /// Tasks scheduled from several threads at once on a pool with idle
     /// workers each run once.
     #[test]
@@ -743,6 +769,31 @@ mod tests {
         release.send(()).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).expect("the queued task runs");
         wait_for_workers(&shared, 0, "busy workers");
+    }
+
+    /// A worker woken for a task as the pool is dropped, whose unpark is sent
+    /// only after the drop, runs the task (or leaves it to a worker the drop
+    /// woke) and exits, as the pool's other workers do.
+    #[test]
+    fn a_worker_woken_as_the_pool_is_dropped_runs_its_task_and_exits() {
+        let pool = GoPool::new("t", 4);
+        let shared = Arc::clone(&pool.shared);
+        burst(&pool, 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&shared.state).idle.len() < 2 {
+            assert!(Instant::now() < deadline, "two idle workers");
+            std::thread::yield_now();
+        }
+        let (tx, rx) = mpsc::channel();
+        let wakeup = match pool.place(&mut lock(&shared.state), Box::new(move || tx.send(()).unwrap())) {
+            Placement::Done(wakeup) => wakeup,
+            _ => panic!("an idle worker takes the task"),
+        };
+        drop(pool);
+        wakeup.send();
+        rx.recv_timeout(Duration::from_secs(5)).expect("the task runs");
+        wait_for_workers(&shared, 0, "workers");
+        assert_eq!(0, lock(&shared.state).idle.waking());
     }
 
     /// A pool of one worker, busy until `release` gets a message, with its

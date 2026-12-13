@@ -64,7 +64,9 @@
 //!
 //! Workers of both pools that stay idle for [`IDLE_TIMEOUT`] exit. A task goes
 //! to the worker that went idle last ([`IdleWorkers`]), so after a burst the
-//! other workers stay idle and exit while tasks keep coming.
+//! other workers stay idle and exit while tasks keep coming. A worker woken for
+//! a task counts until it runs: a task queued meanwhile starts a thread only
+//! when the queued tasks outnumber the workers woken and idle.
 
 use cabby_core::utils::IdleWorkers;
 use std::cell::Cell;
@@ -271,10 +273,16 @@ fn submit(pool: &'static Pool, task: Task) {
     dispatch(pool, state);
 }
 
-/// Hands queued tasks to idle workers, or starts a worker when there are more
-/// tasks than idle workers and a seat is free.
+/// Hands queued tasks to the workers woken for them and to idle workers, or
+/// starts a worker when there are more tasks than those and a seat is free.
 fn dispatch(pool: &'static Pool, mut state: MutexGuard<'_, State>) {
-    if state.tasks.is_empty() || state.idle.wake_one() {
+    let queued = state.tasks.len();
+    if queued == 0 {
+        return;
+    }
+    if let Some(wakeup) = state.idle.wake_for(queued) {
+        drop(state);
+        wakeup.send();
         return;
     }
     if state.workers >= pool.max.load(Ordering::Relaxed) {
@@ -304,11 +312,10 @@ fn worker(pool: &'static Pool) {
                 if state.workers > pool.max.load(Ordering::Relaxed) {
                     state.workers -= 1;
                     // This worker may have been woken for a queued task: hand
-                    // the wakeup on to another idle worker, or the task waits
-                    // for a busy one.
-                    if !state.tasks.is_empty() {
-                        state.idle.wake_one();
-                    }
+                    // the wakeup on to another idle worker (unless the workers
+                    // woken already come for the queued tasks), or the task
+                    // waits for a busy one.
+                    dispatch(pool, state);
                     return;
                 }
                 if let Some(task) = state.tasks.pop_front() {
@@ -404,6 +411,26 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    /// Bursts of short tasks while every core is busy start few workers: a
+    /// task submitted while a worker woken for an earlier one waits to be
+    /// scheduled starts no thread when that worker still comes for it. Before,
+    /// such a task started a thread whenever no other worker was idle, so
+    /// pools grew during bursts on a capped CPU.
+    #[test]
+    fn bursts_on_busy_cores_start_few_workers() {
+        use cabby_core::utils::contention;
+        contention::assert_few_workers_on_busy_cores(|| {
+            let pool = leaked(Pool::new("test-busy-cores", DEFAULT_COMMAND_CONCURRENCY, MAX_BLOCKED));
+            contention::bursts(|task| submit(pool, task));
+            let workers = lock(pool).workers;
+            // No seat left: the idle workers retire once woken.
+            pool.max.store(0, Ordering::Relaxed);
+            let wakeups = lock(pool).idle.wake_all();
+            wakeups.into_iter().for_each(cabby_core::utils::Wakeup::send);
+            workers
+        });
     }
 
     /// Tasks submitted from several threads at once to a pool with idle

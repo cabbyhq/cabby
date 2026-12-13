@@ -37,6 +37,12 @@ Differences from the AnyCable Go server are listed by ID in
   certificate is not verified also follows `skip_verify` in the URL that decides TLS, and the
   warning that connections do not use TLS and the Sentinel note are given again. Before, the first
   followed `--redis_tls_verify` only, and the other two were left out.
+- The command, task and hub pools start fewer threads during bursts on a busy CPU: a task queued
+  while a worker woken for an earlier one has not run yet starts a thread only when the queued
+  tasks outnumber the workers already woken. Before, such a task started a thread whenever no
+  other worker was idle, so peak thread counts rose during broadcast fan-out on a capped CPU. A
+  woken worker is also unparked once the pool's lock is released, so it no longer wakes up only to
+  wait for that lock.
 
 ## [0.7.1] - 2026-12-13
 
