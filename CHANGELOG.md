@@ -8,6 +8,14 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- `sqlite_dropped_total` and its per-kind counters now also count the writes the SQLite writer
+  held when it panicked (the batch it was writing, or retrying after a failed write). Before, only
+  the writes still queued were counted ([`docs/metrics.md`](docs/metrics.md)).
+
 ## [0.7.1] - 2026-12-13
 
 Cabby 0.7.1 fixes what the 0.7.0 24-hour soak found: worker threads started during a slow RPC app

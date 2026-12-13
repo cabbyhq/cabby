@@ -139,6 +139,44 @@ impl ErrorLog {
     }
 }
 
+/// The batch the writer holds: taken from the queue, not written yet (a
+/// failed one is retried before anything newer). Dropped while the writer
+/// panics, its ops are counted as dropped, as the queue counts those it still
+/// holds.
+struct InHand {
+    ops: Vec<WriteOp>,
+    observer: Arc<dyn SqliteObserver>,
+}
+
+impl InHand {
+    /// Counts each op as dropped and lets them go.
+    fn drop_all(&mut self) {
+        for op in self.ops.drain(..) {
+            self.observer.dropped(op.kind());
+        }
+    }
+}
+
+impl Drop for InHand {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.drop_all();
+        }
+    }
+}
+
+/// Where a writer panics, in tests of a writer that died.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PanicAt {
+    /// At the start of a tick.
+    Tick,
+    /// In a write, holding its batch.
+    Write,
+    /// At the start of the final flush.
+    Finish,
+}
+
 pub(super) struct Persister {
     db: Database,
     queue: Arc<WriteQueue>,
@@ -147,8 +185,7 @@ pub(super) struct Persister {
     clock: Arc<dyn Clock>,
     observer: Arc<dyn SqliteObserver>,
     timing: Timing,
-    /// A batch that failed to write, retried before anything newer.
-    pending: Vec<WriteOp>,
+    pending: InHand,
     /// Streams written since the last prune.
     touched: Touched,
     /// Offsets of dropped history ops not written to `streams` yet.
@@ -156,12 +193,8 @@ pub(super) struct Persister {
     last_prune: Instant,
     errors: ErrorLog,
     sessions_mark: SessionsMark,
-    /// Makes the next tick panic (tests of a writer that died).
     #[cfg(test)]
-    pub(super) panic_on_tick: bool,
-    /// Makes the final flush panic.
-    #[cfg(test)]
-    pub(super) panic_on_finish: bool,
+    pub(super) panic_at: Option<PanicAt>,
 }
 
 impl Persister {
@@ -179,18 +212,16 @@ impl Persister {
             history_ttl: config.history_ttl,
             history_limit: i64::try_from(config.history_limit).unwrap_or(i64::MAX),
             clock,
-            observer,
+            observer: observer.clone(),
             timing,
-            pending: Vec::new(),
+            pending: InHand { ops: Vec::new(), observer },
             touched: Touched::new(),
             dropped: StreamMaxima::new(),
             last_prune: Instant::now(),
             errors: ErrorLog::new(timing.error_log_interval),
             sessions_mark: SessionsMark { marked: 0, unwritten: 0, sessions_ttl: config.sessions_ttl },
             #[cfg(test)]
-            panic_on_tick: false,
-            #[cfg(test)]
-            panic_on_finish: false,
+            panic_at: None,
         }
     }
 
@@ -208,20 +239,17 @@ impl Persister {
     /// report the queue size, and prune when due.
     pub(super) fn tick(&mut self) {
         #[cfg(test)]
-        assert!(!self.panic_on_tick, "a writer panic for the test");
-        if self.pending.is_empty() {
-            self.pending = self.queue.take_batch(self.timing.flush_interval);
+        self.panic_if_at(PanicAt::Tick);
+        if self.pending.ops.is_empty() {
+            self.pending.ops = self.queue.take_batch(self.timing.flush_interval);
         } else {
             self.queue.pause(self.timing.flush_interval);
         }
         self.take_dropped();
-        if !self.pending.is_empty() || !self.dropped.is_empty() || self.sessions_mark.due(&self.queue) {
-            let ops = std::mem::take(&mut self.pending);
-            if !self.write(&ops, false) {
-                self.pending = ops;
-            }
+        if !self.pending.ops.is_empty() || !self.dropped.is_empty() || self.sessions_mark.due(&self.queue) {
+            self.write(false);
         }
-        self.observer.queue_size(self.queue.len() + self.pending.len());
+        self.observer.queue_size(self.queue.len() + self.pending.ops.len());
         if self.last_prune.elapsed() >= self.timing.prune_interval {
             self.prune();
         }
@@ -234,9 +262,21 @@ impl Persister {
         }
     }
 
-    /// One batch, with the dropped offsets; true when it was written.
-    fn write(&mut self, ops: &[WriteOp], clean_shutdown: bool) -> bool {
+    /// Panics when the test asks for a panic `at` this point.
+    #[cfg(test)]
+    fn panic_if_at(&self, at: PanicAt) {
+        if self.panic_at == Some(at) {
+            panic!("a writer panic for the test ({at:?})");
+        }
+    }
+
+    /// The batch in hand, with the dropped offsets; true when it was written
+    /// (the batch is then let go).
+    fn write(&mut self, clean_shutdown: bool) -> bool {
+        #[cfg(test)]
+        self.panic_if_at(PanicAt::Write);
         let started = Instant::now();
+        let ops = &self.pending.ops;
         let now_secs = units::now_secs(self.clock.as_ref());
         let written = self.sessions_mark.record(&self.queue, self.clock.as_ref(), &self.db.conn, ops).and_then(|()| {
             store::write_batch(&mut self.db.conn, ops, &self.dropped, self.history_ttl, now_secs, clean_shutdown)
@@ -246,6 +286,7 @@ impl Persister {
                 self.observer.batch_written(started.elapsed());
                 self.touched.extend(touched);
                 self.dropped.clear();
+                self.pending.ops.clear();
                 if self.errors.succeeded() {
                     log_info!(log(), "SQLite writes recovered", "path" => self.db.path.display().to_string());
                 }
@@ -292,9 +333,8 @@ impl Persister {
     /// lock. Returns whether it marked it clean.
     pub(super) fn finish(mut self, deadline: Instant) -> bool {
         #[cfg(test)]
-        assert!(!self.panic_on_finish, "a writer panic in the final flush for the test");
-        let mut ops = std::mem::take(&mut self.pending);
-        ops.extend(self.queue.take_all());
+        self.panic_if_at(PanicAt::Finish);
+        self.pending.ops.extend(self.queue.take_all());
         self.take_dropped();
         // A dropped history op is a gap a client may have seen past: keep the
         // file unclean so the next start rotates the epoch.
@@ -303,7 +343,7 @@ impl Persister {
         while Instant::now() < deadline {
             let left = deadline.saturating_duration_since(Instant::now());
             let _ = self.db.conn.busy_timeout(left.min(store::BUSY_TIMEOUT));
-            if self.write(&ops, complete) {
+            if self.write(complete) {
                 written = true;
                 break;
             }
@@ -313,12 +353,10 @@ impl Persister {
         let path = self.db.path.display().to_string();
         if !written {
             log_warn!(log(), "the final SQLite write did not finish in time; the next start uses a new epoch",
-                "path" => path.clone(), "ops" => ops.len());
-            for op in &ops {
-                self.observer.dropped(op.kind());
-            }
-            let deletes = ops.iter().filter(|op| matches!(op, WriteOp::SessionDelete { .. })).count();
+                "path" => path.clone(), "ops" => self.pending.ops.len());
+            let deletes = self.pending.ops.iter().filter(|op| matches!(op, WriteOp::SessionDelete { .. })).count();
             self.sessions_mark.unwritten += deletes as u64;
+            self.pending.drop_all();
         } else if !complete {
             log_warn!(log(), "history writes were dropped during this run (the write queue was full); the next start uses a new epoch",
                 "path" => path.clone());
@@ -368,6 +406,7 @@ mod tests {
     use rusqlite::OpenFlags;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+    use super::queue::OpKind;
     use super::*;
     use crate::broker::sqlite::testing::{Recording, TempDir, history};
     use crate::broker::test_clock::{T0, TestClock};
@@ -686,6 +725,31 @@ mod tests {
         assert_eq!(0, history_count(&dir));
         let conn = store::open(&dir.file("cabby.db")).unwrap();
         assert_eq!(None, store::meta_get(&conn, "clean_shutdown").unwrap());
+    }
+
+    /// A writer that panics while it holds a batch, in a tick or in the final
+    /// flush, counts the batch's ops as dropped, as the queue counts those it
+    /// still holds. Before, they went uncounted.
+    #[test]
+    fn a_batch_the_writer_holds_when_it_panics_is_counted_as_dropped() {
+        for in_final_flush in [false, true] {
+            let dir = TempDir::new();
+            let queue = Arc::new(WriteQueue::new(100, 1000));
+            let observer = Arc::new(Recording::default());
+            let conn = store::open(&dir.file("cabby.db")).unwrap();
+            let mut p = persister(&dir, conn, &queue, &observer, &Config::new(), timing(Duration::from_millis(10)));
+            p.panic_at = Some(PanicAt::Write);
+            queue.push(history("s", 1));
+            if in_final_flush {
+                queue.close(Instant::now() + Duration::from_secs(5));
+            }
+
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || p.run()));
+
+            assert!(ran.is_err(), "the writer panicked");
+            assert_eq!(0, queue.len(), "the op was taken (final flush: {in_final_flush})");
+            assert_eq!(vec![OpKind::History], observer.dropped(), "final flush: {in_final_flush}");
+        }
     }
 
     #[test]

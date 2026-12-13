@@ -120,7 +120,7 @@ Each set exists only with its broker or adapter. Details for Redis and PostgreSQ
 | `sqlite_queue_size` | gauge | writes | Writes waiting to be persisted (`--broker=sqlite`) |
 | `sqlite_batch_write_ms` | gauge | ms | Duration of the last batch write |
 | `sqlite_write_errors_total` | counter | batches | Failed batch writes |
-| `sqlite_dropped_total` | counter | writes | Writes dropped, all kinds: on queue overflow, on arrival once the writer stopped (shutdown or a writer panic), still queued after a writer panic, or by a final write that did not finish in time |
+| `sqlite_dropped_total` | counter | writes | Writes dropped, all kinds: on queue overflow, on arrival once the writer stopped (shutdown or a writer panic), queued or being written when the writer panicked, or by a final write that did not finish in time |
 | `sqlite_dropped_history_total` | counter | writes | Of those, history writes |
 | `sqlite_dropped_session_touch_total` | counter | writes | Of those, session touches |
 | `sqlite_dropped_session_commit_total` | counter | writes | Of those, session commits and session deletes |
