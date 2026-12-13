@@ -2223,7 +2223,7 @@
       "type": "timeseries",
       "id": 39,
       "title": "SQLite write errors and drops",
-      "description": "Failed batch writes (kept and retried) and dropped writes: on queue overflow, on arrival once the writer stopped, still queued after a writer panic, or by a final write that did not finish.",
+      "description": "Failed batch writes (kept and retried) and dropped writes: on queue overflow, on arrival once the writer stopped, queued or being written when the writer panicked, or by a final write that did not finish.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
