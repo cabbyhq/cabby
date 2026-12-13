@@ -219,8 +219,9 @@ mod test_disconnect_queue_shutdown {
     /// The controller's Disconnect is held at a barrier, so the first remaining
     /// call is in flight when the shutdown context ends (cancellation stands in
     /// for the deadline firing; upstream checks `ctx.Done()` before each call).
-    /// `Shutdown` must finish that call, invoke no further ones, and report the
-    /// two it had no time for.
+    /// `Shutdown` returns without waiting for that call (D-230), invokes no
+    /// further ones, and reports the three it did not make; the held call
+    /// completes once released.
     ///
     /// regression-for: node/disconnect_queue_test.go#TestDisconnectQueue_Shutdown/Stops_after_timeout
     /// note: not_observable on Go: the shutdown context is cancelled while Shutdown runs, which needs a Rust-side context; the bridge's Shutdown op takes a fixed timeout.
@@ -249,11 +250,13 @@ mod test_disconnect_queue_shutdown {
         assert_eq!(0, q.size(), "Shutdown takes every queued session before invoking them");
 
         ctx.cancel.cancel();
-        controller.release();
+        let result = rx.recv_timeout(DEADLINE).expect("Shutdown returns while the call is held");
+        assert_eq!(Err(NodeError("had no time to invoke Disconnect calls: ~3".into())), result);
 
-        let result = rx.recv_timeout(DEADLINE).expect("Shutdown returns");
-        assert_eq!(Err(NodeError("had no time to invoke Disconnect calls: ~2".into())), result);
-        assert_eq!(1, controller.completed_calls());
+        controller.release();
+        controller.await_completed_calls(1, DEADLINE);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(1, controller.completed_calls(), "no call after the cancellation");
         assert_eq!(0, q.size());
     }
 
