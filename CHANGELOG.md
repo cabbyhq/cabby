@@ -32,9 +32,11 @@ Differences from the AnyCable Go server are listed by ID in
   check. Before, it followed only the first link, so a link to a link to nothing was checked
   against the wrong file and directory.
 - When a Redis certificate file (`--redis_tls_ca_cert_path`, the client certificate or key) cannot
-  be read, the warning that the Redis server's TLS certificate is not verified now also follows
-  `skip_verify` in the URL that decides TLS, as it does when the files can be read. Before, it
-  then followed `--redis_tls_verify` only.
+  be read, the startup warnings about Redis TLS and the note that the Sentinel nodes are reached
+  without TLS follow the URLs as they do when the files can be read: the warning that the
+  certificate is not verified also follows `skip_verify` in the URL that decides TLS, and the
+  warning that connections do not use TLS and the Sentinel note are given again. Before, the first
+  followed `--redis_tls_verify` only, and the other two were left out.
 
 ## [0.7.1] - 2026-12-13
 

@@ -164,17 +164,11 @@ impl RedisConfig {
 
     /// Whether connections (to Redis, or to the Sentinel nodes with
     /// [`Self::sentinel_tls`]) use TLS without verifying the server's certificate.
-    /// With certificate files that cannot be read, as the URLs and
-    /// `tls_verify` set it (the files do not turn verification on or off);
-    /// with URLs that cannot be used, when `tls_verify` is off and some URL
+    /// With URLs that cannot be used: when `tls_verify` is off and some URL
     /// asks for TLS.
     pub fn tls_verification_skipped(&self) -> bool {
         let insecure = |tls: &Option<connect::TlsSpec>| tls.as_ref().is_some_and(|t| t.insecure);
-        let without_files = || {
-            let (tls_ca_cert_path, tls_client_cert_path, tls_client_key_path) = Default::default();
-            RedisConfig { tls_ca_cert_path, tls_client_cert_path, tls_client_key_path, ..self.clone() }.connect_spec()
-        };
-        match self.connect_spec().or_else(|_| without_files()) {
+        match self.tls_settings() {
             Ok(spec) => {
                 insecure(&spec.tls)
                     || matches!(&spec.topology, connect::Topology::Sentinel { tls, .. } if insecure(tls))
@@ -191,17 +185,28 @@ impl RedisConfig {
 
     /// Whether connections to Redis (the master, with sentinels) use TLS while
     /// the connections to the Sentinel nodes do not, because
-    /// [`Self::sentinel_tls`] is off (D-115). False when the settings are invalid.
+    /// [`Self::sentinel_tls`] is off (D-115). False when the URLs cannot be used.
     pub fn sentinel_tls_off_for_tls_master(&self) -> bool {
-        self.connect_spec().is_ok_and(|spec| {
+        self.tls_settings().is_ok_and(|spec| {
             spec.tls.is_some() && matches!(spec.topology, connect::Topology::Sentinel { tls: None, .. })
         })
     }
 
     /// Whether connections to Redis (the master, with sentinels) use TLS;
-    /// `None` when the settings are invalid.
+    /// `None` when the URLs cannot be used.
     fn tls_used(&self) -> Option<bool> {
-        self.connect_spec().ok().map(|spec| spec.tls.is_some())
+        self.tls_settings().ok().map(|spec| spec.tls.is_some())
+    }
+
+    /// [`Self::connect_spec`] without the CA and client certificate files:
+    /// they decide neither whether connections use TLS nor whether they
+    /// verify the server, so the TLS warnings follow the URLs and
+    /// `tls_verify` also when a file cannot be read (the start then fails).
+    fn tls_settings(&self) -> Result<connect::ConnectSpec, RedisError> {
+        let (tls_ca_cert_path, tls_client_cert_path, tls_client_key_path) = Default::default();
+        let mut without_files =
+            RedisConfig { tls_ca_cert_path, tls_client_cert_path, tls_client_key_path, ..self.clone() };
+        without_files.resolve().map(|(_, spec)| spec)
     }
 
     /// Whether the scheme of some URL (of Redis or a sentinel) asks for TLS.
@@ -662,30 +667,45 @@ mod tls_warning_tests {
         assert!(c.tls_verification_skipped() && !c.tls_request_unused());
     }
 
-    /// With certificate files that cannot be read (the start fails), TLS
-    /// is reported as unverified as the URLs and `tls_verify` set it:
-    /// `skip_verify` in the deciding URL counts too. Before, only
-    /// `tls_verify` did.
+    /// With certificate files that cannot be read (the start fails), the
+    /// TLS warnings and the D-115 note follow the URLs, `sentinel_tls` and
+    /// `tls_verify`: `skip_verify` in the deciding URL counts too. Before,
+    /// verification followed `tls_verify` only, and TLS was reported neither
+    /// unused nor off for the Sentinel nodes.
     #[test]
-    fn unreadable_certificate_files_leave_verification_as_the_urls_set_it() {
-        for (url, sentinels, tls_verify, skipped) in [
-            ("rediss://h:6380?skip_verify=true", "", true, true),
-            ("redis://mymaster", "rediss://s1:26379?skip_verify=true", true, true),
-            ("rediss://a:7000,rediss://b:7001?skip_verify=true", "", true, false),
-            ("rediss://h:6380?skip_verify=false", "", true, false),
-            ("rediss://h:6380", "", false, true),
-            ("redis://h:6379?skip_verify=true", "", false, false),
-        ] {
-            for file in ["tls_ca_cert_path", "tls_client_cert_path"] {
-                let what = format!("{url} {sentinels} tls_verify={tls_verify} {file}");
-                let mut c = RedisConfig { tls_verify, ..config(url, sentinels) };
+    fn unreadable_certificate_files_leave_the_tls_warnings_as_the_urls_set_them() {
+        let unreadable: [(&str, fn(&mut RedisConfig)); 2] = [
+            ("CA", |c| c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned()),
+            ("client certificate", |c| {
+                c.tls_client_cert_path = "/nonexistent/client.pem".to_owned();
                 c.tls_client_key_path = "/nonexistent/client.key".to_owned();
-                match file {
-                    "tls_ca_cert_path" => c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned(),
-                    _ => c.tls_client_cert_path = "/nonexistent/client.pem".to_owned(),
-                }
-                assert!(c.connect_spec().is_err() || !c.tls_requested(), "{what}: the settings cannot be used");
-                assert_eq!(skipped, c.tls_verification_skipped(), "{what}");
+            }),
+        ];
+        // (url, sentinels, sentinel_tls, tls_verify) → (skipped, unused, D-115 note)
+        for (url, sentinels, sentinel_tls, tls_verify, expected) in [
+            ("rediss://h:6380?skip_verify=true", "", false, true, (true, false, false)),
+            ("redis://mymaster", "rediss://s1:26379?skip_verify=true", false, true, (true, false, true)),
+            ("redis://mymaster", "rediss://s1:26379?skip_verify=true", true, true, (true, false, false)),
+            // `skip_verify` in a URL whose scheme asks for no TLS is not read (D-223).
+            ("redis://mymaster", "redis://s1:26379?skip_verify=true", true, true, (false, false, false)),
+            ("redis://mymaster", "redis://s1:26379", true, false, (true, false, false)),
+            ("rediss://a:7000,rediss://b:7001?skip_verify=true", "", false, true, (false, false, false)),
+            ("rediss://h:6380?skip_verify=false", "", false, true, (false, false, false)),
+            ("rediss://h:6380", "", false, false, (true, false, false)),
+            ("redis://h:6379?skip_verify=true", "", false, false, (false, false, false)),
+            ("redis://h,rediss://i", "", false, true, (false, true, false)),
+            ("redis://mymaster", "s1:26379,rediss://s2", true, true, (false, true, false)),
+        ] {
+            for (file, make_unreadable) in unreadable {
+                let what = format!("{url} {sentinels} sentinel_tls={sentinel_tls} tls_verify={tls_verify} {file}");
+                let mut c = RedisConfig { sentinel_tls, tls_verify, ..config(url, sentinels) };
+                make_unreadable(&mut c);
+                let uses_tls = c
+                    .tls_settings()
+                    .is_ok_and(|s| s.tls.is_some() || matches!(s.topology, Topology::Sentinel { tls: Some(_), .. }));
+                assert_eq!(uses_tls, c.connect_spec().is_err(), "{what}: TLS settings that cannot be used");
+                let got = (c.tls_verification_skipped(), c.tls_request_unused(), c.sentinel_tls_off_for_tls_master());
+                assert_eq!(expected, got, "{what}");
             }
         }
     }
