@@ -946,14 +946,15 @@ impl Node {
     /// through the rate-limited queue: the window spreads them. Sessions that
     /// connect meanwhile, those not detached in time and those left when `ctx`
     /// ends are for [`Node::shutdown`], which also waits for the drain's
-    /// detaching still in progress.
-    pub async fn drain(&self, window: Duration, ctx: &Context) {
+    /// detaching still in progress. Whether the drain finished: every
+    /// session closed and detached before the window and `ctx` ended.
+    pub async fn drain(&self, window: Duration, ctx: &Context) -> bool {
         let start = tokio::time::Instant::now();
         let end = start + window;
         let mut schedule: Vec<_> =
             self.hub.sessions().iter().map(|s| (random_below(window), Arc::downgrade(s))).collect();
         if schedule.is_empty() {
-            return;
+            return true;
         }
         schedule.sort_unstable_by_key(|(at, _)| *at);
         lock(&self.lifecycle).draining = true;
@@ -1001,10 +1002,12 @@ impl Node {
         // The permits taken go back before the count of the detaching in progress.
         drop(acquired);
         let detaching = workers as usize - pool.available_permits();
-        if !finished || left > 0 {
+        let finished = finished && left == 0;
+        if !finished {
             log_warn!(self.log, "drain window over with closed sessions left to detach",
                 "num" => left, "detaching" => detaching);
         }
+        finished
     }
 
     /// The node's logger (upstream unexported field `log`).
