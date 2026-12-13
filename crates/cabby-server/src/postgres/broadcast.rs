@@ -487,26 +487,34 @@ pub fn claim_lock_key(n: &Names) -> i64 {
     n.lock_key(Lock::Claim)
 }
 
+/// A direct broadcast's JSON.
+impl inbox::Item for String {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn channel(&self) -> Option<&str> {
+        None
+    }
+}
+
 /// Hands direct broadcasts to the node, one at a time. Those dropped
-/// because the node was not keeping up are logged (they are not stored, so
-/// nothing reads them back).
-async fn direct_loop(node: Arc<dyn Handler>, mut rx: Outbox<String>, log: Logger, stop: CancellationToken) {
+/// because the node was not keeping up are logged by the queue (they are
+/// not stored, so nothing reads them back).
+async fn direct_loop(node: Arc<dyn Handler>, mut rx: Outbox<String>, stop: CancellationToken) {
     loop {
         let json = tokio::select! {
             biased;
             () = stop.cancelled() => return,
             m = rx.recv() => match m {
                 Some(Received::Item(m)) => m,
-                Some(Received::Dropped(0)) => continue,
-                Some(Received::Dropped(n)) => {
-                    inbox::warn_dropped(&log, "Postgres notifications", n);
-                    continue;
-                }
+                Some(Received::Dropped(_)) => continue,
                 None => return,
             },
         };
         let node = node.clone();
         let _ = tokio::task::spawn_blocking(move || node.handle_pubsub(json.as_bytes())).await;
+        rx.handed(1);
     }
 }
 
@@ -550,8 +558,10 @@ impl Broadcaster for PostgresBroadcaster {
             timing: self.timing,
         };
         let claimer = connect::runtime().spawn(claimer.run(wake.clone(), stop.clone()));
-        let (dtx, drx) = inbox::bounded(inbox::CAPACITY);
-        connect::runtime().spawn(direct_loop(self.node.clone(), drx, self.log.clone(), stop.clone()));
+        // Nothing reads dropped direct broadcasts back: bounded by bytes only.
+        let receiving = inbox::Receiving::new(self.log.clone(), "Postgres notifications");
+        let (dtx, drx) = receiving.queue(inbox::Limits::new(false));
+        connect::runtime().spawn(direct_loop(self.node.clone(), drx, stop.clone()));
 
         let listener = Listener::start(
             self.spec.clone(),
