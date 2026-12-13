@@ -235,7 +235,7 @@ async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
     sessions(&f, N).iter().for_each(|s| s.mark_disconnectable(true));
 
     let drained = f.node.drain(Duration::from_millis(300), &Context::default()).await;
-    let Drained::WindowOver { left: 1.., detaching } = drained else { panic!("sessions are left: {drained:?}") };
+    let Drained::WindowOver { left: left @ 1.., .. } = drained else { panic!("sessions are left: {drained:?}") };
     let late = f.session("late");
     late.mark_disconnectable(true);
     let before = controller.calls().len();
@@ -244,9 +244,9 @@ async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
     let calls = controller.calls();
     assert_eq!(N + 1, calls.len(), "{calls:?}");
     assert!(calls.len() - before > 1, "the drain left sessions to detach: {calls:?}");
-    // A call the drain had in progress may start after `before` was read.
+    // Every session the drain left undetached is called after the open one.
     let late_at = calls.iter().position(|sid| sid == "late").expect("the open session's call");
-    assert!(late_at <= before + detaching, "the open session first: {calls:?}, {before} before, {detaching} detaching");
+    assert!(calls.len() - 1 - late_at >= left, "the open session first: {calls:?}, {left} left");
 }
 
 /// Pins D-201: a session another thread closed but did not detach yet is
