@@ -491,7 +491,7 @@ impl Metrics {
         );
         metrics.register_counter(
             DROPPED,
-            "The total number of received Postgres messages dropped because the node was not keeping up",
+            "The total number of received Postgres messages dropped because the node was not keeping up, and of pub/sub overflow rows that expired or could not be read",
         );
         Self(Some(metrics))
     }

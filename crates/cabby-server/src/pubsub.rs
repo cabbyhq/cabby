@@ -721,6 +721,15 @@ pub(crate) mod delivery_support {
         /// [`Missed::new`], with a history that keeps the last `kept`
         /// messages only.
         pub(crate) fn keeping(count: u64, kept: u64) -> Self {
+            let missed = Self::unseen(count, kept);
+            Handler::broadcast(missed.catch_up.as_ref(), &missed.live(1));
+            missed
+        }
+
+        /// [`Missed::keeping`], before the first message is handed over: the
+        /// stream's position is not known yet (for the second it takes to
+        /// read it).
+        pub(crate) fn unseen(count: u64, kept: u64) -> Self {
             let mut config = Config::new();
             config.history_limit = usize::try_from(kept).unwrap();
             let broker = Arc::new(Memory::new(None, None, &config, Arc::new(SystemClock)));
@@ -732,9 +741,7 @@ pub(crate) mod delivery_support {
             let catch_up = CatchUp::new(node.clone(), Logger::default());
             catch_up.start();
             catch_up.subscribed(Self::STREAM);
-            let missed = Self { catch_up, node, epoch, count };
-            Handler::broadcast(missed.catch_up.as_ref(), &missed.live(1));
-            missed
+            Self { catch_up, node, epoch, count }
         }
 
         /// The message at `offset`, as pub/sub carries it (data `live`).

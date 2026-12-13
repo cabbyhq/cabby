@@ -137,6 +137,17 @@ groups:
           summary: "Cabby {{ $labels.instance }}: Redis broker operations keep failing"
           description: "redis_broker_errors_total has risen in every 5-minute window for 10 minutes."
 
+      # Redis pub/sub: messages received (by the subscriber or the `redis` broadcast adapter)
+      # dropped because the node was behind. The subscriber reads them back from a shared
+      # history while it keeps them; the broadcast adapter cannot.
+      - alert: CabbyRedisPubsubMessagesDropped
+        expr: increase(anycable_go_redis_dropped_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cabby {{ $labels.instance }}: Redis pub/sub messages dropped"
+          description: "redis_dropped_total increased in the last 10 minutes."
+
       # Redis broker: operations fail (timeouts included) more than once every 10 s.
       - alert: CabbyRedisBrokerErrors
         expr: rate(anycable_go_redis_broker_errors_total[5m]) > 0.1

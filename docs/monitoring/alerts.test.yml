@@ -298,6 +298,22 @@ tests:
               summary: "Cabby a: SQLite broker writes dropped"
               description: "sqlite_dropped_total increased in the last 10 minutes."
 
+  # Redis pub/sub messages dropped: a fires; b drops none.
+  - interval: 1m
+    input_series:
+      - series: 'anycable_go_redis_dropped_total{instance="a"}'
+        values: '0 0 3x10'
+      - series: 'anycable_go_redis_dropped_total{instance="b"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: CabbyRedisPubsubMessagesDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: a}
+            exp_annotations:
+              summary: "Cabby a: Redis pub/sub messages dropped"
+              description: "redis_dropped_total increased in the last 10 minutes."
+
   # Postgres messages lost: unpublished (a) or dropped (b) each fire; c loses none.
   - interval: 1m
     input_series:

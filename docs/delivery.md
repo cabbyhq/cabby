@@ -125,12 +125,13 @@ NATS connection notices a dead server through the client's pings, and reconnects
 
 ## A server that falls behind
 
-Redis pub/sub and PostgreSQL `LISTEN` hand what they receive to the server through a queue per
-connection, read without waiting for the server (D-229; for PostgreSQL, D-070). With a broker whose
-history all servers share, the queue holds at most 8192 messages and 64 MiB; otherwise (the memory
-and SQLite brokers, the legacy `redis` broadcast adapter, direct `NOTIFY` broadcasts to the Postgres
-broadcast adapter) it holds 64 MiB of messages, however many, so a burst of small messages is
-delivered late rather than lost. One message larger than 64 MiB still fits an empty queue.
+Redis pub/sub and PostgreSQL `LISTEN` hand what they receive to the server through a queue (one per
+Redis connection; one per PostgreSQL adapter, kept across its reconnects), read without waiting for
+the server (D-229; for PostgreSQL, D-070). With a broker whose history all servers share, the queue
+holds at most 8192 messages and 64 MiB; otherwise (the memory and SQLite brokers, the legacy `redis`
+broadcast adapter, direct `NOTIFY` broadcasts to the Postgres broadcast adapter) it holds 64 MiB of
+messages, however many, so a burst of small messages is delivered late rather than lost. One message
+larger than 64 MiB still fits an empty queue.
 
 When messages arrive faster than the server delivers them and the queue is full, those that do not
 fit are dropped and counted (`redis_dropped_total`, `postgres_dropped_total`). Once the server has

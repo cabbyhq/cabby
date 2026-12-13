@@ -3,25 +3,27 @@
 //!
 //! Pushing never blocks the connection. A message that finds the queue full
 //! ([`Limits`]) is dropped, and the receiver hears of the drops in order: one
-//! [`Received::Dropped`] per run of drops, after the messages queued before
-//! its first drop and before any queued after it, naming the channels they
-//! came on. A subscriber whose broker keeps a shared history then reads the
+//! [`Received::Dropped`] per run of drops (a message queued ends a run),
+//! after the messages queued before it and before any queued after it,
+//! naming the channels they came on. A subscriber whose broker keeps a shared history then reads the
 //! dropped messages back from it (`CatchUp::dropped`). Items that are not
 //! messages (a connection's notices) are kept whatever the queue holds and
 //! are not counted.
 //!
-//! A message counts against the limits from the moment it is queued until
-//! the receiver has handed it over ([`Outbox::handed`]), so messages the
-//! receiver keeps back count too. A subscriber's queues (one per connection)
-//! share how many messages it received and handed over ([`Receiving`]),
-//! which its catch-up waits on ([`Backlog`]).
+//! A message counts against the message limit from the moment it is queued
+//! until the receiver has handed it over ([`Outbox::handed`]), so messages
+//! the receiver keeps back count too, and against the bytes limit until the
+//! receiver takes it. A subscriber's queues (one per connection) share how
+//! many messages it received and handed over ([`Receiving`]), which its
+//! catch-up waits on ([`Backlog`]); both counts only grow (a message queued
+//! once the receiver is gone counts as handed over at once).
 //!
-//! Each push costs three atomic loads and two additions on top of the
+//! Each push costs four atomic loads and two additions on top of the
 //! channel's own work, and each message taken and handed over an atomic
 //! subtraction and an addition; drops take a lock.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -193,7 +195,7 @@ impl Receiving {
             drops: Mutex::default(),
         });
         let warned = Warned { log: self.log.clone(), source: self.source, at: None, unlogged: 0 };
-        (Inbox { tx, state: state.clone() }, Outbox { rx, state, taken: 0, warned })
+        (Inbox { tx, state: state.clone(), in_run: AtomicBool::new(false) }, Outbox { rx, state, taken: 0, warned })
     }
 }
 
@@ -202,14 +204,8 @@ struct State {
     counts: Arc<Counts>,
     /// Bytes of the messages queued and not taken yet.
     bytes: AtomicUsize,
-    drops: Mutex<Drops>,
-}
-
-#[derive(Default)]
-struct Drops {
-    lost: Lost,
-    /// A notice is queued and not taken yet.
-    noticed: bool,
+    /// The drops of each notice queued and not taken yet, oldest first.
+    drops: Mutex<VecDeque<Lost>>,
 }
 
 /// The sending side. Its producer is one task at a time (a connection's
@@ -217,6 +213,9 @@ struct Drops {
 pub(crate) struct Inbox<T> {
     tx: UnboundedSender<Slot<T>>,
     state: Arc<State>,
+    /// No message was queued since the last notice: further drops are its
+    /// (if it was not taken yet). Only the producer uses it.
+    in_run: AtomicBool,
 }
 
 /// The receiving side.
@@ -246,26 +245,28 @@ impl<T: Item> Inbox<T> {
         counts.received.0.fetch_add(1, Ordering::AcqRel);
         state.bytes.fetch_add(size, Ordering::Relaxed);
         if self.tx.send(Slot::Message(item, size)).is_err() {
-            self.unqueue(size);
+            // Nobody to take it: handed over at once, so that the counts
+            // only grow.
+            counts.handed.0.fetch_add(1, Ordering::AcqRel);
+            state.bytes.fetch_sub(size, Ordering::Relaxed);
+        }
+        if self.in_run.load(Ordering::Relaxed) {
+            self.in_run.store(false, Ordering::Relaxed);
         }
         true
     }
 
-    fn unqueue(&self, size: usize) {
-        self.state.counts.received.0.fetch_sub(1, Ordering::AcqRel);
-        self.state.bytes.fetch_sub(size, Ordering::Relaxed);
-    }
-
-    /// Notes a drop on `channel`; the first one since the last notice was
-    /// taken queues a notice.
+    /// Notes a drop on `channel`: in the last notice while no message was
+    /// queued behind it and it was not taken, otherwise in a new one.
     fn lose(&self, channel: Option<&str>) {
         let mut drops = self.state.drops.lock().unwrap_or_else(PoisonError::into_inner);
-        drops.lost.count += 1;
-        drops.lost.channels.add(channel);
-        if !drops.noticed {
-            drops.noticed = true;
+        if !self.in_run.swap(true, Ordering::Relaxed) || drops.is_empty() {
+            drops.push_back(Lost::default());
             let _ = self.tx.send(Slot::Dropped);
         }
+        let lost = drops.back_mut().expect("a notice queued");
+        lost.count += 1;
+        lost.channels.add(channel);
     }
 }
 
@@ -294,7 +295,8 @@ impl<T> Outbox<T> {
     }
 
     /// `n` messages taken were handed over (or let go of): they no longer
-    /// count against the limits.
+    /// count against the message limit (their bytes stopped counting when
+    /// they were taken).
     pub(crate) fn handed(&mut self, n: u64) {
         let n = n.min(self.taken);
         if n == 0 {
@@ -314,11 +316,8 @@ impl<T> Outbox<T> {
             }
             Slot::Kept(item) => Received::Item(item),
             Slot::Dropped => {
-                let lost = {
-                    let mut drops = self.state.drops.lock().unwrap_or_else(PoisonError::into_inner);
-                    drops.noticed = false;
-                    std::mem::take(&mut drops.lost)
-                };
+                let lost =
+                    self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
                 self.warned.note(lost.count);
                 Received::Dropped(lost)
             }
@@ -432,6 +431,50 @@ mod tests {
         assert_eq!(0, outbox.len());
     }
 
+    /// A drop after a message queued behind an earlier drop's notice (not
+    /// taken yet) gets a notice of its own, behind that message: the
+    /// receiver hears of each drop after every message queued before it.
+    #[test]
+    fn a_drop_after_a_queued_message_is_noticed_after_it() {
+        let (_, inbox, mut outbox) = queue(Limits::of(1, BYTES));
+        assert!(inbox.push(msg(1)));
+        assert!(!inbox.push(msg(2)));
+        assert_eq!(Ok(Received::Item(msg(1))), outbox.try_recv());
+        outbox.handed(1);
+        assert!(inbox.push(Msg(Some("b"), 3)));
+        assert!(!inbox.push(Msg(Some("b"), 4)));
+        assert_eq!(vec![lost(1, &["a"]), Received::Item(Msg(Some("b"), 3)), lost(1, &["b"])], taken(&mut outbox));
+    }
+
+    /// A message pushed once the receiver is gone counts as received and
+    /// handed over at once: the counts only grow, so a mark taken from
+    /// `received` at any moment is reached.
+    #[test]
+    fn a_mark_taken_while_messages_are_let_go_of_is_reached() {
+        const PUSHES: u64 = 200_000;
+        let (receiving, inbox, outbox) = queue(Limits::of(CAPACITY, BYTES));
+        drop(outbox);
+        let backlog = receiving.backlog();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marks = {
+            let (backlog, done) = (receiving.backlog(), done.clone());
+            std::thread::spawn(move || {
+                let mut highest = 0;
+                while !done.load(Ordering::Acquire) {
+                    highest = highest.max(backlog.received());
+                }
+                highest
+            })
+        };
+        for _ in 0..PUSHES {
+            assert!(inbox.push(msg(1)));
+        }
+        done.store(true, Ordering::Release);
+        let highest = marks.join().unwrap();
+        assert!(backlog.handed() >= highest, "mark {highest} never reached: {} handed over", backlog.handed());
+        assert_eq!((PUSHES, PUSHES), (backlog.received(), backlog.handed()));
+    }
+
     /// A message counts until it is handed over, not until it is taken; a
     /// queue that goes away lets go of what it held.
     #[test]
@@ -451,7 +494,7 @@ mod tests {
         drop(outbox);
         assert!(inbox.push(msg(1)), "nobody to receive it: let go of");
         let backlog = receiving.backlog();
-        assert_eq!((0, 0), (backlog.received(), backlog.handed()));
+        assert_eq!((1, 1), (backlog.received(), backlog.handed()));
     }
 
     /// Drops within a second of the last warning are not lost to the log:

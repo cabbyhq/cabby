@@ -69,15 +69,24 @@ Differences from the AnyCable Go server are listed by ID in
   a second, with `releases=<count>`, the streams let go of since the last one (those within the
   second are counted in the next line, at the latest with the catch-up's line).
 - Postgres pub/sub reads back from the history the messages it dropped because the server was not
-  keeping up (for the streams of the shards they came on), and those of overflow rows that expired
-  or could not be read, which now count in `postgres_dropped_total`; before, they were only
-  counted and logged. Its queue holds at most 8192 notifications and 64 MiB (64 MiB only without a
-  shared history, and for direct `NOTIFY` broadcasts). The warning for dropped messages is logged
-  at most once a second, with their count, instead of at the 1st, 2nd, 4th, 8th, ... drop.
+  keeping up (for the streams of the shards they came on, once the notifications received before
+  the drops are delivered), and those of overflow rows that expired or could not be read, which
+  now count in `postgres_dropped_total`; before, they were only counted and logged. Its queue
+  holds at most 8192 notifications and 64 MiB (64 MiB only without a shared history, and for
+  direct `NOTIFY` broadcasts). The warning for dropped messages is logged at most once a second,
+  with their count, instead of at the 1st, 2nd, 4th, 8th, ... drop.
 - Postgres pub/sub reads messages stored in the overflow table up to 8 at a time, off the
   notification path: a shard's notification waits only for the reads of earlier notifications on
   its shard, and a remote command for every read before it; before, each row was read in turn and
   every notification after it waited.
+- After a pub/sub outage (D-146), a stream that got a new epoch meanwhile gets the messages it held
+  from its old epoch before those read from the new one, and its position stays in the new epoch;
+  before, they came after them, and a later catch-up could deliver the new epoch's messages again.
+  A stream that had no message when its position was read, and whose first messages are no longer
+  in the history when it is read, is reported as such (`some messages missed ... are no longer in
+  the history`) and gets the messages received before the read first. A stream that dropped
+  messages while the server stops no longer starts holding its live messages, which then were
+  never handed over.
 
 ## [0.7.1] - 2026-12-13
 

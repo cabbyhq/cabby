@@ -42,7 +42,9 @@
 //! counted (`postgres_dropped_total`); once the dispatcher takes the
 //! notifications queued before it, the drops are logged (at most once a
 //! second) and the catch-up reads the dropped messages from the history,
-//! for the streams of the shards they came on.
+//! for the streams of the shards they came on (every shard, for the commands
+//! channel), once the notifications received before the drops on that
+//! shard's channel are delivered.
 //!
 //! The dispatcher reads overflow rows off its path, up to
 //! [`READS_IN_FLIGHT`] at a time: a shard's notification waits only for the
@@ -393,6 +395,9 @@ enum Step {
     /// An overflow row (`seq`: the order its read was asked for), the stream
     /// its notification named, and what its read returned once it has.
     Read { seq: u64, id: i64, stream: Option<String>, row: Option<Row> },
+    /// Messages on the channel were dropped from here on: its shard's
+    /// streams are read back.
+    Dropped,
 }
 
 struct Waiter {
@@ -497,17 +502,11 @@ impl Dispatcher {
                 () = stop.cancelled() => return,
                 Some(read) = reads.next(), if !reads.is_empty() => {
                     let (channel, seq, row): (String, u64, Row) = read;
-                    waiting.done(&channel, seq, row);
-                    let commands = waiting.commands.clone();
-                    self.flush(&mut waiting, &channel) + if channel == commands { 0 } else { self.flush(&mut waiting, &commands) }
+                    self.read_done(&mut waiting, &channel, seq, row)
                 }
                 received = rx.recv(), if waiting.count < WAITING_LIMIT => match received {
                     None => return,
-                    Some(inbox::Received::Item((channel, payload))) => u64::from(self.handle(&mut waiting, channel, payload)),
-                    Some(inbox::Received::Dropped(lost)) => {
-                        self.read_back(lost.channels.map(|c| self.names.shard_of(c)));
-                        0
-                    }
+                    Some(received) => self.take(&mut waiting, received),
                 },
             };
             rx.handed(handed);
@@ -520,6 +519,41 @@ impl Dispatcher {
                 });
             }
         }
+    }
+
+    /// Handles what the queue gave; how many messages it handed over.
+    fn take(&self, waiting: &mut Waiting, received: inbox::Received<Notification>) -> u64 {
+        match received {
+            inbox::Received::Item((channel, payload)) => u64::from(self.handle(waiting, channel, payload)),
+            inbox::Received::Dropped(lost) => {
+                self.dropped(waiting, &lost.channels);
+                0
+            }
+        }
+    }
+
+    /// Reads back the messages dropped on `channels` (on every shard for
+    /// the commands channel) once the notifications received before the
+    /// drops are delivered: on a shard whose channel waits for reads, behind
+    /// those; on the others at once.
+    fn dropped(&self, waiting: &mut Waiting, channels: &inbox::Channels) {
+        let shards = channels.map(|c| self.names.shard_of(c)).unwrap_or_else(|| (0..SHARDS).collect());
+        let (later, now): (Vec<usize>, Vec<usize>) =
+            shards.into_iter().partition(|n| waiting.lanes.contains_key(&self.names.shard_channel(*n)));
+        for n in later {
+            waiting.push(self.names.shard_channel(n), Step::Dropped);
+        }
+        if !now.is_empty() {
+            self.read_back(Some(now));
+        }
+    }
+
+    /// Read `seq` on `channel` returned `row`: delivers what waits no more;
+    /// how many.
+    fn read_done(&self, waiting: &mut Waiting, channel: &str, seq: u64, row: Row) -> u64 {
+        waiting.done(channel, seq, row);
+        let commands = waiting.commands.clone();
+        self.flush(waiting, channel) + if channel == commands { 0 } else { self.flush(waiting, &commands) }
     }
 
     /// Delivers a notification, or queues it behind the reads it waits for;
@@ -544,7 +578,7 @@ impl Dispatcher {
         true
     }
 
-    /// Delivers what waits no more on `channel`, in order; how many.
+    /// Delivers what waits no more on `channel`, in order; how many messages.
     fn flush(&self, waiting: &mut Waiting, channel: &str) -> u64 {
         let mut handed = 0;
         while let Some(step) = waiting.next_ready(channel) {
@@ -556,6 +590,10 @@ impl Dispatcher {
                 }
                 Step::Read { id, stream, row: Some(row), .. } => self.deliver_row(channel, id, stream.as_deref(), row),
                 Step::Read { row: None, .. } => unreachable!("a read still waited for is not ready"),
+                Step::Dropped => {
+                    self.read_back(self.names.shard_of(channel).map(|n| vec![n]));
+                    continue;
+                }
             }
             handed += 1;
         }
@@ -1325,6 +1363,7 @@ mod tests {
             .map(|step| match step {
                 Step::Payload(payload) => payload,
                 Step::Read { id, .. } => format!("row {id}"),
+                Step::Dropped => "dropped".to_owned(),
             })
             .collect()
     }
@@ -1360,6 +1399,31 @@ mod tests {
         dispatcher.deliver(&on, &missed.live_json(3));
         assert_eq!(1, missed.assert_every_message_once(1), "the first only");
         assert_eq!(1, registry.counter(super::super::DROPPED).unwrap().value(), "the expired one counted");
+    }
+
+    /// Pins D-070: a drop notice waits for the notifications received
+    /// before it on its shard's channel: a stream whose first message waited
+    /// behind a read has a position when its dropped messages are read back.
+    #[test]
+    fn deviation_d070_a_drop_waits_for_the_notifications_before_it() {
+        let missed = Missed::unseen(3, 3);
+        let mut dispatcher = dispatcher(Arc::new(Delivered::default()), &[Missed::STREAM]);
+        dispatcher.node = missed.catch_up.clone();
+        let same = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
+            .find(|s| shard(s) == shard(Missed::STREAM))
+            .unwrap();
+        let on = names().stream_channel(Missed::STREAM);
+        let mut waiting = Waiting::new(names().command_channel());
+        let item = |payload: String| inbox::Received::Item((on.clone(), payload));
+        assert_eq!(0, dispatcher.take(&mut waiting, item(reference(9, None))), "a row to read");
+        assert_eq!(0, dispatcher.take(&mut waiting, item(encode("s", &missed.live_json(1)))), "behind the read");
+        let lost = inbox::Lost { count: 1, channels: inbox::Channels::Named([on.as_str().into()].into()) };
+        dispatcher.take(&mut waiting, inbox::Received::Dropped(lost));
+        assert_eq!(0, dispatcher.take(&mut waiting, item(encode("s", &missed.live_json(3)))), "behind the read");
+        let (_, seq, _) = waiting.unstarted.pop_front().expect("the read");
+        dispatcher.read_done(&mut waiting, &on, seq, Ok(Some(encode("s", &message(&same)))));
+        assert_eq!(0, waiting.count, "nothing waits");
+        missed.assert_every_message_once(2);
     }
 
     /// A spilled message holds back the notifications of its own channel

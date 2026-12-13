@@ -1154,7 +1154,7 @@
       "type": "timeseries",
       "id": 21,
       "title": "Broadcasts",
-      "description": "From the application (publications_total), through pub/sub (broadcast_msg_total), remote commands, unrecognized.",
+      "description": "From the application (publications_total), through pub/sub (broadcast_msg_total), remote commands, unrecognized, and those received from Redis pub/sub dropped because the node was not keeping up (redis_dropped_total).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1232,6 +1232,16 @@
           },
           "expr": "rate(${namespace}_failed_broadcast_msg_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
           "legendFormat": "unrecognized {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "E",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(${namespace}_redis_dropped_total{job=~\"$job\", instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "Redis pub/sub dropped {{instance}}",
           "range": true
         }
       ]

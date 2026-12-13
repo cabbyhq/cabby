@@ -30,6 +30,7 @@ Set the job name in `CabbyDown` to your scrape job's. With `--metrics_namespace=
 | `CabbyRedisBrokerReconnecting`, `CabbyPostgresReconnecting` | 4 or more reconnects in 10 min | critical |
 | `CabbyRedisBrokerFailing`, `CabbyPostgresFailing` | failed operations in every 5 min window for 10 min, however few | warning |
 | `CabbyRedisBrokerErrors`, `CabbyPostgresErrors` | over 0.1/s failed operations for 5 min | critical |
+| `CabbyRedisPubsubMessagesDropped` | any message received from Redis pub/sub dropped in 10 min | warning |
 | `CabbyPostgresMessagesLost` | any pub/sub message unpublished, or any received message dropped, in 10 min | warning |
 | `CabbySqliteWriteErrors` | batch writes fail in every 5 min window for 10 min (they are retried) | warning |
 | `CabbySqliteWritesDropped` | any write dropped (queue overflow, writer stopped, unfinished final write) in 10 min | warning |
