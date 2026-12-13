@@ -164,9 +164,17 @@ impl RedisConfig {
 
     /// Whether connections (to Redis, or to the Sentinel nodes with
     /// [`Self::sentinel_tls`]) use TLS without verifying the server's certificate.
+    /// With certificate files that cannot be read, as the URLs and
+    /// `tls_verify` set it (the files do not turn verification on or off);
+    /// with URLs that cannot be used, when `tls_verify` is off and some URL
+    /// asks for TLS.
     pub fn tls_verification_skipped(&self) -> bool {
         let insecure = |tls: &Option<connect::TlsSpec>| tls.as_ref().is_some_and(|t| t.insecure);
-        match self.connect_spec() {
+        let without_files = || {
+            let (tls_ca_cert_path, tls_client_cert_path, tls_client_key_path) = Default::default();
+            RedisConfig { tls_ca_cert_path, tls_client_cert_path, tls_client_key_path, ..self.clone() }.connect_spec()
+        };
+        match self.connect_spec().or_else(|_| without_files()) {
             Ok(spec) => {
                 insecure(&spec.tls)
                     || matches!(&spec.topology, connect::Topology::Sentinel { tls, .. } if insecure(tls))
@@ -652,6 +660,34 @@ mod tls_warning_tests {
         let mut c = config("rediss://h", "");
         c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned();
         assert!(c.tls_verification_skipped() && !c.tls_request_unused());
+    }
+
+    /// With certificate files that cannot be read (the start fails), TLS
+    /// is reported as unverified as the URLs and `tls_verify` set it:
+    /// `skip_verify` in the deciding URL counts too. Before, only
+    /// `tls_verify` did.
+    #[test]
+    fn unreadable_certificate_files_leave_verification_as_the_urls_set_it() {
+        for (url, sentinels, tls_verify, skipped) in [
+            ("rediss://h:6380?skip_verify=true", "", true, true),
+            ("redis://mymaster", "rediss://s1:26379?skip_verify=true", true, true),
+            ("rediss://a:7000,rediss://b:7001?skip_verify=true", "", true, false),
+            ("rediss://h:6380?skip_verify=false", "", true, false),
+            ("rediss://h:6380", "", false, true),
+            ("redis://h:6379?skip_verify=true", "", false, false),
+        ] {
+            for file in ["tls_ca_cert_path", "tls_client_cert_path"] {
+                let what = format!("{url} {sentinels} tls_verify={tls_verify} {file}");
+                let mut c = RedisConfig { tls_verify, ..config(url, sentinels) };
+                c.tls_client_key_path = "/nonexistent/client.key".to_owned();
+                match file {
+                    "tls_ca_cert_path" => c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned(),
+                    _ => c.tls_client_cert_path = "/nonexistent/client.pem".to_owned(),
+                }
+                assert!(c.connect_spec().is_err() || !c.tls_requested(), "{what}: the settings cannot be used");
+                assert_eq!(skipped, c.tls_verification_skipped(), "{what}");
+            }
+        }
     }
 
     /// Pins D-223: `skip_verify` in the URL whose scheme turns TLS on (the
