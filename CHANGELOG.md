@@ -8,7 +8,16 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.7.2] - 2026-12-13
+
+Cabby 0.7.2 answers requests on a port only once every route on it is mounted, so nothing there
+gets a `404` while the server starts; starts fewer pool threads during bursts on a busy CPU; and
+ends the shutdown at its timeout even while Disconnect calls are still queued. Redis pub/sub now
+bounds the received messages waiting for the server, and Redis and Postgres pub/sub read the
+messages they drop back from the history when all servers share it. Small fixes follow for the
+SQLite drop counters, `cabby doctor` and the Redis TLS startup warnings. Nothing changes in
+configuration; the new `redis_dropped_total` metric has an alert rule,
+`CabbyRedisPubsubMessagesDropped`, in [`docs/monitoring`](docs/monitoring).
 
 ### Fixed
 
