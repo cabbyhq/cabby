@@ -674,7 +674,9 @@ mod tls_warning_tests {
     /// unused nor off for the Sentinel nodes.
     #[test]
     fn unreadable_certificate_files_leave_the_tls_warnings_as_the_urls_set_them() {
-        let unreadable: [(&str, fn(&mut RedisConfig)); 2] = [
+        // A certificate file that cannot be read, and how a configuration gets it.
+        type Unreadable = (&'static str, fn(&mut RedisConfig));
+        let unreadable: [Unreadable; 2] = [
             ("CA", |c| c.tls_ca_cert_path = "/nonexistent/ca.pem".to_owned()),
             ("client certificate", |c| {
                 c.tls_client_cert_path = "/nonexistent/client.pem".to_owned();
