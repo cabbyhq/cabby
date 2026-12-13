@@ -162,9 +162,12 @@ stream (D-212).
 is stored in `cabby_pubsub_overflow` for 60 seconds and the notification carries the row's ID and,
 for a stream message or whisper, the stream (names up to 1024 bytes, without a NUL; Cabby 0.6
 ignores it, and a notification from Cabby 0.6, without it, is read as before); receivers read the
-row, except a node that does not deliver that stream, which skips it without reading (D-226). Each
-read is a round trip, made one at a time in the order notifications arrive, so a node delivers a few
-thousand spilled messages a second at most (about 0.2 ms each to a local server). A node deletes
+row, except a node that does not deliver that stream, which skips it without reading (D-226). Rows
+are read up to 8 at a time on the pub/sub's command connections, off the notification path: a
+notification waits only for the reads of earlier notifications on its own channel (its stream's
+shard, or the commands channel), so each channel's messages arrive in order and a slow read holds
+back its own shard only. At most 8192 notifications wait behind reads; beyond that the node takes
+no more from its queue until reads end (D-229). A node deletes
 expired rows every 30 seconds, so a node that falls more than 60 seconds behind skips such a message
 (with a warning). It does so on a connection of its own, opened at the first sweep, 10000 rows per
 statement for at most 10 seconds per sweep, skipping rows another session has locked (the sweep of
@@ -173,8 +176,10 @@ another node), so publishing and reading never wait for it.
 The task reading the `LISTEN` connection hands each notification on at once, also while a
 `LISTEN`, `UNLISTEN` or heartbeat on that connection is waiting for its answer. Each node keeps
 up to 8192 received messages waiting for delivery to its clients; a node that can't keep up
-drops the messages that find the queue full, counts them (`postgres_dropped_total`) and logs a
-warning, and reading the connection never stops on that account.
+drops the messages that find the queue full, counts them (`postgres_dropped_total`) and logs one
+warning per run of drops, and reading the connection never stops on that account. Pub/sub then
+reads the dropped messages back from a broker whose history all servers share (D-229,
+[Delivery](delivery.md#a-server-that-falls-behind)).
 
 PostgreSQL keeps notifications that a listening session hasn't read yet in one queue of 8 GB
 for the whole server. If a listener stops reading, the queue fills, and once it is full every
@@ -517,7 +522,7 @@ connects as needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on them and `USAGE` 
 | `postgres_reconnects_total` | counter | `LISTEN` connections re-established |
 | `postgres_claimed_broadcasts_total` | counter | Rows from `cabby_broadcasts` handed to the broker |
 | `postgres_broadcast_retries_total` | counter | Outbox rows retried after the broker failed to take them |
-| `postgres_dropped_total` | counter | Received messages dropped because the node was not keeping up |
+| `postgres_dropped_total` | counter | Received messages dropped because the node was not keeping up (pub/sub reads them back, D-229) |
 | `postgres_unpublished_total` | counter | Pub/sub messages not published because sending them failed (each message of a failed batch), or left queued when a shutdown stopped waiting for them |
 
 With Prometheus they have the usual `anycable_go_` prefix (`cabby_` with

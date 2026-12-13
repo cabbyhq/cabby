@@ -12,6 +12,7 @@ pub mod enats;
 mod file_access;
 pub mod healthcheck;
 mod http_client;
+mod inbox;
 pub mod metrics;
 pub mod mrb;
 pub mod nats;

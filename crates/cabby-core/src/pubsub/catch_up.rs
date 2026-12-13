@@ -294,9 +294,55 @@ struct Report {
     superseded: Tally,
 }
 
+/// What a catch-up makes up for; its log lines say which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The connection was lost and is back ([`CatchUp::restored`]).
+    Outage,
+    /// The subscriber dropped messages ([`CatchUp::dropped`]).
+    Dropped,
+}
+
+/// The log lines of a catch-up ([`Cause::lines`]).
+struct Lines {
+    without_position: &'static str,
+    reading: &'static str,
+    delivered: &'static str,
+    superseded: &'static str,
+    trimmed: &'static str,
+    new_epoch: &'static str,
+    failed: &'static str,
+}
+
+impl Cause {
+    fn lines(self) -> &'static Lines {
+        match self {
+            Self::Outage => &Lines {
+                without_position: "streams without a known position were not caught up after pub/sub was disconnected, the messages they missed meanwhile were not delivered",
+                reading: "pub/sub connection is back, reading the messages missed meanwhile",
+                delivered: "delivered the messages missed while pub/sub was disconnected",
+                superseded: "pub/sub was disconnected again before these streams were caught up, they are read once it is back",
+                trimmed: "some messages missed while pub/sub was disconnected are no longer in the history, the rest were delivered (raise --history_limit or --history_ttl to keep more)",
+                new_epoch: "streams got a new epoch while pub/sub was disconnected, the messages kept in it were delivered",
+                failed: "failed to read the messages missed while pub/sub was disconnected, they were not delivered",
+            },
+            Self::Dropped => &Lines {
+                without_position: "streams without a known position were not caught up after pub/sub messages were dropped, the messages dropped for them were not delivered",
+                reading: "reading the pub/sub messages dropped while the node was not keeping up",
+                delivered: "delivered the pub/sub messages dropped while the node was not keeping up",
+                superseded: "pub/sub messages were dropped again, or pub/sub was disconnected, before these streams were caught up, they are read again",
+                trimmed: "some pub/sub messages dropped while the node was not keeping up are no longer in the history, the rest were delivered (raise --history_limit or --history_ttl to keep more)",
+                new_epoch: "streams got a new epoch while the node was not keeping up with pub/sub, the messages kept in it were delivered",
+                failed: "failed to read the pub/sub messages dropped while the node was not keeping up, they were not delivered",
+            },
+        }
+    }
+}
+
 /// One catch-up: the streams held when the connection came back.
 struct Round {
     id: u64,
+    cause: Cause,
     started: Instant,
     /// After it, a failed read is not tried again.
     deadline: Instant,
@@ -526,24 +572,11 @@ impl CatchUp {
     /// messages until they are caught up, those still being caught up
     /// included.
     pub fn lost(&self) {
-        let shared = &self.shared;
         if !self.is_enabled() {
             return;
         }
-        let _change = blocking::lock(&shared.changes);
-        shared.generation.fetch_add(1, Ordering::AcqRel);
-        shared.down.store(true, Ordering::Release);
-        for (_, lane) in shared.lanes.all() {
-            let mut st = lane.state();
-            if let Some(hold) = &mut st.hold {
-                // A read already made may lack what is published from now on:
-                // it no longer counts, and the stream is read once the
-                // connection is back.
-                hold.round = 0;
-            } else if st.position != StreamPosition::Unknown {
-                st.hold = Some(Hold { round: 0, held: Vec::new() });
-            }
-        }
+        let _change = blocking::lock(&self.shared.changes);
+        self.shared.lose();
     }
 
     /// The current connection, for [`CatchUp::restored`]: taken when the
@@ -565,48 +598,28 @@ impl CatchUp {
         if self.generation() != connection || !shared.down.swap(false, Ordering::AcqRel) {
             return;
         }
-        let id = shared.rounds.fetch_add(1, Ordering::AcqRel) + 1;
-        let Scan { held, unknown, without_position } = shared.scan(id);
-        // The reads still queued are for earlier catch-ups, which the
-        // connection was lost again before: they end now, as superseded, so
-        // the queue keeps one read per stream however often the connection
-        // comes back while the readers are busy.
-        let superseded = std::mem::take(&mut lock(&shared.queue).reads);
-        for read in superseded {
-            shared.end(read, None);
-        }
-        if without_position.count > 0 {
-            log_warn!(shared.log, "streams without a known position were not caught up after pub/sub was disconnected, the messages they missed meanwhile were not delivered",
-                "streams" => without_position.count, "stream" => without_position.example());
-        }
-        // Streams whose position was not read before the loss (or was read
-        // across it) are asked for now.
-        let now = Instant::now();
-        for (stream, lane) in unknown {
-            shared.queue_seed(stream, lane, now);
-        }
-        shared.wake_seeder();
-        if held.is_empty() {
+        shared.read_back(Cause::Outage);
+    }
+
+    /// The subscriber dropped messages on their way here while its
+    /// connection stayed up (they came faster than the node took them): the
+    /// streams with a position are read from it, as after a loss of the
+    /// connection. What was handed over before the call counts as arriving
+    /// before the drops, what comes after it as arriving after them. While
+    /// the connection is down nothing happens: the catch-up once it is back
+    /// reads the dropped messages too.
+    pub fn dropped(&self) {
+        if !self.is_enabled() {
             return;
         }
-        log_info!(shared.log, "pub/sub connection is back, reading the messages missed meanwhile", "streams" => held.len());
-        let started = Instant::now();
-        let round = Arc::new(Round {
-            id,
-            started,
-            deadline: started + shared.deadline,
-            left: AtomicUsize::new(held.len()),
-            failing: AtomicBool::new(false),
-            report: Mutex::default(),
-        });
-        let mut queue = lock(&shared.queue);
-        if queue.stopped {
+        let shared = &self.shared;
+        let _change = blocking::lock(&shared.changes);
+        if shared.down.load(Ordering::Acquire) {
             return;
         }
-        let reads = held.into_iter().map(|(stream, lane)| Read { stream, lane, round: Arc::clone(&round) });
-        queue.reads.extend(reads);
-        drop(queue);
-        shared.work.notify_all();
+        shared.lose();
+        shared.down.store(false, Ordering::Release);
+        shared.read_back(Cause::Dropped);
     }
 
     /// Stops tracking and reading; held messages are handed over.
@@ -673,6 +686,71 @@ impl Handler for CatchUp {
 impl Shared {
     fn lane(&self, stream: &str) -> Option<Arc<Lane>> {
         self.lanes.get(stream)
+    }
+
+    /// [`CatchUp::lost`], under the changes' lock.
+    fn lose(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.down.store(true, Ordering::Release);
+        for (_, lane) in self.lanes.all() {
+            let mut st = lane.state();
+            if let Some(hold) = &mut st.hold {
+                // A read already made may lack what is published from now on:
+                // it no longer counts, and the stream is read once the
+                // connection is back.
+                hold.round = 0;
+            } else if st.position != StreamPosition::Unknown {
+                st.hold = Some(Hold { round: 0, held: Vec::new() });
+            }
+        }
+    }
+
+    /// Reads the held streams from their positions, under the changes'
+    /// lock, for `cause`.
+    fn read_back(&self, cause: Cause) {
+        let id = self.rounds.fetch_add(1, Ordering::AcqRel) + 1;
+        let Scan { held, unknown, without_position } = self.scan(id);
+        // The reads still queued are for earlier catch-ups, which the
+        // connection was lost again before: they end now, as superseded, so
+        // the queue keeps one read per stream however often the connection
+        // comes back while the readers are busy.
+        let superseded = std::mem::take(&mut lock(&self.queue).reads);
+        for read in superseded {
+            self.end(read, None);
+        }
+        if without_position.count > 0 {
+            log_warn!(self.log, cause.lines().without_position,
+                "streams" => without_position.count, "stream" => without_position.example());
+        }
+        // Streams whose position was not read before the loss (or was read
+        // across it) are asked for now.
+        let now = Instant::now();
+        for (stream, lane) in unknown {
+            self.queue_seed(stream, lane, now);
+        }
+        self.wake_seeder();
+        if held.is_empty() {
+            return;
+        }
+        log_info!(self.log, cause.lines().reading, "streams" => held.len());
+        let started = Instant::now();
+        let round = Arc::new(Round {
+            id,
+            cause,
+            started,
+            deadline: started + self.deadline,
+            left: AtomicUsize::new(held.len()),
+            failing: AtomicBool::new(false),
+            report: Mutex::default(),
+        });
+        let mut queue = lock(&self.queue);
+        if queue.stopped {
+            return;
+        }
+        let reads = held.into_iter().map(|(stream, lane)| Read { stream, lane, round: Arc::clone(&round) });
+        queue.reads.extend(reads);
+        drop(queue);
+        self.work.notify_all();
     }
 
     /// The streams to read for catch-up `id` (their holds now wait for it),
@@ -1000,25 +1078,26 @@ impl Shared {
     /// Logs what a catch-up did, once it is done.
     fn report(&self, round: &Round) {
         let r = lock(&round.report);
+        let lines = round.cause.lines();
         let took = i64::try_from(round.started.elapsed().as_millis()).unwrap_or(i64::MAX);
         if r.streams > 0 || r.superseded.count == 0 {
-            log_info!(self.log, "delivered the messages missed while pub/sub was disconnected",
+            log_info!(self.log, lines.delivered,
                 "streams" => r.streams, "messages" => r.messages, "took_ms" => took);
         }
         if r.superseded.count > 0 {
-            log_info!(self.log, "pub/sub was disconnected again before these streams were caught up, they are read once it is back",
+            log_info!(self.log, lines.superseded,
                 "streams" => r.superseded.count, "stream" => r.superseded.example());
         }
         if r.trimmed.count > 0 {
-            log_warn!(self.log, "some messages missed while pub/sub was disconnected are no longer in the history, the rest were delivered (raise --history_limit or --history_ttl to keep more)",
+            log_warn!(self.log, lines.trimmed,
                 "streams" => r.trimmed.count, "stream" => r.trimmed.example());
         }
         if r.new_epoch.count > 0 {
-            log_warn!(self.log, "streams got a new epoch while pub/sub was disconnected, the messages kept in it were delivered",
+            log_warn!(self.log, lines.new_epoch,
                 "streams" => r.new_epoch.count, "stream" => r.new_epoch.example());
         }
         if r.failed.count > 0 {
-            log_error!(self.log, "failed to read the messages missed while pub/sub was disconnected, they were not delivered",
+            log_error!(self.log, lines.failed,
                 "streams" => r.failed.count, "stream" => r.failed.example(), "error" => r.error.clone().unwrap_or_default());
         }
     }
@@ -1578,6 +1657,48 @@ mod tests {
         f.live("s", "7");
         f.wait_handed("s", &["1", "2", "3", "4", "5", "6", "7"]);
         assert_eq!(None, f.held("s"));
+    }
+
+    /// Pins D-229: messages a subscriber dropped while its connection
+    /// stayed up are read from the history and handed over once, in order,
+    /// before the later ones, which wait meanwhile.
+    #[test]
+    fn deviation_d229_dropped_messages_are_delivered_once_in_order_before_later_ones() {
+        let f = Fixture::new();
+        f.subscribe("s");
+        f.live("s", "1");
+        f.broker.block("s");
+        // Dropped on their way here.
+        let _: Vec<StreamMessage> = (2..=3).map(|n| f.broker.store("s", &n.to_string())).collect();
+        f.catch_up.dropped();
+        wait_until("the read starts", || f.broker.reads_of("s") > 0);
+        f.live("s", "4");
+        assert_eq!(vec!["1"], f.handed("s"), "held while the read is in flight");
+        f.broker.unblock("s");
+        f.wait_handed("s", &["1", "2", "3", "4"]);
+        f.live("s", "5");
+        f.wait_handed("s", &["1", "2", "3", "4", "5"]);
+        assert_eq!(None, f.held("s"));
+    }
+
+    /// Pins D-229: drops reported while the connection is down change
+    /// nothing: the streams keep holding, and the catch-up once the
+    /// connection is back reads the dropped messages with the missed ones.
+    #[test]
+    fn deviation_d229_drops_while_disconnected_wait_for_the_connection() {
+        let f = Fixture::new();
+        f.subscribe("s");
+        f.live("s", "1");
+        f.catch_up.lost();
+        let (connection, reads) = (f.catch_up.generation(), f.broker.reads_of("s"));
+        f.broker.store("s", "2");
+        f.catch_up.dropped();
+        assert_eq!(connection, f.catch_up.generation(), "no loss of its own");
+        f.live("s", "3");
+        assert_eq!(Some(1), f.held("s"), "still held");
+        assert_eq!(reads, f.broker.reads_of("s"), "not read before the connection is back");
+        f.catch_up.restored(connection);
+        f.wait_handed("s", &["1", "2", "3"]);
     }
 
     #[test]

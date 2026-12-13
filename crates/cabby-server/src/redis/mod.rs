@@ -5,6 +5,7 @@
 //! subscription engine with liveness checks (deviation D-003) is in
 //! [`subscription`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use cabby_core::toml_config::toml_quote;
@@ -20,6 +21,35 @@ pub(crate) mod subscription;
 pub(crate) mod url;
 
 pub use streamer::{StreamHandler, Streamer, StreamerOptions};
+
+/// `redis_dropped_total`: messages from Redis pub/sub dropped because the
+/// node was not keeping up (D-229).
+pub const METRIC_DROPPED: &str = "redis_dropped_total";
+
+/// Counts in [`METRIC_DROPPED`] the messages a Redis pub/sub connection (the
+/// subscriber's or the `redis` broadcast adapter's) dropped; counts nothing
+/// without metrics.
+#[derive(Clone, Default)]
+pub(crate) struct DroppedMessages(Option<Arc<dyn crate::metrics::Instrumenter>>);
+
+impl DroppedMessages {
+    /// Registers [`METRIC_DROPPED`] on `metrics`, unless it is there already.
+    pub(crate) fn register(metrics: Arc<dyn crate::metrics::Instrumenter>) -> Self {
+        if metrics.counter_handle(METRIC_DROPPED).is_none() {
+            metrics.register_counter(
+                METRIC_DROPPED,
+                "The total number of messages received from Redis pub/sub dropped because the node was not keeping up",
+            );
+        }
+        Self(Some(metrics))
+    }
+
+    pub(crate) fn count(&self) {
+        if let Some(m) = &self.0 {
+            m.counter_increment(METRIC_DROPPED);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedisError(pub String);

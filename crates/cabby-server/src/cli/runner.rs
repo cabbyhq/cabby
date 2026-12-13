@@ -724,7 +724,8 @@ impl Runner {
                         node,
                         crate::pubsub::RedisSubscriber::new(handler, &c.redis_pubsub)
                             .map_err(|e| CliError(e.0))?
-                            .with_broadcast_channel(&c.legacy_redis_broadcast.channel),
+                            .with_broadcast_channel(&c.legacy_redis_broadcast.channel)
+                            .with_metrics(self.metrics.clone()),
                     ),
                     "nats" => refusing(
                         node,
@@ -858,9 +859,10 @@ impl Runner {
         for adapter in &c.broadcast_adapters {
             let inner: Arc<dyn cabby_core::broadcast::Broadcaster> = match adapter.as_str() {
                 "http" => Arc::new(crate::broadcast::HttpBroadcaster::new(h.clone(), &c.http_broadcast)),
-                "redis" => {
-                    Arc::new(crate::broadcast::LegacyRedisBroadcaster::new(h.clone(), &c.legacy_redis_broadcast))
-                }
+                "redis" => Arc::new(
+                    crate::broadcast::LegacyRedisBroadcaster::new(h.clone(), &c.legacy_redis_broadcast)
+                        .with_metrics(self.metrics.clone()),
+                ),
                 "redisx" => Arc::new(crate::broadcast::RedisBroadcaster::new(h.clone(), &c.redis_broadcast)),
                 "nats" => Arc::new(crate::broadcast::LegacyNatsBroadcaster::new(h.clone(), &c.nats_broadcast)),
                 // Cabby only (D-070).

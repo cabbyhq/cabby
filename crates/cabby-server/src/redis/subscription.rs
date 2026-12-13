@@ -36,6 +36,13 @@
 //! `SUBSCRIBE`s: Redis runs a connection's commands in order), so the
 //! messages missed in between can be delivered (D-146).
 //!
+//! Pushes wait for the engine in a bounded queue ([`crate::inbox`], D-229):
+//! a message that finds [`inbox::CAPACITY`] messages waiting is dropped and
+//! counted ([`Sink::dropped`]); once the engine takes the messages queued
+//! before it, the drops are logged (once per run of drops) and the
+//! [`CatchUp`], if any, reads the dropped messages from the history.
+//! Subscription changes and the disconnection are never dropped.
+//!
 //! While it waits more than a second for a reconnect attempt, the engine checks
 //! whether Redis answers (a connection opened as the subscriber's is, then
 //! `PING`): at most once a second, one at a time, each within a second
@@ -57,7 +64,7 @@ use cabby_core::log_at;
 use cabby_core::logger::{Attr, Level, Logger};
 use cabby_core::pubsub::{Activations, CatchUp};
 use cabby_core::utils::go_duration;
-use redis::aio::MultiplexedConnection;
+use redis::aio::{AsyncPushSender, MultiplexedConnection, SendError};
 use redis::{PushInfo, PushKind, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
@@ -65,6 +72,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ChannelPrefix;
 use super::connect::{self, ConnectSpec, Signal};
+use crate::inbox::{self, Inbox, Outbox, Received};
 use crate::reconnect::{Wake, interval, wait_for_retry};
 
 /// How often the subscriber connection is checked with `PING`.
@@ -84,6 +92,28 @@ const DRAIN_MAX: usize = 1024;
 /// Receives what the subscriber connection delivers.
 pub(crate) trait Sink: Send + Sync + 'static {
     fn message(&self, channel: &str, payload: &[u8]);
+
+    /// A message was dropped: the queue was full (D-229). Called on the
+    /// connection's task, so it must not block.
+    fn dropped(&self) {}
+}
+
+/// Where a subscriber connection's pushes go: messages into the bounded
+/// queue (a drop is reported to the sink), anything else kept.
+struct Pushes {
+    inbox: Inbox<PushInfo>,
+    sink: Arc<dyn Sink>,
+}
+
+impl AsyncPushSender for Pushes {
+    fn send(&self, push: PushInfo) -> Result<(), SendError> {
+        if push.kind != PushKind::Message {
+            self.inbox.keep(push);
+        } else if !self.inbox.push(push) {
+            self.sink.dropped();
+        }
+        Ok(())
+    }
 }
 
 /// Static settings of an engine.
@@ -302,10 +332,11 @@ impl Engine {
             if self.shared.stop.is_cancelled() {
                 break;
             }
-            let (push_tx, push_rx) = unbounded_channel();
+            let (inbox, pushes) = inbox::bounded(inbox::CAPACITY);
+            let push_sender = Pushes { inbox, sink: Arc::clone(&self.sink) };
             let conn = tokio::select! {
                 () = self.shared.stop.cancelled() => break,
-                conn = self.spec.subscriber(push_tx, RESPONSE_TIMEOUT) => conn,
+                conn = self.spec.subscriber(push_sender, RESPONSE_TIMEOUT) => conn,
             };
             match conn {
                 Err(e) => {
@@ -313,7 +344,7 @@ impl Engine {
                 }
                 Ok(conn) => {
                     self.shared.log(Level::Debug, "initialized pub/sub client", None);
-                    let mut session = Session::new(conn, push_rx);
+                    let mut session = Session::new(conn, pushes);
                     let end = session.run(&mut self).await;
                     self.shared.go_offline();
                     match end {
@@ -392,7 +423,7 @@ impl Engine {
 /// One connection's state.
 struct Session {
     conn: MultiplexedConnection,
-    pushes: UnboundedReceiver<PushInfo>,
+    pushes: Outbox<PushInfo>,
     /// Channels Redis reported as subscribed on this connection.
     confirmed: HashSet<String>,
     /// Unsubscribe confirmations still expected for our own `UNSUBSCRIBE`s.
@@ -432,7 +463,7 @@ fn is_fatal(e: &redis::RedisError) -> bool {
 }
 
 impl Session {
-    fn new(conn: MultiplexedConnection, pushes: UnboundedReceiver<PushInfo>) -> Self {
+    fn new(conn: MultiplexedConnection, pushes: Outbox<PushInfo>) -> Self {
         Self {
             conn,
             pushes,
@@ -526,10 +557,27 @@ impl Session {
         }
     }
 
-    /// Applies one push; channels whose state may now differ from the desired
-    /// state are added to `touched`.
-    fn on_push(&mut self, engine: &mut Engine, push: PushInfo, touched: &mut HashSet<String>) -> Result<(), End> {
+    /// Applies one push, or a notice of dropped messages (D-229); channels
+    /// whose state may now differ from the desired state are added to
+    /// `touched`.
+    fn on_push(
+        &mut self,
+        engine: &mut Engine,
+        received: Received<PushInfo>,
+        touched: &mut HashSet<String>,
+    ) -> Result<(), End> {
         let shared = &engine.shared;
+        let push = match received {
+            Received::Item(push) => push,
+            Received::Dropped(0) => return Ok(()),
+            Received::Dropped(n) => {
+                inbox::warn_dropped(&shared.settings.log, "Redis pub/sub", n);
+                if let Some(c) = &shared.settings.catch_up {
+                    c.dropped();
+                }
+                return Ok(());
+            }
+        };
         match push.kind {
             PushKind::Message => {
                 if let (Some(channel), Some(Value::BulkString(payload))) =
@@ -732,6 +780,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::pubsub::delivery_support::Missed;
     use crate::reconnect::PROBE_INTERVAL;
     use crate::redis::RedisConfig;
     use crate::redis::sentinel_tests::{Fake, Script, bulk};
@@ -1324,6 +1373,44 @@ mod tests {
         fn drop(&mut self) {
             let _ = redis::cmd("ACL").arg("DELUSER").arg(&self.name).query::<i64>(&mut self.admin);
         }
+    }
+
+    /// Hands each message to the catch-up as [`Missed`]'s, the payload its
+    /// offset, and counts the drops.
+    struct Offsets(Missed, AtomicUsize);
+
+    impl Sink for Offsets {
+        fn message(&self, _channel: &str, payload: &[u8]) {
+            let offset = std::str::from_utf8(payload).unwrap().parse().unwrap();
+            cabby_core::pubsub::Handler::broadcast(self.0.catch_up.as_ref(), &self.0.live(offset));
+        }
+
+        fn dropped(&self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Pins D-229: messages Redis sends faster than the engine takes them
+    /// wait in a bounded queue; those beyond it are dropped, and the stream
+    /// they belong to is read from the history once the queue is taken: the
+    /// node gets every message once, in order. Here the whole burst arrives
+    /// while the engine waits for its `PING` after subscribing.
+    #[test]
+    fn deviation_d229_messages_beyond_the_queue_are_read_from_the_history() {
+        const BURST: u64 = 20_000;
+        let mut reply = format!(">3\r\n{}{}:1\r\n", bulk("subscribe"), bulk("primary"));
+        for offset in 1..=BURST {
+            reply.push_str(&format!(">3\r\n{}{}{}", bulk("message"), bulk("primary"), bulk(&offset.to_string())));
+        }
+        let fake = Fake::scripted(Script { replies: vec![("SUBSCRIBE", reply)], ..Script::default() });
+        let sink = Arc::new(Offsets(Missed::new(BURST), AtomicUsize::new(0)));
+        let subscriptions = Subscriptions::new(Settings { catch_up: Some(sink.0.catch_up.clone()), ..settings() });
+        subscriptions.subscribe("primary");
+        subscriptions.start(spec_for(fake.addr), sink.clone(), Box::new(|_| {}));
+
+        let live = sink.0.assert_every_message_once(inbox::CAPACITY);
+        subscriptions.shutdown(Duration::from_secs(5));
+        assert_eq!(BURST - live, sink.1.load(Ordering::Relaxed) as u64, "drops counted");
     }
 
     /// An owner dropped without `shutdown` (a server whose start fails after
