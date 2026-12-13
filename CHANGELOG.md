@@ -8,6 +8,17 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- The command, task and hub pools start fewer threads during bursts on a busy CPU: a task queued
+  while a worker woken for an earlier one has not run yet starts a thread only when the queued
+  tasks outnumber the workers already woken. Before, such a task started a thread whenever no
+  other worker was idle, so peak thread counts rose during broadcast fan-out on a capped CPU. A
+  woken worker is also unparked once the pool's lock is released, so it no longer wakes up only to
+  wait for that lock.
+
 ## [0.7.1] - 2026-12-13
 
 Cabby 0.7.1 fixes what the 0.7.0 24-hour soak found: worker threads started during a slow RPC app

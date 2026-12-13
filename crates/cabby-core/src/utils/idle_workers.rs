@@ -6,6 +6,15 @@
 //! started: each gets a task before its idle timeout. Waking the worker that
 //! went idle last leaves the others idle, so after a burst they reach their
 //! idle timeout and exit while tasks keep coming.
+//!
+//! A woken worker counts as coming for a queued task until it has the pool's
+//! lock again: a task queued meanwhile wakes another worker, or starts one,
+//! only when the queued tasks outnumber the workers already woken. On busy
+//! cores a woken worker waits to be scheduled, and the workers already running
+//! often take the queued tasks first; were it no longer counted once woken,
+//! each task of a burst could find no worker idle and start a thread. The
+//! worker is unparked once the lock is released, so it does not wake up only
+//! to wait for the lock.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
@@ -13,33 +22,66 @@ use std::time::{Duration, Instant};
 
 /// The idle workers of a pool, kept in the pool's mutex-guarded state. A
 /// worker becomes idle with [`IdleWorkers::wait`]; the pool hands it work by
-/// queueing a task and calling [`wake_one`](IdleWorkers::wake_one) under the
-/// same lock.
+/// queueing a task and calling [`wake_for`](IdleWorkers::wake_for) under the
+/// same lock, then [`Wakeup::send`] once the lock is released.
 #[derive(Debug, Default)]
-pub struct IdleWorkers(Vec<Thread>);
+pub struct IdleWorkers {
+    idle: Vec<Thread>,
+    /// Workers woken that have not had the lock since.
+    waking: usize,
+}
+
+/// A worker to unpark once the pool's lock is released (none when the woken
+/// workers already come for the queued tasks).
+#[derive(Debug, Default)]
+#[must_use = "a woken worker waits until it is unparked"]
+pub struct Wakeup(Option<Thread>);
+
+impl Wakeup {
+    /// Unparks the woken worker. A worker that took a task in the meantime
+    /// (its wait ended on its own) and went idle again keeps waiting.
+    pub fn send(self) {
+        if let Some(worker) = self.0 {
+            worker.unpark();
+        }
+    }
+}
 
 impl IdleWorkers {
-    /// The number of idle workers.
+    /// The number of idle workers (the woken ones not included).
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.idle.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.idle.is_empty()
     }
 
-    /// Wakes the worker that went idle last; `false` when none is idle.
-    pub fn wake_one(&mut self) -> bool {
-        self.0.pop().map(|worker| worker.unpark()).is_some()
+    /// The number of woken workers that have not had the pool's lock since.
+    pub fn waking(&self) -> usize {
+        self.waking
     }
 
-    /// Wakes every idle worker.
-    pub fn wake_all(&mut self) {
-        self.0.drain(..).for_each(|worker| worker.unpark());
+    /// Makes sure that a worker comes for each of `queued` tasks: when the
+    /// woken workers are fewer, wakes the worker that went idle last. `None`
+    /// when no worker is idle then (the pool may start one).
+    pub fn wake_for(&mut self, queued: usize) -> Option<Wakeup> {
+        if queued <= self.waking {
+            return Some(Wakeup::default());
+        }
+        let worker = self.idle.pop()?;
+        self.waking += 1;
+        Some(Wakeup(Some(worker)))
+    }
+
+    /// Wakes every idle worker; the wakeups are sent once the lock is released.
+    pub fn wake_all(&mut self) -> Vec<Wakeup> {
+        self.waking += self.idle.len();
+        self.idle.drain(..).map(|worker| Wakeup(Some(worker))).collect()
     }
 
     /// Makes the calling worker idle (`idle` finds the pool's [`IdleWorkers`]
-    /// in its state) until [`wake_one`](Self::wake_one) or
+    /// in its state) until [`wake_for`](Self::wake_for) or
     /// [`wake_all`](Self::wake_all) wakes it, or for at most `timeout`. The
     /// state's lock is released meanwhile. Returns the state, locked again, and
     /// whether the worker was woken; when it was not, it is no longer idle.
@@ -51,19 +93,24 @@ impl IdleWorkers {
     ) -> (MutexGuard<'a, S>, bool) {
         let me = thread::current();
         let id = me.id();
-        idle(&mut guard).0.push(me);
+        idle(&mut guard).idle.push(me);
         let deadline = Instant::now() + timeout;
         loop {
             drop(guard);
             thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
             guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            // A park may end without a wake-up: the worker was woken only once
-            // it is no longer idle.
-            let workers = &mut idle(&mut guard).0;
-            match workers.iter().rposition(|worker| worker.id() == id) {
-                None => return (guard, true),
+            // A park may end without a wake-up, and a wake-up may come late (or
+            // be sent to a worker that was woken before and is idle again): the
+            // worker was woken only once it is no longer idle, whether or not
+            // its unpark arrived, and even when its timeout has passed.
+            let workers = idle(&mut guard);
+            match workers.idle.iter().rposition(|worker| worker.id() == id) {
+                None => {
+                    workers.waking -= 1;
+                    return (guard, true);
+                }
                 Some(at) if Instant::now() >= deadline => {
-                    workers.remove(at);
+                    workers.idle.remove(at);
                     return (guard, false);
                 }
                 Some(_) => {}
@@ -75,7 +122,7 @@ impl IdleWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
 
     #[derive(Default)]
     struct State {
@@ -85,6 +132,13 @@ mod tests {
 
     fn idle(state: &mut State) -> &mut IdleWorkers {
         &mut state.idle
+    }
+
+    /// Wakes a worker for one queued task, as a pool does; `false` when none
+    /// is idle.
+    fn wake(state: &Mutex<State>) -> bool {
+        let wakeup = state.lock().unwrap().idle.wake_for(1);
+        wakeup.map(Wakeup::send).is_some()
     }
 
     fn wait_until_idle(state: &Mutex<State>, n: usize) {
@@ -116,16 +170,17 @@ mod tests {
                 worker
             })
             .collect();
-        assert!(state.lock().unwrap().idle.wake_one());
+        assert!(wake(&state));
         while state.lock().unwrap().woken.is_empty() {
             thread::yield_now();
         }
-        assert!(state.lock().unwrap().idle.wake_one());
+        assert!(wake(&state));
         let woken: Vec<bool> = workers.into_iter().map(|w| w.join().unwrap()).collect();
         assert_eq!(vec![false, true, true], woken, "the first worker timed out");
         let state = state.lock().unwrap();
         assert_eq!(vec![2, 1], state.woken, "the last idle first");
         assert!(state.idle.is_empty());
+        assert_eq!(0, state.idle.waking());
     }
 
     #[test]
@@ -141,8 +196,195 @@ mod tests {
             })
             .collect();
         wait_until_idle(&state, 3);
-        state.lock().unwrap().idle.wake_all();
+        let wakeups = state.lock().unwrap().idle.wake_all();
+        assert_eq!(3, wakeups.len());
+        wakeups.into_iter().for_each(Wakeup::send);
         assert!(workers.into_iter().all(|w| w.join().unwrap()));
-        assert!(!state.lock().unwrap().idle.wake_one(), "none idle");
+        assert!(!wake(&state), "none idle");
+        assert_eq!(0, state.lock().unwrap().idle.waking());
+    }
+
+    /// A task queued while a woken worker has not had the lock yet wakes no
+    /// other worker: the woken one comes for it. A second task does.
+    #[test]
+    fn a_woken_worker_counts_until_it_has_the_lock() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let workers: Vec<_> = (0..2)
+            .map(|i| {
+                let shared = state.clone();
+                let worker = thread::spawn(move || {
+                    let guard = shared.lock().unwrap();
+                    IdleWorkers::wait(&shared, guard, idle, Duration::from_secs(30)).1
+                });
+                wait_until_idle(&state, i + 1);
+                worker
+            })
+            .collect();
+        let mut guard = state.lock().unwrap();
+        let first = guard.idle.wake_for(1).expect("an idle worker");
+        // The task was taken by a busy worker; the next one finds the woken
+        // worker coming.
+        let covered = guard.idle.wake_for(1).expect("the woken worker comes");
+        assert_eq!((1, 1), (guard.idle.len(), guard.idle.waking()), "one woken, one still idle");
+        let second = guard.idle.wake_for(2).expect("the other idle worker");
+        assert_eq!((0, 2), (guard.idle.len(), guard.idle.waking()));
+        assert!(guard.idle.wake_for(3).is_none(), "none left to wake");
+        drop(guard);
+        [first, covered, second].into_iter().for_each(Wakeup::send);
+        assert!(workers.into_iter().all(|w| w.join().unwrap()));
+        assert_eq!(0, state.lock().unwrap().idle.waking());
+    }
+
+    /// A worker woken after its timeout passed, before its unpark was sent,
+    /// was woken: the task queued for it is not left without a worker. The
+    /// unpark that comes after the worker went idle again leaves it idle.
+    #[test]
+    fn a_wakeup_after_the_timeout_and_a_late_unpark_wake_the_worker_once() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (first_tx, first) = mpsc::channel();
+        let worker = {
+            let shared = state.clone();
+            thread::spawn(move || {
+                let guard = shared.lock().unwrap();
+                let (guard, woken) = IdleWorkers::wait(&shared, guard, idle, Duration::from_millis(50));
+                first_tx.send(woken).unwrap();
+                IdleWorkers::wait(&shared, guard, idle, Duration::from_secs(30)).1
+            })
+        };
+        wait_until_idle(&state, 1);
+        let late = {
+            let mut guard = state.lock().unwrap();
+            // The worker's timeout passes while it waits for the lock.
+            thread::sleep(Duration::from_millis(100));
+            guard.idle.wake_for(1).expect("an idle worker")
+        };
+        assert_eq!(Ok(true), first.recv_timeout(Duration::from_secs(5)), "woken although its timeout passed");
+        wait_until_idle(&state, 1);
+        assert_eq!(0, state.lock().unwrap().idle.waking());
+        late.send();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!worker.is_finished(), "the late unpark woke the idle worker");
+        assert_eq!(1, state.lock().unwrap().idle.len());
+        assert!(wake(&state));
+        assert!(worker.join().unwrap());
+        assert_eq!(0, state.lock().unwrap().idle.waking());
+    }
+}
+
+/// Bursts of short tasks while every core is busy, for tests of how many
+/// workers a pool starts. A woken worker then waits to be scheduled, as on a
+/// server whose CPU is capped, while the workers already running take the
+/// queued tasks.
+#[cfg(any(test, feature = "test-support"))]
+pub mod contention {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Pools, each given the same bursts, whose workers make the median.
+    const TRIALS: usize = 7;
+    /// The most workers the median pool may have after its bursts (of 64
+    /// seats). With a woken worker counted until it has the pool's lock, the
+    /// median was 10 to 17 on an 18-core Mac; before, 22 to 64.
+    const MAX_MEDIAN_WORKERS: usize = 20;
+    /// Runs of [`TRIALS`] pools: a run that other work on the machine
+    /// disturbed is tried again (with the Mac's cores taken several times
+    /// over, a median reached 50).
+    const RUNS: usize = 3;
+
+    /// Threads that keep each core busy, started afresh for each pool: on
+    /// macOS a thread that has spun for a while loses priority, and a woken
+    /// worker would run at once. They yield now and then, so that a woken
+    /// worker waits behind them rather than preempting one.
+    const BUSY_PER_CORE: usize = 4;
+    const BUSY_SLICE: Duration = Duration::from_micros(200);
+    const BURSTS: usize = 200;
+    const BURST: usize = 50;
+    /// Between two tasks of a burst.
+    const SPACING: Duration = Duration::from_micros(10);
+    /// Between two bursts.
+    const GAP: Duration = Duration::from_millis(1);
+    /// How long one task keeps its worker busy.
+    const TASK: Duration = Duration::from_micros(10);
+
+    fn spin(d: Duration) {
+        let until = Instant::now() + d;
+        while Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Sets the flag when dropped, so that the busy threads stop even when
+    /// a trial panics.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Asserts that pools given [`bursts`] while every core is busy start few
+    /// workers: `trial` makes a pool, gives it the bursts and returns its
+    /// workers; the median of [`TRIALS`] pools is at most
+    /// [`MAX_MEDIAN_WORKERS`].
+    pub fn assert_few_workers_on_busy_cores(mut trial: impl FnMut() -> usize) {
+        let mut medians = Vec::with_capacity(RUNS);
+        for _ in 0..RUNS {
+            let median = median_on_busy_cores(&mut trial);
+            if median <= MAX_MEDIAN_WORKERS {
+                return;
+            }
+            medians.push(median);
+        }
+        panic!("pools started {medians:?} workers (medians of {TRIALS}, at most {MAX_MEDIAN_WORKERS} expected)");
+    }
+
+    /// The median of what `trial` returns, run [`TRIALS`] times while every
+    /// core is busy.
+    fn median_on_busy_cores(trial: &mut impl FnMut() -> usize) -> usize {
+        let cores = thread::available_parallelism().map_or(4, |n| n.get()).min(24);
+        let mut workers: Vec<usize> = (0..TRIALS)
+            .map(|_| {
+                let stop = AtomicBool::new(false);
+                thread::scope(|s| {
+                    for _ in 0..cores * BUSY_PER_CORE {
+                        s.spawn(|| {
+                            while !stop.load(Ordering::Relaxed) {
+                                spin(BUSY_SLICE);
+                                thread::yield_now();
+                            }
+                        });
+                    }
+                    let _stop = StopOnDrop(&stop);
+                    trial()
+                })
+            })
+            .collect();
+        workers.sort_unstable();
+        workers[TRIALS / 2]
+    }
+
+    /// Submits, with `submit`, bursts of short tasks, one task every few
+    /// microseconds; returns once every task ran.
+    pub fn bursts(submit: impl Fn(Box<dyn FnOnce() + Send>)) {
+        let done = Arc::new(AtomicUsize::new(0));
+        for _ in 0..BURSTS {
+            for _ in 0..BURST {
+                let done = done.clone();
+                submit(Box::new(move || {
+                    spin(TASK);
+                    done.fetch_add(1, Ordering::Relaxed);
+                }));
+                spin(SPACING);
+            }
+            thread::sleep(GAP);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while done.load(Ordering::Relaxed) < BURSTS * BURST {
+            assert!(Instant::now() < deadline, "{} of {} tasks ran", done.load(Ordering::Relaxed), BURSTS * BURST);
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
