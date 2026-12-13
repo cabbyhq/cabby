@@ -466,6 +466,10 @@ struct Seed {
     due: Instant,
     /// The requests for it that failed.
     failed: u32,
+    /// Its answer was a position past messages while its mark of drops was
+    /// not settled ([`Shared::settled`]): it is asked again only once the
+    /// mark is, and until then each due time only checks it.
+    unsettled: bool,
 }
 
 /// Streams left out (or let go of), counted, and logged at most once in a
@@ -920,7 +924,12 @@ impl Shared {
 
     /// Whether `unseen` no longer keeps a seed's position from its stream:
     /// the messages received before its drop were handed over, or it
-    /// expired.
+    /// expired. Like [`Shared::wait_handed`], it compares totals: a
+    /// subscriber that hands messages over out of order (the Postgres
+    /// dispatcher hands later notifications of other shards over while one
+    /// waits behind an overflow read) can reach the mark before all of those
+    /// were handed over, and an answer in that window (milliseconds, at most
+    /// a read's) settles early.
     fn settled(&self, unseen: &Unseen) -> bool {
         self.expired(unseen) || self.backlog.get().is_none_or(|b| b.handed() >= unseen.received)
     }
@@ -1087,7 +1096,7 @@ impl Shared {
         if seeds.stopped || seeds.asked.get(&stream).is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
             return;
         }
-        let first = Self::enqueue(&mut seeds, Seed { stream, lane, due, failed: 0 });
+        let first = Self::enqueue(&mut seeds, Seed { stream, lane, due, failed: 0, unsettled: false });
         drop(seeds);
         if first {
             self.seeding.notify_all();
@@ -1227,7 +1236,7 @@ impl Shared {
         loop {
             let Some(batch) = self.due_seeds() else { return };
             let generation = self.generation.load(Ordering::Acquire);
-            let batch: Vec<Seed> = batch
+            let (batch, unsettled): (Vec<Seed>, Vec<Seed>) = batch
                 .into_iter()
                 .filter(|seed| {
                     let mut st = seed.lane.state();
@@ -1235,7 +1244,12 @@ impl Shared {
                     // A stream that got a message has a position for free.
                     !st.removed && st.position == StreamPosition::Unknown
                 })
-                .collect();
+                .partition(|seed| {
+                    !seed.unsettled || seed.lane.state().dropped_unseen.is_none_or(|unseen| self.settled(&unseen))
+                });
+            if !unsettled.is_empty() {
+                self.wait_settled(&mut blocking::lock(&self.seeds), unsettled, Instant::now());
+            }
             if batch.is_empty() {
                 continue;
             }
@@ -1271,7 +1285,11 @@ impl Shared {
                     unsettled.push(seed);
                     continue;
                 }
-                (st.position, st.dropped_unseen) = (position, None);
+                // One that tells nothing (the broker could not say) keeps the
+                // mark.
+                if position != StreamPosition::Unknown {
+                    (st.position, st.dropped_unseen) = (position, None);
+                }
                 drop(st);
                 answered.push(seed.stream);
             }
@@ -1279,13 +1297,20 @@ impl Shared {
             let mut seeds = blocking::lock(&self.seeds);
             seeds.asked.retain(|_, at| now.duration_since(*at) < SEED_COOLDOWN);
             seeds.asked.extend(answered.into_iter().map(|s| (s, now)));
-            if !seeds.stopped {
-                for mut seed in unsettled {
-                    seed.due = now + self.seed_delay;
-                    Self::enqueue(&mut seeds, seed);
-                }
-            }
+            self.wait_settled(&mut seeds, unsettled, now);
             self.ask_again(&mut seeds, unanswered, now, error.as_deref());
+        }
+    }
+
+    /// Queues the streams whose marks of drops are not settled to be checked
+    /// again a seed delay from `now`.
+    fn wait_settled(&self, seeds: &mut Seeds, unsettled: Vec<Seed>, now: Instant) {
+        if seeds.stopped {
+            return;
+        }
+        for mut seed in unsettled {
+            (seed.due, seed.unsettled) = (now + self.seed_delay, true);
+            Self::enqueue(seeds, seed);
         }
     }
 
@@ -1401,7 +1426,9 @@ impl Shared {
 
     /// Waits until the subscriber handed over the messages it has received
     /// so far (the stream holds those it has not handed over yet), while the
-    /// stream waits for `round` and until the round's deadline.
+    /// stream waits for `round` and until the round's deadline. It compares
+    /// totals ([`Backlog`]), which a subscriber that hands messages over out
+    /// of order can reach a little early ([`Shared::settled`]).
     fn wait_handed(&self, lane: &Lane, round: &Round) {
         let Some(backlog) = self.backlog.get() else { return };
         let received = backlog.received();
@@ -1696,6 +1723,8 @@ mod tests {
         most_reading: AtomicUsize,
         /// How long each read takes, in milliseconds (slow reads).
         read_ms: AtomicU64,
+        /// `stream_positions` tells nothing ([`StreamPosition::Unknown`]).
+        unknown_positions: AtomicBool,
         /// Where each read reports that it waits for the test ([`Fixture::manual`]).
         gate: Mutex<Option<mpsc::Sender<ReadEvent>>>,
     }
@@ -1736,6 +1765,7 @@ mod tests {
                 reading: AtomicUsize::new(0),
                 most_reading: AtomicUsize::new(0),
                 read_ms: AtomicU64::new(0),
+                unknown_positions: AtomicBool::new(false),
                 gate: Mutex::default(),
             })
         }
@@ -1876,6 +1906,9 @@ mod tests {
         }
         fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
             lock(&self.position_requests).push(streams.len());
+            if self.unknown_positions.load(Ordering::SeqCst) {
+                return Ok(vec![StreamPosition::Unknown; streams.len()]);
+            }
             self.read(streams[0], || {
                 streams
                     .iter()
@@ -2252,12 +2285,12 @@ mod tests {
     /// Pins D-229: a stream whose messages were dropped before it had a
     /// position takes the position its seed reads once the messages received
     /// before the drop were handed over (one of them may be its own), or once
-    /// the mark is older than the catch-up's deadline: it is asked again
-    /// until then.
+    /// the mark is older than the catch-up's deadline. Until then it is not
+    /// asked again; once settled, it is asked once more.
     #[test]
     fn deviation_d229_a_stream_dropped_before_its_seed_takes_it_once_the_earlier_messages_are_handed_over() {
         let at_two = |f: &Fixture| StreamPosition::At { epoch: f.broker.memory.epoch(), offset: 2 };
-        for (deadline, handed) in [(Duration::from_secs(60), true), (Duration::from_millis(500), false)] {
+        for (deadline, handed) in [(Duration::from_secs(60), true), (Duration::from_secs(2), false)] {
             let f = Fixture::with(100, deadline);
             let queued = Arc::new(Queued::default());
             f.catch_up.set_backlog(queued.clone());
@@ -2266,14 +2299,32 @@ mod tests {
             queued.received.store(1, Ordering::SeqCst);
             f.catch_up.subscribed("s");
             f.catch_up.dropped(Dropped::Streams(&["s"]));
+            wait_until("the seed is answered", || f.broker.position_requests().len() == 1);
+            // Several seed delays: no request while the mark is not settled.
             std::thread::sleep(SEED_DELAY_IN_TESTS * 4);
-            assert_eq!(StreamPosition::Unknown, position_of(&f, "s"), "asked again");
-            assert!(f.broker.position_requests().len() >= 2, "asked again");
+            assert_eq!(StreamPosition::Unknown, position_of(&f, "s"), "waits");
+            assert_eq!(1, f.broker.position_requests().len(), "not asked again yet");
             if handed {
                 queued.handed.store(1, Ordering::SeqCst);
             }
             wait_until("the seed is taken", || position_of(&f, "s") == at_two(&f));
+            assert_eq!(2, f.broker.position_requests().len(), "asked once more");
         }
+    }
+
+    /// A seed answer that tells nothing (the broker could not say where the
+    /// stream is) keeps the mark of drops before the stream had a position.
+    #[test]
+    fn a_seed_that_tells_nothing_keeps_the_mark() {
+        let f = Fixture::new();
+        f.broker.unknown_positions.store(true, Ordering::SeqCst);
+        f.catch_up.subscribed("s");
+        f.catch_up.dropped(Dropped::Streams(&["s"]));
+        wait_until("the seed is answered", || lock(&f.catch_up.shared.seeds).asked.contains_key("s"));
+        let lane = f.catch_up.shared.lane("s").expect("a lane");
+        let st = lock(&lane.0);
+        assert_eq!(StreamPosition::Unknown, st.position);
+        assert!(st.dropped_unseen.is_some(), "the mark stays");
     }
 
     /// A mark older than the catch-up's deadline is cleared by the stream's
