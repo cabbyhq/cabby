@@ -74,6 +74,21 @@ async fn close_times(
     }
 }
 
+/// Pins that a drain over [`WINDOW`] whose sessions closed at `times` finished.
+/// Timers on the paused clock fire on 1 ms ticks: a session due in the
+/// window's last tick closes as the window ends, and its detaching, on a
+/// blocking thread, can still be in progress then (seen once:
+/// `WindowOver { left: 0, detaching: 1 }`). Only that is let through.
+fn assert_finished(drained: Drained, times: &[Option<Duration>]) {
+    let last = times.iter().flatten().max().copied().unwrap_or_default();
+    let closing_at_the_end = last + TICK >= WINDOW;
+    assert!(
+        drained == Drained::Finished
+            || closing_at_the_end && matches!(drained, Drained::WindowOver { left: 0, detaching: 1.. }),
+        "{drained:?}, last close at {last:?}"
+    );
+}
+
 /// The number of `server_restart` disconnects counted, and of all others.
 fn restarts(f: &Fixture) -> (u64, u64) {
     let (series, _) = counts(&f.metrics);
@@ -84,7 +99,7 @@ fn restarts(f: &Fixture) -> (u64, u64) {
 /// Pins D-201: every session closes within the window, at times spread over it, in an
 /// order other than the one they connected in; each gets the
 /// `server_restart` disconnect with `reconnect: true` and counts one
-/// `server_restart`. The drain returns within the window, not cut short.
+/// `server_restart`. The drain returns within the window, finished.
 #[tokio::test(start_paused = true)]
 async fn sessions_close_at_random_times_within_the_window() {
     const N: usize = 100;
@@ -96,8 +111,7 @@ async fn sessions_close_at_random_times_within_the_window() {
 
     let (times, drained) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
 
-    // The last detaching may outlast the window: either way it is not cut short.
-    assert!(!matches!(drained, Drained::Cut { .. }), "{drained:?}");
+    assert_finished(drained, &times);
     assert!(start.elapsed() <= WINDOW, "the drain took {:?}", start.elapsed());
     let times: Vec<Duration> = times.into_iter().map(|t| t.expect("every session is closed")).collect();
     assert!(times.iter().all(|t| *t <= WINDOW), "{times:?}");
@@ -128,7 +142,8 @@ async fn disconnect_calls_skip_the_rate_limited_queue() {
     let start = Instant::now();
     let ctx = Context::default().with_timeout(WINDOW * 2);
 
-    f.node.drain(WINDOW, &ctx).await;
+    let (times, drained) = close_times(&sessions, start, f.node.drain(WINDOW, &ctx)).await;
+    assert_finished(drained, &times);
     assert!(start.elapsed() <= WINDOW);
     f.node.shutdown(&ctx).expect("the shutdown");
 
@@ -220,7 +235,7 @@ async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
     sessions(&f, N).iter().for_each(|s| s.mark_disconnectable(true));
 
     let drained = f.node.drain(Duration::from_millis(300), &Context::default()).await;
-    assert!(matches!(drained, Drained::WindowOver { left: 1.., .. }), "sessions are left: {drained:?}");
+    let Drained::WindowOver { left: 1.., detaching } = drained else { panic!("sessions are left: {drained:?}") };
     let late = f.session("late");
     late.mark_disconnectable(true);
     let before = controller.calls().len();
@@ -229,7 +244,9 @@ async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
     let calls = controller.calls();
     assert_eq!(N + 1, calls.len(), "{calls:?}");
     assert!(calls.len() - before > 1, "the drain left sessions to detach: {calls:?}");
-    assert_eq!("late", calls[before], "the open session first: {calls:?}");
+    // A call the drain had in progress may start after `before` was read.
+    let late_at = calls.iter().position(|sid| sid == "late").expect("the open session's call");
+    assert!(late_at <= before + detaching, "the open session first: {calls:?}, {before} before, {detaching} detaching");
 }
 
 /// Pins D-201: a session another thread closed but did not detach yet is
@@ -261,9 +278,9 @@ async fn a_session_closed_before_its_time_counts_nothing_more() {
     let sessions = sessions(&f, 2);
     sessions[0].disconnect("bye", super::CLOSE_NORMAL_CLOSURE);
 
-    let drained = f.node.drain(WINDOW, &Context::default()).await;
+    let (times, drained) = close_times(&sessions, Instant::now(), f.node.drain(WINDOW, &Context::default())).await;
 
-    assert!(!matches!(drained, Drained::Cut { .. }), "{drained:?}");
+    assert_finished(drained, &times);
     assert!(sessions[1].is_closed());
     assert_eq!((1, 0), restarts(&f));
 }

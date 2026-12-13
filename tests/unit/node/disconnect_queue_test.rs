@@ -225,6 +225,7 @@ mod test_disconnect_queue_shutdown {
     ///
     /// regression-for: node/disconnect_queue_test.go#TestDisconnectQueue_Shutdown/Stops_after_timeout
     /// note: not_observable on Go: the shutdown context is cancelled while Shutdown runs, which needs a Rust-side context; the bridge's Shutdown op takes a fixed timeout.
+    /// note: Deviation D-230: Shutdown stops waiting for the call in flight when its context ends and reports it with the calls not made.
     #[test]
     fn stops_after_timeout_while_a_call_is_in_flight() {
         let controller = disconnect_controller(Run::InflightGate);
@@ -255,6 +256,8 @@ mod test_disconnect_queue_shutdown {
 
         controller.release();
         controller.await_completed_calls(1, DEADLINE);
+        // An inherent window: nothing marks the end of the thread that made
+        // the cut call, and a further call would reach the controller within it.
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(1, controller.completed_calls(), "no call after the cancellation");
         assert_eq!(0, q.size());

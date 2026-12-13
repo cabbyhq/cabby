@@ -2288,7 +2288,7 @@ mod tests {
             "--shutdown_drain_window=5".into(),
             "--shutdown_timeout=30".into(),
         ];
-        let starting = once_listening(main, start_serving(main, &args, Arc::new(AcceptAll::default())));
+        let starting = start_serving(main, &args, Arc::new(AcceptAll::default()));
         let runner = starting.join().expect("the start").unwrap_or_else(|e| panic!("the start failed: {e:?}"));
         let cancelled = Context::default();
         cancelled.cancel.cancel();

@@ -1026,14 +1026,17 @@ impl Node {
         };
 
         let acquired = ctx.until_done(tokio::time::timeout_at(end, pool.acquire_many(workers))).await;
-        let (cut, all_detached) = (acquired.is_none(), matches!(acquired, Some(Ok(Ok(_)))));
+        let cut = acquired.is_none();
         // The permits taken go back before the count of the detaching in progress.
         drop(acquired);
         let detaching = workers as usize - pool.available_permits();
-        let drained = match (cut || open > 0, all_detached && left == 0) {
-            (true, _) => Drained::Cut { open, left, detaching },
-            (false, true) => Drained::Finished,
-            (false, false) => Drained::WindowOver { left, detaching },
+        // Nothing left is finished, also when `ctx` ended in the same poll.
+        let drained = if open == 0 && left == 0 && detaching == 0 {
+            Drained::Finished
+        } else if cut || open > 0 {
+            Drained::Cut { open, left, detaching }
+        } else {
+            Drained::WindowOver { left, detaching }
         };
         match drained {
             Drained::Finished => {}
