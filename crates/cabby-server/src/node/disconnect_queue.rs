@@ -2,6 +2,7 @@
 //! `node/disconnector.go`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -92,6 +93,15 @@ fn bounded(ctx: &Context) -> std::borrow::Cow<'_, Context> {
     }
 }
 
+/// Calls the session's Disconnect, while the node lives. A panic in the call
+/// is caught (the panic hook reports it), so the worker or the shutdown goes
+/// on with the next sessions (D-009).
+fn disconnect_now(node: &Weak<Node>, session: &Arc<Session>) {
+    if let Some(node) = node.upgrade() {
+        let _ = catch_unwind(AssertUnwindSafe(|| node.disconnect_now(session)));
+    }
+}
+
 /// `m`'s guard, also when a thread panicked holding it.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -120,14 +130,18 @@ impl InFlight {
 
     /// Waits until no call is in progress or `ctx` ends, and at most
     /// [`NO_DEADLINE_WAIT`] when `ctx` has no deadline; whether none is.
+    pub(super) fn wait(&self, ctx: &Context) -> bool {
+        self.wait_until_done(&bounded(ctx))
+    }
+
+    /// Waits until no call is in progress or `ctx` ends; whether none is.
     /// The context has no blocking notification, so the wait re-checks it at
     /// a short interval (only while calls are in progress).
-    pub(super) fn wait(&self, ctx: &Context) -> bool {
+    fn wait_until_done(&self, ctx: &Context) -> bool {
         const CONTEXT_CHECK: Duration = Duration::from_millis(20);
-        let ctx = bounded(ctx);
         let (count, idle) = &*self.0;
         let mut left = lock(count);
-        while *left > 0 && !context_done(&ctx) {
+        while *left > 0 && !context_done(ctx) {
             left = idle.wait_timeout(left, CONTEXT_CHECK).unwrap_or_else(PoisonError::into_inner).0;
         }
         *left == 0
@@ -213,15 +227,6 @@ impl DisconnectQueue {
         }
     }
 
-    /// Calls the session's Disconnect, while the node lives. A panic in the
-    /// call is caught (the panic hook reports it), so the worker or the
-    /// shutdown goes on with the next sessions (D-009).
-    fn disconnect_now(&self, session: &Arc<Session>) {
-        if let Some(node) = self.node.upgrade() {
-            let _ = catch_unwind(AssertUnwindSafe(|| node.disconnect_now(session)));
-        }
-    }
-
     fn stopped(&self) -> MutexGuard<'_, bool> {
         lock(&self.stopped)
     }
@@ -234,7 +239,8 @@ impl DisconnectQueue {
 
     /// Stops accepting sessions and makes the queued calls one by one, until
     /// `ctx` ends: first those of the sessions workers hold while they wait
-    /// for a tick, then the queue's.
+    /// for a tick, then the queue's. Returns when `ctx` ends also while a
+    /// call is in progress, which then counts with the calls not made.
     fn call_remaining(&self, ctx: &Context) -> Result<(), NodeError> {
         let sessions = {
             let mut stopped = self.stopped();
@@ -267,18 +273,36 @@ impl DisconnectQueue {
             None => log_info!(self.log, "invoking remaining disconnects", "num" => left),
         }
 
-        let mut actual = 0;
-        let res = loop {
-            let Some(session) = sessions.get(actual) else { break Ok(()) };
-            if context_done(ctx) {
-                break Err(NodeError(format!("had no time to invoke Disconnect calls: ~{}", left - actual)));
-            }
-            self.disconnect_now(session);
-            actual += 1;
-        };
+        // The calls run on a thread of their own, which the shutdown waits
+        // for until `ctx` ends: a call that does not return, or waits for a
+        // free RPC slot, holds the shutdown no longer than its deadline or a
+        // second signal. The calls left then are not made.
+        let made = Arc::new(AtomicUsize::new(0));
+        let calls = InFlight::default();
+        let (entered, node, counted, call_ctx) = (calls.enter(), self.node.clone(), made.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("cabby-disconnect".into())
+            .spawn(move || {
+                let _entered = entered;
+                for session in &sessions {
+                    if context_done(&call_ctx) {
+                        return;
+                    }
+                    disconnect_now(&node, session);
+                    counted.fetch_add(1, Ordering::AcqRel);
+                }
+            })
+            .map_err(|e| NodeError(format!("failed to invoke Disconnect calls: {e}")))?;
+        // Final once the thread is done; else the calls made so far.
+        calls.wait_until_done(ctx);
+        let actual = made.load(Ordering::Acquire);
 
         log_info!(self.log, "disconnected sessions", "num" => actual);
-        res
+        if actual == left {
+            Ok(())
+        } else {
+            Err(NodeError(format!("had no time to invoke Disconnect calls: ~{}", left - actual)))
+        }
     }
 }
 
@@ -322,7 +346,7 @@ impl Disconnector for DisconnectQueue {
                         else {
                             continue;
                         };
-                        self.disconnect_now(&session);
+                        disconnect_now(&self.node, &session);
                     }
                 });
             }
@@ -336,7 +360,8 @@ impl Disconnector for DisconnectQueue {
     /// of the sessions workers hold while they wait for a tick), then waits
     /// for the workers' calls in progress and for the workers to end, until
     /// `ctx` ends: a call that does not return holds the shutdown until its
-    /// deadline, or 30 s without one.
+    /// deadline or its cancellation, and a worker's call 30 s at most
+    /// without a deadline.
     fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
         let res = self.call_remaining(ctx);
         if let Some(throttle) = lock(&self.throttle).take() {
@@ -720,6 +745,88 @@ mod tests {
 
         release.send(()).expect("the call is held");
         assert!(matches!(run.join(), Ok(Ok(()))));
+    }
+
+    /// A queue whose workers do not run, over a node whose Disconnect is
+    /// [`Held`], with one session queued per id; the receiver told when a
+    /// call starts and the sender that lets one finish.
+    fn queue_with_held_calls(sids: &[&str]) -> (Arc<DisconnectQueue>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let ((started_tx, started), (release, release_rx)) = (mpsc::channel(), mpsc::channel());
+        let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
+        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(held))]);
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &DisconnectQueueConfig::new()));
+        for sid in sids {
+            queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, sid, Vec::new())).expect("queued");
+        }
+        (queue, started, release)
+    }
+
+    /// The queue's shutdown with `ctx`, on a thread of its own: its result
+    /// arrives on the receiver.
+    fn shut_down(queue: &Arc<DisconnectQueue>, ctx: Context) -> mpsc::Receiver<Result<(), NodeError>> {
+        let (done_tx, done) = mpsc::channel();
+        let queue = queue.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(queue.shutdown(&ctx));
+        });
+        done
+    }
+
+    /// Pins D-230: a remaining Disconnect call that does not return holds the shutdown
+    /// no longer than its deadline: the shutdown fails with the calls not
+    /// made, that one included, and the next one is not made. Before, it
+    /// waited for the call, past the deadline.
+    #[test]
+    fn deviation_d230_the_shutdown_stops_waiting_for_a_remaining_call_at_its_deadline() {
+        let (queue, started, release) = queue_with_held_calls(&["a", "b"]);
+        let begun = std::time::Instant::now();
+        let done = shut_down(&queue, Context::default().with_timeout(Duration::from_millis(100)));
+        started.recv_timeout(Duration::from_secs(5)).expect("the first call started");
+
+        let res = done.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        assert_eq!(Ok(Err(NodeError("had no time to invoke Disconnect calls: ~2".into()))), res);
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert!(started.recv_timeout(Duration::from_millis(200)).is_err(), "the next call is not made");
+    }
+
+    /// Pins D-230: a cancelled context (a second signal) ends the wait for a remaining
+    /// Disconnect call that does not return, also without a deadline.
+    #[test]
+    fn deviation_d230_a_second_signal_stops_the_wait_for_a_remaining_call() {
+        let (queue, started, release) = queue_with_held_calls(&["a"]);
+        let ctx = Context::default();
+        let done = shut_down(&queue, ctx.clone());
+        started.recv_timeout(Duration::from_secs(5)).expect("the call started");
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "the shutdown waits for the call");
+
+        ctx.cancel.cancel();
+        let res = done.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        assert_eq!(Ok(Err(NodeError("had no time to invoke Disconnect calls: ~1".into()))), res);
+    }
+
+    /// A shutdown whose context has ended makes no remaining call, and fails
+    /// with all of them.
+    #[test]
+    fn a_shutdown_out_of_time_makes_no_remaining_call() {
+        let (queue, started, _release) = queue_with_held_calls(&["a", "b"]);
+        let ctx = Context::default();
+        ctx.cancel.cancel();
+        assert_eq!(Err(NodeError("had no time to invoke Disconnect calls: ~2".into())), queue.shutdown(&ctx));
+        assert!(started.try_recv().is_err(), "no call was made");
+    }
+
+    /// Remaining calls that return are all made, one by one, and the
+    /// shutdown succeeds, also without a deadline.
+    #[test]
+    fn the_shutdown_makes_every_remaining_call_that_returns() {
+        let (queue, started, release) = queue_with_held_calls(&["a", "b", "c"]);
+        for _ in 0..3 {
+            release.send(()).expect("the calls are held");
+        }
+        assert_eq!(Ok(()), queue.shutdown(&Context::default()));
+        assert_eq!(3, started.try_iter().count());
     }
 
     /// The system clock, with a throttle ticker that ticks once an hour.

@@ -226,6 +226,22 @@ mod tests {
         assert_eq!(vec!["first", "second"], *ran.lock().unwrap());
     }
 
+    /// A step that fails (as the drain does when cut short) leaves the steps
+    /// after it run, and the shutdown still ends with `Ok`.
+    #[test]
+    fn a_failed_step_leaves_the_next_ones_run() {
+        let ran = Ran::default();
+        let failed: Arc<dyn Shutdownable> =
+            Arc::new(super::super::adapters::ShutdownFn(|| Err(CliError("context canceled".into()))));
+        let steps = vec![failed, step("next", &ran, false)];
+        let harness = Harness::start(steps, ShutdownContext::new(Duration::from_secs(30)));
+
+        harness.signal();
+
+        assert_eq!(Ok(()), harness.result());
+        assert_eq!(vec!["next"], *ran.lock().unwrap());
+    }
+
     /// The longest `--shutdown_timeout` (`i64::MAX` seconds), far past what the
     /// clock can represent.
     const LONGEST_TIMEOUT: Duration = Duration::from_secs(i64::MAX as u64);

@@ -23,6 +23,15 @@ Differences from the AnyCable Go server are listed by ID in
   `--pusher_api_port` equal to `--port` or `--api_port`. The API, Pusher API and metrics endpoints
   on such ports of their own now accept from the same moment as the main server; an HTTP broadcast
   endpoint on a port of its own still accepts as soon as it starts.
+- The Disconnect calls the shutdown makes for the sessions left now end their wait at the shutdown
+  timeout or a second signal (D-230), also a call that does not return or waits for a free RPC slot
+  (`--rpc_concurrency`): the shutdown goes on to its next steps, and that call and the ones after
+  it are reported as not made (`had no time to invoke Disconnect calls: ~<n>`). Before, such a
+  call held the shutdown past its timeout, and a second signal did not end it.
+- The shutdown's drain step (`--shutdown_delay` and `--shutdown_drain_window`) now fails when a
+  second signal or the shutdown timeout cuts it short, or when the window ends with closed
+  sessions left to detach, and `Node::drain` returns whether it finished; the steps after it still
+  run. Before, the step returned `Ok` however it ended.
 
 ## [0.7.1] - 2026-12-13
 
