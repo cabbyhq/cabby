@@ -123,6 +123,23 @@ asks first. PostgreSQL's `LISTEN` connection is checked every `--postgres_keepal
 NATS connection notices a dead server through the client's pings, and reconnects as
 [`docs/nats.md`](nats.md) describes.
 
+## A server that falls behind
+
+Redis pub/sub and PostgreSQL `LISTEN` hand what they receive to the server through a queue of up
+to 8192 messages per connection, read without waiting for the server (D-229). When messages
+arrive faster than the server delivers them and the queue is full, those that do not fit are
+dropped and counted (`redis_dropped_total`, `postgres_dropped_total`). Once the server has
+delivered the messages queued before them, it logs one warning for the run of drops
+(`the node is not keeping up with Redis pub/sub; dropped messages`, or `... with Postgres
+notifications; ...`, with `dropped=<count>`) and, with a broker whose history all servers share,
+reads the dropped messages back as after an outage: each stream with a known position is read
+from it while the messages arriving meanwhile wait, so clients get every message once, in order.
+The limits of the previous section apply (messages that are not stored, streams without a known
+position). The legacy `redis` broadcast adapter and direct `NOTIFY` broadcasts to the Postgres
+broadcast adapter drop and log the same way; they are not stored, so nothing is read back.
+Subscription changes and the end of a connection are never dropped. NATS has a queue of its own
+([`docs/nats.md`](nats.md#a-node-that-falls-behind)).
+
 ## Presence across servers
 
 With several servers, the broker decides which members a client sees. The Redis broker

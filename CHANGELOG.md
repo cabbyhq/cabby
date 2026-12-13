@@ -43,6 +43,20 @@ Differences from the AnyCable Go server are listed by ID in
   other worker was idle, so peak thread counts rose during broadcast fan-out on a capped CPU. A
   woken worker is also unparked once the pool's lock is released, so it no longer wakes up only to
   wait for that lock.
+- Redis pub/sub (the subscriber and the `redis` broadcast adapter) keeps at most 8192 received
+  messages waiting for the server; before, messages that came faster than the server delivered
+  them queued without limit. Those that find the queue full are dropped, counted in the new
+  `redis_dropped_total` and logged once per run of drops, and the subscriber reads them back from
+  a broker whose history all servers share (Redis, NATS, Postgres), as after a pub/sub outage:
+  clients get every message once, in order.
+- Postgres pub/sub reads back from the history the messages it dropped because the server was not
+  keeping up (its queue of 8192 was full); before, they were only counted and logged. The warning
+  for dropped messages (pub/sub and direct `NOTIFY` broadcasts) is logged once per run of drops,
+  with their count, instead of at the 1st, 2nd, 4th, 8th, ... drop.
+- Postgres pub/sub reads messages stored in the overflow table up to 8 at a time, and a
+  notification waits only for the reads of earlier notifications on its own channel (its stream's
+  shard, or the commands channel); before, each row was read in turn and every notification after
+  it waited.
 
 ## [0.7.1] - 2026-12-13
 

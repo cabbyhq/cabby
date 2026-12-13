@@ -543,6 +543,7 @@ pub struct LegacyRedisBroadcaster {
     redis: RedisClientConfig,
     subscriptions: crate::redis::subscription::Subscriptions,
     started: std::sync::atomic::AtomicBool,
+    dropped: crate::redis::DroppedMessages,
     log: Logger,
 }
 
@@ -550,12 +551,17 @@ pub struct LegacyRedisBroadcaster {
 struct PubSubSink {
     node: Arc<dyn Handler>,
     log: Logger,
+    dropped: crate::redis::DroppedMessages,
 }
 
 impl crate::redis::subscription::Sink for PubSubSink {
     fn message(&self, _channel: &str, payload: &[u8]) {
         log_debug!(self.log, "received pubsub message");
         self.node.handle_pubsub(payload);
+    }
+
+    fn dropped(&self) {
+        self.dropped.count();
     }
 }
 
@@ -582,7 +588,21 @@ impl LegacyRedisBroadcaster {
             catch_up: None,
         });
         subscriptions.subscribe(&config.channel);
-        Self { node, redis, subscriptions, started: std::sync::atomic::AtomicBool::new(false), log }
+        Self {
+            node,
+            redis,
+            subscriptions,
+            started: std::sync::atomic::AtomicBool::new(false),
+            dropped: Default::default(),
+            log,
+        }
+    }
+
+    /// Counts the broadcasts dropped because the node was not keeping up in
+    /// `redis_dropped_total` on `metrics` (D-229).
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<dyn crate::metrics::Instrumenter>) -> Self {
+        Self { dropped: crate::redis::DroppedMessages::register(metrics), ..self }
     }
 }
 
@@ -604,7 +624,7 @@ impl Broadcaster for LegacyRedisBroadcaster {
         self.started.store(true, std::sync::atomic::Ordering::SeqCst);
         self.subscriptions.start(
             spec,
-            Arc::new(PubSubSink { node: Arc::clone(&self.node), log: self.log.clone() }),
+            Arc::new(PubSubSink { node: Arc::clone(&self.node), log: self.log.clone(), dropped: self.dropped.clone() }),
             Box::new(move |err| {
                 let _ = done.send(BroadcastError(err));
             }),

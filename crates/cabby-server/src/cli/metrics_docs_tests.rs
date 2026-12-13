@@ -14,12 +14,13 @@ use crate::node::{self, DisconnectReason, Node, NodeOption};
 
 /// The source files whose non-test code registers metrics: the parts
 /// [`exported`] registers, one each.
-const REGISTERING_FILES: [&str; 7] = [
+const REGISTERING_FILES: [&str; 8] = [
     "cabby-server/src/broker/redis.rs",
     "cabby-server/src/cli/sqlite.rs",
     "cabby-server/src/ds.rs",
     "cabby-server/src/node/app.rs",
     "cabby-server/src/postgres/mod.rs",
+    "cabby-server/src/redis/mod.rs",
     "cabby-server/src/rpc/mod.rs",
     "cabby-server/src/sse.rs",
 ];
@@ -72,6 +73,7 @@ fn exported() -> BTreeMap<String, String> {
     )
     .expect("a Redis broker");
     crate::postgres::Metrics::register(m.clone());
+    crate::redis::DroppedMessages::register(m.clone());
     super::sqlite::MetricsObserver::new(m);
 
     let prefix = format!("{PROMETHEUS_NAMESPACE}_");
