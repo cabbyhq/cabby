@@ -412,10 +412,7 @@ impl Runner {
         let timeline = Timeline::new(c.app.shutdown_delay, c.app.shutdown_drain_window);
         let target = drain::Server { stopping, http: ws_server.clone(), node: node.clone() };
         let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
-        let timeline = Arc::new(ShutdownFn(move || {
-            block_on(&runtime, timeline.run(&target, &ctx.get()));
-            Ok(())
-        }));
+        let timeline = Arc::new(ShutdownFn(move || block_on(&runtime, timeline.run(&target, &ctx.get()))));
         self.stop_listeners_first(timeline, ws_server.clone());
         Ok(())
     }
@@ -2276,6 +2273,33 @@ mod tests {
         assert_eq!(201, support::read_response(&mut send(own, &post)).status, "answered while the start waits");
         drop(release);
         stop(starting);
+    }
+
+    /// The first shutdown step (the delay and the drain) fails when a second
+    /// signal or the shutdown timeout cuts it short, and the steps after it
+    /// still run. Before, it returned `Ok` however it ended.
+    #[test]
+    fn the_drain_step_fails_when_cut_short() {
+        let reserved = cabby_bench::ports::reserve();
+        let main = reserved.get();
+        let args = [
+            format!("--http_broadcast_port={main}"),
+            "--shutdown_delay=10".into(),
+            "--shutdown_drain_window=5".into(),
+            "--shutdown_timeout=30".into(),
+        ];
+        let starting = once_listening(main, start_serving(main, &args, Arc::new(AcceptAll::default())));
+        let runner = starting.join().expect("the start").unwrap_or_else(|e| panic!("the start failed: {e:?}"));
+        let cancelled = Context::default();
+        cancelled.cancel.cancel();
+        runner.shutdown_ctx.set(cancelled);
+
+        let steps = runner.shutdownables();
+        assert_eq!(Err(CliError("context canceled".into())), steps[0].shutdown());
+        for step in &steps[1..] {
+            let _ = step.shutdown();
+        }
+        assert!(std::net::TcpStream::connect(("127.0.0.1", main)).is_err(), "the next steps ran");
     }
 
     /// A server held while it starts and whose start then fails shuts down

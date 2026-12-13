@@ -48,26 +48,27 @@ impl Connection for Written {
 }
 
 /// When each session was seen closed, from `start`, looking every [`TICK`]
-/// until `done` resolves; `None` for one still open then.
+/// until `drain` resolves (`None` for one still open then); and what the
+/// drain returned, whether it finished.
 async fn close_times(
     sessions: &[Arc<Session>],
     start: Instant,
-    done: impl std::future::Future<Output = ()>,
-) -> Vec<Option<Duration>> {
+    drain: impl std::future::Future<Output = bool>,
+) -> (Vec<Option<Duration>>, bool) {
     let mut seen = vec![None; sessions.len()];
-    tokio::pin!(done);
-    let mut finished = false;
+    tokio::pin!(drain);
+    let mut finished = None;
     loop {
         for (s, at) in sessions.iter().zip(seen.iter_mut()) {
             if at.is_none() && s.is_closed() {
                 *at = Some(start.elapsed());
             }
         }
-        if finished {
-            return seen;
+        if let Some(finished) = finished {
+            return (seen, finished);
         }
         tokio::select! {
-            () = &mut done => finished = true,
+            done = &mut drain => finished = Some(done),
             () = tokio::time::sleep(TICK) => {}
         }
     }
@@ -83,7 +84,7 @@ fn restarts(f: &Fixture) -> (u64, u64) {
 /// Pins D-201: every session closes within the window, at times spread over it, in an
 /// order other than the one they connected in; each gets the
 /// `server_restart` disconnect with `reconnect: true` and counts one
-/// `server_restart`. The drain returns within the window.
+/// `server_restart`. The drain returns within the window, finished.
 #[tokio::test(start_paused = true)]
 async fn sessions_close_at_random_times_within_the_window() {
     const N: usize = 100;
@@ -93,8 +94,9 @@ async fn sessions_close_at_random_times_within_the_window() {
     sessions.push(f.session_over("written", written.clone(), Vec::new()));
     let start = Instant::now();
 
-    let times = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
+    let (times, finished) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
 
+    assert!(finished, "every session was closed and detached");
     assert!(start.elapsed() <= WINDOW, "the drain took {:?}", start.elapsed());
     let times: Vec<Duration> = times.into_iter().map(|t| t.expect("every session is closed")).collect();
     assert!(times.iter().all(|t| *t <= WINDOW), "{times:?}");
@@ -125,7 +127,7 @@ async fn disconnect_calls_skip_the_rate_limited_queue() {
     let start = Instant::now();
     let ctx = Context::default().with_timeout(WINDOW * 2);
 
-    f.node.drain(WINDOW, &ctx).await;
+    assert!(f.node.drain(WINDOW, &ctx).await, "the drain finished");
     assert!(start.elapsed() <= WINDOW);
     f.node.shutdown(&ctx).expect("the shutdown");
 
@@ -176,8 +178,9 @@ impl cabby_core::common::Controller for SlowDisconnect {
 
 /// Pins D-201: sessions close on schedule however long their Disconnect calls
 /// take: with 2 detaching threads and calls of 100 ms (20 calls a second),
-/// all 40 sessions close within a window of 1 s (real time), and the
-/// shutdown then makes the calls the window left.
+/// all 40 sessions close within a window of 1 s (real time), the drain
+/// reports that it did not finish, and the shutdown then makes the calls the
+/// window left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_close_on_schedule_whatever_disconnect_takes() {
     const N: usize = 40;
@@ -190,8 +193,9 @@ async fn sessions_close_on_schedule_whatever_disconnect_takes() {
     sessions.iter().for_each(|s| s.mark_disconnectable(true));
     let start = Instant::now();
 
-    let times = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
+    let (times, finished) = close_times(&sessions, start, f.node.drain(WINDOW, &Context::default())).await;
 
+    assert!(!finished, "sessions are left to detach");
     let slack = Duration::from_millis(500);
     assert!(start.elapsed() < WINDOW + slack, "the drain took {:?}", start.elapsed());
     let late: Vec<_> = times.iter().filter(|t| t.is_none_or(|t| t > WINDOW + slack)).collect();
@@ -214,7 +218,7 @@ async fn the_shutdown_detaches_open_sessions_before_the_drain_s_left() {
     let f = Fixture::with_config_and_controller(config, controller.clone());
     sessions(&f, N).iter().for_each(|s| s.mark_disconnectable(true));
 
-    f.node.drain(Duration::from_millis(300), &Context::default()).await;
+    assert!(!f.node.drain(Duration::from_millis(300), &Context::default()).await, "sessions are left");
     let late = f.session("late");
     late.mark_disconnectable(true);
     let before = controller.calls().len();
@@ -255,7 +259,7 @@ async fn a_session_closed_before_its_time_counts_nothing_more() {
     let sessions = sessions(&f, 2);
     sessions[0].disconnect("bye", super::CLOSE_NORMAL_CLOSURE);
 
-    f.node.drain(WINDOW, &Context::default()).await;
+    assert!(f.node.drain(WINDOW, &Context::default()).await);
 
     assert!(sessions[1].is_closed());
     assert_eq!((1, 0), restarts(&f));
@@ -263,7 +267,7 @@ async fn a_session_closed_before_its_time_counts_nothing_more() {
 
 /// The drain stops when its context ends (the shutdown timeout, or a second
 /// signal): the sessions due later stay connected, for the node's shutdown,
-/// and the drain returns then.
+/// and the drain returns then, not finished.
 #[tokio::test(start_paused = true)]
 async fn the_drain_stops_when_its_context_ends() {
     const N: usize = 100;
@@ -272,8 +276,9 @@ async fn the_drain_stops_when_its_context_ends() {
     let start = Instant::now();
     let ctx = Context::default().with_timeout(WINDOW / 2);
 
-    let times = close_times(&sessions, start, f.node.drain(WINDOW, &ctx)).await;
+    let (times, finished) = close_times(&sessions, start, f.node.drain(WINDOW, &ctx)).await;
 
+    assert!(!finished);
     assert_eq!(WINDOW / 2, start.elapsed());
     let closed = times.iter().flatten().count();
     assert!((1..N).contains(&closed), "{closed} of {N} closed in the first half of the window");
@@ -283,16 +288,16 @@ async fn the_drain_stops_when_its_context_ends() {
     let cancelled = Context::default();
     cancelled.cancel.cancel();
     let open = sessions.iter().filter(|s| !s.is_closed()).count();
-    f.node.drain(WINDOW, &cancelled).await;
+    assert!(!f.node.drain(WINDOW, &cancelled).await);
     assert_eq!(open, sessions.iter().filter(|s| !s.is_closed()).count(), "a cancelled drain closes nothing");
     assert_eq!(start + WINDOW / 2, Instant::now(), "and returns at once");
 }
 
-/// Without sessions the drain returns at once.
+/// Without sessions the drain returns at once, finished.
 #[tokio::test(start_paused = true)]
 async fn a_drain_without_sessions_returns_at_once() {
     let f = Fixture::new();
     let start = Instant::now();
-    f.node.drain(WINDOW, &Context::default()).await;
+    assert!(f.node.drain(WINDOW, &Context::default()).await);
     assert_eq!(start, Instant::now());
 }

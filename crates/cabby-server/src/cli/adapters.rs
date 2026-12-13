@@ -588,3 +588,128 @@ impl cabby_core::common::Controller for DeferredController {
         self.get()?.disconnect(sid, env, ids, subscriptions)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use cabby_core::protos;
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::node::{
+        Config as NodeConfig, Connection, ConnectionError, DisconnectQueue, DisconnectQueueConfig, Disconnector,
+        NodeError, NodeOption, Session,
+    };
+    use crate::rpc::{BoxFuture, ClientError, ClientHelper, DialFun, RpcClient, RpcError};
+
+    /// Its Disconnect calls tell the test they started, then wait for a
+    /// permit the test adds; it is always ready. Other calls are not used.
+    struct HeldDisconnects {
+        started: Mutex<mpsc::Sender<()>>,
+        release: Arc<Semaphore>,
+    }
+
+    impl RpcClient for HeldDisconnects {
+        fn connect<'a>(
+            &'a self,
+            _: &'a Context,
+            _: protos::ConnectionRequest,
+        ) -> BoxFuture<'a, Result<protos::ConnectionResponse, ClientError>> {
+            Box::pin(async { Err(ClientError::Other("not used".into())) })
+        }
+        fn command<'a>(
+            &'a self,
+            _: &'a Context,
+            _: protos::CommandMessage,
+        ) -> BoxFuture<'a, Result<protos::CommandResponse, ClientError>> {
+            Box::pin(async { Err(ClientError::Other("not used".into())) })
+        }
+        fn disconnect<'a>(
+            &'a self,
+            _: &'a Context,
+            _: protos::DisconnectRequest,
+        ) -> BoxFuture<'a, Result<protos::DisconnectResponse, ClientError>> {
+            let _ = self.started.lock().unwrap().send(());
+            Box::pin(async {
+                self.release.acquire().await.expect("open").forget();
+                Ok(protos::DisconnectResponse { status: protos::Status::Success.into(), ..Default::default() })
+            })
+        }
+    }
+
+    impl ClientHelper for HeldDisconnects {
+        fn ready(&self) -> Result<(), RpcError> {
+            Ok(())
+        }
+        fn supports_active_conns(&self) -> bool {
+            false
+        }
+        fn active_conns(&self) -> usize {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    struct Idle;
+
+    impl Connection for Idle {
+        fn write(&self, _: &[u8], _: std::time::Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn write_binary(&self, _: &[u8], _: std::time::Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn write_ping(&self, _: std::time::Instant) -> Result<(), ConnectionError> {
+            Ok(())
+        }
+        fn read(&self) -> Result<Vec<u8>, ConnectionError> {
+            Err(ConnectionError("websocket: close 1000 (normal)".into()))
+        }
+        fn close(&self, _: i32, _: &str) {}
+    }
+
+    /// Pins D-230: the disconnect queue's shutdown makes a remaining Disconnect call that
+    /// waits for a free RPC slot (`--rpc_concurrency`, here 1, taken by
+    /// another session's call that does not return): the wait ends at the
+    /// shutdown's deadline, and the call is reported as not made. Before,
+    /// the shutdown waited for the slot, past its deadline.
+    #[test]
+    fn deviation_d230_the_shutdown_stops_waiting_for_a_free_rpc_slot_at_its_deadline() {
+        let (started_tx, started) = mpsc::channel();
+        let release = Arc::new(Semaphore::new(0));
+        let client = Arc::new(HeldDisconnects { started: Mutex::new(started_tx), release: release.clone() });
+        let dialed: rpc::Dialed = (client.clone(), client);
+        let config = rpc::Config {
+            concurrency: 1,
+            command_timeout: 0,
+            request_timeout: 0,
+            dial_fun: Some(DialFun(Arc::new(move |_| Ok(dialed.clone())))),
+            ..rpc::Config::new()
+        };
+        let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        let inner = rpc::Controller::new(metrics, config).expect("a controller");
+        inner.start().expect("started");
+        let controller: Arc<dyn Controller> = Arc::new(RpcController::new(inner, crate::server::runtime_handle()));
+
+        // Another session's call takes the only slot and holds it.
+        let holder = {
+            let controller = controller.clone();
+            std::thread::spawn(move || controller.disconnect("other", None, "", &[]))
+        };
+        started.recv_timeout(Duration::from_secs(5)).expect("the other call holds the slot");
+
+        let node = Node::new(NodeConfig::new(), vec![NodeOption::Controller(controller)]);
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &DisconnectQueueConfig::new()));
+        queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, "s", Vec::new())).expect("queued");
+        let (done_tx, done) = mpsc::channel();
+        {
+            let queue = queue.clone();
+            let ctx = Context::default().with_timeout(Duration::from_millis(200));
+            std::thread::spawn(move || done_tx.send(queue.shutdown(&ctx)));
+        }
+
+        let res = done.recv_timeout(Duration::from_secs(5));
+        release.add_permits(2);
+        assert_eq!(Ok(Err(NodeError("had no time to invoke Disconnect calls: ~1".into()))), res);
+        assert!(holder.join().expect("the other call").is_ok());
+    }
+}
