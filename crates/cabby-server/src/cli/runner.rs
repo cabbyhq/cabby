@@ -349,7 +349,7 @@ impl Runner {
             .filter(|&(on, port, _)| on && port != 0)
             .map(|(_, port, _)| server::for_port(&port.to_string()).map_err(|e| CliError(e.0)))
             .collect::<Result<Vec<_>, _>>()?;
-        let held = HeldServers::new([ws_server.clone()].into_iter().chain(others));
+        let held = HeldServers::new(std::iter::once(ws_server.clone()).chain(others));
         let node = self.build_node(Hosting::Served)?;
         let metrics_server = self.mount_metrics()?;
 
@@ -1569,15 +1569,17 @@ impl HeldServers {
 
 impl Drop for HeldServers {
     fn drop(&mut self) {
-        // Before the holds go, with the vector.
-        for (server, _) in &self.0 {
+        // Before the holds go, with the vector. One not started stays as it
+        // is: stopped, it would never listen.
+        for (server, _) in self.0.iter().filter(|(server, _)| server.running()) {
             server.shutdown();
         }
     }
 }
 
 /// The endpoints on the server for their port, which other endpoints on that
-/// port share: whether each is configured, its port, and its name.
+/// port share, the main server first: whether each is configured, its port,
+/// and its name.
 /// `metrics_port`: as for [`http_broadcast_listener`].
 fn port_servers(c: &Config, metrics_port: Option<i64>) -> [(bool, i64, &'static str); 4] {
     [
@@ -1858,6 +1860,7 @@ fn refusing<S: core_pubsub::Subscriber + 'static>(node: &Node, subscriber: S) ->
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
+    use std::sync::Mutex;
     use std::time::Instant;
 
     use cabby_core::common::{CommandResult, ConnectResult, ControllerError, Outcome, SessionEnv, Status};
@@ -1954,17 +1957,19 @@ mod tests {
     }
 
     /// Accepts every subscription: what reaches it was not routed to a
-    /// channel controller. Its start takes `start`, and fails when
-    /// `start_fails`.
-    #[derive(Clone, Copy, Default)]
+    /// channel controller. Its start waits until `released` gets a message
+    /// or its sender is dropped (when set), and fails when `start_fails`.
+    #[derive(Default)]
     struct AcceptAll {
-        start: Duration,
+        released: Mutex<Option<Receiver<()>>>,
         start_fails: bool,
     }
 
     impl Controller for AcceptAll {
         fn start(&self) -> Result<(), ControllerError> {
-            std::thread::sleep(self.start);
+            if let Some(released) = self.released.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = released.recv();
+            }
             if self.start_fails { Err(ControllerError::new("the test's controller fails")) } else { Ok(()) }
         }
         fn shutdown(&self) -> Result<(), ControllerError> {
@@ -2182,9 +2187,9 @@ mod tests {
     /// mounted. With the HTTP broadcast endpoint on the port of another
     /// endpoint (the main server, with health, metrics, SSE and Durable
     /// Streams; the metrics endpoint; the API; the Pusher API), which starts
-    /// that server while the node is built, each route answers from the
-    /// first connection on, also while the RPC controller takes its time to
-    /// start. Before, they answered 404 until they were mounted.
+    /// that server while the node is built, requests sent while the RPC
+    /// controller starts get the answers of their routes once the server is
+    /// up. Before, they were answered 404 at once.
     #[test]
     fn deviation_d228_a_shared_port_accepts_once_every_route_is_mounted() {
         const UPGRADE: &str = "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
@@ -2231,23 +2236,31 @@ mod tests {
                 vec![get("GET /apps/a/channels/presence-c/users", 401)],
             ),
         ];
-        let mut not_found = Vec::new();
+        let mut unexpected = Vec::new();
         for (args, on_main, probes) in cases {
             // Ports of their own: a stopped server stays the server for its port.
             let ports = cabby_bench::ports::reserve_n::<2>();
             let [main, other] = ports.each_ref().map(cabby_bench::ports::Port::get);
             let args = args(main, other);
-            let answers = first_answers(main, &args, if on_main { main } else { other }, &probes);
-            let count = answers.iter().filter(|a| a.status == 404).count();
-            if count > 0 {
-                not_found.push(format!(
-                    "{args:?}: {count} of {} answers were 404, first {:?}",
-                    answers.len(),
-                    answers[0]
-                ));
+            let port = if on_main { main } else { other };
+            let (release, controller) = gated(false);
+            let starting = once_listening(port, start_serving(main, &args, controller));
+            let mut sent: Vec<_> = probes.iter().map(|probe| (probe, send(port, probe))).collect();
+            for (probe, stream) in &sent {
+                if !unanswered(stream) {
+                    unexpected.push(format!("{args:?}: {} answered while the start waits", probe.request));
+                }
             }
+            drop(release);
+            for (probe, stream) in &mut sent {
+                let status = support::read_response(stream).status;
+                if status != probe.status {
+                    unexpected.push(format!("{args:?}: {} answered {status}, not {}", probe.request, probe.status));
+                }
+            }
+            stop(starting);
         }
-        assert!(not_found.is_empty(), "{not_found:#?}");
+        assert!(unexpected.is_empty(), "{unexpected:#?}");
     }
 
     /// The HTTP broadcast endpoint on a port of its own is not held: it
@@ -2257,33 +2270,28 @@ mod tests {
     fn an_http_broadcast_endpoint_on_its_own_port_answers_while_the_server_starts() {
         let ports = cabby_bench::ports::reserve_n::<2>();
         let [main, own] = ports.each_ref().map(cabby_bench::ports::Port::get);
+        let (release, controller) = gated(false);
+        let starting = once_listening(own, start_serving(main, &[format!("--http_broadcast_port={own}")], controller));
         let post = Probe { request: "POST /_broadcast", headers: "", body: PUBLISH, status: 201 };
-        let answers = first_answers(main, &[format!("--http_broadcast_port={own}")], own, &[post]);
-        let first = answers.iter().find(|a| a.status == 201).expect("a broadcast taken");
-        assert!(first.while_starting, "{answers:?}");
+        assert_eq!(201, support::read_response(&mut send(own, &post)).status, "answered while the start waits");
+        drop(release);
+        stop(starting);
     }
 
     /// A server held while it starts and whose start then fails shuts down
     /// before it would accept: a connection waiting in its backlog is
-    /// closed unanswered.
+    /// closed unanswered. A held server that was not started yet is left
+    /// as it is, so a later start can still listen.
     #[test]
     fn a_held_server_whose_start_fails_closes_unanswered() {
-        let ports = cabby_bench::ports::reserve_n::<1>();
-        let [main] = ports.each_ref().map(cabby_bench::ports::Port::get);
-        let controller = AcceptAll { start: Duration::from_millis(500), start_fails: true };
-        let starting = start_serving(main, &[format!("--http_broadcast_port={main}")], controller);
-
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], main));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut waiting = loop {
-            assert!(Instant::now() < deadline, "the server does not listen");
-            if let Ok(stream) = std::net::TcpStream::connect(addr) {
-                break stream;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        waiting.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        write!(waiting, "GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        let reserved = cabby_bench::ports::reserve();
+        let main = reserved.get();
+        let (release, controller) = gated(true);
+        let starting =
+            once_listening(main, start_serving(main, &[format!("--http_broadcast_port={main}")], controller));
+        let mut waiting = send(main, &Probe { request: "GET /health", headers: "", body: "", status: 200 });
+        assert!(unanswered(&waiting), "answered while the start waits");
+        drop(release);
         let Err(err) = starting.join().expect("the start") else { panic!("the start fails") };
         assert!(err.0.contains("the test's controller fails"), "{err:?}");
         let mut read = Vec::new();
@@ -2291,12 +2299,19 @@ mod tests {
         let _ = waiting.read_to_end(&mut read);
         assert!(read.is_empty(), "{}", String::from_utf8_lossy(&read));
         assert!(server::for_port(&main.to_string()).expect("the main server").stopped());
+
+        let ports = cabby_bench::ports::reserve_n::<2>();
+        let [main, own] = ports.each_ref().map(cabby_bench::ports::Port::get);
+        let (release, controller) = gated(true);
+        drop(release);
+        let starting = start_serving(main, &[format!("--http_broadcast_port={own}")], controller);
+        assert!(starting.join().expect("the start").is_err(), "the start fails");
+        assert!(!server::for_port(&main.to_string()).expect("the main server").stopped());
     }
 
-    /// A request of [`first_answers`]: its request line without the
-    /// version, its header lines (each after a line break), its body, and
-    /// the status that answers it once the server is up.
-    #[derive(Clone, Copy)]
+    /// A request: its request line without the version, its header lines
+    /// (each after a line break), its body, and the status that answers it
+    /// once the server is up.
     struct Probe {
         request: &'static str,
         headers: &'static str,
@@ -2304,22 +2319,18 @@ mod tests {
         status: u16,
     }
 
-    /// An answer to a [`Probe`], and whether it came while the runner was
-    /// still starting.
-    #[derive(Debug)]
-    struct Answer {
-        request: &'static str,
-        status: u16,
-        while_starting: bool,
+    /// A controller whose start waits until the returned sender sends or is
+    /// dropped, then fails when `start_fails`.
+    fn gated(start_fails: bool) -> (mpsc::Sender<()>, Arc<AcceptAll>) {
+        let (release, released) = mpsc::channel();
+        (release, Arc::new(AcceptAll { released: Mutex::new(Some(released)), start_fails }))
     }
+
+    type Starting = std::thread::JoinHandle<Result<Runner, CliError>>;
 
     /// A thread starting the servers of a runner on `main` with the HTTP
     /// broadcast endpoint, `args` and `controller`: the runner once started.
-    fn start_serving(
-        main: u16,
-        args: &[String],
-        controller: AcceptAll,
-    ) -> std::thread::JoinHandle<Result<Runner, CliError>> {
+    fn start_serving(main: u16, args: &[String], controller: Arc<AcceptAll>) -> Starting {
         let mut all = vec![
             "cabby".to_owned(),
             "--host=127.0.0.1".into(),
@@ -2329,50 +2340,52 @@ mod tests {
         all.extend_from_slice(args);
         let mut options = null_runner_options();
         options.retain(|o| !matches!(o, RunnerOption::Controller(_)));
-        options.push(RunnerOption::Controller(Box::new(move |_, _| Ok(Arc::new(controller) as Arc<dyn Controller>))));
+        options.push(RunnerOption::Controller(Box::new(move |_, _| Ok(controller.clone() as Arc<dyn Controller>))));
         let mut runner =
             Runner::new(cli_config(&all.iter().map(String::as_str).collect::<Vec<_>>()), options).expect("a runner");
         std::thread::spawn(move || runner.start_serving().map(|()| runner))
     }
 
-    /// Starts the servers of a runner on `main` with the HTTP broadcast
-    /// endpoint and `args`, whose RPC controller takes half a second to
-    /// start ([`start_serving`]), and sends each of `probes` to `port` from
-    /// the first connection it accepts, until each was answered with its
-    /// status: the answers, then the runner stops.
-    fn first_answers(main: u16, args: &[String], port: u16, probes: &[Probe]) -> Vec<Answer> {
-        let controller = AcceptAll { start: Duration::from_millis(500), ..AcceptAll::default() };
-        let starting = start_serving(main, args, controller);
-
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    /// `starting`, once `port` takes connections (within 10 s); panics with
+    /// the start's error if it ends first.
+    fn once_listening(port: u16, starting: Starting) -> Starting {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut answers: Vec<Answer> = Vec::new();
-        while !probes.iter().all(|p| answers.iter().any(|a| (a.request, a.status) == (p.request, p.status))) {
-            assert!(Instant::now() < deadline, "{args:?}: not answered in time: {answers:?}");
-            for probe in probes {
-                let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                };
-                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-                let Probe { request, headers, body, .. } = *probe;
-                write!(
-                    stream,
-                    "{request} HTTP/1.1\r\nHost: {addr}{headers}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
-                let status = support::read_response(&mut stream).status;
-                answers.push(Answer { request, status, while_starting: !starting.is_finished() });
-                std::thread::sleep(Duration::from_millis(2));
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if starting.is_finished() {
+                let ended = starting.join().map(|result| result.err());
+                panic!("the start ended before port {port} listened: {ended:?}");
             }
+            assert!(Instant::now() < deadline, "port {port} does not listen");
+            std::thread::sleep(Duration::from_millis(1));
         }
+        starting
+    }
 
-        let runner = starting.join().expect("the start").unwrap_or_else(|e| panic!("{args:?}: {e:?}"));
+    /// A connection to `port` that sent `probe`, waiting for its answer.
+    fn send(port: u16, probe: &Probe) -> std::net::TcpStream {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connected");
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let Probe { request, headers, body, .. } = probe;
+        write!(stream, "{request} HTTP/1.1\r\nHost: x{headers}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+            .unwrap();
+        stream
+    }
+
+    /// Whether `stream` gets no answer within 50 ms (a server that takes the
+    /// connection answers within microseconds).
+    fn unanswered(stream: &std::net::TcpStream) -> bool {
+        stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let unanswered = stream.peek(&mut [0; 1]).is_err();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        unanswered
+    }
+
+    /// Waits for `starting` and runs the shutdown steps of the runner.
+    fn stop(starting: Starting) {
+        let runner = starting.join().expect("the start").unwrap_or_else(|e| panic!("the start failed: {e:?}"));
         for step in runner.shutdownables() {
             step.shutdown().expect("a shutdown step");
         }
-        answers
     }
 
     /// The options of a runner with a null controller, and the default
