@@ -39,11 +39,12 @@ use std::time::Duration;
 use cabby_core::broadcast::{BroadcastError, Broadcaster, Handler};
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
 use cabby_core::{log_debug, log_error, log_info, log_warn};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::connect::{self, ConnectSpec, ListenSink, Listener};
 use super::{BROADCASTS, Lock, Metrics, Names, PgError, PostgresConfig, UNSTORABLE, limit_text, no_answer, schema};
+use crate::inbox::{self, Inbox, Outbox, Received};
 
 /// How often the outbox is polled without a notification.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -171,14 +172,20 @@ impl PostgresBroadcaster {
 /// payload that is not JSON, wakes the claimer; JSON goes to the node.
 struct Sink {
     wake: Arc<Notify>,
-    direct: connect::Inbox<String>,
+    /// Direct broadcasts, for the node ([`direct_loop`]).
+    direct: Inbox<String>,
+    metrics: Metrics,
 }
 
 impl ListenSink for Sink {
     fn notification(&self, _channel: &str, payload: &str) {
         match classify(payload) {
             Ingest::Claim => self.wake.notify_one(),
-            Ingest::Direct(json) => self.direct.push(json.to_owned()),
+            Ingest::Direct(json) => {
+                if !self.direct.push(json.to_owned()) {
+                    self.metrics.dropped();
+                }
+            }
         }
     }
 
@@ -480,12 +487,23 @@ pub fn claim_lock_key(n: &Names) -> i64 {
     n.lock_key(Lock::Claim)
 }
 
-async fn direct_loop(node: Arc<dyn Handler>, mut rx: mpsc::Receiver<String>, stop: CancellationToken) {
+/// Hands direct broadcasts to the node, one at a time. Those dropped
+/// because the node was not keeping up are logged (they are not stored, so
+/// nothing reads them back).
+async fn direct_loop(node: Arc<dyn Handler>, mut rx: Outbox<String>, log: Logger, stop: CancellationToken) {
     loop {
         let json = tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            m = rx.recv() => match m { Some(m) => m, None => return },
+            m = rx.recv() => match m {
+                Some(Received::Item(m)) => m,
+                Some(Received::Dropped(0)) => continue,
+                Some(Received::Dropped(n)) => {
+                    inbox::warn_dropped(&log, "Postgres notifications", n);
+                    continue;
+                }
+                None => return,
+            },
         };
         let node = node.clone();
         let _ = tokio::task::spawn_blocking(move || node.handle_pubsub(json.as_bytes())).await;
@@ -532,14 +550,14 @@ impl Broadcaster for PostgresBroadcaster {
             timing: self.timing,
         };
         let claimer = connect::runtime().spawn(claimer.run(wake.clone(), stop.clone()));
-        let (dtx, drx) = connect::Inbox::new(connect::INBOX_CAPACITY, self.metrics.clone(), self.log.clone());
-        connect::runtime().spawn(direct_loop(self.node.clone(), drx, stop.clone()));
+        let (dtx, drx) = inbox::bounded(inbox::CAPACITY);
+        connect::runtime().spawn(direct_loop(self.node.clone(), drx, self.log.clone(), stop.clone()));
 
         let listener = Listener::start(
             self.spec.clone(),
             &format!("cabby broadcast-listen {}", self.names.channel),
             [self.names.ingest_channel()],
-            Arc::new(Sink { wake, direct: dtx }),
+            Arc::new(Sink { wake, direct: dtx, metrics: self.metrics.clone() }),
             self.metrics.clone(),
             self.log.clone(),
         );

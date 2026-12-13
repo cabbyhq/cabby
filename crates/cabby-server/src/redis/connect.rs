@@ -23,15 +23,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use redis::aio::{ConnectionLike, MultiplexedConnection};
+use redis::aio::{AsyncPushSender, ConnectionLike, MultiplexedConnection};
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::RoutingInfo;
 use redis::io::tcp::{TcpSettings, socket2};
 use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, IntoConnectionInfo,
-    Pipeline, ProtocolVersion, PushInfo, RedisConnectionInfo, RedisError, RedisFuture, RedisResult, TlsCertificates,
-    TlsMode, Value,
+    Pipeline, ProtocolVersion, RedisConnectionInfo, RedisError, RedisFuture, RedisResult, TlsCertificates, TlsMode,
+    Value,
 };
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -39,7 +39,6 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc::UnboundedSender;
 
 /// The runtime Redis background tasks run on. It is separate from the caller's
 /// runtime so that the synchronous adapter interfaces (`start`, `shutdown`,
@@ -968,7 +967,7 @@ impl ConnectSpec {
     /// changes, disconnection) go to `pushes`.
     pub(crate) async fn subscriber(
         &self,
-        pushes: UnboundedSender<PushInfo>,
+        pushes: impl AsyncPushSender,
         response_timeout: Duration,
     ) -> RedisResult<MultiplexedConnection> {
         let config = self.connection_config(Some(response_timeout)).set_push_sender(pushes);

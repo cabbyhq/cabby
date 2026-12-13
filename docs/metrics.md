@@ -109,6 +109,7 @@ Each set exists only with its broker or adapter. Details for Redis and PostgreSQ
 | `redis_broker_reconnects_total` | counter | connections | Redis broker connections opened again after a failure |
 | `redis_broker_epoch_rotations_total` | counter | streams | Streams given a new epoch because their state was lost or their Redis changed |
 | `redis_broker_operation_ms` | gauge | ms | Duration of the last Redis broker operation |
+| `redis_dropped_total` | counter | messages | Messages received from Redis pub/sub (the subscriber or the `redis` broadcast adapter) dropped because the node was not keeping up; the subscriber reads them back from a shared history ([delivery.md](delivery.md#a-server-that-falls-behind)) |
 | `postgres_errors_total` | counter | operations | Failed Postgres operations (any Postgres broker, pub/sub or broadcast adapter) |
 | `postgres_query_ms` | gauge | ms | Duration of the last Postgres operation |
 | `postgres_reconnects_total` | counter | connections | `LISTEN` connection reconnects |
@@ -116,7 +117,7 @@ Each set exists only with its broker or adapter. Details for Redis and PostgreSQ
 | `postgres_claimed_broadcasts_total` | counter | broadcasts | Broadcasts claimed from the outbox table |
 | `postgres_broadcast_retries_total` | counter | broadcasts | Outbox broadcasts retried after the node failed to handle them |
 | `postgres_unpublished_total` | counter | messages | Pub/sub messages not published (send failed, or shutdown stopped waiting) |
-| `postgres_dropped_total` | counter | messages | Messages received from Postgres (pub/sub or the broadcast adapter) dropped because the node was not keeping up |
+| `postgres_dropped_total` | counter | messages | Messages received from Postgres (pub/sub or the broadcast adapter) dropped because the node was not keeping up; pub/sub reads them back from a shared history ([delivery.md](delivery.md#a-server-that-falls-behind)) |
 | `sqlite_queue_size` | gauge | writes | Writes waiting to be persisted (`--broker=sqlite`) |
 | `sqlite_batch_write_ms` | gauge | ms | Duration of the last batch write |
 | `sqlite_write_errors_total` | counter | batches | Failed batch writes |

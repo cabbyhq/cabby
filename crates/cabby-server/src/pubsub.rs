@@ -131,6 +131,7 @@ pub struct RedisSubscriber {
     spec: crate::redis::connect::ConnectSpec,
     subscriptions: redis_sub::Subscriptions,
     publisher: std::sync::Mutex<Option<Arc<crate::redis::publisher::Publisher>>>,
+    dropped: crate::redis::DroppedMessages,
     log: Logger,
 }
 
@@ -143,6 +144,7 @@ struct NodeSink {
     /// The internal channel, prefixed.
     internal: String,
     prefix: ChannelPrefix,
+    dropped: crate::redis::DroppedMessages,
 }
 
 impl redis_sub::Sink for NodeSink {
@@ -150,6 +152,10 @@ impl redis_sub::Sink for NodeSink {
         let stream = self.prefix.name_of(channel);
         let on = Channel { name: channel, internal: channel == self.internal, stream };
         handle_message(self.node.as_ref(), &self.log, &on, payload, false);
+    }
+
+    fn dropped(&self) {
+        self.dropped.count();
     }
 }
 
@@ -219,9 +225,17 @@ impl RedisSubscriber {
             spec,
             subscriptions,
             publisher: std::sync::Mutex::new(None),
+            dropped: Default::default(),
             log,
         };
         Ok(s.with_broadcast_channel(crate::broadcast::LEGACY_CHANNEL))
+    }
+
+    /// Counts the messages dropped because the node was not keeping up in
+    /// `redis_dropped_total` on `metrics` (D-229).
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<dyn crate::metrics::Instrumenter>) -> Self {
+        Self { dropped: crate::redis::DroppedMessages::register(metrics), ..self }
     }
 
     /// The channel the legacy Redis broadcaster reads (`--redis_channel`,
@@ -260,6 +274,7 @@ impl Subscriber for RedisSubscriber {
             log: self.log.clone(),
             internal: self.channel.clone(),
             prefix: self.prefix.clone(),
+            dropped: self.dropped.clone(),
         });
         self.subscriptions.start(
             self.spec.clone(),
@@ -615,13 +630,17 @@ mod tests {
 }
 
 /// What tests of the subscribers' delivery share: a node that records what
-/// reaches it, and the pub/sub JSON of messages, whispers and a command.
+/// reaches it, the pub/sub JSON of messages, whispers and a command, and a
+/// stream whose messages a catch-up can read back ([`Missed`]).
 #[cfg(test)]
 pub(crate) mod delivery_support {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
+    use cabby_core::broker::{Broker, Config, Memory, SystemClock};
     use cabby_core::common::{RemoteCommandMessage, StreamMessage, StreamMessageMetadata};
-    use cabby_core::pubsub::Handler;
+    use cabby_core::logger::Logger;
+    use cabby_core::pubsub::{CatchUp, Handler};
 
     /// What reaches the node: messages and whispers by stream, commands by
     /// name, and the drops it counts.
@@ -659,6 +678,100 @@ pub(crate) mod delivery_support {
     }
 
     pub(crate) const DISCONNECT: &[u8] = br#"{"command":"disconnect","payload":"{\"identifier\":\"x\"}"}"#;
+
+    /// A node that records the offset and data of each message reaching it,
+    /// with a broker whose history it shares (as the Redis, NATS and
+    /// Postgres brokers are).
+    pub(crate) struct Recorded {
+        broker: Arc<Memory>,
+        got: Mutex<Vec<(u64, String)>>,
+    }
+
+    impl Handler for Recorded {
+        fn broadcast(&self, msg: &StreamMessage) {
+            self.got.lock().unwrap().push((msg.offset, msg.data.clone()));
+        }
+
+        fn execute_remote_command(&self, _cmd: &RemoteCommandMessage) {}
+
+        fn shared_history(&self) -> Option<Arc<dyn Broker>> {
+            Some(self.broker.clone())
+        }
+    }
+
+    /// Stream [`Missed::STREAM`], whose messages (offsets `1..=count`, data
+    /// `history`) are all in the broker's history, subscribed on a node
+    /// behind a started catch-up (D-146): what a subscriber hands over goes
+    /// to `catch_up`.
+    pub(crate) struct Missed {
+        pub(crate) catch_up: Arc<CatchUp>,
+        node: Arc<Recorded>,
+        epoch: String,
+        count: u64,
+    }
+
+    impl Missed {
+        pub(crate) const STREAM: &'static str = "missed";
+
+        pub(crate) fn new(count: u64) -> Self {
+            let mut config = Config::new();
+            config.history_limit = usize::try_from(count).unwrap();
+            let broker = Arc::new(Memory::new(None, None, &config, Arc::new(SystemClock)));
+            for _ in 0..count {
+                broker.add(Self::STREAM, "history");
+            }
+            let epoch = broker.epoch();
+            let node = Arc::new(Recorded { broker, got: Mutex::default() });
+            let catch_up = CatchUp::new(node.clone(), Logger::default());
+            catch_up.start();
+            catch_up.subscribed(Self::STREAM);
+            Self { catch_up, node, epoch, count }
+        }
+
+        /// The message at `offset`, as pub/sub carries it (data `live`).
+        pub(crate) fn live(&self, offset: u64) -> StreamMessage {
+            StreamMessage {
+                stream: Self::STREAM.into(),
+                data: "live".into(),
+                offset,
+                epoch: self.epoch.clone(),
+                ..Default::default()
+            }
+        }
+
+        /// [`Missed::live`]'s pub/sub JSON.
+        pub(crate) fn live_json(&self, offset: u64) -> Vec<u8> {
+            published(&self.live(offset))
+        }
+
+        /// Waits until the node has every message (up to 20 s), and a little
+        /// longer for any repeat; then checks that it got each one once, in
+        /// order, at most `most_live` of them handed over by the subscriber
+        /// (the others read from the history). Returns how many were handed
+        /// over.
+        pub(crate) fn assert_every_message_once(&self, most_live: usize) -> u64 {
+            let all = usize::try_from(self.count).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while self.node.got.lock().unwrap().len() < all && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            self.catch_up.shutdown();
+            let got = self.node.got.lock().unwrap();
+            let live = got.iter().filter(|(_, data)| data == "live").count();
+            assert!(live <= most_live, "{live} messages handed over, at most {most_live} expected");
+            let offsets: Vec<u64> = got.iter().map(|(offset, _)| *offset).collect();
+            let expected: Vec<u64> = (1..=self.count).collect();
+            let first_difference = offsets.iter().zip(&expected).position(|(got, want)| got != want);
+            assert!(
+                offsets == expected,
+                "not every message once, in order: {} of {} messages, first difference at index {first_difference:?}",
+                offsets.len(),
+                self.count
+            );
+            u64::try_from(live).unwrap()
+        }
+    }
 }
 
 #[cfg(test)]
