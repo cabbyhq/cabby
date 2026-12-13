@@ -26,6 +26,11 @@ Differences from the AnyCable Go server are listed by ID in
 - `sqlite_dropped_total` and its per-kind counters now also count the writes the SQLite writer
   held when it panicked (the batch it was writing, or retrying after a failed write). Before, only
   the writes still queued were counted ([`docs/metrics.md`](docs/metrics.md)).
+- `cabby doctor` follows a chain of links to a missing SQLite database link by link, each
+  relative target taken from its own link's directory, and checks the directory of the first
+  missing target, where SQLite creates the file; a loop (or more than 40 links in a row) fails the
+  check. Before, it followed only the first link, so a link to a link to nothing was checked
+  against the wrong file and directory.
 
 ## [0.7.1] - 2026-12-13
 
