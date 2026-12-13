@@ -245,12 +245,24 @@ struct LaneState {
     /// Messages were dropped before the stream had a position (a drop can be
     /// noticed after a message queued behind it): the first message that
     /// gives it one makes it hold and join the next catch-up of dropped
-    /// messages, and a seed does not give it one.
-    dropped_unseen: bool,
+    /// messages. A seed gives it an empty position at once, another once the
+    /// mark is settled ([`Shared::settled`]). A mark older than the
+    /// catch-up's deadline is cleared, not acted on.
+    dropped_unseen: Option<Unseen>,
     /// The offsets each of the last [`RECOVERED_KEPT`] reads delivered, per
     /// epoch (inclusive), oldest first: a held or live copy of one of them is
     /// dropped.
     recovered: Vec<(String, u64, u64)>,
+}
+
+/// Messages of a stream without a position were dropped.
+#[derive(Debug, Clone, Copy)]
+struct Unseen {
+    /// What the subscriber had received when the drop was noticed: once it
+    /// handed those over, the stream's messages queued before the drop have
+    /// reached it.
+    received: u64,
+    at: Instant,
 }
 
 #[derive(Default)]
@@ -290,8 +302,8 @@ impl LaneState {
     /// Messages of the stream were dropped: it holds from now on; true when
     /// it now waits for the next catch-up of dropped messages. A queued read
     /// keeps its place (it covers the drops); one that has started no longer
-    /// counts.
-    fn hold_dropped(&mut self) -> bool {
+    /// counts. One without a position is marked with `unseen`.
+    fn hold_dropped(&mut self, unseen: Unseen) -> bool {
         match &mut self.hold {
             Some(hold) if hold.reading => {
                 (hold.round, hold.reading, hold.reset_by) = (0, false, Some(Cause::Dropped));
@@ -300,7 +312,7 @@ impl LaneState {
             Some(_) => false,
             None if self.removed => false,
             None if self.position == StreamPosition::Unknown => {
-                self.dropped_unseen = true;
+                self.dropped_unseen = Some(unseen);
                 false
             }
             None => {
@@ -846,8 +858,10 @@ impl Handler for CatchUp {
             shared.hand_over(&mut st, held);
         }
         shared.deliver(&mut st, msg);
-        if st.dropped_unseen && st.position != StreamPosition::Unknown {
-            st.dropped_unseen = false;
+        if st.position != StreamPosition::Unknown
+            && let Some(unseen) = st.dropped_unseen.take()
+            && !shared.expired(&unseen)
+        {
             drop(st);
             shared.join_dropped(&msg.stream, lane);
         }
@@ -881,7 +895,8 @@ impl Shared {
     /// Holds those of `lanes` that dropped messages for the next catch-up
     /// of dropped messages, under the changes' lock.
     fn queue_dropped(&self, lanes: Vec<(Box<str>, Arc<Lane>)>) {
-        let waiting: Vec<_> = lanes.into_iter().filter(|(_, lane)| lane.state().hold_dropped()).collect();
+        let unseen = Unseen { received: self.backlog.get().map_or(0, |b| b.received()), at: Instant::now() };
+        let waiting: Vec<_> = lanes.into_iter().filter(|(_, lane)| lane.state().hold_dropped(unseen)).collect();
         if waiting.is_empty() {
             return;
         }
@@ -897,9 +912,26 @@ impl Shared {
         }
     }
 
+    /// Whether `unseen` is older than the catch-up's deadline: it no longer
+    /// counts.
+    fn expired(&self, unseen: &Unseen) -> bool {
+        unseen.at.elapsed() >= self.deadline
+    }
+
+    /// Whether `unseen` no longer keeps a seed's position from its stream:
+    /// the messages received before its drop were handed over, or it
+    /// expired.
+    fn settled(&self, unseen: &Unseen) -> bool {
+        self.expired(unseen) || self.backlog.get().is_none_or(|b| b.handed() >= unseen.received)
+    }
+
     /// `lane` dropped messages before it had a position and has one now: it
     /// holds and joins the next catch-up of dropped messages, or while the
-    /// connection is down the catch-up once it is back.
+    /// connection is down the catch-up once it is back. Its lane lock was let
+    /// go of before this takes the changes' lock: no message of the stream
+    /// is handed over meanwhile, as each subscriber hands a stream's messages
+    /// over from one task (the one calling [`CatchUp::broadcast`], which
+    /// returns only once the stream holds).
     fn join_dropped(&self, stream: &str, lane: Arc<Lane>) {
         let _change = blocking::lock(&self.changes);
         if !self.enabled.load(Ordering::Acquire) {
@@ -1216,7 +1248,8 @@ impl Shared {
                 }
             };
             let mut positions = positions.into_iter();
-            let (mut answered, mut unanswered) = (Vec::with_capacity(batch.len()), Vec::new());
+            let (mut answered, mut unanswered, mut unsettled) =
+                (Vec::with_capacity(batch.len()), Vec::new(), Vec::new());
             for seed in batch {
                 let Some(position) = positions.next() else {
                     unanswered.push(seed);
@@ -1225,20 +1258,33 @@ impl Shared {
                 let mut st = seed.lane.state();
                 // A position read across a loss of the connection may be past messages
                 // missed since: it is read again once the connection is back.
-                if !st.removed
-                    && !st.dropped_unseen
-                    && st.position == StreamPosition::Unknown
-                    && self.generation_is(generation)
-                {
-                    st.position = position;
-                    drop(st);
-                    answered.push(seed.stream);
+                if st.removed || st.position != StreamPosition::Unknown || !self.generation_is(generation) {
+                    continue;
                 }
+                // A stream that dropped messages before it had a position may
+                // get one from a message received before the drop: it waits
+                // for those (an empty stream has none).
+                let waits = matches!(position, StreamPosition::At { .. })
+                    && st.dropped_unseen.is_some_and(|unseen| !self.settled(&unseen));
+                if waits {
+                    drop(st);
+                    unsettled.push(seed);
+                    continue;
+                }
+                (st.position, st.dropped_unseen) = (position, None);
+                drop(st);
+                answered.push(seed.stream);
             }
             let now = Instant::now();
             let mut seeds = blocking::lock(&self.seeds);
             seeds.asked.retain(|_, at| now.duration_since(*at) < SEED_COOLDOWN);
             seeds.asked.extend(answered.into_iter().map(|s| (s, now)));
+            if !seeds.stopped {
+                for mut seed in unsettled {
+                    seed.due = now + self.seed_delay;
+                    Self::enqueue(&mut seeds, seed);
+                }
+            }
             self.ask_again(&mut seeds, unanswered, now, error.as_deref());
         }
     }
@@ -1588,11 +1634,12 @@ mod tests {
     fn a_hold_started_by_drops_is_read_again_for_them() {
         let mut st =
             LaneState { position: StreamPosition::At { epoch: "e".into(), offset: 1 }, ..LaneState::default() };
-        assert!(st.hold_dropped());
+        let unseen = Unseen { received: 0, at: Instant::now() };
+        assert!(st.hold_dropped(unseen));
         assert!(matches!(st.waits_for(5), Err(Unread::Superseded(Cause::Dropped))));
-        let mut unseen = LaneState::default();
-        assert!(!unseen.hold_dropped());
-        assert!(unseen.hold.is_none() && unseen.dropped_unseen);
+        let mut without = LaneState::default();
+        assert!(!without.hold_dropped(unseen));
+        assert!(without.hold.is_none() && without.dropped_unseen.is_some());
     }
 
     #[test]
@@ -2180,6 +2227,68 @@ mod tests {
         drop_thread.join().unwrap();
         stop_thread.join().unwrap();
         assert_eq!(None, f.held("s"), "nothing held after the stop");
+    }
+
+    /// The position of the stream at `f`'s lane for `stream`.
+    fn position_of(f: &Fixture, stream: &str) -> StreamPosition {
+        lock(&f.catch_up.shared.lane(stream).expect("a lane").0).position.clone()
+    }
+
+    /// Pins D-229: a stream whose messages were dropped before it had a
+    /// position, and that is empty, takes the empty position its seed reads
+    /// at once: an outage later is caught up as for any other stream.
+    #[test]
+    fn deviation_d229_an_empty_stream_dropped_before_its_seed_is_caught_up_after_an_outage() {
+        let f = Fixture::new();
+        f.catch_up.subscribed("s");
+        f.catch_up.dropped(Dropped::Streams(&["s"]));
+        wait_until("the seed is taken", || position_of(&f, "s") == StreamPosition::Empty);
+        f.catch_up.lost();
+        f.broker.store("s", "1");
+        f.restore();
+        f.wait_handed("s", &["1"]);
+    }
+
+    /// Pins D-229: a stream whose messages were dropped before it had a
+    /// position takes the position its seed reads once the messages received
+    /// before the drop were handed over (one of them may be its own), or once
+    /// the mark is older than the catch-up's deadline: it is asked again
+    /// until then.
+    #[test]
+    fn deviation_d229_a_stream_dropped_before_its_seed_takes_it_once_the_earlier_messages_are_handed_over() {
+        let at_two = |f: &Fixture| StreamPosition::At { epoch: f.broker.memory.epoch(), offset: 2 };
+        for (deadline, handed) in [(Duration::from_secs(60), true), (Duration::from_millis(500), false)] {
+            let f = Fixture::with(100, deadline);
+            let queued = Arc::new(Queued::default());
+            f.catch_up.set_backlog(queued.clone());
+            f.broker.store("s", "1");
+            f.broker.store("s", "2");
+            queued.received.store(1, Ordering::SeqCst);
+            f.catch_up.subscribed("s");
+            f.catch_up.dropped(Dropped::Streams(&["s"]));
+            std::thread::sleep(SEED_DELAY_IN_TESTS * 4);
+            assert_eq!(StreamPosition::Unknown, position_of(&f, "s"), "asked again");
+            assert!(f.broker.position_requests().len() >= 2, "asked again");
+            if handed {
+                queued.handed.store(1, Ordering::SeqCst);
+            }
+            wait_until("the seed is taken", || position_of(&f, "s") == at_two(&f));
+        }
+    }
+
+    /// A mark older than the catch-up's deadline is cleared by the stream's
+    /// first message, which starts no hold and no catch-up.
+    #[test]
+    fn a_stale_mark_is_cleared_not_acted_on() {
+        let f = Fixture::with(100, Duration::from_millis(100));
+        f.broker.failures.store(usize::MAX, Ordering::SeqCst);
+        f.catch_up.subscribed("s");
+        f.catch_up.dropped(Dropped::Streams(&["s"]));
+        std::thread::sleep(Duration::from_millis(200));
+        f.live("s", "1");
+        assert_eq!(None, f.held("s"), "no hold");
+        assert!(lock(&f.catch_up.shared.queue).dropped.is_empty(), "no catch-up");
+        assert!(lock(&f.catch_up.shared.lane("s").expect("a lane").0).dropped_unseen.is_none(), "cleared");
     }
 
     /// Pins D-229: drops that keep coming are read together, at most one
