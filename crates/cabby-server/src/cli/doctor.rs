@@ -499,16 +499,13 @@ fn dir_of(path: &Path) -> PathBuf {
 /// first target that is not a link (or is missing).
 fn follow_links(path: &Path) -> std::io::Result<PathBuf> {
     let mut at = path.to_owned();
-    for _ in 0..MAX_LINKS {
+    for _ in 0..=MAX_LINKS {
         if !at.is_symlink() {
             return Ok(at);
         }
         at = dir_of(&at).join(std::fs::read_link(&at)?);
     }
-    if at.is_symlink() {
-        return Err(std::io::Error::other(format!("a loop, or a chain of more than {MAX_LINKS} links")));
-    }
-    Ok(at)
+    Err(std::io::Error::other(format!("its links form a loop (or a chain of more than {MAX_LINKS})")))
 }
 
 /// Opens `path` for reading and writing, without creating or truncating it,
@@ -884,7 +881,10 @@ mod tests {
             check_sqlite(&links.join("to-new.db"))
         );
         let looped = check_sqlite(&links.join("loop-a.db"));
-        assert!(looped.as_ref().is_err_and(|e| e.contains("a loop")), "{looped:?}");
+        assert_eq!(
+            Err(format!("{}: its links form a loop (or a chain of more than 40)", links.join("loop-a.db").display())),
+            looped
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
