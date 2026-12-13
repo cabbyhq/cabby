@@ -410,6 +410,15 @@ fn broadcast_and_presence_lines_match_go_at_debug_level() {
     // exits is a race in Go.
     let shutdown_race = ["DBG WebSocket close error ", "DBG WebSocket session completed "];
     lines.retain(|l| !(shutdown_race.iter().any(|p| l.starts_with(p)) && l.contains("sid=SID2")));
+    // The session disconnected by the remote command: its reader sees either
+    // the close frame or the connection already gone, depending on whether the
+    // client's close reply or the socket shutdown arrives first, so the server
+    // logs `WebSocket closed` or `WebSocket close error` for it. Both count as
+    // the one line expected.
+    const SID1_CLOSED: &str = "DBG WebSocket closed context=node sid=SID1";
+    for l in lines.iter_mut().filter(|l| *l == SID1_CLOSED) {
+        *l = "DBG WebSocket close error context=node sid=SID1".to_owned();
+    }
     assert_lines(&lines, &for_backend(BROADCASTS_DEBUG, &[]), &output);
 }
 
