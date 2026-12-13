@@ -970,7 +970,8 @@ impl HttpServer {
     /// (and every other one) is dropped. Started meanwhile, it listens, so
     /// binding fails as it would otherwise, and connections wait in the
     /// backlog: the endpoints that share its port mount their routes before
-    /// it answers a request.
+    /// it answers a request. A hold taken once the server accepts changes
+    /// nothing.
     pub fn hold(&self) -> AcceptHold {
         self.inner.holds.send_modify(|n| *n += 1);
         AcceptHold(Arc::clone(&self.inner))

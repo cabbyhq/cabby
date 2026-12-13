@@ -12,13 +12,17 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Fixed
 
-- With the HTTP broadcast endpoint on the port of another endpoint (`--http_broadcast_port` equal
-  to `--port`, `--api_port`, `--pusher_api_port` or `--metrics_port`), that port now takes
-  requests once every route on it is mounted (D-228): a connection made while the server starts
-  waits and gets its answer once the server is up. Before, the broadcast endpoint opened the port
-  while the node was being built, and WebSocket upgrades, health checks and the metrics, SSE,
-  Durable Streams, API and Pusher API paths on it answered `404` until their routes were mounted,
-  for as long as the RPC controller took to start.
+- The ports served by the server for their port (`--port`, and `--api_port`, `--pusher_api_port`
+  and `--metrics_port` without a host of their own) now take requests once every route on them is
+  mounted, when the main server starts (D-228): a connection made while the server starts waits
+  and gets its answer once the server is up, and is closed unanswered if the start fails. Before,
+  an endpoint that started its port's server early answered for the others there: with
+  `--http_broadcast_port` equal to one of those ports, WebSocket upgrades, health checks and the
+  metrics, SSE, Durable Streams, API and Pusher API paths on it answered `404` until their routes
+  were mounted, for as long as the RPC controller took to start, and briefly so with
+  `--pusher_api_port` equal to `--port` or `--api_port`. The API, Pusher API and metrics endpoints
+  on such ports of their own now accept from the same moment as the main server; an HTTP broadcast
+  endpoint on a port of its own still accepts as soon as it starts.
 
 ## [0.7.1] - 2026-12-13
 
