@@ -5,7 +5,9 @@
 //! * **One server per port.** Components share a port through [`for_port`], as
 //!   upstream: the WebSocket endpoints, health, the broadcast endpoint, the API and
 //!   Prometheus register routes on the main server when they are configured with
-//!   its port, and get their own server otherwise.
+//!   its port, and get their own server otherwise. A server one of them starts
+//!   before the others have mounted their routes accepts once they have: the
+//!   runner holds it ([`HttpServer::hold`]) until then.
 //! * **hyper, HTTP/1.1.** Each accepted connection is one Tokio task running a
 //!   hyper `http1` connection with upgrades enabled. Nothing else is allocated per
 //!   connection: no per-connection buffers outside hyper's own (released when a
@@ -86,7 +88,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -847,6 +849,8 @@ struct Inner {
     /// listener is closed.
     listener_closed: CancellationToken,
     active: Arc<Active>,
+    /// The [`AcceptHold`]s alive: a started server accepts once there are none.
+    holds: watch::Sender<usize>,
 }
 
 impl Inner {
@@ -860,6 +864,17 @@ impl Inner {
             Some(route) => route.handler.call(req),
             None => Box::pin(std::future::ready(not_found())),
         }
+    }
+}
+
+/// Keeps a server from accepting connections while it lives
+/// ([`HttpServer::hold`]).
+#[must_use = "the server accepts once the hold is dropped"]
+pub struct AcceptHold(Arc<Inner>);
+
+impl Drop for AcceptHold {
+    fn drop(&mut self) {
+        self.0.holds.send_modify(|n| *n -= 1);
     }
 }
 
@@ -917,6 +932,7 @@ impl HttpServer {
                     listener_closed: CancellationToken::new(),
                     shutdown,
                     active: Arc::default(),
+                    holds: watch::Sender::new(0),
                 }
             }),
             state: Mutex::default(),
@@ -948,6 +964,16 @@ impl HttpServer {
             .collect();
         routes.push(Route { path, prefix, handler });
         self.inner.routes.store(Arc::new(routes));
+    }
+
+    /// Keeps the server from accepting connections until the returned hold
+    /// (and every other one) is dropped. Started meanwhile, it listens, so
+    /// binding fails as it would otherwise, and connections wait in the
+    /// backlog: the endpoints that share its port mount their routes before
+    /// it answers a request.
+    pub fn hold(&self) -> AcceptHold {
+        self.inner.holds.send_modify(|n| *n += 1);
+        AcceptHold(Arc::clone(&self.inner))
     }
 
     /// Closes keep-alive connections that wait longer than `timeout` for their
@@ -1326,6 +1352,13 @@ async fn accept_loop(
     idle_timeout: Option<Duration>,
     stream_stall_timeout: Option<Duration>,
 ) {
+    // Connections wait in the backlog while the server is held.
+    let mut holds = inner.holds.subscribe();
+    tokio::select! {
+        biased;
+        () = inner.accepting.cancelled() => return,
+        _ = holds.wait_for(|&n| n == 0) => {}
+    }
     let mut backoff = Duration::ZERO;
     loop {
         let permit = match &limit {

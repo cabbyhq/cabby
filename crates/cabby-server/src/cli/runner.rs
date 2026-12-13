@@ -323,6 +323,16 @@ impl Runner {
         // Before the node, whose HTTP broadcast endpoint may share its port.
         let c = self.config.clone();
         let ws_server = server::for_port(&c.server.port.to_string()).map_err(|e| decorate(e, &ws_server_failed(&c)))?;
+        // The servers endpoints may share accept once every route is mounted:
+        // one started early (by the HTTP broadcast endpoint, while the node
+        // is built) would answer 404 meanwhile.
+        let mut holds = vec![ws_server.hold()];
+        for (_, port, _) in port_servers(&c, shared_metrics_port(&c)).into_iter().filter(|&(on, ..)| on) {
+            // Port 0: the main port.
+            if port != 0 {
+                holds.push(server::for_port(&port.to_string()).map_err(|e| CliError(e.0))?.hold());
+            }
+        }
         let node = self.build_node(Hosting::Served)?;
         let metrics_server = self.mount_metrics()?;
 
@@ -379,6 +389,7 @@ impl Runner {
         ws_server
             .start_and_announce("WebSocket server")
             .map_err(|e| CliError(format!("WebSocket server at {} stopped: {e}", ws_server.address())))?;
+        drop(holds);
 
         // Health answers 503, the delay, the drain; then the listeners stop.
         let timeline = Timeline::new(c.app.shutdown_delay, c.app.shutdown_drain_window);
@@ -1523,6 +1534,18 @@ enum BroadcastListener {
     Own(String),
 }
 
+/// The endpoints on the server for their port, which other endpoints on that
+/// port share: whether each is configured, its port, and its name.
+/// `metrics_port`: as for [`http_broadcast_listener`].
+fn port_servers(c: &Config, metrics_port: Option<i64>) -> [(bool, i64, &'static str); 4] {
+    [
+        (true, c.server.port, "the main server"),
+        (api_enabled(c) && api_on_main_server(c), i64::from(c.api.port), "the API"),
+        (c.pusher.enabled(), c.pusher.api_port, "the Pusher API"),
+        (metrics_port.is_some(), metrics_port.unwrap_or(0), "the metrics endpoint"),
+    ]
+}
+
 /// Where the HTTP broadcast endpoint listens (D-211). On a port another
 /// endpoint is configured on (the main server, the API, the Pusher API, the
 /// metrics endpoint, each on the server for its port rather than on a host
@@ -1531,14 +1554,7 @@ enum BroadcastListener {
 /// `metrics_port`: the port of a metrics endpoint on the server for its port.
 fn http_broadcast_listener(c: &Config, metrics_port: Option<i64>) -> BroadcastListener {
     let b = &c.http_broadcast;
-    let shared = [
-        (true, c.server.port, "the main server"),
-        (api_enabled(c) && api_on_main_server(c), i64::from(c.api.port), "the API"),
-        (c.pusher.enabled(), c.pusher.api_port, "the Pusher API"),
-        (metrics_port.is_some(), metrics_port.unwrap_or(0), "the metrics endpoint"),
-    ]
-    .into_iter()
-    .find(|&(on, port, _)| on && port == b.port);
+    let shared = port_servers(c, metrics_port).into_iter().find(|&(on, port, _)| on && port == b.port);
     match shared {
         Some((_, port, endpoint)) => {
             let ignored = (!b.host.is_empty() && b.host != c.server.host).then(|| {
@@ -1896,11 +1912,12 @@ mod tests {
     }
 
     /// Accepts every subscription: what reaches it was not routed to a
-    /// channel controller.
-    struct AcceptAll;
+    /// channel controller. Its start takes the time it holds.
+    struct AcceptAll(Duration);
 
     impl Controller for AcceptAll {
         fn start(&self) -> Result<(), ControllerError> {
+            std::thread::sleep(self.0);
             Ok(())
         }
         fn shutdown(&self) -> Result<(), ControllerError> {
@@ -1928,7 +1945,9 @@ mod tests {
     fn subscription_status(c: Config, identifier: &serde_json::Value) -> Status {
         let mut options = super::super::default_runner_options();
         options.retain(|o| !matches!(o, RunnerOption::DefaultRpcController));
-        options.push(RunnerOption::Controller(Box::new(|_, _| Ok(Arc::new(AcceptAll) as Arc<dyn Controller>))));
+        options.push(RunnerOption::Controller(Box::new(|_, _| {
+            Ok(Arc::new(AcceptAll(Duration::ZERO)) as Arc<dyn Controller>)
+        })));
         let mut runner = Runner::new(c, options).expect("a runner");
         let controller = runner.new_controller(Arc::new(Metrics::new(Vec::new(), 0))).expect("a controller");
         controller.subscribe("sid", None, "{}", &identifier.to_string()).result.expect("an answer").status
@@ -2111,6 +2130,134 @@ mod tests {
         }
 
         assert!(metrics_server.stopped(), "the metrics server is shut down");
+    }
+
+    /// Pins D-228: a server accepts once every route of its port is
+    /// mounted. With the HTTP broadcast endpoint on the port of another
+    /// endpoint (the main server, with health, metrics, SSE and Durable
+    /// Streams; the metrics endpoint; the API; the Pusher API), which starts
+    /// that server while the node is built, each route answers from the
+    /// first connection on, also while the RPC controller takes its time to
+    /// start. Before, they answered 404 until they were mounted.
+    #[test]
+    fn deviation_d228_a_shared_port_accepts_once_every_route_is_mounted() {
+        const UPGRADE: &str = "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                               Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+        type Case = (fn(u16, u16) -> Vec<String>, bool, Vec<(&'static str, &'static str, u16)>);
+        // The arguments for the main port and another one, whether the
+        // requests go to the main port, and the requests.
+        let cases: [Case; 4] = [
+            (
+                |main, _| {
+                    let more = ["--metrics_http=/metrics", "--sse", "--ds"].map(String::from);
+                    [&[format!("--http_broadcast_port={main}")][..], &more].concat()
+                },
+                true,
+                vec![
+                    ("/health", "", 200),
+                    ("/cable", UPGRADE, 101),
+                    ("/metrics", "", 200),
+                    ("/events", "", 400),
+                    ("/ds/s", "", 401),
+                ],
+            ),
+            (
+                |_, other| {
+                    let metrics = [format!("--metrics_port={other}"), "--metrics_http=/metrics".into()];
+                    [&[format!("--http_broadcast_port={other}")][..], &metrics].concat()
+                },
+                false,
+                vec![("/metrics", "", 200)],
+            ),
+            (
+                |_, other| vec![format!("--http_broadcast_port={other}"), format!("--api_port={other}")],
+                false,
+                vec![("/api/publish", "", 422)],
+            ),
+            (
+                |_, other| {
+                    let pusher = ["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s"].map(String::from);
+                    [&[format!("--http_broadcast_port={other}"), format!("--pusher_api_port={other}")][..], &pusher]
+                        .concat()
+                },
+                false,
+                vec![("/apps/a/channels/presence-c/users", "", 401)],
+            ),
+        ];
+        let mut not_found = Vec::new();
+        for (args, on_main, requests) in cases {
+            // Ports of their own: a stopped server stays the server for its port.
+            let ports = cabby_bench::ports::reserve_n::<2>();
+            let [main, other] = ports.each_ref().map(cabby_bench::ports::Port::get);
+            let args = args(main, other);
+            let answers = first_answers(main, &args, if on_main { main } else { other }, &requests);
+            let count = answers.iter().filter(|&&(_, status)| status == 404).count();
+            if count > 0 {
+                not_found.push(format!(
+                    "{args:?}: {count} of {} answers were 404, first {:?}",
+                    answers.len(),
+                    answers[0]
+                ));
+            }
+        }
+        assert!(not_found.is_empty(), "{not_found:#?}");
+    }
+
+    /// Starts a runner on `main` with the HTTP broadcast endpoint and `args`,
+    /// whose RPC controller takes half a second to start, and sends each of
+    /// `requests` (path, header lines, expected status) to `port` from the
+    /// first connection it accepts, until each was answered as expected: the
+    /// answers, then the runner stops.
+    fn first_answers<'a>(
+        main: u16,
+        args: &[String],
+        port: u16,
+        requests: &[(&'a str, &str, u16)],
+    ) -> Vec<(&'a str, u16)> {
+        let mut all = vec![
+            "cabby".to_owned(),
+            "--host=127.0.0.1".into(),
+            format!("--port={main}"),
+            "--broadcast_adapter=http".into(),
+        ];
+        all.extend_from_slice(args);
+        let mut options = null_runner_options();
+        options.retain(|o| !matches!(o, RunnerOption::Controller(_)));
+        options.push(RunnerOption::Controller(Box::new(|_, _| {
+            Ok(Arc::new(AcceptAll(Duration::from_millis(500))) as Arc<dyn Controller>)
+        })));
+        let mut runner =
+            Runner::new(cli_config(&all.iter().map(String::as_str).collect::<Vec<_>>()), options).expect("a runner");
+        let events = runner.events.clone();
+        let running = std::thread::spawn(move || {
+            let result = runner.run();
+            (runner, result)
+        });
+
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut answers = Vec::new();
+        while !requests.iter().all(|&(path, _, status)| answers.contains(&(path, status))) {
+            assert!(Instant::now() < deadline, "{args:?}: not answered in time: {answers:?}");
+            assert!(!running.is_finished(), "{args:?}: the runner stopped: {:?}", running.join().map(|(_, r)| r));
+            for &(path, headers, _) in requests {
+                let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}{headers}\r\n\r\n").unwrap();
+                answers.push((path, support::read_response(&mut stream).status));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let _ = events.send(Err(CliError("stopped by the test".into())));
+        let (runner, _) = running.join().expect("the runner");
+        for step in runner.shutdownables() {
+            step.shutdown().expect("a shutdown step");
+        }
+        answers
     }
 
     /// The options of a runner with a null controller, and the default

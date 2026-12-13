@@ -771,6 +771,32 @@ fn a_graceful_shutdown_returns_once_the_listener_is_closed() {
     }
 }
 
+/// A held server listens, and answers the requests waiting in its backlog
+/// once every hold is dropped, with the routes mounted meanwhile; one shut
+/// down while held closes its listener.
+#[test]
+fn a_held_server_accepts_once_every_hold_is_dropped() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    let (first, second) = (server.hold(), server.hold());
+    let addr = start(&server);
+    let mut waiting = connect(addr);
+    write!(waiting, "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    server.setup_handler("/a", |_req: Request| async { status_response(201) });
+    drop(first);
+    waiting.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    assert!(waiting.read(&mut [0; 1]).is_err(), "no answer while a hold is left");
+    drop(second);
+    waiting.set_read_timeout(Some(IO_DEADLINE)).unwrap();
+    assert_eq!(201, read_response(&mut waiting).status);
+    server.shutdown();
+
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    let _hold = server.hold();
+    let addr = start(&server);
+    runtime_handle().block_on(server.shutdown_graceful(IO_DEADLINE)).expect("shut down");
+    assert!(TcpStream::connect(addr).is_err(), "no longer listening");
+}
+
 #[test]
 fn shuts_down_gracefully() {
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();

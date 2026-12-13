@@ -8,6 +8,18 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- With the HTTP broadcast endpoint on the port of another endpoint (`--http_broadcast_port` equal
+  to `--port`, `--api_port`, `--pusher_api_port` or `--metrics_port`), that port now takes
+  requests once every route on it is mounted (D-228): a connection made while the server starts
+  waits and gets its answer once the server is up. Before, the broadcast endpoint opened the port
+  while the node was being built, and WebSocket upgrades, health checks and the metrics, SSE,
+  Durable Streams, API and Pusher API paths on it answered `404` until their routes were mounted,
+  for as long as the RPC controller took to start.
+
 ## [0.7.1] - 2026-12-13
 
 Cabby 0.7.1 fixes what the 0.7.0 24-hour soak found: worker threads started during a slow RPC app
