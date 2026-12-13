@@ -423,14 +423,11 @@ fn check_sqlite(path: &Path) -> Result<String, String> {
     if path == Path::new(":memory:") {
         return Err(format!("{shown}: SQLite keeps it in memory, and the SQLite broker needs a file (WAL journal)"));
     }
-    let dir_of = |p: &Path| p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
     let unwritable = |dir: &Path| format!("{shown}: its directory {} is not writable", dir.display());
     let link_dir = dir_of(path);
     // Where SQLite keeps the database: the file a link leads to.
     let db = if path.is_symlink() {
-        std::fs::canonicalize(path)
-            .or_else(|_| std::fs::read_link(path).map(|target| link_dir.join(target)))
-            .map_err(|e| format!("{shown}: {e}"))?
+        std::fs::canonicalize(path).or_else(|_| follow_links(path)).map_err(|e| format!("{shown}: {e}"))?
     } else {
         path.to_owned()
     };
@@ -486,6 +483,32 @@ fn check_sqlite(path: &Path) -> Result<String, String> {
         }
     }
     Ok(detail)
+}
+
+/// The links followed in a row before a chain counts as a loop (Linux's
+/// limit).
+const MAX_LINKS: usize = 40;
+
+/// The directory of `path`'s entry (`.` for a bare name).
+fn dir_of(path: &Path) -> PathBuf {
+    path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned()
+}
+
+/// Where the links from `path` lead, as SQLite follows them: each link in
+/// turn, a relative target taken from its own link's directory, up to the
+/// first target that is not a link (or is missing).
+fn follow_links(path: &Path) -> std::io::Result<PathBuf> {
+    let mut at = path.to_owned();
+    for _ in 0..MAX_LINKS {
+        if !at.is_symlink() {
+            return Ok(at);
+        }
+        at = dir_of(&at).join(std::fs::read_link(&at)?);
+    }
+    if at.is_symlink() {
+        return Err(std::io::Error::other(format!("a loop, or a chain of more than {MAX_LINKS} links")));
+    }
+    Ok(at)
 }
 
 /// Opens `path` for reading and writing, without creating or truncating it,
@@ -820,6 +843,48 @@ mod tests {
                 "{checked:?}"
             );
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A chain of links to nothing leads where SQLite creates the database:
+    /// each link followed in turn, a relative target taken from its own
+    /// link's directory, up to the first target that is missing. A loop is
+    /// reported as such. Before, only the first link was followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_to_nothing_is_followed_to_its_end() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("cabby-doctor-sqlite-chain-{}", std::process::id()));
+        let (links, mid) = (dir.join("links"), dir.join("mid"));
+        // `links/sub` is there, `mid/sub` is not: a target taken from the
+        // wrong link's directory would land in the first.
+        std::fs::create_dir_all(links.join("sub")).unwrap();
+        std::fs::create_dir_all(&mid).unwrap();
+        symlink(mid.join("to-sub.db"), links.join("to-sub.db")).unwrap();
+        symlink("sub/cabby.db", mid.join("to-sub.db")).unwrap();
+        symlink(mid.join("to-new.db"), links.join("to-new.db")).unwrap();
+        symlink("new.db", mid.join("to-new.db")).unwrap();
+        symlink("loop-b.db", links.join("loop-a.db")).unwrap();
+        symlink("loop-a.db", links.join("loop-b.db")).unwrap();
+
+        assert_eq!(
+            Err(format!(
+                "{} links to {}, whose directory does not exist",
+                links.join("to-sub.db").display(),
+                mid.join("sub/cabby.db").display()
+            )),
+            check_sqlite(&links.join("to-sub.db"))
+        );
+        assert_eq!(
+            Ok(format!(
+                "{} links to {}, which SQLite creates",
+                links.join("to-new.db").display(),
+                mid.join("new.db").display()
+            )),
+            check_sqlite(&links.join("to-new.db"))
+        );
+        let looped = check_sqlite(&links.join("loop-a.db"));
+        assert!(looped.as_ref().is_err_and(|e| e.contains("a loop")), "{looped:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
