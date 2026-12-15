@@ -193,8 +193,8 @@ It answers `201`. Keep this port off the public network
 
 ### In the page
 
-Send the session id (`cabby.sessionId`, the `sid` of the welcome) with your own requests, and
-show each message once:
+Send the bare session id (`cabby.sessionId`, without any `--<restore-token>` suffix from a
+resumable welcome) with your own requests, and show each message once:
 
 ```js
 const shown = new Set();

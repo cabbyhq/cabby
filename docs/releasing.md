@@ -72,9 +72,9 @@ mruby (D-062), and no artifact contains `nats-server`.
    ```
 
 2. **Version and changelog.** Set `[workspace.package] version` in `Cargo.toml`, run
-   `cargo update --workspace`, and replace `Unreleased` with the date in the section heading
-   (`## [0.2.0] - 2026-12-01`; the script accepts only a real `YYYY-MM-DD` date). Commit and
-   merge.
+   `cargo update --workspace`, update `appVersion` in `deploy/helm/cabby/Chart.yaml`, and replace
+   `Unreleased` with the date in the section heading (`## [0.2.0] - 2026-12-01`; the script
+   accepts only a real `YYYY-MM-DD` date). Commit and merge.
 
 3. **Dry run** (the default):
 

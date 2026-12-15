@@ -8,7 +8,13 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-15
+
+Cabby 0.8.0 updates compatibility to AnyCable 1.6.23, adds signed single-use session restore
+credentials with `session_moved` disconnects across all five brokers, and expands distribution
+with Intel macOS archives, Debian packages with a systemd unit, a Homebrew formula generator, a
+Kubernetes Helm chart, Render/Railway/Kamal deployment guides, a zero-Redis single-node guide,
+and client history/`to_others` recipes.
 
 ### Added
 
