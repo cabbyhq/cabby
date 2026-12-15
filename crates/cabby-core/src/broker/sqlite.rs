@@ -49,6 +49,8 @@ mod persister;
 mod queue;
 mod store;
 mod units;
+#[cfg(test)]
+mod upgrade_tests;
 
 /// Why a revocation call fails once the broker has stopped.
 fn shut_down() -> store::StoreError {

@@ -28,6 +28,8 @@ pub mod broker;
 pub(crate) mod connect;
 pub mod pubsub;
 pub(crate) mod schema;
+#[cfg(test)]
+mod upgrade_tests;
 
 pub use broadcast::PostgresBroadcaster;
 pub use broker::PostgresBroker;

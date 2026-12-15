@@ -67,6 +67,11 @@ Upgrade every node together. Restore requires the full signed `sid`. Clients wit
 authenticate through the application on their first reconnect after the upgrade. Store the
 new welcome's `sid` for subsequent reconnects.
 
+Before [rolling back to 0.7.2](docs/upgrading-to-0-8.md#rolling-back-to-072), let cached
+0.8 sessions expire or clear them. Cabby 0.7.2 looks up the full signed `sid` as a cache key
+and misses the entry. Given the bare ID, it ignores `tok` and can restore the session without
+checking the token.
+
 ### Fixed
 
 - Pusher WebSocket establishment and completion logs now show the socket id sent to the client.

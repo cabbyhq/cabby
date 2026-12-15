@@ -453,12 +453,13 @@ mod tests {
     #[test]
     fn a_newer_schema_is_refused_and_the_file_kept() {
         let dir = TempDir::new();
-        seed(&dir.db(), 300, &[], &[("schema_version", "99")]);
+        seed(&dir.db(), 300, &[], &[("schema_version", "2")]);
+        let before = std::fs::read(dir.db()).unwrap();
 
         let err = load_into(&dir, &Config::new(), &TestClock::new()).err().expect("refused");
 
-        assert!(err.message.contains("schema version 99 is newer than this Cabby supports (1)"), "{}", err.message);
-        assert!(dir.db().exists());
+        assert!(err.message.contains("schema version 2 is newer than this Cabby supports (1)"), "{}", err.message);
+        assert_eq!(before, std::fs::read(dir.db()).unwrap());
         assert!(corrupt_files(&dir).is_empty());
     }
 
@@ -589,11 +590,12 @@ mod tests {
     fn a_non_numeric_schema_version_is_refused_and_the_file_kept() {
         let dir = TempDir::new();
         seed(&dir.db(), 300, &[], &[("schema_version", "one")]);
+        let before = std::fs::read(dir.db()).unwrap();
 
         let err = load_into(&dir, &Config::new(), &TestClock::new()).err().expect("refused");
 
         assert!(err.message.contains("schema_version \"one\""), "{}", err.message);
-        assert!(dir.db().exists());
+        assert_eq!(before, std::fs::read(dir.db()).unwrap());
         assert!(corrupt_files(&dir).is_empty());
     }
 }

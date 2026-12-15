@@ -781,6 +781,104 @@ fn deviation_d083_rejected_sessions_left_open_are_not_cached() {
     assert_eq!(2, rig.app.authentications());
 }
 
+// Fixed payloads from the tagged CacheEntryOut layouts, independent of the current encoder.
+const ENTRY_080: &[u8] = br#"{"ids":"alice","subs":{"chat":["room"]},"cstate":{},"istate":{},"disc":true,"authenticated_at":1800000000000000,"tok":"AAAQEAYEAUDAOCAJBIFQYDIOB4"}"#;
+const SIGNED_080: &str = "old--AAAQEAYEAUDAOCAJBIFQYDIOB4";
+
+#[test]
+fn v053_disconnectable_is_applied_with_the_cached_session_state() {
+    let rig = rig();
+    let client = rig.client("new", None, None);
+    let entry = br#"{"ids":"alice","subs":{"chat":["room"]},"cstate":{},"istate":{},"Disconnectable":true,"authenticated_at":1800000000000000}"#;
+    client.session.restore_from_cache(entry).unwrap();
+    assert_eq!("alice", client.session.get_identifiers());
+    assert!(client.session.is_disconnectable());
+    assert!(client.session.subscriptions().has_channel("chat"));
+}
+
+fn reconnect(rig: &Rig, credential: &str, user: Option<&str>) -> (Client, Value) {
+    let client = rig.client_with("new", user, cached_opts(Some(credential)));
+    rig.node.authenticate(&client.session, &[]).unwrap();
+    let welcome: Value = serde_json::from_str(&client.next()).unwrap();
+    assert_eq!("welcome", welcome["type"]);
+    assert_eq!(client.session.signed_sid(), welcome["sid"]);
+    (client, welcome)
+}
+
+#[test]
+fn v072_live_is_ignored_and_the_entry_survives_fresh_authentication() {
+    let entry = br#"{"ids":"alice","subs":{"chat":["room"]},"cstate":{},"istate":{},"disc":true,"authenticated_at":1800000000000000,"live":"earlier"}"#;
+    let decoded = session::decode_cache_entry(entry).unwrap();
+    assert_eq!("alice", decoded.ids);
+    assert!(!decoded.verify_restore_token("earlier"));
+    // A bare id never reaches the broker. Even presenting the old live
+    // value as a token must leave the original entry untouched.
+    for credential in ["old", "old--earlier"] {
+        let rig = rig();
+        rig.broker.memory.commit_session("old", &entry.to_vec()).unwrap();
+        let (client, welcome) = reconnect(&rig, credential, Some("bob"));
+        assert!(welcome.get("restored").is_none());
+        assert_eq!(r#"{"user":"bob"}"#, client.session.get_identifiers());
+        assert!(client.session.subscriptions().channels().is_empty());
+        assert_eq!(1, rig.app.authentications());
+        assert_eq!(usize::from(credential.contains("--")), rig.broker.reads_of("old"));
+        assert_eq!(Some(entry.to_vec()), rig.broker.memory.restore_session("old").unwrap());
+    }
+}
+
+#[test]
+fn v080_only_the_matching_token_consumes_the_entry() {
+    let rig = rig();
+    rig.broker.memory.commit_session("old", &ENTRY_080.to_vec()).unwrap();
+    for credential in ["old", "old--", "old--wrong"] {
+        let client = rig.client_with("attempt", None, cached_opts(Some(credential)));
+        assert!(!rig.node.try_restore_session(&client.session));
+        assert_eq!(Some(ENTRY_080.to_vec()), rig.broker.memory.restore_session("old").unwrap());
+    }
+    let (client, welcome) = reconnect(&rig, SIGNED_080, None);
+    assert_eq!(true, welcome["restored"]);
+    assert_eq!(serde_json::json!(["chat"]), welcome["restored_ids"]);
+    assert_eq!("alice", client.session.get_identifiers());
+    assert_eq!(0, rig.app.authentications());
+    assert_eq!(None, rig.broker.memory.restore_session("old").unwrap());
+}
+
+#[test]
+fn v072_sqlite_revocation_blocks_a_restore_with_a_matching_token() {
+    use cabby_core::broker::{NoopObserver, SqliteBroker, SqliteOptions, revocation_key};
+
+    let dir = std::env::temp_dir().join(format!("cabby-upgrade-{}", cabby_core::utils::nanoid(12)));
+    std::fs::create_dir(&dir).unwrap();
+    let options = SqliteOptions::new(dir.join("cabby.db"));
+    let db = rusqlite::Connection::open(&options.path).unwrap();
+    db.execute_batch(include_str!("../../../cabby-core/tests/fixtures/sqlite/meta.sql")).unwrap();
+    db.execute_batch(include_str!("../../../cabby-core/tests/fixtures/sqlite/schema_v1.sql")).unwrap();
+    db.execute_batch(include_str!("../../../cabby-core/tests/fixtures/sqlite/additions.sql")).unwrap();
+    db.execute_batch("INSERT INTO meta VALUES ('schema_version','1'), ('epoch','abcd'), ('clean_shutdown','1')")
+        .unwrap();
+    db.execute(
+        "INSERT INTO revocations VALUES (?1, ?2, ?3)",
+        rusqlite::params![revocation_key("alice"), UNIX_START_MICROS + 1, i64::MAX],
+    )
+    .unwrap();
+    drop(db);
+
+    let rig = rig();
+    let broker = Arc::new(
+        SqliteBroker::open(None, None, &BrokerConfig::new(), &options, Arc::new(BrokerClock), Arc::new(NoopObserver))
+            .unwrap(),
+    );
+    assert_eq!(Some(UNIX_START_MICROS + 1), broker.revoked_at("alice").unwrap());
+    rig.node.set_broker(broker.clone());
+    broker.commit_session("old", &ENTRY_080.to_vec()).unwrap();
+    let (client, welcome) = reconnect(&rig, SIGNED_080, Some("bob"));
+    assert!(welcome.get("restored").is_none());
+    assert_eq!(r#"{"user":"bob"}"#, client.session.get_identifiers());
+    assert_eq!(None, broker.restore_session("old").unwrap(), "the credential was verified and consumed");
+    broker.shutdown().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Authenticated sessions commit and are restored without the application.
 #[test]
 fn authenticated_sessions_are_cached_and_restored() {
