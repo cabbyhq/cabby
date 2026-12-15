@@ -90,16 +90,23 @@ fn unreachable_http_rpc_logs_failed_calls() {
     let sut = start(&[&format!("--rpc_host={host}")]);
     let _ = handshake_status(sut.addr(), "/cable", &[]);
     let cause = format!("Post \\\"{host}/connect\\\": dial tcp 127.0.0.1:{port}: connect: connection refused");
+    let failed_line = if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        format!(
+            "ERR WebSocket session failed nodeid=N context=ws request_id=\"\" error=\"failed to authenticate, cause: \
+             synthetic.wrap: retry interrupted, cause: context deadline exceeded (hidden: rpc error: code = \
+             Unavailable desc = {cause})\""
+        )
+    } else {
+        // D-239: Cabby keeps `sid` and omits the empty `request_id`.
+        format!(
+            "ERR WebSocket session failed nodeid=N sid=S error=\"failed to authenticate, cause: synthetic.wrap: \
+             retry interrupted, cause: context deadline exceeded (hidden: rpc error: code = Unavailable desc = \
+             {cause})\""
+        )
+    };
     assert_logged(
         &sut,
-        &[
-            format!("DBG RPC failed nodeid=N context=rpc sid=S code=Unavailable error=\"{cause}\""),
-            format!(
-                "ERR WebSocket session failed nodeid=N sid=S error=\"failed to authenticate, cause: synthetic.wrap: \
-                 retry interrupted, cause: context deadline exceeded (hidden: rpc error: code = Unavailable desc = \
-                 {cause})\""
-            ),
-        ],
+        &[format!("DBG RPC failed nodeid=N context=rpc sid=S code=Unavailable error=\"{cause}\""), failed_line],
     );
 }
 
@@ -263,6 +270,23 @@ fn http_endpoints_log_requests() {
     let _ = raw_http::request(addr, "GET", "/ds/public1?offset=-1", &close, None);
 
     let identifier = r#"identifier="{\"channel\":\"$pubsub\",\"stream_name\":\"public1\"}""#;
+    // D-239: Go 1.6.23 includes `context=node` on SSE and empty `request_id=""`
+    // on SSE and Durable Streams session lines; Cabby omits both when absent.
+    let (sse_est, sse_term, ds_est, ds_done) = if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        (
+            "DBG session established nodeid=N context=node sid=S transport=sse request_id=\"\"",
+            "DBG request terminated nodeid=N context=node sid=S transport=sse request_id=\"\"",
+            "DBG session established nodeid=N context=node sid=S ds=public1 request_id=\"\" mode=\"\" offset=-1",
+            "DBG session completed nodeid=N context=node sid=S ds=public1 request_id=\"\"",
+        )
+    } else {
+        (
+            "DBG session established nodeid=N sid=S transport=sse",
+            "DBG request terminated nodeid=N sid=S transport=sse",
+            "DBG session established nodeid=N context=node sid=S ds=public1 mode=\"\" offset=-1",
+            "DBG session completed nodeid=N context=node sid=S ds=public1",
+        )
+    };
     assert_logged(
         &sut,
         &[
@@ -270,12 +294,12 @@ fn http_endpoints_log_requests() {
             "DBG invalid path for get users nodeid=N context=api path=/api/presence/x/userz".to_owned(),
             format!("DBG unsigned nodeid=N context=streams {identifier} stream=public1"),
             format!("DBG  nodeid=N context=streams {identifier} stream=public1"),
-            "DBG session established nodeid=N sid=S transport=sse".to_owned(),
-            "DBG request terminated nodeid=N sid=S transport=sse".to_owned(),
+            sse_est.to_owned(),
+            sse_term.to_owned(),
             "DBG non-read operations are not supported nodeid=N transport=ds".to_owned(),
-            "DBG session established nodeid=N context=node sid=S ds=public1 mode=\"\" offset=-1".to_owned(),
+            ds_est.to_owned(),
             "DBG write history nodeid=N context=node sid=S ds=public1 len=0".to_owned(),
-            "DBG session completed nodeid=N context=node sid=S ds=public1".to_owned(),
+            ds_done.to_owned(),
         ],
     );
 }

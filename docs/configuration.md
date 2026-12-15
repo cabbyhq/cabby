@@ -334,7 +334,9 @@ off.
 With the extended protocol (`actioncable-v1-ext-json`) and a broker that keeps sessions, the
 welcome carries a signed `sid` of the form `<session-id>--<restore-token>`. Keep the whole value
 private and send it back on reconnect. Prefer a restore header when possible, since proxies can
-log query strings. Application RPCs and socket exclusions use the bare session id.
+log query strings. Application RPCs and socket exclusions use the bare session id; Cabby strips a
+signed `sid` query parameter from the request URL sent to the application and withholds the
+`X-AnyCable-Restore-Sid` and `X-Cabby-Restore-Sid` headers even if they are listed in `--headers`.
 
 A successful restore skips the application's `connect` and sends a new signed `sid`. Each value
 can be used once. If the previous connection is still open, its next cache write or keepalive
@@ -938,8 +940,8 @@ session restore, so they move none of these counters.
 ## Disconnect metrics
 
 `disconnects_total` counts the client connections the server refuses or closes, with a `reason`
-label (deviation D-199). The nine reasons below are exposed from start-up, at 0, and no other value
-ever appears, so the counter always has nine series. A connection counts once, for the first
+label (deviation D-199). The ten reasons below are exposed from start-up, at 0, and no other value
+ever appears, so the counter always has ten series. A connection counts once, for the first
 reason the server had; one the client closes, or that is lost, does not count.
 
 | `reason` | The server refuses or closes the connection when |
@@ -953,6 +955,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
 | `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
 | `remote` | a remote disconnect names the session's identifiers |
+| `session_moved` | a previous connection's session was restored on another connection |
 
 Not counted: a disconnect the application asks for in a command's reply, a session closed because
 its handshake did not finish in time (`Idle Timeout`), and a Durable Streams response that ends on

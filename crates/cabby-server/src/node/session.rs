@@ -1684,8 +1684,12 @@ impl Session {
             }
             Ok(None) => {}
             Err(e) => {
-                log_warn!(self.logger(), "failed to encode transmission",
-                    "data" => compact_value(msg).log_value(), "error" => e.0);
+                if msg.contains("--") {
+                    log_warn!(self.logger(), "failed to encode transmission", "error" => e.0);
+                } else {
+                    log_warn!(self.logger(), "failed to encode transmission",
+                        "data" => compact_value(msg).log_value(), "error" => e.0);
+                }
             }
         }
     }

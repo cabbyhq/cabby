@@ -321,10 +321,15 @@ impl RequestInfo {
 /// encoding and order of the other query pairs sent to the application.
 fn without_restore_credential(url: String) -> String {
     let Some((base, query)) = url.split_once('?') else { return url };
+    let has_delimiter = |raw: &str| {
+        gourl::query_unescape(raw).map_or_else(
+            |_| raw.as_bytes().windows(2).any(|pair| pair == b"--"),
+            |v| v.windows(2).any(|pair| pair == b"--"),
+        )
+    };
     let keep = |part: &str| {
         let Some((key, value)) = part.split_once('=') else { return true };
-        !(gourl::query_unescape(key).is_ok_and(|k| k == b"sid")
-            && gourl::query_unescape(value).is_ok_and(|v| v.windows(2).any(|pair| pair == b"--")))
+        !(gourl::query_unescape(key).is_ok_and(|k| k == b"sid") && has_delimiter(value))
     };
     if query.split('&').all(keep) {
         return url;
@@ -796,5 +801,17 @@ mod tests {
             generated(&info.uid);
             assert_eq!((0, 0), (info.request_id.len(), info.request_id.capacity()));
         }
+    }
+
+    #[test]
+    fn without_restore_credential_strips_malformed_escape_with_delimiter() {
+        assert_eq!(
+            "http://example.test/cable?keep=1",
+            without_restore_credential("http://example.test/cable?sid=abc--TOKEN%ZZ&keep=1".into())
+        );
+        assert_eq!(
+            "http://example.test/cable?sid=plain%ZZ&keep=1",
+            without_restore_credential("http://example.test/cable?sid=plain%ZZ&keep=1".into())
+        );
     }
 }

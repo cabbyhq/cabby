@@ -1412,6 +1412,7 @@ impl Broker for Memory {
     }
 
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
+        let deadline = self.inner.session_deadline();
         let mut guard = lock(&self.inner.sessions);
         let st = &mut *guard;
         let Some(entry) = st.entries.get_mut(sid) else { return Ok(None) };
@@ -1419,6 +1420,7 @@ impl Broker for Memory {
             return Ok(None);
         }
         entry.moved = true;
+        st.expiration.update(entry.expiration, deadline);
         Ok(Some(std::mem::take(&mut entry.data)))
     }
 
@@ -1935,6 +1937,27 @@ mod tests {
         assert_eq!(None, broker.take_session("refused", &mut |d| record(d, false)).unwrap());
         assert_eq!(Some(b"kept".to_vec()), broker.restore_session("refused").unwrap());
         assert_eq!(vec![b"state".to_vec(), b"kept".to_vec()], shown);
+    }
+
+    #[test]
+    fn memory_take_session_extends_moved_expiry() {
+        let clock = TestClock::new();
+        let mut config = Config::new();
+        config.sessions_ttl = 1;
+        let broker = Memory::new(None, None, &config, clock.clone());
+        broker.commit_session_data("sid", b"state".to_vec()).unwrap();
+        clock.advance(Duration::from_millis(800));
+        assert_eq!(Some(b"state".to_vec()), broker.take_session("sid", &mut |_| true).unwrap());
+        clock.advance(Duration::from_millis(500));
+        broker.expire();
+        assert_eq!(
+            "session moved",
+            broker.commit_session_data("sid", b"old".to_vec()).unwrap_err().message,
+            "moved marker stays active for a full sessions_ttl after the move"
+        );
+        clock.advance(Duration::from_millis(600));
+        broker.expire();
+        broker.commit_session_data("sid", b"fresh".to_vec()).unwrap();
     }
 
     /// A store that deletes by version: an entry written again between the
