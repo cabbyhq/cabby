@@ -15,10 +15,12 @@ its state again: the missed messages are not coming.
 ### When it happens
 
 The client asks for a stream from the last position it saw: the stream, its epoch and the offset
-of the last message.
+of the last message (and optionally `since` in Unix seconds). On a non-restored reconnect, the
+same `history` object travels inside the `subscribe` command instead of a separate `history`
+command:
 
 ```json
-{"command":"history","identifier":"{\"channel\":\"ChatChannel\",\"room\":1}","history":{"streams":{"chat_1":{"epoch":"glju","offset":42}}}}
+{"command":"history","identifier":"{\"channel\":\"ChatChannel\",\"room\":1}","history":{"since":1734249600,"streams":{"chat_1":{"epoch":"glju","offset":42}}}}
 ```
 
 The server answers with the messages after that offset, each one with its place in the stream, and
@@ -171,7 +173,7 @@ end
 outside the request, such as a job, has no session id: pass it, and skip with `exclude_socket:`.
 
 ```ruby
-NotifyRoomJob.perform_later(room, text, socket_id: Cabby::Rails.current_sid)
+NotifyRoomJob.perform_later(room, message.id, message.text, socket_id: Cabby::Rails.current_sid)
 # in the job
 ActionCable.server.broadcast("chat_#{room.id}", { id: id, text: text }, exclude_socket: socket_id)
 ```
@@ -220,8 +222,11 @@ async function send(text) {
 
 With `@cabby/web/turbo`, Turbo's own requests to your origin carry `X-Socket-ID` already
 (`startTurboStreams(cabby)`), so a controller that broadcasts a Turbo Stream with `to_others: true`
-needs nothing more. Turbo drops a repeated `append` or `prepend` whose element has an id that is
-already in the target (Rails' `dom_id` partials have one), so the id is the element's.
+needs nothing more. For a replayed `append` or `prepend`, Turbo removes any existing element with
+the same DOM id (Rails' `dom_id` partials have one) and inserts the new element at the end or
+start — which avoids duplicates but can change the order if later messages already arrived. Use
+`replace` or `update` when position matters, or skip elements whose id is already in the DOM
+before rendering.
 
 ### Laravel and Pusher clients
 
