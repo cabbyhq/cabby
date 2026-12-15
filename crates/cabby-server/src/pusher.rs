@@ -1215,6 +1215,7 @@ pub fn session_handler(
 
         // The socket id is the server's, whatever the request carries (D-206).
         let socket_id = generate_socket_id();
+        let callback = ws::session_callback(&socket_id, &info.request_id, callback);
         let session = Session::new(&node, Arc::new(conn.clone()), &info.url, info.headers, &socket_id, opts);
 
         let sid = session.get_id();

@@ -748,6 +748,25 @@ impl Session {
         session
     }
 
+    /// Draw 21 independent, uniformly distributed ASCII letters and digits.
+    /// Reject the two unused six-bit values so every character is equally likely.
+    pub(crate) fn generate_id() -> String {
+        const ALPHABET: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut id = String::with_capacity(21);
+        loop {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).expect("the OS random number generator failed");
+            for b in bytes {
+                if let Some(&c) = ALPHABET.get(usize::from(b & 63)) {
+                    id.push(char::from(c));
+                    if id.len() == 21 {
+                        return id;
+                    }
+                }
+            }
+        }
+    }
+
     /// Upstream `NewSession`: a session bound to `node` (its metrics, broker and
     /// ping settings); starts the writer and the timers unless inactive.
     pub fn new(
@@ -769,9 +788,9 @@ impl Session {
             s.ping_interval = ping_interval_from_seconds(config.ping_interval);
             s.ping_precision.clone_from(&config.ping_timestamp_precision);
             s.native_ping = config.enable_native_ping;
-            s.uid = uid.to_owned();
+            s.uid = if uid.is_empty() { Self::generate_id() } else { uid.to_owned() };
             s.node = Arc::downgrade(node);
-            s.log = node.logger().with("sid", uid);
+            s.log = node.logger().with("sid", s.uid.as_str());
             session.hot.store(Arc::new(HotConfig::from_settings(&s)));
         }
         session.apply(opts);
@@ -4200,6 +4219,21 @@ mod tests {
             metrics.counter(METRICS_WRITE_TIMEOUT).unwrap().value() == 1
         });
         assert_eq!(1, metrics.counter(METRICS_FAILED_SENT).unwrap().value());
+    }
+
+    #[test]
+    fn new_session_generates_an_id_only_when_omitted() {
+        let node = Node::new(crate::node::Config::new(), Vec::new());
+        let id = |uid: &str| {
+            let (tx, _rx) = channel();
+            let conn = Arc::new(Recorder { tx: Mutex::new(tx) });
+            Session::new(&node, conn, "/cable", None, uid, vec![SessionOption::Inactive]).get_id()
+        };
+        let generated = id("");
+        assert_eq!(21, generated.len());
+        assert!(generated.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_ne!(generated, id(""));
+        assert_eq!("1700000000.424242", id("1700000000.424242"));
     }
 
     /// Pins D-137: `SessionOption::RequestId` adds `request_id` to the

@@ -191,8 +191,13 @@ const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 const CABBY_LINES: &[(&str, &[&str])] = &[
     (
         "WRN Server is running in the public mode",
-        &["WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
-open WebSocket connections too (set allowed_origins to limit them)"],
+        &[
+            "WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
+open WebSocket connections too (set allowed_origins to limit them)",
+            // D-231: public streams take whispers by default.
+            "WRN Public streams allow clients to whisper to all subscriptions that take whispers on the stream. \
+Set --no_streams_whisper to turn this off context=config",
+        ],
     ),
     (
         "INF Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization) context=broadcast \

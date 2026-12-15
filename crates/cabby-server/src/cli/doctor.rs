@@ -908,6 +908,8 @@ mod tests {
         assert_eq!(
             out,
             "ok    config: flags and environment\n\
+             warn  config: Public streams allow clients to whisper to all subscriptions that take whispers on the \
+             stream. Set --no_streams_whisper to turn this off\n\
              warn  config: Server is running in the public mode; allowed_origins allows every origin, so pages on \
              any site can open WebSocket connections too (set allowed_origins to limit them)\n\
              warn  config: Accept broadcast requests at http://127.0.0.1:8090/_broadcast (no authorization): anyone \
@@ -916,7 +918,7 @@ mod tests {
              warn  config: Handle API requests at http://localhost:8080/api (no authorization): anyone who can reach \
              it can broadcast to any stream, disconnect clients and read presence; set --api_secret or --secret to \
              require authorization\n\
-             1 check, 0 failed, 3 warnings\n"
+             1 check, 0 failed, 4 warnings\n"
         );
 
         let pusher = ["--pusher_app_id=a", "--pusher_app_key=k", "--allowed_origins=app.example.com"];

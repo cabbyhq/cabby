@@ -27,6 +27,8 @@ pub struct Config {
     /// Allow public (unsigned) streams.
     pub public: bool,
     pub whisper: bool,
+    /// Turn off whispers on both public and signed pub/sub streams.
+    pub no_whisper: bool,
     pub presence: bool,
     /// Channel name used for direct pub/sub.
     pub pubsub_channel: String,
@@ -44,6 +46,7 @@ crate::toml_section!(Config, "streams.Config" {
     "secret" => secret,
     "public" => public,
     "whisper" => whisper,
+    "no_whisper" => no_whisper,
     "presence" => presence,
     "pubsub_channel" => pubsub_channel,
     "turbo" => turbo,
@@ -76,7 +79,8 @@ impl Config {
     /// give presence or whispers: one of those names is then also a `$pubsub`
     /// signed name, which gives them on its stream. `None` otherwise.
     pub fn shared_key_warning(&self) -> Option<String> {
-        if self.pubsub_channel.is_empty() || self.secret.is_empty() || !(self.presence || self.whisper) {
+        let whispers = self.whisper && !self.no_whisper;
+        if self.pubsub_channel.is_empty() || self.secret.is_empty() || !(self.presence || whispers) {
             return None;
         }
         let shared = |on: bool, key: Option<&str>| on && key == Some(self.secret.as_str());
@@ -91,7 +95,7 @@ impl Config {
                     "keys of their own",
                 ),
             };
-        let gives = match (self.presence, self.whisper) {
+        let gives = match (self.presence, whispers) {
             (true, true) => "presence and whispers",
             (true, false) => "presence",
             _ => "whispers",
@@ -122,6 +126,12 @@ impl Config {
         secret(&mut out, "# Secret key used to sign and verify pub/sub streams\n", "secret", &self.secret);
         flag(&mut out, "# Enable public (unsigned) streams\n", "public", self.public);
         flag(&mut out, "# Enable whispering support for pub/sub streams\n", "whisper", self.whisper);
+        flag(
+            &mut out,
+            "# Disable whispering for all pub/sub streams (including public ones)\n",
+            "no_whisper",
+            self.no_whisper,
+        );
         // On by default: written as set, so that `false` loads back.
         out.push_str(&format!("# Enable presence support for pub/sub streams\npresence = {}\n", self.presence));
         out.push_str("# Name of the channel used for pub/sub\n");
@@ -211,6 +221,7 @@ impl StreamsController {
     pub fn for_config(conf: &Config) -> Self {
         let allow_public = conf.public;
         let whispers = conf.whisper;
+        let no_whisper = conf.no_whisper;
         let presence = conf.presence;
         let refused = conf.refused_public_prefixes.clone();
 
@@ -227,9 +238,8 @@ impl StreamsController {
                 return Err(ControllerError::new("public streams can't use the names of authorized Pusher channels"));
             }
 
-            // A public stream always takes whispers; presence follows the
-            // setting, as for a signed one (D-219).
-            Ok(SubscribeRequest { stream_name, signed_stream_name, whisper: whispers || public_stream, presence })
+            let whisper = !no_whisper && (whispers || public_stream);
+            Ok(SubscribeRequest { stream_name, signed_stream_name, whisper, presence })
         };
 
         Self::new(&conf.secret, Box::new(resolver))
@@ -451,8 +461,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_whisper_applies_to_public_and_signed_subscriptions() {
+        let signed = MessageVerifier::new("key").generate(&serde_json::json!("room")).unwrap();
+        let public = serde_json::json!({"channel":"$pubsub", "stream_name":"room"});
+        let signed = serde_json::json!({"channel":"$pubsub", "signed_stream_name":signed});
+        for no_whisper in [false, true] {
+            for whisper in [false, true] {
+                let conf = Config { secret: "key".into(), public: true, whisper, no_whisper, ..Config::new() };
+                let controller = StreamsController::for_config(&conf);
+                for (id, enabled) in [(&public, !no_whisper), (&signed, whisper && !no_whisper)] {
+                    let res = controller.subscribe("sid", None, "", &id.to_string()).result.unwrap();
+                    assert_eq!(Status::Success, res.status);
+                    assert_eq!(["room"], res.streams.as_slice());
+                    let state = res.istate.unwrap();
+                    assert_eq!("room", state[common::PRESENCE_STREAM_STATE]);
+                    assert_eq!(enabled.then_some("room"), state.get(common::WHISPER_STREAM_STATE).map(String::as_str));
+                }
+            }
+        }
+    }
+
     /// Pins D-219: a public stream has presence unless `presence` is off
-    /// (`--streams_presence=false`), as a signed one; it always has whispers.
+    /// (`--streams_presence=false`), as a signed one. Whispers are on by default.
     #[test]
     fn deviation_d219_public_streams_follow_the_presence_setting() {
         let public = serde_json::json!({"channel": "$pubsub", "stream_name": "room"}).to_string();

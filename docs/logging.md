@@ -66,7 +66,8 @@ client path adds one.
 | D-053 | embedded NATS server records come from the child process |
 | D-148 | `Redis stream handler failed` once per pending entry, then at debug level as `Redis stream handler failed again` |
 | D-056 | `failed to handle incoming message` with `error="too many deeply nested messages in progress"` for a deep message dropped at the cap |
-| D-137 | a session's lines name a valid `X-Request-ID` as `request_id=` after `sid=`, which the server generated (with `--request_id_as_session_id`, the header is the `sid` and nothing is added) |
+| D-137 | a session's lines name a [valid request id](configuration.md#session-ids) as `request_id=` after `sid=`. With `--request_id_as_session_id`, the header becomes the `sid` and nothing is added, except on Pusher connections which always keep their socket id |
+| D-172, D-231 | startup and `cabby doctor` warn about public streams with whispers and shared signing keys that give access to presence or whispers through the [direct channel](configuration.md#direct-stream-subscriptions) |
 | D-140 | an unsubscribe with no presence to remove logs `DBG no presence to remove`, not `ERR failed to remove presence` |
 | D-161 | `no subprotocol negotiated` masks the token of a `cabby-token.` or `anycable-token.` entry in `client=` |
 | D-162 | with every origin allowed, a startup warning outside the public mode, and a longer public mode warning |

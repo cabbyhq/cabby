@@ -1,5 +1,5 @@
 //! Deviation D-137: the server chooses each session's id. Cabby generates every
-//! session id and keeps a valid `X-Request-ID` (printable ASCII without spaces,
+//! session id and keeps a valid `X-Request-ID` (ASCII letters, digits and `._:=+/-`,
 //! at most 128 bytes) for its log lines (`request_id=`), unless
 //! `CABBY_REQUEST_ID_AS_SESSION_ID=true` (`--request_id_as_session_id`) makes it
 //! the session id (not a Pusher socket id, D-206). Observed on the WebSocket,
@@ -36,7 +36,11 @@ fn start(fake: &FakeRpc, extra: &[&str], env: &[(&str, &str)]) -> Sut {
 fn assert_generated(sid: &str, request_id: &str) {
     assert_ne!(request_id, sid);
     assert_eq!(21, sid.len(), "{sid}");
-    assert!(sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{sid}");
+    if cabby() {
+        assert!(sid.bytes().all(|b| b.is_ascii_alphanumeric()), "{sid}");
+    } else {
+        assert!(sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{sid}");
+    }
 }
 
 /// Asserts the session id the server picks for a request with
@@ -195,6 +199,7 @@ fn deviation_d137_pusher_socket_id_is_chosen_by_the_server() {
     for opt_out in [false, true] {
         let env: &[(&str, &str)] = if opt_out { &[REQUEST_ID_AS_SESSION_ID] } else { &[] };
         let args = [
+            "--debug",
             "--pusher_app_id=d137",
             "--pusher_app_key=d137key",
             "--pusher_secret=d137secret",
@@ -208,6 +213,9 @@ fn deviation_d137_pusher_socket_id_is_chosen_by_the_server() {
         let data: Value = serde_json::from_str(established["data"].as_str().expect("data")).expect("data JSON");
         let socket_id = data["socket_id"].as_str().expect("socket_id").to_owned();
         if cabby() {
+            assert_request_id_logged(&sut, &socket_id, "WebSocket session established", "1234.5678", true);
+            drop(ws);
+            assert_request_id_logged(&sut, &socket_id, "WebSocket session completed", "1234.5678", true);
             assert_ne!("1234.5678", socket_id);
             let (a, b) = socket_id.split_once('.').expect("<digits>.<digits>");
             assert!([a, b].iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())), "{socket_id}");

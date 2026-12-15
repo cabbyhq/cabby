@@ -2523,9 +2523,8 @@ mod tests {
         }
     }
 
-    /// A new stream has no deadline yet, so an expiry pass between its
-    /// creation and the first append removes it; the append still lands in
-    /// the stream the broker holds (D-087).
+    /// A new stream has no deadline yet. A pass between creation and
+    /// the first append leaves it in the broker's map (D-087).
     #[test]
     fn deviation_d087_an_append_to_a_new_stream_is_not_lost_to_an_expiry_pass() {
         let clock = PausingClock::new("writer");
@@ -2541,6 +2540,28 @@ mod tests {
         assert_eq!(vec![(1, "x".to_owned())], stored, "the message is in history");
         assert_eq!(Some(1), broker.peak("s").unwrap().map(|m| m.offset));
         assert_eq!(2, broker.add("s", "y"), "the next offset follows it");
+    }
+
+    /// Run a pass after recreating a dropped stream, before the new
+    /// stream's first write sets its deadline (D-087).
+    #[test]
+    fn expiry_during_the_first_write_to_a_recreated_stream() {
+        for store in [false, true] {
+            let clock = PausingClock::new("writer");
+            let config = Config { history_ttl: 1, ..Config::new() };
+            let broker = Arc::new(Memory::new(None, None, &config, clock.clone()));
+            broker.add("s", "old");
+            clock.clock.advance(Duration::from_secs(11));
+            broker.expire();
+            assert_eq!(None, stored(&broker, "s"));
+
+            let offset = write_across_an_expiry_pass(&broker, &clock, move |b| {
+                if store { b.store("s", b"new", 5, None).unwrap() } else { b.add("s", "new") }
+            });
+            assert_eq!(if store { 5 } else { 1 }, offset);
+            assert_eq!(Some(vec![(offset, "new".into())]), stored(&broker, "s"));
+            assert_eq!(offset + 1, broker.add("s", "next"));
+        }
     }
 
     /// A stream past its deadline is removed by the pass even when a writer

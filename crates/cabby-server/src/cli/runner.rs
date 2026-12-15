@@ -1127,6 +1127,9 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
     out.extend(redis_channel_prefix_warning(c).map(|w| warn(w.to_owned())));
     out.extend(stream_stall_timeout_warnings(c).into_iter().map(warn));
     out.extend(c.streams.shared_key_warning().map(warn));
+    if c.streams.public && !c.streams.pubsub_channel.is_empty() && !c.streams.no_whisper {
+        out.push(warn("Public streams allow clients to whisper to all subscriptions that take whispers on the stream. Set --no_streams_whisper to turn this off".to_owned()));
+    }
     out.extend(crate::node::Limits::warnings(&c.app).into_iter().map(warn));
     if let Some((warning, config_context)) = access_warning(c) {
         out.push(record(Stage::Start, Level::Warn, warning, if config_context { context() } else { Vec::new() }));
@@ -1218,6 +1221,7 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
         (cli(&["--broker=redis", "--pubsub=redis", "--redis_broker_key_prefix=app1"]), none, "key prefix separates"),
         (cli(&["--stream_stall_timeout=-1"]), none, "stream_stall_timeout is -1"),
         (cli(&["--secret=s3cr3t", "--turbo_streams"]), none, "Turbo Streams"),
+        (cli(&["--public_streams"]), none, "Public streams allow clients to whisper"),
         (cli(&["--max_subscriptions_per_session=-1"]), none, "max_subscriptions_per_session is -1"),
         (cli(&["--public"]), none, "Server is running in the public mode"),
         (Config::new(), none, "allowed_origins allows every origin"),
@@ -2049,6 +2053,40 @@ mod tests {
         assert_eq!(None, warning(&["cabby", "--secret=s3cr3t", "--turbo_streams", "--turbo_streams_secret=t"]));
         assert_eq!(None, warning(&["cabby", "--secret=s3cr3t", "--turbo_streams", "--streams_presence=false"]));
         assert_eq!(None, warning(&["cabby", "--secret=s3cr3t"]));
+    }
+
+    #[test]
+    fn direct_stream_routes_and_warnings() {
+        let config = |extra: &[&str]| {
+            let args =
+                [&["cabby", "--public", "--secret=key", "--turbo_streams", "--streams_whisper"][..], extra].concat();
+            cli_config(&args)
+        };
+        let warnings = |c: &Config| {
+            startup_warnings(c, &Preparation::default())
+                .into_iter()
+                .filter(|w| w.message.contains("whisper") || w.message.contains("signed names"))
+                .map(|w| w.message)
+                .collect::<Vec<_>>()
+        };
+        let enabled = warnings(&config(&[]));
+        assert_eq!(2, enabled.len());
+        assert!(enabled[0].contains("presence and whispers"));
+        assert!(enabled[1].contains("--no_streams_whisper"));
+        let presence = warnings(&config(&["--no_streams_whisper"]));
+        assert_eq!(1, presence.len());
+        assert!(presence[0].contains("presence") && !presence[0].contains("whispers"));
+        assert!(warnings(&config(&["--no_streams_whisper", "--streams_presence=false"])).is_empty());
+
+        // The test application accepts everything. Only a built-in route
+        // rejects this name signed with the wrong key.
+        let disabled = config(&["--no_pubsub_channel"]);
+        assert!(warnings(&disabled).is_empty());
+        let direct = serde_json::json!({"channel": "$pubsub", "signed_stream_name": "invalid"});
+        let turbo = serde_json::json!({"channel": "Turbo::StreamsChannel", "signed_stream_name": "invalid"});
+        assert_eq!(Status::Failure, subscription_status(config(&[]), &direct));
+        assert_eq!(Status::Success, subscription_status(disabled.clone(), &direct));
+        assert_eq!(Status::Failure, subscription_status(disabled, &turbo));
     }
 
     /// With the Pusher endpoint configured, the public path refuses the names

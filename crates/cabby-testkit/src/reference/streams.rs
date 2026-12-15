@@ -49,6 +49,7 @@ impl From<GoConfig> for Config {
             secret: g.secret,
             public: g.public,
             whisper: g.whisper,
+            no_whisper: false, // Not in the 1.6.22 config.
             presence: g.presence,
             pubsub_channel: g.pubsub_channel,
             turbo: g.turbo,

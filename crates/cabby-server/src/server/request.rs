@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use cabby_core::gourl;
 use cabby_core::logger::LogFilter;
-use cabby_core::utils::nanoid;
+
+use crate::node::Session;
 
 use super::{AllowedOrigins, ConnInfo, OriginMatch};
 
@@ -266,9 +267,7 @@ impl RequestInfo {
             let uid = fetch_uid(req).map_err(|_| RequestError("failed to retrieve connection uid".to_owned()))?;
             (uid, String::new())
         } else {
-            let header = req.header("X-Request-ID");
-            let request_id = if valid_request_id(header) { header.to_owned() } else { String::new() };
-            (nanoid(21), request_id)
+            (Session::generate_id(), fetch_request_id(req).to_owned())
         };
 
         let url = if url_scheme(&req.target).is_some() {
@@ -374,15 +373,24 @@ pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
 /// Upstream `maxRequestIDLength`.
 const MAX_REQUEST_ID_LENGTH: usize = 128;
 
-/// The connection UID: a valid `X-Request-ID`, or a generated one (upstream `FetchUID`).
-pub fn fetch_uid(req: &HttpRequest) -> Result<String, RequestError> {
-    let request_id = req.header("X-Request-ID");
-    if valid_request_id(request_id) { Ok(request_id.to_owned()) } else { Ok(nanoid(21)) }
+/// The request id kept for the log context. Ignore missing or invalid values.
+pub fn fetch_request_id(req: &HttpRequest) -> &str {
+    let value = req.header("X-Request-ID");
+    if (1..=MAX_REQUEST_ID_LENGTH).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:=+/-".contains(&b))
+    {
+        value
+    } else {
+        ""
+    }
 }
 
-/// Only printable non-space ASCII, at most [`MAX_REQUEST_ID_LENGTH`] bytes.
-fn valid_request_id(val: &str) -> bool {
-    !val.is_empty() && val.len() <= MAX_REQUEST_ID_LENGTH && val.bytes().all(|b| b > b' ' && b <= b'~')
+/// Legacy `FetchUID`, used only with `request_id_as_session_id` (D-137).
+pub fn fetch_uid(req: &HttpRequest) -> Result<String, RequestError> {
+    Ok(match fetch_request_id(req) {
+        "" => Session::generate_id(),
+        id => id.to_owned(),
+    })
 }
 
 /// `Access-Control-Allow-Methods` of [`write_cors_headers`].
@@ -685,7 +693,7 @@ mod tests {
 
     fn generated(uid: &str) {
         assert_eq!(21, uid.len(), "{uid}");
-        assert!(uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{uid}");
+        assert!(uid.bytes().all(|b| b.is_ascii_alphanumeric()), "{uid}");
     }
 
     /// Pins D-137: by default the session id is generated, also when the
@@ -694,7 +702,7 @@ mod tests {
     #[test]
     fn deviation_d137_the_server_generates_the_session_id() {
         let longest = "r".repeat(MAX_REQUEST_ID_LENGTH);
-        for request_id in ["external-request-id", "2025.1234", "~!", longest.as_str()] {
+        for request_id in ["external-request-id", "2025.1234", "Zm9vYmFy/+=", "a:b_c", longest.as_str()] {
             let info = session_info(Some(request_id), false);
             generated(&info.uid);
             assert_eq!(request_id, info.request_id);
@@ -718,13 +726,24 @@ mod tests {
         }
     }
 
-    /// Pins D-137: an invalid `X-Request-ID` (empty, over 128 bytes, with a
-    /// space, a control character or a byte outside printable ASCII) is never
-    /// the session id and is not logged, with the setting on or off.
+    /// Pins D-137: an invalid `X-Request-ID` is never the session id and
+    /// is not logged, with the setting on or off.
     #[test]
     fn deviation_d137_an_invalid_request_id_is_ignored() {
         let long = "r".repeat(MAX_REQUEST_ID_LENGTH + 1);
-        for request_id in ["", long.as_str(), "with space", "new\tline", "del\u{7f}", "юникод"] {
+        for request_id in [
+            "",
+            long.as_str(),
+            "with space",
+            "new\tline",
+            "del\u{7f}",
+            "юникод",
+            "~!",
+            r#"a","user_id":"1"#,
+            "<script>",
+            r"a\b",
+            "a'b",
+        ] {
             for request_id_as_session_id in [false, true] {
                 let info = session_info(Some(request_id), request_id_as_session_id);
                 generated(&info.uid);

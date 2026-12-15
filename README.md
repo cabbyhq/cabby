@@ -67,7 +67,8 @@ stream readable by anyone who can name it, so use it only locally. For a Rails a
 `cabby --rpc_host=http://localhost:3000/_cabby --secret=…`; apps on `anycable-rails` keep working
 unchanged. In the browser, `@rails/actioncable` works as it is, and
 [`@cabby/web`](https://github.com/cabbyhq/cabby-web) adds missed messages after a reconnect,
-presence and whispers.
+presence and whispers. [Direct stream settings](docs/configuration.md#direct-stream-subscriptions)
+let you turn off public and signed stream whispers or the built-in `$pubsub` channel.
 
 Prebuilt binaries for Linux and macOS are on the
 [releases page](https://github.com/cabbyhq/cabby-releases/releases); there are guides for

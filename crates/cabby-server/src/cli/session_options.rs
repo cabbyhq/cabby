@@ -150,6 +150,7 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
             opts,
         );
 
+        let callback = ws::session_callback(&info.uid, &info.request_id, callback);
         if session.authenticate_on_connect() {
             node.authenticate(&session, &[]).map_err(|e| e.0)?;
         }

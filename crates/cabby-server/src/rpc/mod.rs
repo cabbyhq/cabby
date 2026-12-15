@@ -606,17 +606,17 @@ impl Controller {
                 Err(e) => e,
             };
 
-            let status = match err {
-                ClientError::Canceled => {
-                    // Upstream decorates the last seen error ("canceled retrying"),
-                    // transparently: the result is that error.
-                    return Err(match last_seen {
-                        Some(s) => CallError::Failed(RpcError::Status(s)),
-                        None => CallError::Canceled,
-                    });
-                }
-                ClientError::Status(s) => s,
-                other => return Err(CallError::Failed(other.into())),
+            // A transport may report session cancellation as a gRPC status
+            // or an HTTP request timeout. A remote status alone says nothing
+            // about the session. Keep any failure that led to this retry.
+            if matches!(err, ClientError::Canceled) || ctx.cancel.is_cancelled() {
+                return Err(match last_seen {
+                    Some(s) => CallError::Failed(RpcError::Status(s)),
+                    None => CallError::Canceled,
+                });
+            }
+            let ClientError::Status(status) = err else {
+                return Err(CallError::Failed(err.into()));
             };
 
             if status.code == Code::DeadlineExceeded {
@@ -816,5 +816,111 @@ impl Controller {
 impl Drop for Controller {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::Metrics;
+
+    struct CancelConnect {
+        cancel_session: bool,
+    }
+
+    impl RpcClient for CancelConnect {
+        fn connect<'a>(
+            &'a self,
+            ctx: &'a Context,
+            _: protos::ConnectionRequest,
+        ) -> BoxFuture<'a, Result<protos::ConnectionResponse, ClientError>> {
+            Box::pin(async move {
+                if self.cancel_session {
+                    ctx.cancel.cancel();
+                }
+                Err(ClientError::status(Code::Cancelled, "context canceled"))
+            })
+        }
+
+        fn command<'a>(
+            &'a self,
+            _: &'a Context,
+            _: protos::CommandMessage,
+        ) -> BoxFuture<'a, Result<protos::CommandResponse, ClientError>> {
+            unreachable!()
+        }
+
+        fn disconnect<'a>(
+            &'a self,
+            _: &'a Context,
+            _: protos::DisconnectRequest,
+        ) -> BoxFuture<'a, Result<protos::DisconnectResponse, ClientError>> {
+            unreachable!()
+        }
+    }
+
+    impl ClientHelper for CancelConnect {
+        fn ready(&self) -> Result<(), RpcError> {
+            Ok(())
+        }
+        fn supports_active_conns(&self) -> bool {
+            false
+        }
+        fn active_conns(&self) -> usize {
+            0
+        }
+        fn close(&self) {}
+    }
+
+    fn controller(cancel_session: bool) -> (Controller, Arc<Metrics>) {
+        let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+        let mut config = Config::new();
+        config.dial_fun = Some(DialFun(Arc::new(move |_| {
+            let client = Arc::new(CancelConnect { cancel_session });
+            Ok((client.clone(), client))
+        })));
+        let controller = Controller::new(metrics.clone(), config).unwrap();
+        controller.start().unwrap();
+        (controller, metrics)
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_an_rpc() {
+        let (controller, metrics) = controller(true);
+        let res = controller.authenticate(&Context::default(), "42", &SessionEnv::default()).await;
+        assert_eq!(RpcOutcome::none(), res);
+        assert_eq!(1, metrics.counter(RPC_CANCELED).unwrap().value());
+        for name in [RPC_FAILURES, RPC_TIMEOUTS, RPC_RETRIES] {
+            assert_eq!(0, metrics.counter(name).unwrap().value(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_cancellation_is_a_failure() {
+        let (controller, metrics) = controller(false);
+        let res = controller.authenticate(&Context::default(), "42", &SessionEnv::default()).await;
+        assert!(matches!(res.error, Some(RpcError::Status(RpcStatus { code: Code::Cancelled, .. }))));
+        assert_eq!(0, metrics.counter(RPC_CANCELED).unwrap().value());
+        assert_eq!(1, metrics.counter(RPC_FAILURES).unwrap().value());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_a_retry_keeps_the_previous_error() {
+        let (controller, metrics) = controller(true);
+        let mut first = true;
+        let res = controller
+            .retry::<(), _>(&Context::default(), "42", |_, ctx| {
+                let err = if std::mem::take(&mut first) {
+                    ClientError::status(Code::Unavailable, "first")
+                } else {
+                    ctx.cancel.cancel();
+                    ClientError::status(Code::DeadlineExceeded, "request timeout")
+                };
+                Box::pin(async { Err(err) })
+            })
+            .await;
+        assert!(matches!(res, Err(CallError::Failed(RpcError::Status(RpcStatus { code: Code::Unavailable, .. })))));
+        assert_eq!(1, metrics.counter(RPC_RETRIES).unwrap().value());
+        assert_eq!(0, metrics.counter(RPC_TIMEOUTS).unwrap().value());
     }
 }

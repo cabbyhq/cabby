@@ -81,6 +81,13 @@ and the log line name each reason `disconnects_total.<reason>`, with or without 
 | `rpc_pending_num` | gauge | calls | Calls waiting for an `--rpc_concurrency` slot |
 | `grpc_active_conn_num` | gauge | connections | HTTP/2 connections to the application (gRPC only) |
 
+When a session closes during the first RPC attempt, an error from that attempt increments
+`rpc_canceled_total` and leaves the error, timeout and retry counters unchanged. Cancelled
+channel commands also leave `rpc_call_total` unchanged. Connect and Disconnect count when
+the call starts. If a previous attempt already failed, cancelling its retry preserves that
+failure. A cancellation status from the application while the session is still open counts
+as an error.
+
 With `--norpc` none of these exists. No RPC latency metric is exported.
 
 ## History and session recovery

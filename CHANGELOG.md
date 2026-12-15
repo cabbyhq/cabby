@@ -8,6 +8,28 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- `--no_streams_whisper` turns off whispers on public and signed streams, even with
+  `--streams_whisper`. `--no_pubsub_channel` removes the built-in channel for direct stream
+  subscriptions. Both are off by default. Cabby and `cabby doctor` warn when public streams
+  allow whispers ([configuration](docs/configuration.md#direct-stream-subscriptions), D-231).
+
+### Changed
+
+- Generated session ids now use 21 ASCII letters and digits. Cabby accepts 1 to 128 ASCII
+  letters, digits or `._:=+/-` in `X-Request-ID` for logging and for the optional
+  `--request_id_as_session_id` setting (D-137). Pusher keeps its numeric socket id format.
+
+### Fixed
+
+- Pusher WebSocket establishment and completion logs now show the socket id sent to the client.
+- An RPC interrupted by the session closing counts as cancelled even when the transport
+  returns a status error. A failed attempt before a retry still counts as a failure
+  ([RPC metrics](docs/metrics.md#rpc), D-232).
+
 ## [0.7.2] - 2026-12-13
 
 Cabby 0.7.2 answers requests on a port only once every route on it is mounted, so nothing there

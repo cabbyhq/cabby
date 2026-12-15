@@ -6,6 +6,10 @@ serves Pusher clients (pusher-js, Laravel Echo) at `/app/<app_key>` and the Push
 [Pusher public channels](configuration.md#pusher-public-channels). Presence and the broker:
 [Presence and the broker](configuration.md#presence-and-the-broker).
 
+If both the application id and key are set, Cabby requires a secret at startup. With an empty
+secret the verifier rejects signatures for private channels, presence, user sign-in and the
+REST API (D-066).
+
 ## REST API
 
 The REST API serves three endpoints: `POST /apps/<app_id>/events`,
@@ -79,8 +83,8 @@ and the sender gets no reply.
 
 The server chooses every socket id, in Pusher's format (`<digits>.<digits>`), and
 `pusher:connection_established` carries it. `--request_id_as_session_id` does not apply to Pusher
-connections: a valid `X-Request-ID` is logged as the session's `request_id`, as it is without the
-setting.
+connections. The WebSocket establishment and completion logs show the socket id as `sid`
+and a [valid request id](configuration.md#session-ids) as `request_id`.
 
 ## Leaving a presence channel
 

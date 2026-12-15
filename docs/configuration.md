@@ -304,17 +304,17 @@ entry, and a host or port that no origin has. `cabby --print-config` prints the 
 
 ## Session ids
 
-The server generates every session id: 21 characters for a WebSocket, SSE or Durable Streams
-session, and a socket id in Pusher's format (`<digits>.<digits>`) for a Pusher connection. A
+The server generates a session id of 21 ASCII letters and digits for each WebSocket, SSE or
+Durable Streams session. Pusher connections get a socket id in Pusher's format (`<digits>.<digits>`). A
 session id is chosen by the server and belongs to one connection. The application gets it in its
 RPC calls (`sid`), and the client in the welcome message when the application or the protocol
 sends it there.
 
-A valid `X-Request-ID` request header (printable ASCII without spaces, at most 128 bytes), such
-as the one a proxy adds, is kept for the logs: the session's lines name it after the session id,
+Cabby logs a proxy's `X-Request-ID` as `request_id` alongside the session id when a connection
+opens and closes. The header must contain 1 to 128 ASCII letters, digits or `._:=+/-`.
 
 ```text
-DBG WebSocket session established nodeid=xbRhtB sid=NsH_e59GkJgF-cO1IsQyv request_id=4b1f0a7c-req
+DBG WebSocket session established nodeid=xbRhtB sid=NsH9e59GkJgF3cO1IsQyv request_id=4b1f0a7c-req
 ```
 
 An invalid header is ignored. To pass the header to the application, add it to `--headers`
@@ -453,6 +453,22 @@ of any length fit:
   entries at least as long keeps its TTL, and a shorter one stops the server from starting. The
   session bucket `_anycable_` is created again when its TTL changes.
 
+## Direct stream subscriptions
+
+The built-in `$pubsub` channel accepts signed stream names and, with `--public_streams`, public
+names. Two switches control new subscriptions. Both default to false.
+
+| Flag | Environment | Under `[streams]` in TOML | Effect |
+|---|---|---|---|
+| `--no_streams_whisper` | `CABBY_NO_STREAMS_WHISPER=true` or `ANYCABLE_NO_STREAMS_WHISPER=true` | `no_whisper = true` | Public and signed subscriptions can neither send nor receive whispers, even with `--streams_whisper`. Presence is unchanged. |
+| `--no_pubsub_channel` | `CABBY_NO_PUBSUB_CHANNEL=true` or `ANYCABLE_NO_PUBSUB_CHANNEL=true` | `pubsub_channel = ""` | Removes the built-in route, including a custom channel name. Turbo Streams, CableReady and application channels remain available. |
+
+For example, a server that handles only Turbo Streams can use `--turbo_streams` with
+`--no_pubsub_channel`. With the built-in route off, subscriptions to `$pubsub` go to the
+application like other unregistered channels. SSE stream subscriptions and live Durable Streams
+reads also use that route. Durable Streams still checks names separately for history reads.
+Restoring a session retains its cached subscriptions and channel state.
+
 ## Public streams
 
 `--public_streams` (`CABBY_PUBLIC_STREAMS`, `public` under `[streams]`) lets a client subscribe
@@ -463,10 +479,10 @@ along with accepting every connection and taking broadcasts without a key.
 A public stream is readable by anyone who can name it. There is one namespace of stream names:
 a public subscriber of `chat_42` receives everything broadcast to `chat_42`, whatever channel or
 signed name the stream was meant for (a Turbo Streams name, an application channel's stream),
-live and from its history. Public subscribers always have whispers, and have presence unless
-`--streams_presence=false`: they can whisper to each other, and join a stream's presence under
-any id and info they choose (D-219). A whisper
-reaches only the stream's subscriptions that take whispers (see [Whispers](#whispers)), so it
+live and from its history. Public subscribers can join a stream's presence under any id and
+info they choose unless `--streams_presence=false` (D-219). They can whisper to each other
+unless `--no_streams_whisper`. Cabby and `cabby doctor` warn when public streams allow whispers.
+A whisper reaches only the stream's subscriptions that take whispers (see [Whispers](#whispers)), so it
 does not reach a Turbo Streams or CableReady subscriber or an application channel without
 whispers on that stream.
 
@@ -489,8 +505,8 @@ CableReady stream) lets its viewer:
 - join the stream's `$pubsub` presence under any id and info it chooses, and read the stream's
   members (presence is on for `$pubsub` streams by default; `--streams_presence=false` turns it
   off, for public streams too);
-- with `--streams_whisper`, whisper to the stream's subscriptions that take whispers, and receive
-  their whispers.
+- with `--streams_whisper` and without `--no_streams_whisper`, send and receive whispers on
+  the stream.
 
 The Turbo Streams and CableReady subscribers of the stream still receive no whispers (see
 [Whispers](#whispers)). When the application uses `$pubsub` presence or whispers, give Turbo
@@ -539,8 +555,8 @@ A whisper reaches the subscriptions that take whispers on its stream, and never 
 sent it. A subscription takes whispers on the stream that its channel state names as its whisper
 stream, which is also what lets it whisper there:
 
-- a `$pubsub` subscription to a signed stream with `--streams_whisper`, and every public stream
-  (`--public_streams`);
+- unless `--no_streams_whisper` is set, a `$pubsub` subscription to a public stream or to a
+  signed stream with `--streams_whisper`;
 - an application channel that enables whispers on a stream (`stream_from name, whisper: true` in
   cabby-rails and anycable-rails);
 - a Pusher `private-` or `presence-` channel (client events).

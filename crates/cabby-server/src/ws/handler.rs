@@ -23,6 +23,22 @@ use crate::server::{
 /// Called when a session ends (upstream `callback`).
 pub type SessionCallback = Box<dyn FnOnce() + Send>;
 
+/// The endpoint chooses the session id (a socket id for Pusher). Use
+/// that same id for both lifecycle records, including after disconnect.
+pub(crate) fn session_callback(sid: &str, request_id: &str, callback: SessionCallback) -> SessionCallback {
+    let log = session_logger(sid, request_id);
+    log_debug!(log, "WebSocket session established");
+    Box::new(move || {
+        log_debug!(log, "WebSocket session completed");
+        callback();
+    })
+}
+
+fn session_logger(sid: &str, request_id: &str) -> Logger {
+    let log = Logger::default().with("sid", sid);
+    if request_id.is_empty() { log } else { log.with("request_id", request_id) }
+}
+
 /// Sets up the session of an upgraded connection (upstream `sessionHandler`).
 /// It runs on the node's command pool ([`crate::node::execute`]: the node
 /// API is synchronous and authentication performs an RPC call) and should return
@@ -222,13 +238,7 @@ impl Inner {
         match RequestInfo::for_session(&request, extractor, self.request_id_as_session_id) {
             Err(e) => connection::close_without_waiting(&conn, CLOSE_ABNORMAL_CLOSURE, &e.0),
             Ok(info) => {
-                // Upstream `l.With("sid", info.UID)`: the handler's logger, not
-                // `context=ws`; then the request id the server did not take as
-                // the session id (D-137).
-                let mut session_log = Logger::default().with("sid", info.uid.as_str());
-                if !info.request_id.is_empty() {
-                    session_log = session_log.with("request_id", info.request_id.as_str());
-                }
+                let session_log = session_logger(&info.uid, &info.request_id);
                 let client_protocols = request.header_list("Sec-Websocket-Protocol");
                 if conn.subprotocol().is_empty() && !client_protocols.is_empty() {
                     log_debug!(session_log, "no subprotocol negotiated",
@@ -237,12 +247,7 @@ impl Inner {
                 }
                 let handler = Arc::clone(&self.session_handler);
                 crate::node::execute(Box::new(move || {
-                    log_debug!(session_log, "WebSocket session established");
-                    let completed_log = session_log.clone();
-                    let callback: SessionCallback = Box::new(move || {
-                        log_debug!(completed_log, "WebSocket session completed");
-                    });
-                    if let Err(e) = handler(conn, info, callback) {
+                    if let Err(e) = handler(conn, info, Box::new(|| {})) {
                         log_error!(session_log, "WebSocket session failed", "error" => e);
                     }
                 }));

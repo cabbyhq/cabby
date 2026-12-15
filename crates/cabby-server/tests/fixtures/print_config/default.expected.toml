@@ -154,6 +154,8 @@ param = "jid"
 # public = true
 # Enable whispering support for pub/sub streams
 # whisper = true
+# Disable whispering for all pub/sub streams (including public ones)
+# no_whisper = true
 # Enable presence support for pub/sub streams
 presence = true
 # Name of the channel used for pub/sub

@@ -803,6 +803,12 @@ fn deviation_d066_pusher_rejects_an_empty_secret() {
     let empty = Verifier::new("my-key", "");
     let empty_key_channel_sig = format!("my-key:{}", empty.sign("1234.1234:private-room"));
     assert!(!empty.verify_channel("1234.1234", "private-room", &empty_key_channel_sig));
+    let info = r#"{"user_id":"10"}"#;
+    let presence = format!("my-key:{}", empty.sign(&format!("1234.1234:presence-room:{info}")));
+    assert!(!empty.verify_presence_channel("1234.1234", "presence-room", info, &presence));
+    let user = r#"{"id":"12345"}"#;
+    let auth = format!("my-key:{}", empty.sign(&format!("1234.1234::user::{user}")));
+    assert!(!empty.verify_user("1234.1234", user, &auth));
     let empty_key_rest_sig = empty.sign("POST\n/apps/app/events\nauth_key=my-key");
     assert!(!empty.verify("POST\n/apps/app/events\nauth_key=my-key", &empty_key_rest_sig));
 

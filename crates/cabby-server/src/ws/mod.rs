@@ -53,6 +53,7 @@ pub use connection::{
     CLOSE_MESSAGE_TOO_BIG, CLOSE_NO_STATUS_RECEIVED, CLOSE_NORMAL_CLOSURE, CLOSE_PROTOCOL_ERROR, CLOSE_TRY_AGAIN_LATER,
     InboundHandler, MAX_QUEUED, ReadPermit, WsConnection, is_close_error,
 };
+pub(crate) use handler::session_callback;
 pub use handler::{SessionCallback, SessionHandler, SharedHeadersExtractor, WebsocketHandler, websocket_handler};
 
 /// Origin policy built from the comma-separated `allowed_origins` setting.

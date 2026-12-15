@@ -839,7 +839,7 @@ mod tests {
         /// `whisper_compat_0_5` and `shutdown_drain_window` settings and per-connection limits
         /// (D-200), the `[redis_pubsub]` `channel_prefix` setting and the
         /// `[pusher]` `public_channel_prefix` and `[http_broadcast]` `host` (D-211)
-        /// settings (commented out), under
+        /// and `[streams]` `no_whisper` (D-231) settings (commented out), under
         /// Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
         /// reconnect attempts (`-1`, D-151).
@@ -857,7 +857,7 @@ mod tests {
         /// per-connection limits (D-200), the `[redis_pubsub]`
         /// `channel_prefix` setting and the `[pusher]`
         /// `public_channel_prefix` and `[http_broadcast]` `host` (D-211)
-        /// settings (commented out), under
+        /// and `[streams]` `no_whisper` (D-231) settings (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
         /// limit on NATS reconnect attempts (`-1`, D-151).
         #[test]

@@ -1579,6 +1579,22 @@ fn signed_streams_flags(c: &Config) -> Vec<Flag> {
             bool_flag("streams_whisper", st.whisper, "Enable whispering for signed pub/sub streams", |s, v| {
                 s.c.streams.whisper = v
             }),
+            bool_flag(
+                "no_pubsub_channel",
+                false,
+                "Disable the pub/sub channel ($pubsub), i.e., direct subscriptions to signed and public streams",
+                |s, v| {
+                    if v {
+                        s.c.streams.pubsub_channel.clear();
+                    }
+                },
+            ),
+            bool_flag(
+                "no_streams_whisper",
+                st.no_whisper,
+                "Disable whispering for all pub/sub streams (including public ones)",
+                |s, v| s.c.streams.no_whisper = v,
+            ),
             cabby_only(bool_flag(
                 "whisper_compat_0_5",
                 c.app.whisper_compat_0_5,
@@ -2641,6 +2657,38 @@ mod tests {
         let file = config_file("pending", "[ws]\nmax_pending_size = 0\n");
         assert_eq!([0; 3], limits(run_file(&file, &[], &[]).unwrap().0));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn direct_stream_switches() {
+        let defaults = run(&[], &[]).0.unwrap().0;
+        assert!(!defaults.streams.no_whisper);
+        assert!(defaults.to_toml().contains("\n# no_whisper = true\n"));
+        let file = config_file("direct-streams", "[streams]\npubsub_channel = \"custom\"\nwhisper = true\n");
+        let flags = ["--no_pubsub_channel", "--no_streams_whisper"];
+        let cabby = [("CABBY_NO_PUBSUB_CHANNEL", "true"), ("CABBY_NO_STREAMS_WHISPER", "true")];
+        let anycable = [("ANYCABLE_NO_PUBSUB_CHANNEL", "true"), ("ANYCABLE_NO_STREAMS_WHISPER", "true")];
+        for (args, env) in [(&flags[..], &[][..]), (&[], &cabby[..]), (&[], &anycable[..])] {
+            let c = run_file(&file, args, env).unwrap().0;
+            assert!(c.streams.whisper && c.streams.no_whisper);
+            assert!(
+                c.streams.pubsub_channel.is_empty()
+                    && c.sse.pubsub_channel.is_empty()
+                    && c.ds.pubsub_channel.is_empty()
+            );
+            let printed = c.to_toml();
+            assert!(printed.contains("\nno_whisper = true\n") && printed.contains("\npubsub_channel = \"\"\n"));
+            let output = config_file("direct-printed", &printed);
+            let back = run_file(&output, &[], &[]).unwrap().0;
+            std::fs::remove_file(output).unwrap();
+            assert!(back.unknown_config_keys.is_empty());
+            assert_eq!(c.streams, back.streams);
+        }
+        let off = ["--no_pubsub_channel=false", "--no_streams_whisper=false"];
+        let c = run_file(&file, &off, &cabby).unwrap().0;
+        assert!(!c.streams.no_whisper);
+        assert_eq!("custom", c.streams.pubsub_channel);
+        std::fs::remove_file(file).unwrap();
     }
 
     /// `[streams] pubsub_channel` is the channel SSE and Durable Streams

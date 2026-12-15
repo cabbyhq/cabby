@@ -141,7 +141,7 @@ fn rpc_backlog_does_not_delay_other_sessions() {
 }
 
 /// external-for: rpc/rpc_test.go#TestAuthenticate/Canceled_during_RPC
-/// note: Review 2026-11 M2: a session closed (remote disconnect) while its subscribe RPC is in flight aborts the HTTP call (the application sees it abandoned) and counts it at once, as Go does with the session's closeCtx: rpc_call_total 1, rpc_error_total 1 (HTTP RPC reports the aborted request as a request timeout), rpc_canceled_total 0.
+/// note: Review 2026-11 M2: a session closed (remote disconnect) while its subscribe RPC is in flight aborts the HTTP call (the application sees it abandoned) and counts it at once. Cabby counts a cancellation (D-232). AnyCable 1.6.22 counts a failed call.
 #[test]
 fn closing_a_session_aborts_its_rpc_call() {
     let (fake, gate) = hung_app();
@@ -155,9 +155,23 @@ fn closing_a_session_aborts_its_rpc_call() {
     assert!(c.wait_for_close(DEADLINE), "the session was not closed");
 
     let within = Duration::from_secs(3);
-    assert_eq!(Some(1), await_metric(&sut, "rpc_error_total", 1, within), "the aborted call is counted as failed");
-    assert_eq!(Some(1), metric(&sut, "rpc_call_total"));
-    assert_eq!(Some(0), metric(&sut, "rpc_canceled_total"));
+    match cabby_testkit::backend() {
+        cabby_testkit::Backend::Go => {
+            assert_eq!(
+                Some(1),
+                await_metric(&sut, "rpc_error_total", 1, within),
+                "the aborted call is counted as failed"
+            );
+            assert_eq!(Some(1), metric(&sut, "rpc_call_total"));
+            assert_eq!(Some(0), metric(&sut, "rpc_canceled_total"));
+        }
+        cabby_testkit::Backend::Rust => {
+            assert_eq!(Some(1), await_metric(&sut, "rpc_canceled_total", 1, within));
+            for name in ["rpc_call_total", "rpc_error_total", "rpc_timeout_total", "rpc_retries_total"] {
+                assert_eq!(Some(0), metric(&sut, name), "{name}");
+            }
+        }
+    }
     fake.await_in_state(CallState::Abandoned, 1, within);
 
     drop(sut);
