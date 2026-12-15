@@ -19,9 +19,10 @@ Pick the walk-through for your stack: [try it with Docker](#try-it-with-docker-a
 
 ## Try it with Docker and a Grafana dashboard
 
-You need Docker with Compose 2.23.1 or later, and nothing else. This runs Cabby on the SQLite broker, a small
-client that holds 20 connections and sends five events a second, Prometheus and Grafana. The
-client speaks the Pusher protocol, so Cabby runs with `--norpc`: there is no application to call.
+You need Docker with Compose 2.23.1 or later, and nothing else. This runs Cabby on the SQLite
+broker, a small client that holds 20 connections and sends five events a second, Prometheus and
+Grafana. The client speaks the Pusher protocol, so Cabby runs with `--norpc`: there is no
+application to call.
 
 Save this as `compose.yaml`:
 
@@ -137,8 +138,9 @@ curl -fsSLO https://raw.githubusercontent.com/cabbyhq/cabby/main/docs/monitoring
    [`monitoring/cabby-dashboard.json`](monitoring/cabby-dashboard.json)), and click Import.
 3. Leave the namespace at `anycable_go`, and pick the `cabby` job at the top if it is not
    selected. After one or two scrapes (5 seconds each) the dashboard shows about 20 clients, five
-   broadcasts a second and about 100 messages sent a second. The SQLite queue, batch-duration,
-   error and drop panels stay at 0 while the writer keeps up.
+   broadcasts a second and about 100 messages sent a second. The SQLite queue, write-error and
+   drop panels stay at 0, and the last batch write stays at a few milliseconds, while the writer
+   keeps up.
 
 The [monitoring page](monitoring/README.md) says what each panel and alert rule covers. Stop the
 trial with `docker compose down`, or `docker compose down -v` to delete the volume with the
