@@ -59,10 +59,10 @@ groups:
           description: "rpc_wait_timeout_total keeps increasing: raise --rpc_concurrency or speed up the application."
 
       # Connections refused or closed by the server, for reasons that point to a problem,
-      # above 1 per second for 10 minutes. server_restart and remote are expected events.
+      # above 1 per second for 10 minutes. server_restart, session_moved and remote are expected events.
       - alert: CabbyDisconnectSpike
         expr: |
-          rate(anycable_go_disconnects_total{reason!~"server_restart|remote"}[5m]) > 1
+          rate(anycable_go_disconnects_total{reason!~"server_restart|remote|session_moved"}[5m]) > 1
         for: 10m
         labels:
           severity: warning

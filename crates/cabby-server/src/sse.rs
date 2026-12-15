@@ -2311,7 +2311,7 @@ mod tests {
         let (mut stream, _) = endpoint.send("GET /events?stream=s HTTP/1.1");
         let resp = crate::server::tests::support::read_response(&mut stream);
         assert_eq!(200, resp.status);
-        assert_eq!(Some("1.6.22"), resp.header("x-anycable-version"));
+        assert_eq!(Some("1.6.23"), resp.header("x-anycable-version"));
         assert_eq!(Some(env!("CARGO_PKG_VERSION")), resp.header("x-cabby-version"));
     }
 

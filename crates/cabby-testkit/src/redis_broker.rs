@@ -124,17 +124,16 @@ pub fn start(scope: &RedisScope, extra: &[&str]) -> Sut {
     Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// Waits (bounded) until the cache entry of the session `sid` is in Redis and
-/// no longer says that the session is connected: a server writes it again
-/// when the session disconnects, and only then is it restored.
-pub fn await_session_released(scope: &RedisScope, sid: &str) {
+/// Waits for the cached state corresponding to a signed welcome.
+pub fn await_session_cached(scope: &RedisScope, signed: &str) {
+    let (sid, token) = signed.rsplit_once("--").unwrap();
     let key = format!("{}:sess:{sid}", scope.prefix);
-    crate::services::wait_until("the session's entry, released by its disconnect", RELEASE_DEADLINE, || {
+    crate::services::wait_until("the signed session's cache entry", CACHE_DEADLINE, || {
         let entry = scope.command(&["GET", &key]).ok()?.as_text()?;
-        (!entry.contains(r#""live":"#)).then_some(())
+        (serde_json::from_str::<serde_json::Value>(&entry).ok()?["tok"] == token).then_some(())
     })
     .unwrap_or_else(|e| panic!("{e:#}"));
 }
 
-/// How long [`await_session_released`] waits.
-const RELEASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long [`await_session_cached`] waits.
+const CACHE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);

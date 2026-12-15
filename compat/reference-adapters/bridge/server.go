@@ -92,13 +92,13 @@ func init() {
 		}
 		return a.Extractor.FromRequest(a.Request.build()), nil
 	})
-	register("server.FetchUID", func(raw json.RawMessage) (interface{}, error) {
+	register("server.FetchRequestID", func(raw json.RawMessage) (interface{}, error) {
 		a, err := bridgeArgs[struct{ Request testRequest }](raw)
 		if err != nil {
 			return nil, err
 		}
-		uid, ferr := server.FetchUID(a.Request.build())
-		return parsed{uid, errString(ferr)}, nil
+		uid := server.FetchRequestID(a.Request.build())
+		return parsed{uid, nil}, nil
 	})
 	// NewRequestInfo(req, nil) (or a blank RequestInfo{} when Request is null), with
 	// Param and AnyCableHeader looked up for the given keys.
@@ -113,11 +113,7 @@ func init() {
 		}
 		info := &server.RequestInfo{}
 		if a.Request != nil {
-			var ierr error
-			info, ierr = server.NewRequestInfo(a.Request.build(), nil)
-			if ierr != nil {
-				return parsed{nil, errString(ierr)}, nil
-			}
+			info = server.NewRequestInfo(a.Request.build(), nil)
 		}
 		params := map[string]string{}
 		for _, k := range a.Params {
@@ -128,7 +124,7 @@ func init() {
 			headers[k] = info.AnyCableHeader(k)
 		}
 		return parsed{map[string]interface{}{
-			"UID": info.UID, "URL": info.URL, "Headers": info.Headers,
+			"RequestID": info.RequestID, "URL": info.URL, "Headers": info.Headers,
 			"Params": params, "AnyCableHeaders": headers,
 		}, nil}, nil
 	})

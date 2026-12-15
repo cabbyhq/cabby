@@ -6,7 +6,7 @@ use serde_json::json;
 
 /// `?pi=` values: `1` and a day keep their meaning (pings every so many
 /// seconds), larger values are a day, and zero and negative values are
-/// ignored with a warning (the server's interval applies), as in AnyCable 1.6.22.
+/// ignored with a warning (the server's interval applies), as in AnyCable 1.6.23.
 const PING_INTERVALS: &[&str] = &["1", "86400", "86401", "0", "-1"];
 
 fn connect(sut: &Sut, pi: &str) -> Result<CableClient, String> {

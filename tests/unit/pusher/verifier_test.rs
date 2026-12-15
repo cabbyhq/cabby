@@ -182,3 +182,21 @@ mod signature_format {
         }
     }
 }
+
+/// upstream: pusher/verifier_test.go#TestVerifyEmptySecret
+#[test]
+fn test_verify_empty_secret() {
+    let key = "278d425bdf160c739803";
+    let v = Verifier::new(key, "");
+    let auth = |input: &str| format!("{key}:{}", v.sign(input));
+    assert!(!v.verify_channel("1234.1234", "private-foobar", &auth("1234.1234:private-foobar")));
+    assert!(!v.verify_presence_channel(
+        "1234.1234",
+        "presence-foobar",
+        r#"{"user_id":"10"}"#,
+        &auth(r#"1234.1234:presence-foobar:{"user_id":"10"}"#)
+    ));
+    assert!(!v.verify_user("1234.1234", r#"{"id":"12345"}"#, &auth(r#"1234.1234::user::{"id":"12345"}"#)));
+    let input = "POST\n/events\nauth_key=278d425bdf160c739803";
+    assert!(!v.verify(input, &v.sign(input)));
+}

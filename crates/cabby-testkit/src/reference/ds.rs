@@ -931,11 +931,19 @@ impl Harness {
 
     /// `controller.On("Authenticate", mock.Anything, sid|mock.Anything, mock.Anything).Return(res, nil)`.
     pub fn on_authenticate(&self, sid: Option<&str>, res: ConnectResult) {
+        self.expect_authenticate(sid, res, None);
+    }
+
+    pub fn on_authenticate_once(&self, res: ConnectResult) {
+        self.expect_authenticate(None, res, Some(1));
+    }
+
+    fn expect_authenticate(&self, sid: Option<&str>, res: ConnectResult, left: Option<usize>) {
         let e = ControllerExpectation {
             method: "Authenticate",
             sid: sid.map(str::to_owned),
             identifier_contains: None,
-            left: None,
+            left,
             connect: Some(res),
             command: None,
         };
@@ -1205,9 +1213,6 @@ impl Harness {
             }
         };
         let shutdown = CancellationToken::new();
-        // The translated upstream tests key the controller by session id:
-        // Cabby's handler runs with `request_id_as_session_id` (D-137).
-        let conf = rs::Config { request_id_as_session_id: true, ..conf.clone() };
         let h = rs::ds_handler(
             r.node.clone(),
             r.broker.clone(),
@@ -1215,7 +1220,7 @@ impl Harness {
             None,
             shutdown.clone(),
             Some(Arc::new(DefaultHeadersExtractor::default())),
-            &conf,
+            conf,
         )
         .map_err(|e| e.0)?;
         Ok(Handler { go: None, rust: Some(Arc::new(h)), resolved: Some(resolved), _shutdown: shutdown })

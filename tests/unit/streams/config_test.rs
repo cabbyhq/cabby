@@ -22,6 +22,7 @@ fn test_config_to_toml() {
         "secret = \"test-secret\"",
         "public = true",
         "# whisper = true",
+        "# no_whisper = true",
         "pubsub_channel = \"test-channel\"",
         "turbo = true",
         "turbo_secret = \"turbo-secret\"",

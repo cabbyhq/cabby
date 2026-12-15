@@ -491,3 +491,83 @@ fn deviation_d084_nats_keeps_the_later_remote_disconnect() {
     a.shutdown().expect("shutdown");
     b.shutdown().expect("shutdown");
 }
+
+mod test_nats_broker_move_session {
+    use super::*;
+    fn fixture(test: impl FnOnce(&NatsBroker, &NatsBroker)) {
+        let _serial = serial();
+        let server = NatsServer::start();
+        let mut config = new_config();
+        config.sessions_ttl = 1;
+        let nconfig = nats_config(&server);
+        let start = || {
+            let b = new_nats_broker(NatsBroadcaster::None, &config, &nconfig);
+            b.start().unwrap();
+            b.ready(JETSTREAM_READY_TIMEOUT).unwrap();
+            b
+        };
+        let (a, b) = (start(), start());
+        a.commit_session("test123", &TestCacheable("cache-me".into())).unwrap();
+        test(&a, &b);
+        b.shutdown().unwrap();
+        a.shutdown().unwrap();
+    }
+
+    /// upstream: broker/nats_test.go#TestNATSBroker_MoveSession/Only_one_move_succeeds
+    /// upstream: broker/nats_test.go#TestNATSBroker_MoveSession
+    #[test]
+    fn only_one_move_succeeds() {
+        fixture(|a, b| {
+            let barrier = std::sync::Barrier::new(10);
+            let winners = std::thread::scope(|scope| {
+                let workers: Vec<_> = [a, b]
+                    .into_iter()
+                    .cycle()
+                    .take(10)
+                    .map(|broker| {
+                        let start = &barrier;
+                        scope.spawn(move || {
+                            start.wait();
+                            broker.move_session("test123").unwrap()
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+            });
+            assert_eq!(1, winners);
+            assert!(!a.move_session("unknown").unwrap());
+        });
+    }
+
+    /// upstream: broker/nats_test.go#TestNATSBroker_MoveSession/Moved_session_is_not_restored_or_updated
+    #[test]
+    fn moved_session_is_not_restored_or_updated() {
+        fixture(|a, b| {
+            assert!(a.move_session("test123").unwrap());
+            assert_eq!(None, b.restore_session("test123").unwrap());
+            assert_eq!(
+                "session moved",
+                a.commit_session("test123", &TestCacheable("resurrect-me".into())).unwrap_err().message
+            );
+            assert_eq!(None, b.restore_session("test123").unwrap());
+        });
+    }
+
+    /// upstream: broker/nats_test.go#TestNATSBroker_MoveSession/Touch_keeps_moved_session_until_expired
+    #[test]
+    fn touch_keeps_moved_session_until_expired() {
+        fixture(|a, b| {
+            assert!(a.move_session("test123").unwrap());
+            let_server_ttl_elapse(Duration::from_millis(600));
+            assert_eq!("session moved", a.touch_session("test123").unwrap_err().message);
+            let_server_ttl_elapse(Duration::from_millis(600));
+            assert_eq!(
+                "session moved",
+                a.commit_session("test123", &TestCacheable("resurrect-me".into())).unwrap_err().message
+            );
+            let_server_ttl_elapse(Duration::from_millis(1500));
+            a.commit_session("test123", &TestCacheable("new-me".into())).unwrap();
+            assert_eq!(Some(b"new-me".to_vec()), b.restore_session("test123").unwrap());
+        });
+    }
+}

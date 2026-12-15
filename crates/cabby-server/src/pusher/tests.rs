@@ -34,7 +34,7 @@ fn deviation_d029_subscription_without_data_is_a_decode_error() {
 }
 
 /// A verified presence `channel_data` of `null` fails the subscription with an
-/// error status: it has no user id, as in AnyCable 1.6.22. Before (D-030),
+/// error status: it has no user id, as in AnyCable 1.6.23. Before (D-030),
 /// Cabby reported `failed to unmarshal presence data`.
 #[test]
 fn null_presence_data_fails_the_subscription() {
@@ -56,7 +56,7 @@ fn null_presence_data_fails_the_subscription() {
 }
 
 /// A private or presence subscription that reaches the controller without the
-/// executor's verification is rejected, as in AnyCable 1.6.22; public channels
+/// executor's verification is rejected, as in AnyCable 1.6.23; public channels
 /// need none.
 #[test]
 fn unverified_private_channels_are_rejected() {

@@ -124,6 +124,7 @@ fn member(id: &str, name: &str) -> (String, String) {
 
 /// Whether the broker still holds `sid`'s presence in `stream`.
 fn holds_session(scope: &RedisScope, stream: &str, sid: &str) -> bool {
+    let sid = sid.rsplit_once("--").map_or(sid, |(id, _)| id);
     let key = format!("{}:{{s:{stream}}}:psids", scope.prefix);
     scope.command(&["HEXISTS", &key, sid]).ok().and_then(|r| r.as_int()) == Some(1)
 }
@@ -314,7 +315,7 @@ fn deviation_d143_a_restored_session_keeps_its_presence_across_servers() {
     join(&mut alice, &id, "alice", "Alice");
     assert_eq!(joined(&id, "alice", "Alice"), next_event(&mut watcher, DEADLINE));
     alice.close(true);
-    rb::await_session_released(&scope, &old_sid);
+    rb::await_session_cached(&scope, &old_sid);
 
     let (mut restored, welcome) = ext::connect(&two, Some(&old_sid));
     assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");
@@ -570,7 +571,7 @@ fn model_run(seed: u64, steps: u64) {
                 ext::subscribe(&mut c, &stream);
                 let lost = below(3) == 0;
                 if lost {
-                    proxies[s].cut_after(sid.as_bytes());
+                    proxies[s].cut_after(sid.rsplit_once("--").unwrap().0.as_bytes());
                 }
                 join(&mut c, &id, &user, &user);
                 sockets.push((c, s, user.clone()));
@@ -841,7 +842,7 @@ fn deviation_d143_a_restored_session_keeps_presence_set_by_the_application() {
     assert_eq!(joined(&id2, "1", "one"), next_event(&mut obs2, DEADLINE));
     assert_eq!(joined(&id1, "1", "one"), next_event(&mut obs1, DEADLINE));
     client.close(true);
-    rb::await_session_released(&scope, &old_sid);
+    rb::await_session_cached(&scope, &old_sid);
 
     let (mut restored, welcome) = ext::connect(&two, Some(&old_sid));
     assert_eq!(Some(true), welcome["restored"].as_bool(), "{welcome}");

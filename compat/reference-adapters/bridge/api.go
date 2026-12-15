@@ -56,8 +56,9 @@ func (b *scriptedBroker) RestoreSession(string) ([]byte, error) {
 	b.other("RestoreSession")
 	return nil, nil
 }
-func (b *scriptedBroker) TouchSession(string) error  { b.other("TouchSession"); return nil }
-func (b *scriptedBroker) DeleteSession(string) error { b.other("DeleteSession"); return nil }
+func (b *scriptedBroker) MoveSession(string) (bool, error) { b.other("MoveSession"); return false, nil }
+func (b *scriptedBroker) TouchSession(string) error        { b.other("TouchSession"); return nil }
+func (b *scriptedBroker) DeleteSession(string) error       { b.other("DeleteSession"); return nil }
 func (b *scriptedBroker) SupportsPresence() bool {
 	r := decodeScriptedReturn(b.s.answer("SupportsPresence", struct{}{}))
 	var v bool

@@ -375,3 +375,78 @@ fn test_memory_expire_presence() {
     assert_eq!("user_1", info.records[0].id);
     assert_eq!(Some(json!("jack")), info.records[0].info);
 }
+
+/// upstream: broker/memory_test.go#TestMemory_MoveSession
+/// note: not_observable on Go, expire is private and requires the manual clock.
+#[test]
+fn test_memory_move_session() {
+    let clock = clock();
+    let mut config = new_config();
+    config.sessions_ttl = 1;
+    let b = new_memory_broker(None, &config, clock.clone());
+    let commit = |data: &str| b.commit_session("123", &TestCacheable(data.into()));
+    commit("cache-me").unwrap();
+    assert!(b.move_session("123").unwrap());
+    assert!(!b.move_session("123").unwrap());
+    assert!(!b.move_session("unknown").unwrap());
+    assert_eq!(None, b.restore_session("123").unwrap());
+    assert_eq!("session moved", commit("resurrect-me").unwrap_err().message);
+    assert_eq!(None, b.restore_session("123").unwrap());
+    let advance = |ms| {
+        clock.advance(Duration::from_millis(ms));
+        b.expire();
+    };
+    advance(500);
+    assert_eq!("session moved", b.touch_session("123").unwrap_err().message);
+    advance(700);
+    assert_eq!("session moved", commit("resurrect-me").unwrap_err().message);
+    advance(1100);
+    commit("new-me").unwrap();
+    assert_eq!(Some(b"new-me".to_vec()), b.restore_session("123").unwrap());
+}
+
+/// upstream: broker/memory_test.go#TestMemory_ExpireRacesWithAdd
+/// note: not_observable on Go, expire is private. Bound the number of sweeps.
+#[test]
+fn test_memory_expire_races_with_add() {
+    let b = new_memory_broker(None, &new_config(), clock());
+    b.expire();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for _ in 0..100 {
+                b.expire();
+                std::thread::yield_now();
+            }
+        });
+        start.wait();
+        for i in 0..10_000 {
+            let key = format!("stream_{i}");
+            assert_eq!(1, b.add(&key, "a"));
+            assert_eq!(1, b.peak(&key).unwrap().unwrap().offset);
+        }
+    });
+}
+
+/// regression-for: broker/memory_test.go#TestMemory_MoveSession
+/// note: D-237. Memory and SQLite serialize competing moves and return the moved IDs in a mixed keepalive batch. Cabby's broker interface is not observable on Go.
+#[test]
+fn a_session_state_is_taken_once() {
+    use cabby_core::broker::{Broker, Memory, NoopObserver, SqliteBroker, SqliteOptions};
+    use cabby_testkit::{session_take, sqlite_broker::DataDir};
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: Broker::take_session is Cabby's");
+    }
+    let dir = DataDir::new("move");
+    let config = new_config();
+    let memory = Memory::new(None, None, &config, clock());
+    let sqlite =
+        SqliteBroker::open(None, None, &config, &SqliteOptions::new(dir.db()), clock(), Arc::new(NoopObserver))
+            .unwrap();
+    for broker in [&memory as &dyn Broker, &sqlite] {
+        session_take::taken_once(broker, broker, "take");
+        session_take::taken_once_at_the_same_moment(broker, broker, "take", 8);
+        broker.shutdown().expect("shutdown");
+    }
+}

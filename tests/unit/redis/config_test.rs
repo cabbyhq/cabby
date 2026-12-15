@@ -50,7 +50,7 @@ fn test_basic() {
 }
 
 /// regression-for: redis/config_test.go#TestTrailingSlashHostname
-/// note: the scheme is added before the trailing slash is dropped (AnyCable 1.6.22): an empty or scheme-only URL in a list parses as `redis:/`.
+/// note: the scheme is added before the trailing slash is dropped (AnyCable 1.6.23): an empty or scheme-only URL in a list parses as `redis:/`.
 #[test]
 fn scheme_is_added_before_the_trailing_slash_is_dropped() {
     for (url, expected) in [
@@ -66,7 +66,7 @@ fn scheme_is_added_before_the_trailing_slash_is_dropped() {
 }
 
 /// regression-for: redis/config_test.go#TestBasic
-/// note: an `addr` without a port is all host, and a path of `/` selects no database (AnyCable 1.6.22, rueidis 1.0.80).
+/// note: an `addr` without a port is all host, and a path of `/` selects no database (AnyCable 1.6.23, rueidis 1.0.80).
 #[test]
 fn addresses_without_a_port_are_hosts() {
     let mut config = Config::new();

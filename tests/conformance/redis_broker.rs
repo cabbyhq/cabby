@@ -44,7 +44,7 @@ fn deviation_d069_two_nodes_share_history_and_sessions_through_redis() {
     ext::broadcast(&b, &stream, "m2");
     ext::broadcast(&b, &stream, "m3");
     ext::receive_message(&mut witness, "m3");
-    rb::await_session_released(&scope, &sid);
+    rb::await_session_cached(&scope, &sid);
     let connects = fake.call_count(Method::Connect);
 
     // On node B: the session restores and catches up from its offset.

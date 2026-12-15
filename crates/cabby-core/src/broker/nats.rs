@@ -1580,10 +1580,7 @@ fn write_error(e: &kv::UpdateError) -> String {
     std::error::Error::source(e).map_or_else(|| e.to_string(), ToString::to_string)
 }
 
-/// Upstream `TouchSession`: writes the session's value back to restart its
-/// TTL. AnyCable writes it back unconditionally; Cabby writes it only over the
-/// revision it read (deviation D-088), so a commit that lands meanwhile stays
-/// the latest value, and a key deleted or expired meanwhile is not created.
+/// Refresh only the revision read. If a move raced the touch, report it.
 async fn refresh_session(kv: &impl SessionKv, key: &str) -> Result<(), BrokerError> {
     let (value, revision) = kv
         .latest(key)
@@ -1602,39 +1599,64 @@ async fn write_back_session(
     value: bytes::Bytes,
     revision: u64,
 ) -> Result<(), BrokerError> {
-    kv.update(key, value, revision).await.map(|_| ()).map_err(|e| decorate("failed to touch session in NATS", e))
+    let moved = value.as_ref() == super::MOVED_SESSION;
+    let written = kv.update(key, value, revision).await.map_err(|e| decorate("failed to touch session in NATS", e))?;
+    if moved
+        || (!written
+            && kv
+                .latest(key)
+                .await
+                .map_err(|e| decorate("failed to touch session in NATS", e))?
+                .is_some_and(|(v, _)| v.as_ref() == super::MOVED_SESSION))
+    {
+        return Err(BrokerError::session_moved());
+    }
+    Ok(())
 }
 
 /// [`refresh_session`] for each of `keys`, at most [`TOUCHES_IN_FLIGHT`] at
 /// once, each on its own: one that fails does not stop the others. The
-/// results come in the order the touches finish.
+/// results retain request order so moved IDs match.
 async fn refresh_sessions<K>(kv: Arc<K>, keys: Vec<String>) -> Vec<Result<(), BrokerError>>
 where
     K: SessionKv + Send + Sync + 'static,
 {
-    let mut results = Vec::with_capacity(keys.len());
-    let mut keys = keys.into_iter();
+    let mut results = vec![Ok(()); keys.len()];
+    let mut indices = HashMap::new();
+    let mut keys = keys.into_iter().enumerate();
     let mut running = tokio::task::JoinSet::new();
     loop {
         while running.len() < TOUCHES_IN_FLIGHT
-            && let Some(key) = keys.next()
+            && let Some((index, key)) = keys.next()
         {
             let kv = Arc::clone(&kv);
-            running.spawn(async move { refresh_session(&*kv, &key).await });
+            let task = running.spawn(async move { refresh_session(&*kv, &key).await });
+            indices.insert(task.id(), index);
         }
-        let Some(done) = running.join_next().await else { return results };
-        results.push(done.unwrap_or_else(|e| Err(decorate("failed to touch session in NATS", e))));
+        let Some(done) = running.join_next_with_id().await else { return results };
+        let (id, result) = done.unwrap_or_else(|e| (e.id(), Err(decorate("failed to touch session in NATS", e))));
+        results[indices.remove(&id).expect("scheduled session")] = result;
     }
 }
 
-/// Deletes `key` if `revision` is still its latest revision; `Ok(false)` when
-/// it is not (the key was written, deleted or expired meanwhile).
-async fn delete_at_revision(kv: &kv::Store, key: &str, revision: u64) -> Result<bool, BrokerError> {
-    match kv.delete_expect_revision(key, Some(revision)).await {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == kv::DeleteErrorKind::WrongLastRevision => Ok(false),
-        Err(e) => Err(decorate("failed to take session from NATS", write_error(&e))),
+/// A create or compare-and-set, never an unconditional put over a move.
+async fn save_session(kv: &kv::Store, key: &str, data: bytes::Bytes) -> Result<(), BrokerError> {
+    let failure = |e| decorate("failed to save session to NATS", e);
+    for _ in 0..super::TAKE_ATTEMPTS {
+        let saved = match kv.latest(key).await.map_err(failure)? {
+            Some((value, _)) if value.as_ref() == super::MOVED_SESSION => return Err(BrokerError::session_moved()),
+            Some((_, revision)) => SessionKv::update(kv, key, data.clone(), revision).await.map_err(failure)?,
+            None => match kv.create(key, data.clone()).await {
+                Ok(_) => true,
+                Err(e) if e.kind() == kv::CreateErrorKind::AlreadyExists => false,
+                Err(e) => return Err(failure(e.to_string())),
+            },
+        };
+        if saved {
+            return Ok(());
+        }
     }
+    Err(err("too many concurrent session updates"))
 }
 
 /// Writes the later of `at` and the time kept under `key` (unix
@@ -1946,20 +1968,18 @@ impl Broker for Nats {
         let js = self.inner.js_ready()?;
         let data = session.to_cache_entry().map_err(|e| decorate("failed to serialize session", e))?;
         let key = format!("{SESSIONS_PREFIX}{sid}");
-        block_on(async move { js.kv.put(key, data.into()).await })
-            .map_err(|e| decorate("failed to save session to NATS", e))?;
-        Ok(())
+        block_on(async move { save_session(&js.kv, &key, data.into()).await })
     }
 
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
         let js = self.inner.js_ready()?;
         let key = format!("{SESSIONS_PREFIX}{sid}");
         block_on(async move { js.kv.get(key).await })
-            .map(|v| v.map(|b| b.to_vec()))
+            .map(|v| v.filter(|b| b.as_ref() != super::MOVED_SESSION).map(|b| b.to_vec()))
             .map_err(|e| decorate("failed to restore session from NATS", e))
     }
 
-    /// A read and a delete at the revision read (JetStream's expected last
+    /// A read and a move at the revision read (JetStream's expected last
     /// subject sequence).
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         let kv = self.inner.js_ready()?.kv;
@@ -1969,12 +1989,19 @@ impl Broker for Nats {
             || {
                 let (kv, key) = (kv.clone(), key.clone());
                 block_on(async move { kv.latest(&key).await })
-                    .map(|v| v.map(|(data, revision)| (data.to_vec(), revision)))
+                    .map(|v| {
+                        v.filter(|(data, _)| data.as_ref() != super::MOVED_SESSION)
+                            .map(|(data, revision)| (data.to_vec(), revision))
+                    })
                     .map_err(|e| decorate("failed to restore session from NATS", e))
             },
             |_, revision| {
                 let (kv, key) = (kv.clone(), key.clone());
-                block_on(async move { delete_at_revision(&kv, &key, revision).await })
+                block_on(async move {
+                    SessionKv::update(&kv, &key, bytes::Bytes::from_static(super::MOVED_SESSION), revision)
+                        .await
+                        .map_err(|e| decorate("failed to move session in NATS", e))
+                })
             },
         )
     }
@@ -1987,13 +2014,13 @@ impl Broker for Nats {
 
     /// The touches run on the NATS runtime, several at once
     /// ([`refresh_sessions`]); each as a touch of its session alone runs.
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
+    fn touch_sessions(&self, sids: &[String]) -> Result<Vec<String>, TouchFailures> {
         if sids.is_empty() {
-            return Ok(());
+            return Ok(vec![]);
         }
         let js = self.inner.js_ready().map_err(|e| TouchFailures::all(sids.len(), e))?;
         let keys = sids.iter().map(|sid| format!("{SESSIONS_PREFIX}{sid}")).collect();
-        TouchFailures::of(block_on(refresh_sessions(Arc::new(js.kv), keys)))
+        TouchFailures::of(sids, block_on(refresh_sessions(Arc::new(js.kv), keys)))
     }
 
     /// A read, then a write of the later time at the revision read

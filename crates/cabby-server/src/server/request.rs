@@ -218,7 +218,7 @@ fn split_host_port(addr: &str) -> Option<&str> {
 pub struct RequestError(pub String);
 
 /// Connection request data (upstream `server.RequestInfo`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct RequestInfo {
     /// The session id.
     pub uid: String,
@@ -229,6 +229,12 @@ pub struct RequestInfo {
     pub headers: Option<HashMap<String, String>>,
     anycable_headers: Option<HashMap<String, String>>,
     params: Option<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for RequestInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestInfo").field("uid", &self.uid).finish_non_exhaustive()
+    }
 }
 
 impl RequestInfo {
@@ -247,7 +253,10 @@ impl RequestInfo {
         extractor: Option<&dyn HeadersExtractor>,
         request_id_as_session_id: bool,
     ) -> Result<RequestInfo, RequestError> {
-        let headers = extractor.map(|e| e.extract_headers(req)).unwrap_or_default();
+        let mut headers = extractor.map(|e| e.extract_headers(req)).unwrap_or_default();
+        headers.retain(|name, _| {
+            !name.eq_ignore_ascii_case("x-anycable-restore-sid") && !name.eq_ignore_ascii_case("x-cabby-restore-sid")
+        });
 
         // `X-AnyCable-*` headers; the last value of a repeated header wins.
         // `X-Cabby-<suffix>` is read as `X-AnyCable-<suffix>` and wins over it
@@ -265,7 +274,9 @@ impl RequestInfo {
 
         let (uid, request_id) = if request_id_as_session_id {
             let uid = fetch_uid(req).map_err(|_| RequestError("failed to retrieve connection uid".to_owned()))?;
-            (uid, String::new())
+            let request_id = fetch_request_id(req);
+            let logged = if uid == request_id { String::new() } else { request_id.to_owned() };
+            (uid, logged)
         } else {
             (Session::generate_id(), fetch_request_id(req).to_owned())
         };
@@ -280,7 +291,7 @@ impl RequestInfo {
         Ok(RequestInfo {
             uid,
             request_id,
-            url,
+            url: without_restore_credential(url),
             headers: Some(headers),
             anycable_headers: Some(anycable_headers),
             params: Some(parse_query(&req.target)),
@@ -304,6 +315,22 @@ impl RequestInfo {
     pub fn anycable_header(&self, key: &str) -> String {
         self.anycable_headers.as_ref().and_then(|h| h.get(&key.to_ascii_lowercase())).cloned().unwrap_or_default()
     }
+}
+
+/// Keep restore credentials in the option parser only. Preserve the raw
+/// encoding and order of the other query pairs sent to the application.
+fn without_restore_credential(url: String) -> String {
+    let Some((base, query)) = url.split_once('?') else { return url };
+    let keep = |part: &str| {
+        let Some((key, value)) = part.split_once('=') else { return true };
+        !(gourl::query_unescape(key).is_ok_and(|k| k == b"sid")
+            && gourl::query_unescape(value).is_ok_and(|v| v.windows(2).any(|pair| pair == b"--")))
+    };
+    if query.split('&').all(keep) {
+        return url;
+    }
+    let query = query.split('&').filter(|part| keep(part)).collect::<Vec<_>>().join("&");
+    if query.is_empty() { base.to_owned() } else { format!("{base}?{query}") }
 }
 
 /// The scheme of an absolute URL (Go `url.URL.IsAbs`).
@@ -388,7 +415,7 @@ pub fn fetch_request_id(req: &HttpRequest) -> &str {
 /// Legacy `FetchUID`, used only with `request_id_as_session_id` (D-137).
 pub fn fetch_uid(req: &HttpRequest) -> Result<String, RequestError> {
     Ok(match fetch_request_id(req) {
-        "" => Session::generate_id(),
+        id if id.is_empty() || id.contains("--") => Session::generate_id(),
         id => id.to_owned(),
     })
 }
@@ -683,6 +710,14 @@ mod tests {
     fn generates_21_character_uids() {
         let uid = fetch_uid(&HttpRequest::default()).unwrap();
         assert_eq!(21, uid.len());
+    }
+
+    #[test]
+    fn deviation_d137_delimiter_stays_in_the_request_id_only() {
+        let info = session_info(Some("foo--bar"), true);
+        assert_eq!("foo--bar", info.request_id);
+        assert_eq!(21, info.uid.len());
+        assert!(info.uid.bytes().all(|b| b.is_ascii_alphanumeric()));
     }
 
     fn session_info(request_id: Option<&str>, request_id_as_session_id: bool) -> RequestInfo {

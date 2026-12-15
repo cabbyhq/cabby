@@ -54,7 +54,7 @@ enum Cmd {
     },
     /// Mark translated cases as reviewed after an independent fidelity review.
     /// Patterns are case IDs, or prefixes ending in `/` or `#` (e.g.
-    /// `ef995afb:identity/`); `--except` takes precedence.
+    /// `e93f02aa:identity/`); `--except` takes precedence.
     MarkReviewed {
         patterns: Vec<String>,
         #[arg(long)]

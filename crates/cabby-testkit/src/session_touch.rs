@@ -41,5 +41,5 @@ pub fn a_batch_touches_every_entry(broker: &dyn Broker, ttl: Duration, prefix: &
         assert_eq!(Some(format!("state of {s}").into_bytes()), restored, "{s} was touched by the batch");
     }
     assert_eq!(None, broker.restore_session(&missing).expect("restore"), "the missing session is not created");
-    answer
+    answer.map(|moved| assert!(moved.is_empty()))
 }

@@ -42,7 +42,6 @@ mod limits;
 mod live_hold;
 #[cfg(test)]
 mod presence_tests;
-mod probe;
 mod revocations;
 mod session;
 #[cfg(test)]

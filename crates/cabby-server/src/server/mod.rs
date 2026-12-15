@@ -13,9 +13,9 @@ mod response_writer;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use http_server::{STALL_WRITE_TIMEOUTS, SocketReads, address, check_tls};
+pub(crate) use http_server::{STALL_WRITE_TIMEOUTS, address, check_tls};
 #[cfg(test)]
-pub(crate) use http_server::{STREAM_SEND_BUFFER, SendBuffer, TestConn};
+pub(crate) use http_server::{STREAM_SEND_BUFFER, TestConn};
 pub use mounts::{api_handler, metrics_handler};
 pub(crate) use origins::OriginMatch;
 pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};

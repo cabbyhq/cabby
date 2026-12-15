@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // rpcConfig mirrors rpc.Config without DialFun (a func, not serializable).
@@ -106,12 +107,16 @@ func (s *forwardingService) Disconnect(ctx context.Context, r *pb.DisconnectRequ
 // the mock's call log; its reply is discarded), then the session context is
 // cancelled and the call context's bare error is returned.
 type cancelOnCallClient struct {
-	inner  pb.RPCClient
-	cancel context.CancelFunc
+	statusError bool
+	inner       pb.RPCClient
+	cancel      context.CancelFunc
 }
 
 func (c *cancelOnCallClient) fail(ctx context.Context) error {
 	c.cancel()
+	if c.statusError {
+		return status.FromContextError(ctx.Err()).Err()
+	}
 	return ctx.Err()
 }
 
@@ -226,7 +231,7 @@ func init() {
 				return handleOrErr{Error: describeErr(err)}, nil
 			}
 			c.DialFun = rpc.NewInprocessServiceDialer(&forwardingService{client: client}, readyHelper{conn})
-		case "cancel_on_call":
+		case "cancel_on_call", "cancel_with_status":
 			session, err := rpcmGet[*ctxEntry](a.Session)
 			if err != nil {
 				return nil, err
@@ -235,7 +240,7 @@ func init() {
 			if err != nil {
 				return handleOrErr{Error: describeErr(err)}, nil
 			}
-			cc := &cancelOnCallClient{inner: client, cancel: session.cancel}
+			cc := &cancelOnCallClient{inner: client, cancel: session.cancel, statusError: a.Dial == "cancel_with_status"}
 			c.DialFun = func(*rpc.Config, *slog.Logger) (pb.RPCClient, rpc.ClientHelper, error) {
 				return cc, readyHelper{conn}, nil
 			}

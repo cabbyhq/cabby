@@ -682,8 +682,8 @@ mod tests {
         assert!(comm_matches(b"cabby\n", "cabby"));
         assert!(!comm_matches(b"cabby-bench\n", "cabby"));
         assert!(!comm_matches(b"cabby\n", "cabby-bench"));
-        assert!(comm_matches(b"anycable-go-1.6\n", "anycable-go-1.6.22"));
-        assert!(!comm_matches(b"anycable-go-1.7\n", "anycable-go-1.6.22"));
+        assert!(comm_matches(b"anycable-go-1.6\n", "anycable-go-1.6.23"));
+        assert!(!comm_matches(b"anycable-go-1.7\n", "anycable-go-1.6.23"));
         assert!(comm_matches(b"exactly-15-byte\n", "exactly-15-byte"));
     }
 

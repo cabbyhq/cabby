@@ -526,7 +526,7 @@ impl Stream {
 
         // A client cursor at or past the current interval: return a strictly
         // greater one (1 to 60 intervals ahead) to keep cursors progressing.
-        // Cursors too large to advance that far are ignored, as in AnyCable 1.6.22.
+        // Cursors too large to advance that far are ignored, as in AnyCable 1.6.23.
         if !self.params.cursor.is_empty()
             && let Ok(client) = self.params.cursor.parse::<i64>()
             && client >= current
@@ -2822,7 +2822,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         let endpoint = Served::new(None);
         let resp = request(endpoint.addr, "GET", "/ds/s?offset=-1");
         assert!(resp.starts_with("http/1.1 200"), "{resp}");
-        assert!(resp.contains("\r\nx-anycable-version: 1.6.22\r\n"), "{resp}");
+        assert!(resp.contains("\r\nx-anycable-version: 1.6.23\r\n"), "{resp}");
         assert!(resp.contains(&format!("\r\nx-cabby-version: {}\r\n", env!("CARGO_PKG_VERSION"))), "{resp}");
     }
 

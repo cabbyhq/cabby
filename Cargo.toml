@@ -23,6 +23,7 @@ bytes = "1.12.1"
 # Builds the vendored mruby (cabby-mruby-sys); already in the lockfile through ring.
 cc = "1.11.2"
 clap = { version = "4.6.7", features = ["derive"] }
+data-encoding = "=2.11.1"
 getrandom = "0.4.3"
 # System time zone for log timestamps (reads TZ / /etc/localtime; no bundled database).
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }

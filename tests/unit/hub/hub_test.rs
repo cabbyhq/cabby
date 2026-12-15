@@ -312,10 +312,16 @@ mod test_broadcast_message {
 
         assert_eq!(Ok("{\"identifier\":\"test_channel\",\"message\":\"hoi!\"}".to_owned()), session.read());
 
-        let msg = session2.read();
+        let excluded = session2.read();
         // Upstream: assert.Nil(msg); require.Error(err); assert.Contains(err, "hasn't received any messages").
-        let err = msg.expect_err("session2 must not receive the excluded broadcast");
+        let err = excluded.expect_err("session2 must not receive the excluded broadcast");
         assert!(err.contains("hasn't received any messages"), "{err}");
+        hub.broadcast_message(StreamMessage {
+            meta: Some(StreamMessageMetadata { exclude_socket: "123--secretto-tokeno".into(), ..Default::default() }),
+            ..msg("test", "\"cha\"")
+        });
+        assert!(session.read().unwrap_err().contains("hasn't received any messages"));
+        assert_eq!(r#"{"identifier":"test_channel","message":"cha"}"#, session2.read().unwrap());
     }
 }
 

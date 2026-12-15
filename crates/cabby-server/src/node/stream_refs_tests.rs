@@ -437,7 +437,7 @@ fn deviation_d091_stop_all_streams_after_duplicates() {
 }
 
 /// The streams of a rejected subscription add no reference and no hub
-/// subscription, as in AnyCable 1.6.22.
+/// subscription, as in AnyCable 1.6.23.
 #[test]
 fn streams_of_a_rejected_subscription_are_not_subscribed() {
     let rig = rig();
@@ -480,7 +480,7 @@ fn deviation_d091_duplicate_starts_with_renamed_streams_hold_one_reference() {
 
 /// The streams of a reply that is not a success (here a failed action on a
 /// channel the session has) are not started; the streams it stops are
-/// stopped, as in AnyCable 1.6.22.
+/// stopped, as in AnyCable 1.6.23.
 #[test]
 fn streams_of_a_failed_action_are_not_subscribed() {
     let rig = rig();

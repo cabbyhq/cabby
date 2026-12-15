@@ -250,7 +250,7 @@ fn deviation_d131_upgrade_carries_the_cabby_version() {
     .unwrap();
     let resp = read_response(&mut stream);
     assert_eq!(101, resp.status);
-    assert_eq!(Some("1.6.22"), resp.header("x-anycable-version"));
+    assert_eq!(Some("1.6.23"), resp.header("x-anycable-version"));
     assert_eq!(Some(env!("CARGO_PKG_VERSION")), resp.header("x-cabby-version"));
     let _ = session(&rx);
     server.shutdown();
@@ -821,35 +821,6 @@ fn upgraded_sockets_take_vectored_writes() {
     }
 }
 
-/// The socket's read count (D-195) is handed to WebSocket upgrades only: a
-/// request without an `Upgrade` header gets no extension for it, so the
-/// extensions of ordinary requests stay as they were.
-#[test]
-fn only_upgrades_get_the_socket_read_count() {
-    let (tx, rx) = mpsc::channel();
-    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.setup_handler("/probe", move |req: crate::server::Request| {
-        let reads = req.extensions().get::<crate::server::SocketReads>().map(crate::server::SocketReads::get);
-        // Not counting the test-only handle on the connection's state.
-        let test_only = usize::from(req.extensions().get::<crate::server::TestConn>().is_some());
-        tx.send((req.headers().contains_key(http::header::UPGRADE), reads, req.extensions().len() - test_only))
-            .unwrap();
-        std::future::ready(http::Response::new(crate::server::empty()))
-    });
-    let addr = start(&server);
-    let get = crate::server::tests::support::get(addr, "/probe");
-    assert_eq!(200, get.status);
-    let (upgrade, reads, plain_extensions) = rx.recv_timeout(IO_DEADLINE).unwrap();
-    assert!(!upgrade);
-    assert_eq!(None, reads, "no read count for an ordinary request");
-    assert_eq!(3, plain_extensions, "the connection's info, its close signal and its controls only");
-    request(addr, &format!("GET /probe HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket"), b"");
-    let (upgrade, reads, _) = rx.recv_timeout(IO_DEADLINE).unwrap();
-    assert!(upgrade);
-    assert!(reads.is_some_and(|reads| reads > 0), "the request's bytes were read: {reads:?}");
-    server.shutdown();
-}
-
 /// The server's next frame (`None` at the end of the stream), which must be
 /// complete, final, unmasked and have the shortest length encoding.
 fn read_server_frame(stream: &mut impl Read) -> Option<(u8, Vec<u8>)> {
@@ -1019,64 +990,6 @@ fn frames_stay_intact_over_tls() {
     assert_eq!(Some((8, b"\x03\xe8done".to_vec())), read_server_frame(&mut tls));
     writer.join().unwrap();
     server.shutdown();
-}
-
-/// Deviation D-195: part of a frame that reached the socket since a probe's
-/// ping was written is not "nothing", with or without TLS: over TLS, the
-/// bytes of a TLS record not yet whole (no plaintext yet) count. The
-/// connection was not free of them at its verdict; once whole, the frame (a
-/// ping here) is handled and the connection goes on.
-#[test]
-fn deviation_d195_part_of_a_frame_on_the_socket_is_not_nothing() {
-    for tls in [false, true] {
-        let (server, addr, rx) = ws_server_with(&Config::new(), tls.then(ssl).as_ref());
-        let mut client = if tls { Ok(connect_tls(addr)) } else { Err(connect(addr)) };
-        match &mut client {
-            Ok(stream) => upgrade(stream, "/cable"),
-            Err(stream) => upgrade(stream, "/cable"),
-        }
-        let (conn, _) = session(&rx);
-        let (written_tx, written) = mpsc::channel();
-        conn.write_probe(IO_DEADLINE, Box::new(move || written_tx.send(()).unwrap())).expect("queued");
-        let ping = match &mut client {
-            Ok(stream) => read_server_frame(stream),
-            Err(stream) => read_server_frame(stream),
-        };
-        assert_eq!(Some((9, Vec::new())), ping, "tls={tls}");
-        written.recv_timeout(IO_DEADLINE).expect("the ping written");
-
-        // The bytes on the wire: a TLS record, or the frame itself.
-        let frame = raw_frame(0x89, b"hello", false);
-        let (wire, socket) = match &mut client {
-            Ok(stream) => {
-                stream.conn.writer().write_all(&frame).unwrap();
-                let mut record = Vec::new();
-                stream.conn.write_tls(&mut record).unwrap();
-                (record, &mut stream.sock)
-            }
-            Err(stream) => (frame, stream),
-        };
-        let (part, rest) = wire.split_at(wire.len() / 2);
-        let before = conn.socket_reads();
-        socket.write_all(part).unwrap();
-        let read = Instant::now() + IO_DEADLINE;
-        while conn.socket_reads() == before {
-            assert!(Instant::now() < read, "the server reads the part, tls={tls}");
-            std::thread::yield_now();
-        }
-        let (verdict_tx, verdict) = mpsc::channel();
-        conn.probe_verdict(Box::new(move |free| verdict_tx.send(free).unwrap()));
-        assert_eq!(Ok(false), verdict.recv_timeout(IO_DEADLINE), "tls={tls}");
-
-        socket.write_all(rest).unwrap();
-        let pong = match &mut client {
-            Ok(stream) => read_server_frame(stream),
-            Err(stream) => read_server_frame(stream),
-        };
-        assert_eq!(Some((10, b"hello".to_vec())), pong, "tls={tls}");
-        assert!(!conn.is_closed());
-        server.shutdown();
-    }
 }
 
 /// Offers `frame` without blocking until the connection takes it, as a session does

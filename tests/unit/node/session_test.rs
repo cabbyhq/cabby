@@ -393,3 +393,79 @@ fn test_ping_interval_from_seconds() {
     assert_eq!(MAX_PING_INTERVAL, ping_interval_from_seconds(86_401));
     assert_eq!(MAX_PING_INTERVAL, ping_interval_from_seconds(6_148_914_691_236_517_206));
 }
+
+/// upstream: node/session_test.go#TestCacheEntryRestoreToken
+/// note: Read the token through ToCacheEntry. Go's cacheEntry.verifyRestoreToken is private.
+#[test]
+fn test_cache_entry_restore_token() {
+    let s = bare_session();
+    let t = s.restore_token();
+    let other = bare_session().restore_token();
+    assert_eq!(26, t.len());
+    assert!(t.bytes().all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)));
+    assert_ne!(t, other);
+    let cached = s.to_cache_entry().unwrap();
+    assert!(s.verify_cache_token(&cached, &t));
+    assert!(!s.verify_cache_token(&cached, &other));
+    assert!(!s.verify_cache_token(&cached, ""));
+    let legacy = br#"{"ids":"plastilin"}"#;
+    assert!(!s.verify_cache_token(legacy, ""));
+    assert!(!s.verify_cache_token(legacy, &t));
+}
+
+/// upstream: node/session_test.go#TestSignWelcome
+/// note: not_observable on Go, signWelcome is private.
+#[test]
+fn test_sign_welcome() {
+    let node = new_mock_node();
+    let s = new_mock_session("abc", &node, vec![]);
+    let signed = s.signed_sid();
+    let already = format!(r#"{{"type":"welcome","sid":"{signed}"}}"#);
+    assert_eq!(already, s.sign_welcome(r#"{"type":"welcome","sid":"abc"}"#));
+    assert_eq!(
+        format!(r#"{{ "type": "welcome", "sid": "{signed}", "restored": false }}"#),
+        s.sign_welcome(r#"{ "type": "welcome", "sid": "abc", "restored": false }"#)
+    );
+    for msg in [
+        already.as_str(),
+        r#"{"type":"welcome"}"#,
+        r#"{"type":"welcome","sid":"abcd"}"#,
+        r#"{"type":"welcome","sid":"other","id":"abc"}"#,
+        r#"{"type":"confirm_subscription","sid":"abc"}"#,
+        r#"{"message":"abc"}"#,
+        r#"welcome "abc""#,
+    ] {
+        assert_eq!(msg, s.sign_welcome(msg));
+    }
+    assert_eq!(
+        format!(r#"{{"type":"welcome","copy":"abc","sid":"{signed}","data":{{"sid":"abc"}}}}"#),
+        s.sign_welcome(r#"{"type":"welcome","copy":"abc","sid":"abc","data":{"sid":"abc"}}"#)
+    );
+}
+
+mod test_new_session_id {
+    use super::*;
+    /// upstream: node/session_test.go#TestNewSessionID/generates_id_when_not_provided
+    #[test]
+    fn generates_id_when_not_provided() {
+        let node = new_mock_node();
+        let a = new_session("", &node, vec![]);
+        let b = new_session("", &node, vec![]);
+        let id = a.get_id();
+        assert_eq!(21, id.len());
+        assert!(id.bytes().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(id, b.get_id());
+        a.disconnect("test", 1000);
+        b.disconnect("test", 1000);
+    }
+
+    /// upstream: node/session_test.go#TestNewSessionID/uses_provided_id
+    #[test]
+    fn uses_provided_id() {
+        let node = new_mock_node();
+        let id = "1700000000.424242";
+        let s = new_session(id, &node, vec![]);
+        assert_eq!(id, s.get_id());
+        s.disconnect("test", 1000);
+    }
+}

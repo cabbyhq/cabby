@@ -160,28 +160,7 @@ where
     }
 }
 
-/// The bytes read from a connection's socket, below TLS (a partial TLS
-/// record counts): a request extension of WebSocket upgrades (requests with
-/// an `Upgrade` header), telling whether anything came from the client since
-/// some point (D-195). None for a request built elsewhere: it reads 0.
-#[derive(Clone, Default)]
-pub(crate) struct SocketReads(Option<Arc<ConnState>>);
-
-impl SocketReads {
-    pub(crate) fn get(&self) -> u64 {
-        self.0.as_ref().map_or(0, |state| state.socket_reads.load(Ordering::Relaxed))
-    }
-
-    /// `io` with its reads counted, and their count (tests).
-    #[cfg(test)]
-    pub(crate) fn counted<I>(io: I) -> (WatchedSocket<I>, Self) {
-        let state = Arc::new(ConnState::default());
-        (WatchedSocket::new(io, state.clone()), Self(Some(state)))
-    }
-}
-
-/// A connection's socket as its state sees it. Reads are counted
-/// ([`SocketReads`]). Writes are watched for a write stall while the
+/// Writes are watched for a write stall while the
 /// connection serves a stream response ([`WriteStall`]): a write the socket
 /// takes none of starts the stall timer, a write it takes some of stops it,
 /// and when it passes, the write fails, which ends the connection. The timer
@@ -206,13 +185,7 @@ impl<I> WatchedSocket<I> {
 
 impl<I: AsyncRead + Unpin> AsyncRead for WatchedSocket<I> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let read = Pin::new(&mut self.io).poll_read(cx, buf);
-        // Only the socket's reader counts, so a plain load and store do (no
-        // locked read-modify-write); a reader on the same task sees each count.
-        let reads = &self.state.socket_reads;
-        reads.store(reads.load(Ordering::Relaxed) + (buf.filled().len() - before) as u64, Ordering::Relaxed);
-        read
+        Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
@@ -1466,9 +1439,6 @@ async fn serve_conn<I>(
         let large_head =
             state.head_bytes.swap(state.last_read.load(Ordering::Relaxed), Ordering::Relaxed) > LARGE_HEAD_BYTES;
         req.extensions_mut().insert(info);
-        if req.headers().contains_key(http::header::UPGRADE) {
-            req.extensions_mut().insert(SocketReads(Some(state.clone())));
-        }
         let bodyless = hyper::body::Body::is_end_stream(req.body());
         // A body of unknown size (chunked), or one no larger than a large
         // head, is read in short reads too: a head that follows it is then
@@ -1589,8 +1559,6 @@ struct ConnState {
     reader: Mutex<Option<std::task::Waker>>,
     /// Cancelled to drop the connection (see [`abort_connection`]).
     abort: CancellationToken,
-    /// Bytes read from the socket, below TLS ([`SocketReads`]).
-    socket_reads: AtomicU64,
     /// The write stall watch of the request served ([`Watch`]).
     watch: AtomicU64,
     /// A write waited out its time with the socket taking nothing.
@@ -1617,7 +1585,6 @@ impl Default for ConnState {
             hide_eof: AtomicBool::new(false),
             reader: Mutex::new(None),
             abort: CancellationToken::new(),
-            socket_reads: AtomicU64::new(0),
             watch: AtomicU64::new(0),
             write_stalled: AtomicBool::new(false),
             stall_waker: futures_util::task::AtomicWaker::new(),

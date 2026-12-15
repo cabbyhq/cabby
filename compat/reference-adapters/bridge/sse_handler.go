@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -136,11 +137,15 @@ func init() {
 			return nil, err
 		}
 		e := a.Expectation
+		env := mock.MatchedBy(func(env *common.SessionEnv) bool {
+			u, err := url.Parse(env.URL)
+			return err == nil && u.Query().Get("tid") == e.Sid
+		})
 		switch e.Method {
 		case "Authenticate":
-			h.controller.On("Authenticate", mock.Anything, e.Sid, mock.Anything).Return(e.ConnectResult, nil)
+			h.controller.On("Authenticate", mock.Anything, mock.Anything, env).Return(e.ConnectResult, nil)
 		case "Subscribe":
-			h.controller.On("Subscribe", mock.Anything, e.Sid, mock.Anything, e.Ids, e.Identifier).Return(e.CommandResult, nil)
+			h.controller.On("Subscribe", mock.Anything, mock.Anything, env, e.Ids, e.Identifier).Return(e.CommandResult, nil)
 		default:
 			return nil, fmt.Errorf("unknown expectation %q", e.Method)
 		}
@@ -156,7 +161,12 @@ func init() {
 		calls := [][]string{}
 		for _, c := range h.controller.Calls {
 			entry := []string{c.Method}
-			for _, arg := range c.Arguments {
+			for i, arg := range c.Arguments {
+				if i == 1 && (c.Method == "Subscribe" || c.Method == "Authenticate") {
+					u, _ := url.Parse(c.Arguments[2].(*common.SessionEnv).URL)
+					entry = append(entry, u.Query().Get("tid"))
+					continue
+				}
 				if s, ok := arg.(string); ok {
 					entry = append(entry, s)
 				}

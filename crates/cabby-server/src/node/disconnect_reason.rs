@@ -33,11 +33,13 @@ pub enum DisconnectReason {
     ServerRestart,
     /// A remote disconnect named the session's identifiers.
     Remote,
+    /// The session was restored on another connection.
+    SessionMoved,
 }
 
 impl DisconnectReason {
     /// Every reason, in the order of [`DisconnectReason::LABELS`].
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Origin,
         Self::MaxConn,
         Self::AuthFailed,
@@ -47,6 +49,7 @@ impl DisconnectReason {
         Self::RateLimited,
         Self::ServerRestart,
         Self::Remote,
+        Self::SessionMoved,
     ];
 
     /// The label values, in the order of [`DisconnectReason::ALL`].
@@ -72,6 +75,7 @@ impl DisconnectReason {
             Self::RateLimited => "rate_limited",
             Self::ServerRestart => "server_restart",
             Self::Remote => "remote",
+            Self::SessionMoved => "session_moved",
         }
     }
 
@@ -86,6 +90,7 @@ impl DisconnectReason {
         match reason {
             SERVER_RESTART_REASON => Some(Self::ServerRestart),
             REMOTE_DISCONNECT_REASON => Some(Self::Remote),
+            "session_moved" => Some(Self::SessionMoved),
             SLOW_CLIENT_REASON => Some(Self::TooSlow),
             _ if reason == Self::RateLimited.label() => Some(Self::RateLimited),
             _ => None,

@@ -166,7 +166,7 @@ brew test "$formula"
   any `/Users/` or `/home/` path.
 - `objdump -T` (in an Alpine container of the binary's platform) finds no glibc symbol newer
   than `GLIBC_2.28` in the Linux `cabby` and `cabby-healthcheck`.
-- The expected output is `cabby <version> (AnyCable 1.6.22 compatible)`. The Linux binaries
+- The expected output is `cabby <version> (AnyCable 1.6.23 compatible)`. The Linux binaries
   run in the image's base. `lipo` checks both Mac architectures. Dry runs warn and skip the
   Intel version check when Rosetta is unavailable; `--publish` requires Rosetta so the Intel
   binary is always executed before upload.

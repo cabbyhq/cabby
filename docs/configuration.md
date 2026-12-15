@@ -177,7 +177,7 @@ WRN the application secret is "none": treated as not set, and no other secret is
 
 Remove the setting to run without an application secret and without the warning. A
 `SecretBase = "none"` key under `[rpc]`, `[http_broadcast]` or `[api]` in a configuration file is
-treated as not set too, with a similar warning. AnyCable 1.6.22 treats the application secret
+treated as not set too, with a similar warning. AnyCable 1.6.23 treats the application secret
 `none` and the `[rpc]` and `[http_broadcast]` keys the same way, without a warning; AnyCable
 1.6.21 used `none` as the application secret (deviation D-086).
 
@@ -323,56 +323,28 @@ An invalid header is ignored. To pass the header to the application, add it to `
 `--request_id_as_session_id` (`CABBY_REQUEST_ID_AS_SESSION_ID=true`, or
 `request_id_as_session_id = true` under `[server]`) makes a valid `X-Request-ID` the session
 id, for setups that rely on it; then nothing more is logged, since the header is the `sid`. It
-does not apply to Pusher connections, whose socket id the server always chooses (D-206). It is a
+does not use a header containing `--` as a session id. In that case Cabby generates an id and
+logs the header as `request_id`. It does not apply to Pusher connections, whose socket id the server always chooses (D-206). It is a
 Cabby-only setting, off by default, and has no `ANYCABLE_*` name (deviation D-137). Session restore
 (`X-Cabby-Restore-Sid`, `X-AnyCable-Restore-Sid`, `?sid=`) works the same with the setting on or
 off.
 
 ## Session restore
 
-With the extended protocol (`actioncable-v1-ext-json`) and a broker that keeps sessions, a client
-that reconnects with its previous session id gets that session back without the application's
-`connect` being called. Cabby restores a session once, and only after it has gone:
+With the extended protocol (`actioncable-v1-ext-json`) and a broker that keeps sessions, the
+welcome carries a signed `sid` of the form `<session-id>--<restore-token>`. Keep the whole value
+private and send it back on reconnect. Prefer a restore header when possible, since proxies can
+log query strings. Application RPCs and socket exclusions use the bare session id.
 
-- A restore takes the session's state from the cache, so the id restores one connection. A later
-  connection with the same id, or a second one at the same moment, gets an ordinary new session:
-  the application's `connect` is called, and the client subscribes again and asks for history.
-  The restored session has an id of its own, which the next reconnect uses. A client that leaves
-  during the restore, before it is welcomed under the new id, restores with the old id again; so
-  does one too slow to take its welcome (more than `--ws_max_pending_size` bytes wait ahead of it),
-  which is disconnected. The application gets no Disconnect call for such a client: its session
-  goes on under the old id.
-- A session that is still connected is not restored: a connection that presents its id gets a
-  new session too. While a session is connected, its cache entry names the server run it is
-  connected to; its disconnect writes the entry again without that name (when the broker does not
-  answer, again after 1 s, 2 s, 4 s, ... until the entry would have expired). A restore that finds
-  the session still connected tries again for up to 100 ms, for a client that closed and came
-  back at once.
-- A session whose connection has gone without the server knowing (a phone that moved to another
-  network leaves its old connection open on the server's side) is restored: a restore that finds
-  the session connected pings its WebSocket connection, and when nothing comes from the client
-  (not even part of a message) within 1 s of the ping being written, the old session is
-  disconnected (`no_pong`) and the session restored, about 1 s after the client connected. A
-  connection that answers, or that was still handling a message of the client's when the second
-  ran out, keeps its session, and is not pinged again for `--sessions_ttl` (at least 60 s):
-  restores of it meanwhile get new sessions at once. A connection not decided on when the restore
-  stops waiting (1.3 s) keeps its session too: the old session is never disconnected after the
-  new connection got a new one. One restore of a session waits for its probe; another at the same
-  moment gets a new session (D-195).
-- With a broker every server shares (Redis, NATS, Postgres), this holds across servers: the server
-  the session is connected to pings it, asked through pub/sub, says at once that it does, and says
-  when the session stays; the restoring server waits up to 1.3 s for the session to go. Before
-  disconnecting the old session, the server it is connected to asks the restoring servers whether
-  they still wait, and disconnects only on an answer within 150 ms (a restore that answers waits
-  450 ms longer), so the servers' clocks need not agree; the restore takes at most about 1.75 s
-  (about 1.4 s on the session's own server). A server
-  that stops without disconnecting its sessions (killed, or crashed) leaves their entries naming it
-  until they expire (`--sessions_ttl`): those clients get new sessions once no answer has come
-  within 150 ms, and their history requests still bring back the messages they missed. With the memory and SQLite brokers, an
-  entry that names an earlier run of the server (the SQLite file after a restart) is restored.
+A successful restore skips the application's `connect` and sends a new signed `sid`. Each value
+can be used once. If the previous connection is still open, its next cache write or keepalive
+closes it with reason `session_moved` and `reconnect: true`. A missing or incorrect token leaves
+the entry unchanged and the new connection authenticates through the application. If the new
+connection drops after the move but before its welcome, the next attempt also authenticates
+through the application.
 
-A rolling restart restores sessions as before: each server disconnects its sessions on
-shutdown, which releases their entries, before the clients come back.
+Upgrade every node together. Clients with an older, unsigned `sid` authenticate once on their
+first reconnect and can restore with the new welcome from then on.
 
 ### Remote disconnects
 
@@ -399,10 +371,8 @@ SQLite, NATS) keeps it across restarts and across servers. The memory broker kee
 sessions go with the server.
 
 - Each server keeps the remote disconnects it has seen. A restore that this record refuses is
-  refused without asking the broker. Otherwise the server reads the broker before restoring (and
-  again after waiting for a probe or for another server, D-195), and the later of the two times
-  decides. Only restores read it. A restore that the broker refuses is decided before a
-  still-connected session is probed.
+  refused without asking the broker. Otherwise the server checks the broker after verifying the token and
+  before accepting the restored session. The later of the two times decides.
 - When the broker cannot tell (it does not answer, or what it keeps is not a time), the restore is
   refused and the client authenticated again. `failed_session_restores_revocation_store_total`
   counts these refusals. The SQLite broker reads its remote disconnects from the file when it
@@ -693,7 +663,7 @@ Use an `https://` URL, or remove the TLS settings (deviation D-209).
 ## Request body limits
 
 Request bodies of the HTTP broadcast endpoint and of the API are limited to 1 MiB by default;
-a larger body is answered `413`. `0` turns the limit off. As in AnyCable 1.6.22:
+a larger body is answered `413`. `0` turns the limit off. As in AnyCable 1.6.23:
 
 | Setting | Flag | Variables | Configuration key | Default |
 |---|---|---|---|---|
@@ -910,10 +880,8 @@ call to the application, or a session restore, in progress) or an upgrade accept
 the listener closed joins later, and is closed with the sessions still open at the end of the
 drain.
 
-A drained session's cache entry is released, so that another server can restore the session,
-when the session is detached, with its Disconnect call. With slow Disconnect calls the detaching
-lags behind the closing, and a client that reconnects to another server meanwhile waits about a
-second for the entry, then connects through the application's Connect call rather than a restore.
+A reconnect can move a draining session to another server as soon as the session is
+cached. A late write from the draining server cannot replace the moved entry.
 
 The delay and the window together must leave at least 20 % of `--shutdown_timeout`, and at least
 5 s, for the last step: with `--shutdown_timeout=40` they may take 32 s. A longer total stops the
@@ -934,7 +902,7 @@ Each name AnyCable uses on the wire has a Cabby name next to it. The AnyCable na
 |---|---|---|
 | `X-AnyCable-Restore-Sid` | `X-Cabby-Restore-Sid` | request header of the WebSocket upgrade: the session to restore (D-129) |
 | `anycable-token.<jwt>` | `cabby-token.<jwt>` | a `Sec-WebSocket-Protocol` entry carrying the JWT (D-130) |
-| `x-anycable-version` (`1.6.22`) | `x-cabby-version` (Cabby's version) | response header of the WebSocket upgrade, SSE and Durable Streams; both are sent (D-131) |
+| `x-anycable-version` (`1.6.23`) | `x-cabby-version` (Cabby's version) | response header of the WebSocket upgrade, SSE and Durable Streams; both are sent (D-131) |
 | `x-anycable-meta-<key>` | `x-cabby-meta-<key>` | HTTP RPC request headers (`sid`, `protov`); both are sent (D-132) |
 
 When a request has both, the Cabby name wins, unless its value (or token) is empty. gRPC RPC
@@ -960,7 +928,7 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 | `rejected_history_requests_total` | History requests that could not be served | The client gets `reject_history` (WebSocket, SSE) or `410 Gone` (Durable Streams): an unknown epoch, an offset no longer kept, a broker error |
 | `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
-| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), is still connected, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
+| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), has an invalid restore token, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
 | `failed_session_restores_revocation_store_total` | Restores refused because the broker could not tell its remote disconnects | Of `failed_session_restores_total`: the broker did not answer the read of the session's remote disconnects, or what it keeps is not a time, so the client was authenticated again (D-084). On SQLite, a kept value that is not a time refuses as a remote disconnect instead |
 | `failed_revocation_writes_total` | Failed writes of a remote disconnect to the broker | A write failed twice (it is made once more after a failure). The HTTP broadcast endpoint and the API write a disconnect they take, and each server writes it again as it handles the command and after a cache write that raced with it, so one disconnect counts once per path that fails on each server. The server still refuses the restores itself until it restarts (D-084, D-215) |
 

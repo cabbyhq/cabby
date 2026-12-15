@@ -185,7 +185,7 @@ mod tests {
     }
 
     /// `?pi=` values over a day are a day; zero, negative and non-integer
-    /// values are ignored (the server's interval applies), as in AnyCable 1.6.22.
+    /// values are ignored (the server's interval applies), as in AnyCable 1.6.23.
     #[test]
     fn client_ping_intervals_are_clamped() {
         assert_eq!(vec![Duration::from_secs(3)], ping_interval_from("pi=3"));

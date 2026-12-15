@@ -22,7 +22,7 @@ Set the job name in `CabbyDown` to your scrape job's. With `--metrics_namespace=
 | `CabbyClientsDroppedToZero` | no clients for 5 min, after an average of at least 10 over the hour before (clears about an hour later) | warning |
 | `CabbyRpcErrorRate` | over 5% of RPC calls fail for 5 min, 5 or more of them | critical |
 | `CabbyRpcWaitTimeouts` | calls keep timing out waiting for an `--rpc_concurrency` slot, 10 min | warning |
-| `CabbyDisconnectSpike` | over 1/s disconnects for one reason, 10 min (`server_restart`, `remote` excluded) | warning |
+| `CabbyDisconnectSpike` | over 1/s disconnects for one reason, 10 min (`server_restart`, `remote`, `session_moved` excluded) | warning |
 | `CabbySlowClientDisconnects` | over 0.1/s disconnects for `--ws_max_pending_size` for 10 min | warning |
 | `CabbyDisconnectQueueDiscards` | any Disconnect call dropped in 10 min | warning |
 | `CabbyRevocationWriteFailures` | any failed write of a remote disconnect to the broker, in 10 min | critical |

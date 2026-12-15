@@ -489,10 +489,13 @@ impl Broker for MockBroker {
     fn restore_session(&self, sid: &str) -> BrokerResult<Option<Vec<u8>>> {
         self.mock.call("RestoreSession", vec![json!(sid)])
     }
-    /// The mock keeps no state: a take is the `RestoreSession` it scripts,
-    /// shown to `take`.
+    /// The mock scripts a read and, only when accepted, a move.
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> BrokerResult<Option<Vec<u8>>> {
-        Ok(self.restore_session(sid)?.filter(|data| take(data)))
+        let data = self.restore_session(sid)?.filter(|data| take(data));
+        if data.is_some() && !self.mock.call::<BrokerResult<bool>>("MoveSession", vec![json!(sid)])? {
+            return Ok(None);
+        }
+        Ok(data)
     }
     fn touch_session(&self, sid: &str) -> BrokerResult<()> {
         self.mock.call("TouchSession", vec![json!(sid)])

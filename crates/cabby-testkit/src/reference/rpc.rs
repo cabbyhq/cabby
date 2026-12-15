@@ -414,12 +414,15 @@ pub enum Dial {
     /// call is passed to `target` (where the fake records it), then `session` is
     /// cancelled and the bare context error (Go `ctx.Err()`, Rust
     /// `ClientError::Canceled`) is returned. Always-ready helper.
-    CancelOnCall { target: String, session: CtxHandle },
+    CancelOnCall { target: String, session: CtxHandle, status: bool },
 }
 
 impl Dial {
+    pub fn cancel_with_status(target: String, session: &Ctx) -> Self {
+        Dial::CancelOnCall { target, session: session.handle(), status: true }
+    }
     pub fn cancel_on_call(target: String, session: &Ctx) -> Self {
-        Dial::CancelOnCall { target, session: session.handle() }
+        Dial::CancelOnCall { target, session: session.handle(), status: false }
     }
 }
 
@@ -445,8 +448,8 @@ impl Controller {
                             Arc::new(AlwaysReady),
                         )))
                     }
-                    Dial::CancelOnCall { target, session } => {
-                        config.dial_fun = Some(rs::DialFun(CancelOnCall::dialer(&target, session.rust)))
+                    Dial::CancelOnCall { target, session, status } => {
+                        config.dial_fun = Some(rs::DialFun(CancelOnCall::dialer(&target, session.rust, status)))
                     }
                 }
                 let instrumenter: Arc<dyn cabby_server::metrics::Instrumenter> = metrics.rust();
@@ -457,7 +460,9 @@ impl Controller {
                     Dial::Config => ("", String::new(), 0),
                     Dial::TestClient(t) => ("client", t, 0),
                     Dial::Inprocess(t) => ("inprocess", t, 0),
-                    Dial::CancelOnCall { target, session } => ("cancel_on_call", target, session.go),
+                    Dial::CancelOnCall { target, session, status } => {
+                        (if status { "cancel_with_status" } else { "cancel_on_call" }, target, session.go)
+                    }
                 };
                 let r: GoHandle = bridge::call(
                     "rpc.NewController",

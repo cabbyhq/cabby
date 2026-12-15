@@ -24,6 +24,19 @@ pub struct BrokerError {
     pub message: String,
 }
 
+/// A moved entry is kept until its TTL elapses. Session data is JSON.
+pub const MOVED_SESSION: &[u8] = b"~moved~";
+
+impl BrokerError {
+    /// Upstream ErrSessionMoved.
+    pub fn session_moved() -> Self {
+        Self { message: "session moved".into() }
+    }
+    pub fn is_session_moved(&self) -> bool {
+        self.message == "session moved"
+    }
+}
+
 /// The sessions of a batch of touches ([`Broker::touch_sessions`]) that were
 /// not touched.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,20 +46,36 @@ pub struct TouchFailures {
     pub failed: usize,
     /// The first failure.
     pub first: BrokerError,
+    /// Successful moved replies still count when another session failed.
+    pub moved: Vec<String>,
 }
 
 impl TouchFailures {
     /// Every one of `sessions` failed with `e` (a batch sent in one request).
     pub fn all(sessions: usize, e: BrokerError) -> Self {
-        Self { failed: sessions, first: e }
+        Self { failed: sessions, first: e, moved: Vec::new() }
     }
 
-    /// The failures among `results`, one per session, every one of which is
-    /// read; `Ok` when none failed.
-    pub fn of(results: impl IntoIterator<Item = Result<(), BrokerError>>) -> Result<(), Self> {
-        let mut errors = results.into_iter().filter_map(Result::err);
-        let Some(first) = errors.next() else { return Ok(()) };
-        Err(Self { failed: 1 + errors.count(), first })
+    /// Collect replies in request order, preserving moves on partial failure.
+    pub fn of(
+        sids: &[String],
+        results: impl IntoIterator<Item = Result<(), BrokerError>>,
+    ) -> Result<Vec<String>, Self> {
+        let mut moved = Vec::new();
+        let mut failure: Option<Self> = None;
+        for (sid, result) in sids.iter().zip(results) {
+            if let Err(e) = result {
+                if e.is_session_moved() {
+                    moved.push(sid.clone());
+                } else {
+                    failure.get_or_insert_with(|| Self::all(0, e)).failed += 1;
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(Self { moved, ..error }),
+            None => Ok(moved),
+        }
     }
 }
 
@@ -232,23 +261,28 @@ pub trait Broker: Send + Sync {
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError>;
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError>;
     /// Takes the session's state for a restore: returns it and removes it from
-    /// the cache in one step, so that of two restores of one session at most
+    /// the cache, leaving a moved marker, in one step, so that of two restores of one session at most
     /// one gets it. `take` is shown the state and says whether to take it;
-    /// when it says no (the session is still connected, say), the state stays
+    /// when it says no (a token mismatch, for example), the state stays
     /// and `Ok(None)` is returned, as when nothing is cached. `take` is shown
     /// the state again when it changed meanwhile, and must not call the broker;
     /// a broker that gives up on a state that keeps changing returns the
     /// error [`SESSION_KEPT_CHANGING`].
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError>;
+    /// Atomically mark a session moved. A restore uses take_session for
+    /// the same transition conditional on the credentials in the entry.
+    fn move_session(&self, sid: &str) -> Result<bool, BrokerError> {
+        self.take_session(sid, &mut |_| true).map(|data| data.is_some())
+    }
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError>;
     /// [`Broker::touch_session`] for several sessions, in one request where
-    /// the broker can. Every session is touched whatever the others answer (a
+    /// the broker can. Returns the moved IDs. Every session is touched whatever the others answer (a
     /// session without an entry fails alone); the error counts the sessions
     /// that were not touched and gives the first failure. The default touches
     /// them one by one, for brokers that answer without waiting on the
     /// network.
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
-        TouchFailures::of(sids.iter().map(|sid| self.touch_session(sid)))
+    fn touch_sessions(&self, sids: &[String]) -> Result<Vec<String>, TouchFailures> {
+        TouchFailures::of(sids, sids.iter().map(|sid| self.touch_session(sid)))
     }
     /// Removes the session's state from the cache (upstream `DeleteSession`);
     /// an unknown session is not an error.
@@ -360,23 +394,23 @@ const TAKE_ATTEMPTS: usize = 3;
 /// taken (see [`take_by_compare`]).
 pub const SESSION_KEPT_CHANGING: &str = "session entry changed on every attempt to take it";
 
-/// [`Broker::take_session`] for a store that deletes an entry only while it
+/// [`Broker::take_session`] for a store that marks an entry moved only while it
 /// still is what was read: `read` returns the entry and its version (`None`
-/// when there is none), `delete` deletes it if it still has that version and
+/// when there is none), `mark_moved` moves it if it still has that version and
 /// says whether it did. An entry written again meanwhile is read and shown to
 /// `take` again, [`TAKE_ATTEMPTS`] times at most; then nothing is taken, and
 /// the error is [`SESSION_KEPT_CHANGING`].
 pub fn take_by_compare<V>(
     take: &mut dyn FnMut(&[u8]) -> bool,
     mut read: impl FnMut() -> Result<Option<(Vec<u8>, V)>, BrokerError>,
-    mut delete: impl FnMut(&[u8], V) -> Result<bool, BrokerError>,
+    mut mark_moved: impl FnMut(&[u8], V) -> Result<bool, BrokerError>,
 ) -> Result<Option<Vec<u8>>, BrokerError> {
     for _ in 0..TAKE_ATTEMPTS {
         let Some((data, version)) = read()? else { return Ok(None) };
         if !take(&data) {
             return Ok(None);
         }
-        if delete(&data, version)? {
+        if mark_moved(&data, version)? {
             return Ok(Some(data));
         }
     }
@@ -823,6 +857,7 @@ struct SessionsState {
 }
 
 struct SessionEntry {
+    moved: bool,
     data: Vec<u8>,
     expiration: ItemId,
 }
@@ -1027,15 +1062,15 @@ impl Memory {
     /// Caches session state with an explicit expiry (unix milliseconds), as
     /// loaded from storage.
     pub fn restore_session_with_deadline(&self, sid: &str, data: Vec<u8>, expires_at_ms: i64) {
-        self.inner.cache_session(sid, data, expires_at_ms);
+        let _ = self.inner.cache_session(sid, data, expires_at_ms);
     }
 
     /// [`Broker::commit_session`] for serialized state; returns the expiry it
     /// set (unix milliseconds).
-    pub fn commit_session_data(&self, sid: &str, data: Vec<u8>) -> i64 {
+    pub fn commit_session_data(&self, sid: &str, data: Vec<u8>) -> Result<i64, BrokerError> {
         let deadline = self.inner.session_deadline();
-        self.inner.cache_session(sid, data, deadline);
-        deadline
+        self.inner.cache_session(sid, data, deadline)?;
+        Ok(deadline)
     }
 
     /// Cached sessions waiting to expire (upstream unexported `expireSessions.Len()`).
@@ -1045,13 +1080,16 @@ impl Memory {
 
     /// [`Broker::touch_session`]; returns the new expiry (unix milliseconds), or
     /// `None` when nothing is cached for `sid`.
-    pub fn touch_session_deadline(&self, sid: &str) -> Option<i64> {
+    pub fn touch_session_deadline(&self, sid: &str) -> Result<Option<i64>, BrokerError> {
         let deadline = self.inner.session_deadline();
         let mut guard = lock(&self.inner.sessions);
         let st = &mut *guard;
-        let entry = st.entries.get(sid)?;
+        let Some(entry) = st.entries.get(sid) else { return Ok(None) };
         st.expiration.update(entry.expiration, deadline);
-        Some(deadline)
+        if entry.moved {
+            return Err(BrokerError::session_moved());
+        }
+        Ok(Some(deadline))
     }
 }
 
@@ -1160,17 +1198,19 @@ impl MemoryInner {
     }
 
     /// Caches `data` for `sid` until `deadline` (unix milliseconds).
-    fn cache_session(&self, sid: &str, data: Vec<u8>, deadline: i64) {
+    fn cache_session(&self, sid: &str, data: Vec<u8>, deadline: i64) -> Result<(), BrokerError> {
         let mut guard = lock(&self.sessions);
         let st = &mut *guard;
         let expiration = match st.entries.get(sid) {
+            Some(entry) if entry.moved => return Err(BrokerError::session_moved()),
             Some(entry) => {
                 st.expiration.update(entry.expiration, deadline);
                 entry.expiration
             }
             None => st.expiration.push_item(sid.to_owned(), deadline),
         };
-        st.entries.insert(sid.to_owned(), SessionEntry { data, expiration });
+        st.entries.insert(sid.to_owned(), SessionEntry { data, expiration, moved: false });
+        Ok(())
     }
 
     fn expire(&self) {
@@ -1363,28 +1403,27 @@ impl Broker for Memory {
 
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
         let data = session.to_cache_entry()?;
-        self.commit_session_data(sid, data);
+        self.commit_session_data(sid, data)?;
         Ok(())
     }
 
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
-        Ok(lock(&self.inner.sessions).entries.get(sid).map(|e| e.data.clone()))
+        Ok(lock(&self.inner.sessions).entries.get(sid).filter(|e| !e.moved).map(|e| e.data.clone()))
     }
 
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         let mut guard = lock(&self.inner.sessions);
         let st = &mut *guard;
-        if !st.entries.get(sid).is_some_and(|e| take(&e.data)) {
+        let Some(entry) = st.entries.get_mut(sid) else { return Ok(None) };
+        if entry.moved || !take(&entry.data) {
             return Ok(None);
         }
-        Ok(st.entries.remove(sid).map(|entry| {
-            st.expiration.remove(entry.expiration);
-            entry.data
-        }))
+        entry.moved = true;
+        Ok(Some(std::mem::take(&mut entry.data)))
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
-        self.touch_session_deadline(sid);
+        self.touch_session_deadline(sid)?;
         Ok(())
     }
 
@@ -1845,10 +1884,10 @@ mod tests {
         config.sessions_ttl = 10;
         let broker = Memory::new(None, None, &config, clock.clone());
 
-        assert_eq!(None, broker.touch_session_deadline("sid"), "nothing cached yet");
-        assert_eq!(1_700_000_010_000, broker.commit_session_data("sid", b"a".to_vec()));
+        assert_eq!(None, broker.touch_session_deadline("sid").unwrap(), "nothing cached yet");
+        assert_eq!(1_700_000_010_000, broker.commit_session_data("sid", b"a".to_vec()).unwrap());
         clock.advance(Duration::from_secs(3));
-        assert_eq!(Some(1_700_000_013_000), broker.touch_session_deadline("sid"));
+        assert_eq!(Some(1_700_000_013_000), broker.touch_session_deadline("sid").unwrap());
         assert_eq!(Some(b"a".to_vec()), broker.restore_session("sid").unwrap());
     }
 
@@ -1882,8 +1921,8 @@ mod tests {
     #[test]
     fn memory_a_session_is_taken_once() {
         let broker = Memory::new(None, None, &Config::new(), TestClock::new());
-        broker.commit_session_data("sid", b"state".to_vec());
-        broker.commit_session_data("refused", b"kept".to_vec());
+        broker.commit_session_data("sid", b"state".to_vec()).unwrap();
+        broker.commit_session_data("refused", b"kept".to_vec()).unwrap();
         let mut shown = Vec::new();
         let mut record = |data: &[u8], answer: bool| {
             shown.push(data.to_vec());
@@ -1892,7 +1931,7 @@ mod tests {
         assert_eq!(Some(b"state".to_vec()), broker.take_session("sid", &mut |d| record(d, true)).unwrap());
         assert_eq!(None, broker.take_session("sid", &mut |d| record(d, true)).unwrap(), "taken once");
         assert_eq!(None, broker.restore_session("sid").unwrap());
-        assert_eq!(1, broker.expiring_sessions(), "its expiry is gone with it");
+        assert_eq!(2, broker.expiring_sessions(), "the moved entry still expires");
         assert_eq!(None, broker.take_session("refused", &mut |d| record(d, false)).unwrap());
         assert_eq!(Some(b"kept".to_vec()), broker.restore_session("refused").unwrap());
         assert_eq!(vec![b"state".to_vec(), b"kept".to_vec()], shown);
@@ -1941,7 +1980,7 @@ mod tests {
     #[test]
     fn memory_a_session_taken_at_the_same_moment_is_taken_once() {
         let broker = Memory::new(None, None, &Config::new(), TestClock::new());
-        broker.commit_session_data("sid", b"state".to_vec());
+        broker.commit_session_data("sid", b"state".to_vec()).unwrap();
         let barrier = std::sync::Barrier::new(8);
         let taken = std::thread::scope(|s| {
             let workers: Vec<_> = (0..8)
@@ -2697,11 +2736,11 @@ mod tests {
         let mut read = 0;
         let results = [Ok(()), failure("first"), Ok(()), failure("second"), Ok(())].into_iter().inspect(|_| read += 1);
 
-        let failures = TouchFailures::of(results).unwrap_err();
+        let failures = TouchFailures::of(&[""; 5].map(String::from), results).unwrap_err();
 
         assert_eq!((2, "first"), (failures.failed, failures.first.message.as_str()));
         assert_eq!(5, read, "every result is read");
-        assert_eq!(Ok(()), TouchFailures::of([Ok(()), Ok(())]));
-        assert_eq!(Ok(()), TouchFailures::of([]));
+        assert_eq!(Ok(vec![]), TouchFailures::of(&[""; 2].map(String::from), [Ok(()), Ok(())]));
+        assert_eq!(Ok(vec![]), TouchFailures::of(&[], []));
     }
 }

@@ -123,7 +123,6 @@ use tungstenite::{Message, Utf8Bytes};
 
 use super::{FrameType, SentFrame};
 use crate::node::{Connection, ConnectionError, SessionReader, deadline_after};
-use crate::server::SocketReads;
 
 /// Upstream `CloseNormalClosure`.
 pub const CLOSE_NORMAL_CLOSURE: i32 = 1000;
@@ -346,23 +345,7 @@ struct State {
     writable_handler: Option<Arc<dyn Fn() + Send + Sync>>,
     /// A non-blocking write was refused since the last call of the handler.
     want_writable: bool,
-    /// A probe's requests to the io loop, boxed: one pointer in the state of
-    /// every connection, probed or not.
-    probe: Option<Box<ProbeHooks>>,
 }
-
-/// What a probe of the connection asks of the io loop (D-195).
-#[derive(Default)]
-struct ProbeHooks {
-    /// Called once the queued frames, among them the probe's ping, have been
-    /// written ([`Connection::write_probe`]).
-    written: Option<Box<dyn FnOnce() + Send>>,
-    /// Called with the verdict on the probe ([`Connection::probe_verdict`]).
-    verdict: Option<Box<dyn FnOnce(bool) + Send>>,
-}
-
-/// The hooks a loop iteration takes ([`State::take_probe_hooks`]).
-type TakenHooks = (Option<Box<dyn FnOnce() + Send>>, Option<Box<dyn FnOnce(bool) + Send>>);
 
 struct Shared {
     state: Mutex<State>,
@@ -373,29 +356,6 @@ struct Shared {
     /// The io loop's task, so a close requested from it does not wait for itself.
     io_task: OnceLock<tokio::task::Id>,
     subprotocol: String,
-    /// The bytes read from the socket (below TLS): whether anything came
-    /// since a probe's ping was written.
-    reads: SocketReads,
-}
-
-impl State {
-    /// A message handed over is still being handled (push mode), or waits in
-    /// the inbound slot: the io loop reads no further frame.
-    fn reading_paused(&self) -> bool {
-        self.inbound.is_some() || self.inflight
-    }
-
-    /// The probe's hooks for a loop iteration: the written one with the batch
-    /// that holds its ping, the verdict only in an iteration with nothing to
-    /// write.
-    fn take_probe_hooks(&mut self, idle: bool) -> TakenHooks {
-        let Some(hooks) = self.probe.as_deref_mut() else { return (None, None) };
-        let taken = (hooks.written.take(), hooks.verdict.take_if(|_| idle));
-        if hooks.written.is_none() && hooks.verdict.is_none() {
-            self.probe = None;
-        }
-        taken
-    }
 }
 
 impl Shared {
@@ -414,14 +374,12 @@ impl Shared {
         state.closing = true;
         state.out.clear();
         let late = state.pong_handler.take();
-        let probe = state.probe.take();
         let inbound = state.inbound_handler.take();
         let writable = state.writable_handler.take();
         let refused = std::mem::take(&mut state.want_writable);
         drop(state);
         self.cond.notify_all();
         drop(late);
-        drop(probe);
         // A writer waiting for space finds out that the connection failed.
         if let Some(handler) = writable.filter(|_| refused) {
             handler();
@@ -472,22 +430,15 @@ impl std::fmt::Debug for WsConnection {
 
 impl WsConnection {
     /// A connection and the shared state its io loop ([`run`]) needs.
-    fn new(subprotocol: String, reads: SocketReads) -> (WsConnection, Arc<Shared>) {
+    fn new(subprotocol: String) -> (WsConnection, Arc<Shared>) {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             cond: Condvar::new(),
             wake: Notify::new(),
             io_task: OnceLock::new(),
             subprotocol,
-            reads,
         });
         (WsConnection { owner: Arc::new(Owner(Arc::clone(&shared))) }, shared)
-    }
-
-    /// The bytes read from the socket so far (tests).
-    #[cfg(test)]
-    pub(crate) fn socket_reads(&self) -> u64 {
-        self.shared().reads.get()
     }
 
     fn shared(&self) -> &Shared {
@@ -626,55 +577,6 @@ impl Connection for WsConnection {
         true
     }
 
-    /// The client answers a ping frame with a pong (RFC 6455, 5.5.2), which
-    /// reaches the pong handler.
-    fn answers_pings(&self) -> bool {
-        true
-    }
-
-    /// Queues the ping as a frame of the session's (its write limit starts
-    /// with its batch's write), even when the queue is full; `written` runs
-    /// on the io loop once its batch is written. A probe asked for while the
-    /// ping of an earlier one still waits in the queue shares that ping, and
-    /// the earlier probe's `written` is dropped: the session probes again
-    /// only once the earlier probe has settled.
-    fn write_probe(&self, timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
-        let shared = self.shared();
-        let mut state = shared.lock();
-        if let Some(err) = &state.done {
-            return Err(ConnectionError(err.clone()));
-        }
-        if state.closing {
-            return Err(ConnectionError(ERR_CLOSE_SENT.to_owned()));
-        }
-        // The io loop takes the hook with the batch that holds the ping.
-        if state.probe.get_or_insert_default().written.replace(written).is_some() {
-            return Ok(());
-        }
-        let was_empty = state.out.is_empty();
-        state.out.push_back(Outbound::ping(WriteLimit::within(timeout)));
-        drop(state);
-        if was_empty {
-            shared.wake.notify_one();
-        }
-        Ok(())
-    }
-
-    /// The io loop gives the verdict in its next iteration with nothing to
-    /// write, after one look at the socket: free when it could read and the
-    /// socket had read no byte since the ping was written (not even part of
-    /// a frame or of a TLS record). Dropped when the connection has ended.
-    fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
-        let shared = self.shared();
-        let mut state = shared.lock();
-        if state.done.is_some() {
-            return;
-        }
-        state.probe.get_or_insert_default().verdict = Some(verdict);
-        drop(state);
-        shared.wake.notify_one();
-    }
-
     /// Queues a shared text or binary frame (`Ok(false)` when the queue is full;
     /// see the module docs), or requests the close frame without waiting.
     /// `timeout` starts when the io loop starts writing the frame.
@@ -776,24 +678,18 @@ struct Work {
     abandoned: bool,
     can_read: bool,
     notify_cond: bool,
-    /// The batch holds a probe's ping: called once it is written.
-    probe_written: Option<Box<dyn FnOnce() + Send>>,
-    /// The batch is empty and a probe awaits its verdict.
-    probe_verdict: Option<Box<dyn FnOnce(bool) + Send>>,
 }
 
-/// A connection over an established WebSocket stream, whose socket counts
-/// its reads in `reads`: the handle, and the io loop to run (on the current
-/// task) until the connection ends.
+/// A connection over an established WebSocket stream: the handle, and the io
+/// loop to run (on the current task) until the connection ends.
 pub(crate) fn connect<S>(
     stream: WebSocketStream<GorillaFrames<S>>,
     subprotocol: String,
-    reads: SocketReads,
 ) -> (WsConnection, impl std::future::Future<Output = ()> + Send)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (conn, shared) = WsConnection::new(subprotocol, reads);
+    let (conn, shared) = WsConnection::new(subprotocol);
     (conn, run(shared, stream))
 }
 
@@ -813,20 +709,15 @@ where
     let mut batch: VecDeque<Outbound> = VecDeque::new();
     // A batch was written since the reader was last polled.
     let mut behind = false;
-    // The socket's bytes read when a probe's ping had been written.
-    let mut probe_mark: Option<u64> = None;
     let reason = loop {
         let work = {
             let mut state = shared.lock();
             std::mem::swap(&mut state.out, &mut batch);
-            let (probe_written, probe_verdict) = state.take_probe_hooks(batch.is_empty());
             Work {
                 close: state.close.take(),
                 abandoned: state.abandoned,
-                can_read: !state.reading_paused(),
+                can_read: state.inbound.is_none() && !state.inflight,
                 notify_cond: state.cond_waiters > 0,
-                probe_written,
-                probe_verdict,
             }
         };
         // A close requested before the last handle was dropped is still sent,
@@ -854,10 +745,6 @@ where
             if let Err(err) = write_batch(&mut ws.get_mut().io, &mut batch).await {
                 break err;
             }
-            if let Some(written) = work.probe_written {
-                probe_mark = Some(shared.reads.get());
-                written();
-            }
             behind = true;
         }
         if let Some((code, reason)) = work.close {
@@ -865,24 +752,6 @@ where
             break ERR_CLOSE_SENT.to_owned();
         }
         if wrote {
-            continue;
-        }
-        if let Some(verdict) = work.probe_verdict {
-            // One look at the socket: free only if it could read and nothing
-            // had arrived since the ping was written, not even part of a frame
-            // (a pong answers the probe as it is handled).
-            let mut free = work.can_read;
-            if free && let Poll::Ready(msg) = std::future::poll_fn(|cx| Poll::Ready(ws.poll_next_unpin(cx))).await {
-                behind = false;
-                free = false;
-                if let Some(err) = handle_inbound(&shared, &mut ws, msg).await {
-                    break err;
-                }
-            }
-            // The mark stays: a verdict queued while the next probe's ping was
-            // written is followed by that probe's, which needs it too.
-            free &= probe_mark.is_none_or(|mark| shared.reads.get() == mark);
-            verdict(free);
             continue;
         }
         tokio::select! {
@@ -1386,13 +1255,6 @@ mod tests {
     #[derive(Clone, Default)]
     struct Gate(Arc<Mutex<Wire>>);
 
-    impl crate::server::SendBuffer for Gate {}
-
-    /// The bytes of a client frame (masked with zeros).
-    fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-        [&[0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap(), 0, 0, 0, 0], payload].concat()
-    }
-
     #[derive(Default)]
     struct Wire {
         input: VecDeque<u8>,
@@ -1421,12 +1283,10 @@ mod tests {
 
         /// A client frame (masked with zeros).
         fn client_sends(&self, opcode: u8, payload: &[u8]) {
-            self.client_sends_bytes(&client_frame(opcode, payload));
-        }
-
-        /// Bytes from the client, as they come (part of a frame, say).
-        fn client_sends_bytes(&self, bytes: &[u8]) {
-            self.update(|w| w.input.extend(bytes));
+            self.update(|w| {
+                w.input.extend([0x80 | opcode, 0x80 | u8::try_from(payload.len()).unwrap(), 0, 0, 0, 0]);
+                w.input.extend(payload);
+            });
         }
 
         /// Lets the server write `n` more bytes.
@@ -1440,10 +1300,9 @@ mod tests {
 
         /// A connection over this socket and its io loop, not running yet.
         async fn connect(&self) -> (WsConnection, impl Future<Output = ()> + Send + use<>) {
-            let (socket, reads) = SocketReads::counted(self.clone());
-            let stream = GorillaFrames::new(socket);
+            let stream = GorillaFrames::new(self.clone());
             let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
-            connect(ws, String::new(), reads)
+            connect(ws, String::new())
         }
 
         async fn connection(&self) -> WsConnection {
@@ -2139,216 +1998,6 @@ mod tests {
         until("the other message", || inbox.messages().len() == 2).await;
     }
 
-    /// A probe's ping is a frame of the session's: its callback runs once the batch
-    /// that holds it has been written, however long the batch before took.
-    #[tokio::test]
-    async fn a_probe_counts_from_when_its_ping_is_written() {
-        let gate = Gate::default();
-        let (conn, _inbox) = behind(&gate).await;
-        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = written.clone();
-        conn.write_probe(
-            Duration::from_secs(10),
-            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
-        )
-        .expect("queued");
-        gate.allow(texts(["one"]).len());
-        until("the first batch", || gate.out() == texts(["one"])).await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!written.load(std::sync::atomic::Ordering::SeqCst), "the ping waits behind a slow batch");
-
-        gate.allow(usize::MAX);
-        until("the ping", || written.load(std::sync::atomic::Ordering::SeqCst)).await;
-        assert_eq!([texts(["one", "two"]), b"\x89\x00".to_vec()].concat(), gate.out());
-    }
-
-    /// Probes asked for while the ping of an earlier one still waits to be
-    /// written, behind a full queue (a client that reads nothing), share that
-    /// ping: the queue holds one ping however many probes come, and only the
-    /// last probe's callback is kept, run once the ping is written.
-    #[tokio::test]
-    async fn probes_while_a_ping_waits_share_it() {
-        let gate = Gate::default();
-        let (conn, _inbox) = behind(&gate).await;
-        while conn.try_write_frame(&text("two"), Duration::from_secs(10)) == Ok(true) {}
-        let alive = Arc::new(());
-        let written = Arc::new(Mutex::new(Vec::new()));
-        for probe in 0..1000 {
-            let (alive, written) = (alive.clone(), written.clone());
-            let callback = Box::new(move || {
-                let _alive = alive;
-                written.lock().unwrap().push(probe);
-            });
-            conn.write_probe(Duration::from_secs(10), callback).expect("queued");
-        }
-        assert_eq!(MAX_QUEUED + 1, conn.shared().lock().out.len(), "one ping in the queue");
-        assert_eq!(2, Arc::strong_count(&alive), "one callback kept");
-
-        gate.allow(usize::MAX);
-        until("the ping", || !written.lock().unwrap().is_empty()).await;
-        assert_eq!(vec![999], *written.lock().unwrap());
-    }
-
-    /// The verdict on a probe, as the io loop gives it: what happened, in order
-    /// (`pong`, `verdict:<free>`).
-    fn verdict_events(conn: &WsConnection) -> Arc<Mutex<Vec<String>>> {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let pongs = events.clone();
-        conn.set_pong_handler(move || pongs.lock().unwrap().push("pong".to_owned()));
-        let verdicts = events.clone();
-        conn.probe_verdict(Box::new(move |free| verdicts.lock().unwrap().push(format!("verdict:{free}"))));
-        events
-    }
-
-    fn seen(events: &Mutex<Vec<String>>) -> Vec<String> {
-        events.lock().unwrap().clone()
-    }
-
-    /// A connection with nothing to write and nothing arrived (half-open) is
-    /// free: the verdict says so.
-    #[tokio::test]
-    async fn an_idle_connection_that_got_nothing_is_free_at_its_verdict() {
-        let gate = Gate::default();
-        gate.allow(usize::MAX);
-        let conn = gate.connection().await;
-        let events = verdict_events(&conn);
-        until("the verdict", || !seen(&events).is_empty()).await;
-        assert_eq!(vec!["verdict:true"], seen(&events));
-    }
-
-    /// A connection writing a batch that the socket does not take (a slow
-    /// client), with nothing queued behind it.
-    async fn writing_slowly(gate: &Gate) -> (WsConnection, Arc<Inbox>) {
-        let conn = gate.connection().await;
-        let inbox = Inbox::of(gate, &conn);
-        queue(&conn, "one");
-        until("a write", || gate.wire().writes > 0).await;
-        (conn, inbox)
-    }
-
-    /// Deviation D-195: reading stops while a batch is written, so the verdict
-    /// waits for an iteration with nothing to write, and a pong that came
-    /// during a slow batch is read first: the connection was not free of it.
-    #[tokio::test]
-    async fn deviation_d195_a_pong_during_a_slow_batch_is_read_before_the_verdict() {
-        let gate = Gate::default();
-        let (conn, _inbox) = writing_slowly(&gate).await;
-        let events = verdict_events(&conn);
-        gate.client_sends(10, b"");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(Vec::<String>::new(), seen(&events), "no verdict while a batch is being written");
-
-        gate.allow(usize::MAX);
-        until("the verdict", || seen(&events).iter().any(|e| e.starts_with("verdict"))).await;
-        assert_eq!(vec!["pong", "verdict:false"], seen(&events));
-    }
-
-    /// Deviation D-195: while a message it handed over is being handled, the
-    /// connection reads no further frame: the verdict says it was not free.
-    #[tokio::test]
-    async fn deviation_d195_a_connection_busy_or_with_a_frame_is_not_free_at_its_verdict() {
-        let gate = Gate::default();
-        gate.allow(usize::MAX);
-        let conn = gate.connection().await;
-        let inbox = Inbox::of(&gate, &conn);
-        inbox.busy.store(true, std::sync::atomic::Ordering::SeqCst);
-        gate.client_sends(1, b"slow");
-        until("the message", || !inbox.messages().is_empty()).await;
-        let busy = verdict_events(&conn);
-        until("the verdict", || !seen(&busy).is_empty()).await;
-        assert_eq!(vec!["verdict:false"], seen(&busy));
-    }
-
-    /// Deviation D-195: a message that arrives just before the verdict is
-    /// delivered first, once, and in order with the next one; the connection
-    /// was not free of it.
-    #[tokio::test]
-    async fn deviation_d195_a_message_just_before_the_verdict_is_delivered_and_not_free() {
-        let (a, b) = (Bytes::from_static(b"A"), Bytes::from_static(b"B"));
-        let gate = Gate::default();
-        let (conn, inbox) = writing_slowly(&gate).await;
-        let delivered = || inbox.messages().into_iter().map(|(msg, _)| msg).collect::<Vec<_>>();
-        let (verdicts, seen_then) = (Arc::new(Mutex::new(Vec::new())), inbox.clone());
-        let seen_by_verdict = verdicts.clone();
-        conn.probe_verdict(Box::new(move |free| {
-            let messages = seen_then.messages().into_iter().map(|(msg, _)| msg).collect::<Vec<_>>();
-            seen_by_verdict.lock().unwrap().push((free, messages));
-        }));
-        gate.client_sends(1, &a);
-
-        gate.allow(usize::MAX);
-        until("the verdict", || !verdicts.lock().unwrap().is_empty()).await;
-        assert_eq!(vec![(false, vec![a.clone()])], *verdicts.lock().unwrap());
-        gate.client_sends(1, &b);
-        until("the next message", || delivered().len() >= 2).await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(vec![a, b], delivered(), "each message once, in order");
-    }
-
-    /// Deviation D-195: part of a frame read since the probe's ping was written
-    /// is not "nothing": the connection was not free of it. The frame, once
-    /// whole, is delivered once, in order, and the connection goes on.
-    #[tokio::test]
-    async fn deviation_d195_part_of_a_frame_since_the_ping_is_not_nothing() {
-        let gate = Gate::default();
-        gate.allow(usize::MAX);
-        let conn = gate.connection().await;
-        let inbox = Inbox::of(&gate, &conn);
-        let delivered = || inbox.messages().into_iter().map(|(msg, _)| msg).collect::<Vec<_>>();
-        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = written.clone();
-        conn.write_probe(
-            Duration::from_secs(10),
-            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
-        )
-        .expect("queued");
-        until("the ping", || written.load(std::sync::atomic::Ordering::SeqCst)).await;
-        let frame = client_frame(1, b"hello");
-        let (part, rest) = frame.split_at(4);
-        gate.client_sends_bytes(part);
-        until("the part read", || gate.wire().input.is_empty()).await;
-
-        let events = verdict_events(&conn);
-        until("the verdict", || !seen(&events).is_empty()).await;
-        assert_eq!(vec!["verdict:false"], seen(&events));
-        gate.client_sends_bytes(rest);
-        gate.client_sends(1, b"next");
-        until("the messages", || delivered().len() >= 2).await;
-        assert_eq!(vec![Bytes::from_static(b"hello"), Bytes::from_static(b"next")], delivered());
-        assert!(!conn.is_closed());
-    }
-
-    /// Deviation D-195: a verdict that waited behind a slow write while the
-    /// next probe's ping was written leaves that ping's mark for the next
-    /// verdict, which still finds the part of a frame read since its ping.
-    #[tokio::test]
-    async fn deviation_d195_each_verdict_counts_from_the_last_ping() {
-        let gate = Gate::default();
-        let (conn, _inbox) = writing_slowly(&gate).await;
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let verdict = |name: &'static str| {
-            let events = events.clone();
-            conn.probe_verdict(Box::new(move |free| events.lock().unwrap().push(format!("{name}:{free}"))));
-        };
-        verdict("v1");
-        let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = written.clone();
-        conn.write_probe(
-            Duration::from_secs(10),
-            Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst)),
-        )
-        .expect("queued");
-        gate.allow(usize::MAX);
-        until("the first verdict", || !seen(&events).is_empty()).await;
-        assert!(written.load(std::sync::atomic::Ordering::SeqCst), "the second ping went before it");
-
-        gate.client_sends_bytes(&client_frame(1, b"hello")[..4]);
-        until("the part read", || gate.wire().input.is_empty()).await;
-        verdict("v2");
-        until("the second verdict", || seen(&events).len() == 2).await;
-        assert_eq!(vec!["v1:true", "v2:false"], seen(&events));
-    }
-
     /// A client that sends without pause does not hold its frames back: between two of
     /// its messages a whole batch is written.
     #[tokio::test]
@@ -2519,7 +2168,7 @@ mod tests {
         let counts = Arc::new([const { AtomicUsize::new(0) }; 2]);
         let io = Counted { stream: server.unwrap().0, counts: Arc::clone(&counts) };
         let ws = WebSocketStream::from_raw_socket(GorillaFrames::new(io), Role::Server, None).await;
-        let (conn, io_loop) = connect(ws, String::new(), SocketReads::default());
+        let (conn, io_loop) = connect(ws, String::new());
         let left = refill_queue(&conn, FRAMES);
         tokio::spawn(io_loop);
         let expected = texts(std::iter::repeat_n("frame", FRAMES));

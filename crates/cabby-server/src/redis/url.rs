@@ -249,7 +249,7 @@ pub(crate) fn parse_rueidis_listed(raw: &str, shown: Option<&Shown>) -> Result<P
     let mut opt = ParsedRedisUrl::default();
     let parse_addr = |hostport: &str| -> (String, String) {
         // An address without a port (`replica.example`, `[::1]`) is all host
-        // (rueidis 1.0.80, AnyCable 1.6.22).
+        // (rueidis 1.0.80, AnyCable 1.6.23).
         let (mut host, mut port) = split_host_port(hostport).unwrap_or_else(|| {
             let host = hostport.strip_prefix('[').unwrap_or(hostport);
             (host.strip_suffix(']').unwrap_or(host).to_owned(), String::new())

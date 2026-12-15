@@ -699,7 +699,7 @@ impl Encoder {
 
         if r.kind == common::PRESENCE_TYPE {
             // The event must be an object with a string id and a join or leave
-            // type, as in AnyCable 1.6.22; the texts are Go's `%v (%T)`.
+            // type, as in AnyCable 1.6.23; the texts are Go's `%v (%T)`.
             let Some(event) = r.message.and_then(Value::as_object) else {
                 let message = go_value_or_nil(r.message);
                 return Err(encode_error(format!("failed to encode presence event: {message}")));
@@ -872,7 +872,7 @@ fn go_type_name(v: Option<&Value>) -> &'static str {
 }
 
 /// Upstream `UserPresence`, decoded from the subscription's `channel_data`;
-/// it must have a user id (`null` decodes to an empty one), as in AnyCable 1.6.22.
+/// it must have a user id (`null` decodes to an empty one), as in AnyCable 1.6.23.
 fn decode_user_presence(raw: &str) -> Result<PresenceEvent, ControllerError> {
     const TY: &str = "pusher.UserPresence";
     let decorate = |e: EncodeError| ControllerError::new(format!("failed to unmarshal presence data, cause: {}", e.0));
@@ -980,7 +980,7 @@ impl NodeController for Controller {
         }
 
         // The executor verified the signature of a private or presence channel
-        // (AnyCable 1.6.22).
+        // (AnyCable 1.6.23).
         if requires_authorization(&stream)
             && env.map(|e| e.get_channel_state_field(identifier, VERIFIED_STATE_FIELD)).as_deref() != Some("1")
         {

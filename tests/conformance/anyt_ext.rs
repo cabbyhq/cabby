@@ -172,12 +172,8 @@ pub fn history_on_subscribe(v: Variant) {
 /// broker_tests/restore_test.rb. In the Ruby scenario the `before` block's
 /// `client` is a local variable, so the scenario's `client.close` closes a new
 /// `let(:client)` connection while the original session stays open; the port
-/// keeps that. Cabby restores a session once, after its connection has gone
-/// (D-156): the Rust arm is retired (D-063).
+/// keeps that and restores while the first connection is open.
 pub fn restore_session_by_sid(v: Variant) {
-    if cabby_testkit::backend() == cabby_testkit::Backend::Rust {
-        panic!("retired: D-156: a session is restored once, after its connection has gone");
-    }
     let w = World::start(v);
     let id = identifier(&[("channel", json!(channel("SessionCacheChannel")))]);
     let ext = |o: Options| Options { protocol: "actioncable-v1-ext-json".into(), ..o };

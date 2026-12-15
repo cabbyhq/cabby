@@ -57,7 +57,7 @@ fn server_with(url: &str, key_prefix: &str, channel_prefix: Option<&str>, extra:
 /// stream's identifier and the session ID.
 fn subscriber(sut: &Sut, stream: &str) -> (CableClient, String, String) {
     let (mut client, welcome) = ext::connect(sut, None);
-    let sid = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
+    let sid = welcome["sid"].as_str().expect("sid in the welcome").rsplit_once("--").unwrap().0.to_owned();
     let id = ext::subscribe(&mut client, stream);
     (client, id, sid)
 }

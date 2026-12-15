@@ -293,7 +293,7 @@ impl<S: ?Sized + HubSession> GateShared<S> {
             None => return,
         };
 
-        let exclude = msg.meta.as_ref().map_or("", |m| m.exclude_socket.as_str());
+        let exclude = msg.meta.as_ref().map_or("", |m| m.excluded_sid());
         let whisper = msg.meta.as_ref().is_some_and(|m| m.whisper);
         let shared_template = snapshot.groups.len() > 1;
         let mut template: Option<Reply> = None;
@@ -685,7 +685,7 @@ impl<S: ?Sized + HubSession> HubInner<S> {
     }
 
     /// Upstream `disconnectSessions`' scheduled task: disconnects every session
-    /// registered with `identifier`, as AnyCable 1.6.22 does (1.6.21 disconnected
+    /// registered with `identifier`, as AnyCable 1.6.23 does (1.6.21 disconnected
     /// the first one it found). The sessions are collected under the lock and disconnected after
     /// it is released, each with the same message, so a session may unregister
     /// itself while it disconnects.
@@ -1570,7 +1570,7 @@ mod tests {
     }
 
     /// A remote disconnect closes every session registered with the identifier
-    /// (two of them), as in AnyCable 1.6.22; a session with other identifiers
+    /// (two of them), as in AnyCable 1.6.23; a session with other identifiers
     /// stays connected.
     /// Each session unregisters itself while it disconnects, so the hub's lock is
     /// not held then (the frames arrive within a deadline instead of deadlocking).

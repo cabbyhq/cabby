@@ -32,9 +32,13 @@ pub fn taken_once(a: &dyn Broker, b: &dyn Broker, prefix: &str) {
     assert_eq!((None, Vec::<Vec<u8>>::new()), take_with(b, &s1, true), "taken once");
     assert_eq!((None, Vec::<Vec<u8>>::new()), take_with(a, &s1, true), "taken once, on every broker");
 
+    assert!(!b.move_session(&s1).unwrap());
+    assert_eq!("session moved", a.commit_session(&s1, &TestCacheable("again".into())).unwrap_err().message);
+    assert_eq!("session moved", b.touch_session(&s1).unwrap_err().message);
     a.commit_session(&s2, &TestCacheable("state-2".into())).expect("commit");
     assert_eq!((None, vec![b"state-2".to_vec()]), take_with(b, &s2, false));
     assert_eq!(Some(b"state-2".to_vec()), a.restore_session(&s2).expect("restore"), "refused: kept");
+    assert_eq!(vec![s1.clone()], b.touch_sessions(&[s2.clone(), s1]).unwrap());
     assert_eq!(Some(b"state-2".to_vec()), take_with(a, &s2, true).0, "taken later");
 }
 

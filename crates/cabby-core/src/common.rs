@@ -75,6 +75,31 @@ pub struct StreamMessage {
     pub epoch: String,
 }
 
+impl StreamMessageMetadata {
+    /// Socket exclusions may be copied from a resumable welcome. Keep the
+    /// public ID only, including its last hyphen if it ends with one.
+    pub fn excluded_sid(&self) -> &str {
+        bare_sid(&self.exclude_socket)
+    }
+
+    pub fn strip_restore_token(&mut self) {
+        self.exclude_socket.truncate(self.excluded_sid().len());
+    }
+}
+
+fn bare_sid(value: &str) -> &str {
+    let Some((id, _)) = value.rsplit_once("--") else { return value };
+    id.split_once("--").map_or(id, |(bare, _)| bare)
+}
+
+impl StreamMessage {
+    pub fn strip_restore_token(&mut self) {
+        if let Some(meta) = self.meta.as_mut() {
+            meta.strip_restore_token();
+        }
+    }
+}
+
 /// Result of a connect RPC.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConnectResult {
@@ -397,6 +422,18 @@ impl RemoteCommandMessage {
         Self { command: WHISPER_COMMAND.to_owned(), payload: crate::gojson::to_string(msg) }
     }
 
+    /// Whispers arrive as raw JSON. Normalize their socket exclusion before
+    /// passing the payload on to subscribers. Do not relay malformed whispers.
+    pub fn normalize_whisper(&mut self) -> Result<(), DecodeError> {
+        if self.command == WHISPER_COMMAND {
+            let PubSubMessage::Stream(msg) = json::decode_pub_sub_message(self.payload.as_bytes())? else {
+                return Err(DecodeError("a whisper's payload is not a stream message".into()));
+            };
+            self.payload = crate::gojson::to_string(&msg);
+        }
+        Ok(())
+    }
+
     /// The stream message of a [`WHISPER_COMMAND`], marked as a whisper.
     pub fn to_whisper_message(&self) -> Result<StreamMessage, DecodeError> {
         match pub_sub_message_from_json(self.payload.as_bytes())? {
@@ -549,7 +586,7 @@ impl LogValuer for StreamMessage {
             attrs.push(Attr::new("epoch", LogValue::String(self.epoch.clone())));
         }
         if let Some(meta) = &self.meta {
-            let meta = vec![Attr::new("exclude_socket", LogValue::String(meta.exclude_socket.clone()))];
+            let meta = vec![Attr::new("exclude_socket", LogValue::String(meta.excluded_sid().to_owned()))];
             attrs.push(Attr::new("meta", LogValue::Group(meta)));
         }
         LogValue::Group(attrs)
@@ -627,7 +664,7 @@ impl LogValuer for Reply {
             attrs.push(Attr::new("offset", LogValue::Uint(self.offset)));
         }
         if !self.sid.is_empty() {
-            attrs.push(Attr::new("sid", LogValue::String(self.sid.clone())));
+            attrs.push(Attr::new("sid", LogValue::String(bare_sid(&self.sid).to_owned())));
             attrs.push(Attr::new("restored", LogValue::Bool(self.restored)));
             attrs.push(Attr::new(
                 "restored_ids",
@@ -669,7 +706,15 @@ impl LogValuer for RemoteCommandMessage {
     fn log_value(&self) -> LogValue {
         LogValue::Group(vec![
             Attr::new("command", LogValue::String(self.command.clone())),
-            Attr::new("payload", LogValue::String(self.payload.clone())),
+            Attr::new(
+                "payload",
+                LogValue::String(if self.command == WHISPER_COMMAND {
+                    let mut cmd = self.clone();
+                    if cmd.normalize_whisper().is_ok() { cmd.payload } else { String::new() }
+                } else {
+                    self.payload.clone()
+                }),
+            ),
         ])
     }
 }

@@ -183,6 +183,8 @@ fn logprobe(debug: bool) -> (String, Vec<String>, Vec<u16>) {
 /// presence to remove; Cabby does not (D-140).
 const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 
+const PUBLIC_WHISPERS: &str = "WRN Public streams allow whispering: any client can publish to any stream; do not use it in production with Turbo Streams, or disable whispers via --no_streams_whisper";
+
 /// Go's lines that Cabby writes differently, each with Cabby's: in the public
 /// mode with every origin allowed, the public mode warning says so; the
 /// broadcast endpoint and the API without authorization are announced at
@@ -191,13 +193,26 @@ const NO_PRESENCE_TO_REMOVE: &str = "ERR failed to remove presence ";
 const CABBY_LINES: &[(&str, &[&str])] = &[
     (
         "WRN Server is running in the public mode",
-        &[
-            "WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
-open WebSocket connections too (set allowed_origins to limit them)",
-            // D-231: public streams take whispers by default.
-            "WRN Public streams allow clients to whisper to all subscriptions that take whispers on the stream. \
-Set --no_streams_whisper to turn this off context=config",
-        ],
+        &["WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any site can \
+open WebSocket connections too (set allowed_origins to limit them)"],
+    ),
+    // D-239: session lifecycle lines and the warning for public streams.
+    (
+        "DBG WebSocket session established context=node sid=SID1 request_id=\"\"",
+        &["DBG WebSocket session established sid=SID1"],
+    ),
+    (
+        "DBG WebSocket session established context=node sid=SID2 request_id=\"\"",
+        &["DBG WebSocket session established sid=SID2"],
+    ),
+    (
+        "DBG WebSocket session completed context=node sid=SID1 request_id=\"\"",
+        &["DBG WebSocket session completed sid=SID1"],
+    ),
+    (
+        PUBLIC_WHISPERS,
+        &["WRN Public streams allow clients to whisper to all subscriptions that take whispers on the stream. \
+Set --no_streams_whisper to turn this off context=config"],
     ),
     (
         "INF Accept broadcast requests at http://127.0.0.1:PORT2/_broadcast (no authorization) context=broadcast \
@@ -671,6 +686,7 @@ const LOGPROBE_DEFAULT: &[&str] = &[
     "INF connection authentication is disabled",
     "INF no RPC configured context=rpc impl=null",
     "WRN Server is running in the public mode",
+    PUBLIC_WHISPERS,
     "WRN failed to handle incoming message context=node sid=SID1 data=\"{\\\"command\\\":\\\"bogus\\\",\\\"identifier\\\":\\\"x\\\"}\" error=\"unknown command: bogus\"",
     "WRN failed to handle incoming message context=node sid=SID1 data=\"{\\\"command\\\":\\\"history\\\",\\\"history\\\":{\\\"since\\\":1},\\\"identifier\\\":\\\"{\\\\\\\"channel\\\\\\\":\\\\\\\"$pubsub\\\\\\\",\\\\\\\"stream_name\\\\\\\":\\\\\\\"...(12)\" error=\"history not supported\"",
     "WRN failed to handle incoming message context=node sid=SID1 data=\"{\\\"command\\\":\\\"message\\\",\\\"data\\\":\\\"{}\\\",\\\"identifier\\\":\\\"nope\\\"}\" error=\"unknown subscription nope\"",
@@ -682,8 +698,8 @@ const LOGPROBE_DEBUG: &[&str] = &[
     "DBG Go pools initialized (remote commands: 256)",
     "DBG HTTP server has been already started context=http name=MAIN addr=http://127.0.0.1:PORT1",
     "DBG WebSocket read failed context=node sid=SID1 error=\"invalid character 'h' in literal true (expecting 'r')\"",
-    "DBG WebSocket session completed sid=SID1",
-    "DBG WebSocket session established sid=SID1",
+    "DBG WebSocket session completed context=node sid=SID1 request_id=\"\"",
+    "DBG WebSocket session established context=node sid=SID1 request_id=\"\"",
     "DBG calls rate context=disconnector rate=10ms workers=4",
     "DBG controller authenticate context=node sid=SID1 response.status=success response.transmissions=\"[{\\\"type\\\":\\\"welcome\\\",\\\"sid\\\":\\\"SID1\\\"}]\" response.broadcasts=[] response.identifier=\"{\\\"sid\\\":\\\"SID1\\\"}\" response.disconnect_interest=-1 response.cstate=[] response.istate=[] err=<nil>",
     "DBG controller subscribe context=node sid=SID1 response.status=success response.streams=[public1] response.transmissions=\"[{\\\"type\\\":\\\"confirm_subscription\\\",\\\"identifier\\\":\\\"{\\\\\\\"channel\\\\\\\":\\\\\\\"$pubsub\\\\\\\",\\\\\\\"stream_name\\\\\\\":\\\\\\\"public1\\\\\\\"}\\\"}]\" response.stopped_streams=[] response.stop_all_streams=false response.broadcasts=[] response.disconnect=false response.disconnect_interest=-1 response.cstate=[] response.istate=\"[$p $w]\" err=<nil>",
@@ -723,6 +739,7 @@ const LOGPROBE_DEBUG: &[&str] = &[
     "INF connection authentication is disabled",
     "INF no RPC configured context=rpc impl=null",
     "WRN Server is running in the public mode",
+    PUBLIC_WHISPERS,
     "WRN failed to handle incoming message context=node sid=SID1 data=\"{\\\"command\\\":\\\"bogus\\\",\\\"identifier\\\":\\\"x\\\"}\" error=\"unknown command: bogus\"",
     "WRN failed to handle incoming message context=node sid=SID1 data=\"{\\\"command\\\":\\\"history\\\",\\\"history\\\":{\\\"since\\\":1},\\\"identifier\\\":\\\"{\\\\\\\"channel\\\\\\\":\\\\\\\"$pubsub\\\\\\\",\\\\\\\"stream_name\\\\\\\":\\\\\\\"...(12)\" error=\"history not supported\"",
     "WRN failed to handle incoming message context=node sid=SID1 data=\"{\\\"command\\\":\\\"message\\\",\\\"data\\\":\\\"{}\\\",\\\"identifier\\\":\\\"nope\\\"}\" error=\"unknown subscription nope\"",
@@ -735,9 +752,9 @@ const BROADCASTS_DEBUG: &[&str] = &[
     "DBG Go pools initialized (remote commands: 256)",
     "DBG HTTP server has been already started context=http name=MAIN addr=http://127.0.0.1:PORT1",
     "DBG WebSocket close error context=node sid=SID1",
-    "DBG WebSocket session completed sid=SID1",
-    "DBG WebSocket session established sid=SID1",
-    "DBG WebSocket session established sid=SID2",
+    "DBG WebSocket session completed context=node sid=SID1 request_id=\"\"",
+    "DBG WebSocket session established context=node sid=SID1 request_id=\"\"",
+    "DBG WebSocket session established context=node sid=SID2 request_id=\"\"",
     "DBG calls rate context=disconnector rate=10ms workers=4",
     "DBG cannot disconnect session context=node component=hub identifier=\"{\\\"sid\\\":\\\"nobody\\\"}\" reason=\"not found\"",
     "DBG controller authenticate context=node sid=SID1 response.status=success response.transmissions=\"[{\\\"type\\\":\\\"welcome\\\",\\\"sid\\\":\\\"SID1\\\"}]\" response.broadcasts=[] response.identifier=\"{\\\"sid\\\":\\\"SID1\\\"}\" response.disconnect_interest=-1 response.cstate=[] response.istate=[] err=<nil>",
@@ -802,6 +819,7 @@ const BROADCASTS_DEBUG: &[&str] = &[
     "INF connection authentication is disabled",
     "INF no RPC configured context=rpc impl=null",
     "WRN Server is running in the public mode",
+    PUBLIC_WHISPERS,
     "WRN failed to parse pubsub message context=node data=\"\\\"not a broadcast\\\"\" error=\"json: cannot unmarshal string into Go value of type common.RemoteCommandMessage\"",
     "WRN failed to parse remote disconnect command context=node data.command=disconnect data.payload=\"\\\"garbage\\\"\" error=\"json: cannot unmarshal string into Go value of type common.RemoteDisconnectMessage\"",
 ];

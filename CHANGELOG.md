@@ -30,9 +30,20 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
+- Cabby now supports AnyCable 1.6.23. Resumable connections receive a signed `sid` in the
+  welcome. Restoring it moves the session once. A previous connection still open receives
+  `session_moved` with `reconnect: true` on its next cache write or keepalive.
+- With `--request_id_as_session_id`, Cabby logs a request id containing `--` and generates
+  a separate session id.
 - Generated session ids now use 21 ASCII letters and digits. Cabby accepts 1 to 128 ASCII
   letters, digits or `._:=+/-` in `X-Request-ID` for logging and for the optional
   `--request_id_as_session_id` setting (D-137). Pusher keeps its numeric socket id format.
+
+### Upgrading
+
+Upgrade every node together. Restore requires the full signed `sid`. Clients with an old id
+authenticate through the application on their first reconnect after the upgrade. Store the
+new welcome's `sid` for subsequent reconnects.
 
 ### Fixed
 

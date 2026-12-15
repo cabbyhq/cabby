@@ -113,7 +113,7 @@ impl EncodedMessage {
 impl Serialize for StreamMessageMetadata {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut st = s.serialize_struct("StreamMessageMetadata", 5)?;
-        field(&mut st, !self.exclude_socket.is_empty(), "exclude_socket", &self.exclude_socket)?;
+        field(&mut st, !self.excluded_sid().is_empty(), "exclude_socket", &self.excluded_sid())?;
         field(&mut st, !self.broadcast_type.is_empty(), "broadcast_type", &self.broadcast_type)?;
         field(&mut st, self.transient, "transient", &self.transient)?;
         field(&mut st, self.presence_seq != 0, "presence_seq", &self.presence_seq)?;
@@ -463,7 +463,11 @@ impl GoStruct for StreamMessageMetadata {
 
     fn field<'de, A: MapAccess<'de>>(&mut self, idx: usize, map: &mut A) -> Result<(), A::Error> {
         match idx {
-            0 => scalar(map, &mut self.exclude_socket),
+            0 => {
+                scalar(map, &mut self.exclude_socket)?;
+                self.strip_restore_token();
+                Ok(())
+            }
             1 => scalar(map, &mut self.broadcast_type),
             2 => scalar(map, &mut self.transient),
             3 => scalar(map, &mut self.presence_seq),

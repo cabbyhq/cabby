@@ -13,7 +13,7 @@ use serde_json::json;
 use crate::support::*;
 
 /// A connected client and the socket id of its `pusher:connection_established`
-/// (the server chooses it, D-206; upstream sets it with `x-request-id`).
+/// (the server chooses it, as in features/pusher_protocol.rb).
 fn pusher_client(url: &str) -> Result<(Client, String), StepError> {
     let mut c = wsd(url, Protocol::Base, Connection::default())?;
     let established = c.receive(&established())?;
@@ -68,7 +68,7 @@ fn pusher() {
 
 /// upstream: features/pusher-private.testfile#scenario
 /// note: wait_all barriers become sequential steps
-/// note: Deviation D-206: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)
+/// note: Like features/pusher_protocol.rb, each client signs for the socket id from `pusher:connection_established`.
 #[test]
 fn pusher_private() {
     let sut = launch(
@@ -112,7 +112,7 @@ fn pusher_private() {
 /// upstream: features/pusher-presence.testfile#scenario
 /// note: wait_all barriers become sequential steps; channel users polled once per second, at most 6 times (inherent polling)
 /// note: --pusher_api_port gets a reserved port with the server start, which waits until it listens and is retried on new ports if one is taken (upstream: the fixed port 8087)
-/// note: Deviation D-206: each client signs for the socket id of its `pusher:connection_established` (upstream chooses it with `x-request-id`)
+/// note: Like features/pusher_protocol.rb, each client signs for the socket id from `pusher:connection_established`.
 /// note: Deviation D-205: the channel users request carries the application key as `auth_key`
 /// The two `wait_all` barriers order the clients: the second connects after
 /// the first has joined. The channel users are then polled over the REST API

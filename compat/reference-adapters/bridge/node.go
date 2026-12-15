@@ -2,9 +2,9 @@ package main
 
 // Bridge ops for upstream package `node`. Real Go nodes, sessions, brokers,
 // disconnect queues and subscription states are kept behind integer handles
-// and driven through their exported API, plus two unexported fields that
+// and driven through their exported API, plus unexported fields that
 // upstream's tests (package node) use directly and the bridge reads by
-// reflection: node.hub and session.closeCtx. Objects are wired the way
+// reflection: node.hub, session.closeCtx and the broker on nodes and sessions. Objects are wired the way
 // upstream's test helpers (node/node_mocks_test.go, setupIntegrationNode) wire
 // them, and testify mocks (mocks.Controller, mocks.Broker) are programmed from
 // JSON expectations with canned Run callbacks. The test scaffolding upstream
@@ -166,7 +166,7 @@ type mockExpectation struct {
 
 // Argument types of the mocked methods (after the implicit context of controller calls).
 var brokerArgTypes = map[string][]string{
-	"Subscribe": {"s"}, "Unsubscribe": {"s"}, "RestoreSession": {"s"}, "TouchPresence": {"s"},
+	"Subscribe": {"s"}, "Unsubscribe": {"s"}, "MoveSession": {"s"}, "RestoreSession": {"s"}, "TouchPresence": {"s"},
 	"TouchSession": {"s"}, "DeleteSession": {"s"}, "HistorySince": {"s", "i64"}, "HistoryFrom": {"s", "s", "u64"},
 	"PresenceAdd": {"s", "s", "s", "any"}, "PresenceRemove": {"s", "s"}, "CommitSession": {"s", "opaque"},
 	"HandleBroadcast": {"opaque"},
@@ -329,6 +329,12 @@ func (o *mockObj) brokerReturns(e mockExpectation) ([]interface{}, error) {
 		}
 		var msgs []common.StreamMessage
 		return []interface{}{msgs, r.err()}, json.Unmarshal(r.Value, &msgs)
+	case "MoveSession":
+		var moved bool
+		if err := json.Unmarshal(r.Value, &moved); err != nil {
+			return nil, err
+		}
+		return []interface{}{moved, r.err()}, nil
 	case "RestoreSession":
 		if r.isNull() {
 			return []interface{}{nil, r.err()}, nil
@@ -1007,8 +1013,7 @@ func init() {
 	//
 	// mode "mock" is upstream NewMockSession: BuildSession, executor = node, uid,
 	// Log, identifiers = uid, the options, `go SendMessages()`, no timers.
-	// (session.broker is unexported; it is only used by timers, which mock
-	// sessions never start.) mode "timers" is node.NewSession with pings off,
+	// (Resumable mocks use the timers mode so NewSession sets the broker.) mode "timers" is node.NewSession with pings off,
 	// which also starts the keepalive timers, plus SetIdentifiers(uid).
 	register("node.NewSession", func(raw json.RawMessage) (interface{}, error) {
 		var a struct {
@@ -1059,6 +1064,16 @@ func init() {
 		case "mock":
 			s := node.BuildSession(conn, common.NewSessionEnv(a.URL, a.Headers))
 			node.WithExecutor(o.n)(s)
+			// NewMockSession copies the node's broker without starting timers.
+			src, err := unexportedField[broker.Broker](o.n, "broker")
+			if err != nil {
+				return nil, err
+			}
+			dst, err := unexportedField[broker.Broker](s, "broker")
+			if err != nil {
+				return nil, err
+			}
+			*dst = *src
 			s.SetID(a.UID)
 			s.Log = slog.With("sid", a.UID)
 			s.SetIdentifiers(a.UID)
@@ -1253,6 +1268,16 @@ func init() {
 			mc := mocks.NewMockConnection()
 			s := node.BuildSession(mc, common.NewSessionEnv("/cable-test", &map[string]string{}))
 			node.WithExecutor(o.n)(s)
+			// NewMockSession copies the node's broker without starting timers.
+			src, err := unexportedField[broker.Broker](o.n, "broker")
+			if err != nil {
+				return nil, err
+			}
+			dst, err := unexportedField[broker.Broker](s, "broker")
+			if err != nil {
+				return nil, err
+			}
+			*dst = *src
 			s.SetID("123")
 			s.Log = slog.With("sid", "123")
 			go s.SendMessages()
@@ -1310,6 +1335,16 @@ func init() {
 			mc := mocks.NewMockConnection()
 			s := node.BuildSession(mc, common.NewSessionEnv("/cable-test", &map[string]string{}))
 			node.WithExecutor(o.n)(s)
+			// NewMockSession copies the node's broker without starting timers.
+			src, err := unexportedField[broker.Broker](o.n, "broker")
+			if err != nil {
+				return nil, err
+			}
+			dst, err := unexportedField[broker.Broker](s, "broker")
+			if err != nil {
+				return nil, err
+			}
+			*dst = *src
 			s.SetID(uid)
 			s.Log = slog.With("sid", uid)
 			s.SetIdentifiers(uid)

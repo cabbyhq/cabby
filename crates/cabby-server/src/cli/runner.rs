@@ -1708,9 +1708,7 @@ impl Embedded {
     }
 
     /// The WebSocket endpoint, to mount on the embedding application's server
-    /// (upstream `WebSocketHandler`). That server does not count its sockets'
-    /// reads for Cabby, so a probe of a session there (D-195) sees whole
-    /// frames from the client, not part of one.
+    /// (upstream `WebSocketHandler`).
     pub fn websocket_handler(&self) -> crate::ws::WebsocketHandler {
         default_websocket_handler(self.node.clone(), &self.runner.config)
     }
@@ -2128,7 +2126,7 @@ mod tests {
     }
 
     /// A disconnect rate outside 1 to 1000000000 stops the server at startup, as
-    /// in AnyCable 1.6.22.
+    /// in AnyCable 1.6.23.
     #[test]
     fn a_disconnect_rate_out_of_range_stops_the_server() {
         let c = cli_config(&["cabby", "--disconnect_rate=0"]);
@@ -2699,8 +2697,7 @@ mod tests {
     }
 
     /// The WebSocket endpoint of an embedded node serves on the embedding
-    /// application's own hyper server, which counts no socket reads for
-    /// Cabby (D-195): the handshake succeeds and frames go both ways.
+    /// application's own hyper server. The handshake succeeds and frames go both ways.
     #[test]
     fn the_embedded_websocket_endpoint_serves_on_a_plain_hyper_server() {
         use tungstenite::Message;

@@ -47,8 +47,8 @@ which move as clients come and go.
 | `disconnect_queue_size` | gauge | calls | Disconnect calls waiting in the rate-limited queue |
 | `disconnect_queue_discarded_total` | counter | calls | Disconnect calls dropped because that queue was full |
 
-`reason` is always one of nine values, all present from start-up: `origin`, `max_conn`,
-`auth_failed`, `too_slow`, `no_pong`, `invalid_frame`, `rate_limited`, `server_restart`, `remote`
+`reason` is always one of ten values, all present from start-up: `origin`, `max_conn`,
+`auth_failed`, `too_slow`, `no_pong`, `invalid_frame`, `rate_limited`, `server_restart`, `remote`, `session_moved`
 ([Disconnect metrics](configuration.md#disconnect-metrics)). `max_conn` has no source yet. StatsD
 and the log line name each reason `disconnects_total.<reason>`, with or without `--metrics_tags`.
 

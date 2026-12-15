@@ -1,7 +1,6 @@
 //! The node itself (upstream `node/node.go` and `node/controller.go`) and its
 //! time abstraction.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,11 +27,6 @@ use cabby_core::{log_debug, log_error, log_info, log_warn};
 
 use super::call_context::with_close_context;
 use super::disconnect_queue::{InFlight, context_done};
-use super::probe::{
-    Awaiting, PROBE_ACK_TIMEOUT, PROBE_CHECK_COMMAND, PROBE_CHECK_WINDOW, PROBE_COMMAND, PROBE_HOLDOFF_FLOOR,
-    PROBE_MARGIN, PROBE_POLL, PROBE_REPLY_COMMAND, PROBE_TIMEOUT, PROBE_WAITING_COMMAND, Probe, ProbeAnswer,
-    ProbeChecks, ProbeReply, ProbeRequest, ProbeState, SERVER_COMMANDS, decode,
-};
 use super::revocations::{self, Revocations};
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text, random_below};
 use super::touches::Touches;
@@ -131,20 +125,14 @@ enum Unrestored {
     /// Nothing is cached for it (expired, never cached, or restored already).
     NotFound,
     FetchFailed(String),
-    Undecodable(String),
+    Undecodable,
+    InvalidToken,
     Unrecoverable,
     /// Its identifiers were disconnected remotely since (D-084).
     Revoked,
     /// The broker's revocations could not be read (D-084): the session is
     /// authenticated instead.
     RevocationStore(String),
-    /// It is still connected, to the server run `run` (its entry's `live`),
-    /// with the identifiers `ids`, authenticated at `authenticated_at`.
-    Connected {
-        run: String,
-        ids: String,
-        authenticated_at: Option<i64>,
-    },
     /// It holds a stream the pub/sub no longer carries (D-178, D-194): an
     /// entry an earlier server wrote.
     RefusedStream(String, &'static str),
@@ -160,7 +148,8 @@ impl Unrestored {
             Unrestored::FetchFailed(e) => {
                 log_error!(s.logger(), "failed to fetch session cache", "old_sid" => prev_sid, "error" => e.as_str());
             }
-            Unrestored::Undecodable(e) => log_error!(s.logger(), failed, "old_sid" => prev_sid, "error" => e.as_str()),
+            Unrestored::Undecodable => log_error!(s.logger(), "failed to decode session cache", "old_sid" => prev_sid),
+            Unrestored::InvalidToken => log_debug!(s.logger(), "session restore token mismatch", "old_sid" => prev_sid),
             Unrestored::Unrecoverable => {
                 log_error!(s.logger(), failed, "old_sid" => prev_sid, "error" => NOT_RECOVERABLE);
             }
@@ -170,9 +159,6 @@ impl Unrestored {
             Unrestored::RevocationStore(e) => {
                 log_warn!(s.logger(), "session not restored: failed to read remote disconnects from the broker",
                     "old_sid" => prev_sid, "error" => e.as_str());
-            }
-            Unrestored::Connected { .. } => {
-                log_debug!(s.logger(), "session not restored: still connected", "old_sid" => prev_sid);
             }
             Unrestored::RefusedStream(stream, reason) => {
                 log_debug!(s.logger(), "session not restored: a stream is refused", "old_sid" => prev_sid,
@@ -184,74 +170,6 @@ impl Unrestored {
         }
     }
 }
-
-/// How long a restore waits, before each further try, for a session whose
-/// entry still says it is connected: one disconnecting at that moment writes
-/// its entry again within a broker round trip. 100 ms in all; then, while a
-/// probe of the session is pending (D-195), every [`PROBE_POLL`].
-const RELEASE_WAITS: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(30), Duration::from_millis(60)];
-
-/// A restore's wait for a session found connected ([`Node::await_release`]).
-struct ReleaseWait<'a> {
-    waits: std::slice::Iter<'static, Duration>,
-    /// The probe of the session, once asked for.
-    probing: Option<Probing<'a>>,
-    /// Until when (the node's clock) a probe may release the session.
-    until: Option<Instant>,
-    /// Until when (the node's clock) another server must confirm the probe.
-    ack_until: Option<Instant>,
-    /// The session was seen gone: the release waits started again.
-    gone: bool,
-}
-
-/// How a session found connected is probed (D-195).
-enum Probing<'a> {
-    /// By this server, or (asked through pub/sub) by the server it is
-    /// connected to; this restore is the one that waits for it.
-    Probe { probe: Arc<Probe>, _waiter: ProbeWaiter<'a> },
-    /// It cannot be probed: its transport does not answer pings, or it is no
-    /// longer in the hub (leaving).
-    Not,
-}
-
-/// A probe asked of another server for a restore: the attempt its replies
-/// name, and the probe they settle.
-#[derive(Clone)]
-struct RemoteProbe {
-    attempt: u64,
-    probe: Arc<Probe>,
-}
-
-/// The restore that waits for the probe of a session (one per session):
-/// [`Node::probing`] names it until it ends. When it ends, however it does,
-/// the probe is settled: one not yet settled, the session stays (the probe
-/// can no longer disconnect it), unless restores on other servers asked for
-/// the probe too: it goes on for them ([`Probe::release`]).
-struct ProbeWaiter<'a> {
-    node: &'a Node,
-    sid: String,
-    probe: Arc<Probe>,
-}
-
-impl Drop for ProbeWaiter<'_> {
-    fn drop(&mut self) {
-        // Before another restore here may join the probe: that one awaits it.
-        let mut probing = lock(&self.node.probing);
-        probing.remove(&self.sid);
-        self.probe.leave_here();
-        drop(probing);
-        self.probe.release();
-    }
-}
-
-/// How long after a failed write of a disconnected session's entry (the
-/// write that releases it for a restore) the node writes it again; the
-/// delay doubles after each failure, while the next try falls within the
-/// sessions TTL of the disconnect (the entry has expired by then).
-const RELEASE_RETRY: Duration = Duration::from_secs(1);
-
-/// Characters of [`Node::instance`]: 96 random bits.
-const INSTANCE_LENGTH: usize = 16;
 
 // Process-wide gauges upstream registers alongside the node's (Go runtime stats).
 const METRICS_GOROUTINES: &str = "goroutines_num";
@@ -619,9 +537,6 @@ impl Drained {
 /// `node.Node`).
 pub struct Node {
     id: String,
-    /// Names this run of the server in the cache entries of its connected
-    /// sessions (random, made at start; see [`Node::instance`]).
-    instance: String,
     /// Upstream `n.log`: the runner's logger with `context=node`.
     log: Logger,
     config: Config,
@@ -656,16 +571,6 @@ pub struct Node {
     sessions_ttl_ms: AtomicU64,
     /// Session cache touches waiting for the sender thread.
     touches: Touches,
-    /// The sessions restores wait for a probe of, by session ID (D-195): one
-    /// restore per session waits. With the probe when another server makes
-    /// it: only those take replies, and only the attempt's own.
-    probing: Mutex<HashMap<String, Option<RemoteProbe>>>,
-    /// The last attempt number of a restore that asked another server for a
-    /// probe.
-    probe_attempts: AtomicU64,
-    /// The questions to other servers' restores this server awaits answers
-    /// to before it disconnects a session probed for them.
-    probe_checks: Arc<ProbeChecks>,
     /// The limits of each client connection (D-200).
     limits: Limits,
 }
@@ -708,11 +613,9 @@ impl Node {
         let registered = metrics.is_some();
         let node = Arc::new(Node {
             id,
-            instance: cabby_core::utils::nanoid(INSTANCE_LENGTH),
             log,
             config,
             metrics: metrics.unwrap_or_else(|| Arc::new(NoopMetrics)),
-            probe_checks: Arc::new(ProbeChecks::new(clock.clone())),
             clock,
             hub,
             broker: RwLock::new(Arc::new(UnsetBroker)),
@@ -731,8 +634,6 @@ impl Node {
                 u64::try_from(cabby_core::broker::Config::new().sessions_ttl).unwrap_or(0).saturating_mul(1000),
             ),
             touches: Touches::new(touches_log),
-            probing: Mutex::new(HashMap::new()),
-            probe_attempts: AtomicU64::new(0),
             limits,
         });
 
@@ -1117,7 +1018,8 @@ impl Node {
     /// [`Node::handle_broadcast`] of the JSON of `msg`, without writing and
     /// parsing it: a message with a stream is what that JSON decodes to; one
     /// without goes the JSON way (it is not a stream message).
-    pub fn handle_stream_message(&self, msg: StreamMessage) -> Result<(), NodeError> {
+    pub fn handle_stream_message(&self, mut msg: StreamMessage) -> Result<(), NodeError> {
+        msg.strip_restore_token();
         if msg.stream.is_empty() {
             return self.handle_broadcast(&cabby_core::gojson::to_vec(&msg));
         }
@@ -1161,22 +1063,33 @@ impl Node {
         })
     }
 
-    /// An application broadcast, parsed: `None` when it cannot be (counted
-    /// and logged) or is a command only servers send.
+    fn unknown_broadcast(&self, raw: &[u8], error: &dyn std::fmt::Display) {
+        self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
+        // A malformed message cannot be normalized before logging.
+        if raw.windows(2).any(|v| v == b"--") {
+            log_warn!(self.log, "failed to parse pubsub message");
+        } else {
+            log_warn!(self.log, "failed to parse pubsub message",
+                "data" => compact_value_bytes(raw).log_value(), "error" => error.to_string());
+        }
+    }
+
+    /// Parse and normalize application broadcasts before publishing them.
     fn parse_broadcast(&self, raw: &[u8]) -> Option<PubSubMessage> {
-        let msg = match pub_sub_message_from_json(raw) {
+        let mut msg = match pub_sub_message_from_json(raw) {
             Ok(msg) => msg,
             Err(e) => {
-                self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
-                log_warn!(self.log, "failed to parse pubsub message",
-                    "data" => compact_value_bytes(raw).log_value(), "error" => e.to_string());
+                self.unknown_broadcast(raw, &e);
                 return None;
             }
         };
-        match &msg {
-            PubSubMessage::RemoteCommand(c) if self.refuses_from_application(c) => None,
-            _ => Some(msg),
+        if let PubSubMessage::RemoteCommand(cmd) = &mut msg
+            && cmd.normalize_whisper().is_err()
+        {
+            self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
+            return None;
         }
+        Some(msg)
     }
 
     /// Passes a parsed application broadcast to the broker.
@@ -1210,27 +1123,12 @@ impl Node {
     pub fn handle_pub_sub(&self, raw: &[u8]) {
         match pub_sub_message_from_json(raw) {
             Err(e) => {
-                self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
-                log_warn!(self.log, "failed to parse pubsub message",
-                    "data" => compact_value_bytes(raw).log_value(), "error" => e.to_string());
+                self.unknown_broadcast(raw, &e);
             }
             Ok(PubSubMessage::Stream(m)) => self.broadcast(&m),
             Ok(PubSubMessage::Batch(batch)) => batch.iter().for_each(|m| self.broadcast(m)),
-            Ok(PubSubMessage::RemoteCommand(c)) if self.refuses_from_application(&c) => {}
             Ok(PubSubMessage::RemoteCommand(c)) => self.execute_remote_command(&c),
         }
-    }
-
-    /// Whether `cmd`, a broadcast of the application's, is a command only
-    /// servers send one another ([`SERVER_COMMANDS`]): it is dropped, and
-    /// counted as a broadcast that failed (only).
-    fn refuses_from_application(&self, cmd: &RemoteCommandMessage) -> bool {
-        if !SERVER_COMMANDS.contains(&cmd.command.as_str()) {
-            return false;
-        }
-        self.metrics.counter_increment(METRICS_UNKNOWN_BROADCAST);
-        log_warn!(self.log, "dropped a broadcast command that only servers send", "command" => cmd.log_value());
-        true
     }
 
     /// How long the broker keeps session cache entries (its `sessions_ttl`;
@@ -1244,19 +1142,13 @@ impl Node {
         Duration::from_millis(self.sessions_ttl_ms.load(Ordering::Relaxed))
     }
 
-    /// This run of the server: the cache entry of a session connected to it
-    /// says so, until the session's disconnect writes it again.
-    pub(super) fn instance(&self) -> &str {
-        &self.instance
-    }
-
     pub fn lookup_session(&self, identifiers: &str) -> Option<Arc<Session>> {
         self.hub.find_by_identifier(identifiers)
     }
 
     /// Runs `write` (a commit or touch of the session's cache entry) only for
     /// sessions that the application authenticated, or that were restored
-    /// (D-083; AnyCable 1.6.22 does not write a failure result either). A
+    /// (D-083; AnyCable 1.6.23 does not write a failure result either). A
     /// session authenticated before a remote disconnect of its identifiers
     /// leaves its entry as it is (D-084).
     pub(super) fn write_session_cache(&self, s: &Session, write: impl FnOnce()) {
@@ -1307,7 +1199,7 @@ impl Node {
     /// and may write theirs ([`Node::write_session_cache`]), in one broker
     /// call (the sender thread's batch), and returns what the broker
     /// answered. A session that closed since its touch was queued is
-    /// skipped: its disconnect touches the entry itself, as a keepalive timer
+    /// skipped: its disconnect writes the entry itself, as a keepalive timer
     /// does nothing for a closed session.
     pub(super) fn touch_sessions(&self, sessions: &[Arc<Session>]) -> Result<(), TouchFailures> {
         let (sids, caches): (Vec<String>, Vec<CacheWrite>) = sessions
@@ -1320,30 +1212,46 @@ impl Node {
         }
         let touched = self.broker().touch_sessions(&sids);
         caches.iter().for_each(|cache| self.cache_written(cache));
-        touched
+        let moved = match &touched {
+            Ok(ids) => ids,
+            Err(e) => &e.moved,
+        };
+        if !moved.is_empty() {
+            let moved: std::collections::HashSet<_> = moved.iter().collect();
+            for s in sessions {
+                if moved.contains(&s.get_id()) && s.mark_moved() {
+                    let s = Arc::clone(s);
+                    super::tasks::execute(Box::new(move || s.disconnect_moved()));
+                }
+            }
+        }
+        touched.map(drop)
     }
 
     /// Writes the session's cache entry, unless its disconnect has written
     /// it already ([`Session::cache_entry`]).
     fn commit_session(&self, s: &Arc<Session>) {
         let entry = s.cache_entry();
-        if *entry == EntryState::Held {
-            self.write_entry(s);
+        if *entry == EntryState::Held && self.write_entry(s) {
+            drop(entry);
+            s.disconnect_moved();
         }
     }
 
-    /// Writes the session's cache entry when it may
-    /// ([`Node::write_session_cache`]); false when the broker failed. The
-    /// caller holds [`Session::cache_entry`].
+    /// The caller serializes writes with the cache entry lock. Return true
+    /// only for the first moved reply, so we disconnect after releasing it.
     fn write_entry(&self, s: &Session) -> bool {
-        let mut written = true;
+        let mut moved = false;
         self.write_session_cache(s, || {
             if let Err(e) = self.broker().commit_session(&s.get_id(), s) {
-                log_error!(s.logger(), "failed to persist session in cache", "error" => e.message);
-                written = false;
+                if e.is_session_moved() {
+                    moved = s.mark_moved();
+                } else {
+                    log_error!(s.logger(),"failed to persist session in cache","error"=>e.message);
+                }
             }
         });
-        written
+        moved
     }
 
     /// Restores the session from the broker cache or calls the controller; on
@@ -1401,9 +1309,16 @@ impl Node {
             }
         }
 
-        self.handle_call_reply(s, res.cstate.as_ref(), &res.broadcasts, &res.transmissions);
+        let signed;
+        let transmissions = if authenticated && s.is_resumeable() {
+            signed = res.transmissions.iter().map(|msg| s.sign_welcome(msg)).collect::<Vec<_>>();
+            &signed
+        } else {
+            &res.transmissions
+        };
+        self.handle_call_reply(s, res.cstate.as_ref(), &res.broadcasts, transmissions);
         // A session the application did not authenticate has no Disconnect
-        // interest (in the `auto` mode), as in AnyCable 1.6.22.
+        // interest (in the `auto` mode), as in AnyCable 1.6.23.
         self.mark_disconnectable(s, if authenticated { res.disconnect_interest } else { -1 });
         // Registered with the hub once it has its welcome and its Disconnect
         // interest: a remote disconnect the hub carries out follows the
@@ -1465,7 +1380,19 @@ impl Node {
         if prev_sid.is_empty() {
             return false;
         }
-        let restored = self.restore_from_cache(s, prev_sid);
+        let credentials = prev_sid.rsplit_once("--").filter(|(id, token)| {
+            !token.is_empty()
+                && !id.is_empty()
+                && id.len() <= 128
+                && !id.contains("--")
+                && !id.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '*' | '>'))
+        });
+        let restored = if let Some((id, token)) = credentials {
+            self.restore_from_cache(s, id, token)
+        } else {
+            log_debug!(s.logger(), "invalid session restore credentials");
+            false
+        };
         if restored {
             self.metrics.counter_increment(METRICS_RESTORED_SESSIONS);
         } else if !s.is_closed() {
@@ -1474,19 +1401,11 @@ impl Node {
         restored
     }
 
-    /// The entry of a previous session, when it can be restored now: not
-    /// marked unrecoverable, not of identifiers disconnected remotely since
-    /// (D-084; by the node's own record, the broker's is asked next,
-    /// [`Node::check_broker_revocations`]), holding no stream the pub/sub refuses (D-178, D-194; such an
-    /// entry never can be, so it is checked before the session's connection),
-    /// and not of a session still connected. A session connected to
-    /// this server says so in its entry until its disconnect writes it
-    /// again; with a broker that every server shares, so does a session
-    /// connected to another server (and the entries of a server stopped
-    /// without disconnecting its sessions, until they expire). With a broker
-    /// of the server's own, an entry that names another run of the server is
-    /// from before a restart.
-    fn restorable(&self, broker: &dyn Broker, mut entry: CacheEntryIn) -> Result<CacheEntryIn, Unrestored> {
+    /// Checked inside the compare-and-move callback. No broker calls here.
+    fn restorable(&self, entry: CacheEntryIn, token: &str) -> Result<CacheEntryIn, Unrestored> {
+        if !entry.verify_restore_token(token) {
+            return Err(Unrestored::InvalidToken);
+        }
         if entry.unrecoverable {
             return Err(Unrestored::Unrecoverable);
         }
@@ -1499,23 +1418,17 @@ impl Node {
         {
             return Err(Unrestored::RefusedStream(stream.to_owned(), reason));
         }
-        if let Some(run) = entry.live.take_if(|run| *run == self.instance || broker.shares_history()) {
-            return Err(Unrestored::Connected { run, ids: entry.ids, authenticated_at: entry.authenticated_at });
-        }
         Ok(entry)
     }
 
-    /// Takes the entry of `prev_sid` from the cache when it can be restored
-    /// ([`Node::restorable`]), and returns it with what was stored; one that
-    /// cannot stays as it is (for its session, while that is still
-    /// connected).
-    fn take_restorable(&self, broker: &dyn Broker, prev_sid: &str) -> Result<(CacheEntryIn, Vec<u8>), Unrestored> {
+    /// Re-verify every revision. Only the winner consumes the token.
+    fn take_restorable(&self, broker: &dyn Broker, prev_sid: &str, token: &str) -> Result<CacheEntryIn, Unrestored> {
         let mut verdict = None;
         let taken = broker
             .take_session(prev_sid, &mut |data| {
                 let checked = decode_cache_entry(data)
-                    .map_err(|e| Unrestored::Undecodable(e.0))
-                    .and_then(|entry| self.restorable(broker, entry));
+                    .map_err(|_| Unrestored::Undecodable)
+                    .and_then(|entry| self.restorable(entry, token));
                 let take = checked.is_ok();
                 verdict = Some(checked);
                 take
@@ -1525,37 +1438,20 @@ impl Node {
                 _ => Unrestored::FetchFailed(e.message),
             })?;
         match (taken, verdict) {
-            (Some(data), Some(checked)) => checked.map(|entry| (entry, data)),
+            (Some(_), Some(checked)) => checked,
             (None, Some(Err(refusal))) => Err(refusal),
             // Nothing cached, or taken by another restore meanwhile.
             _ => Err(Unrestored::NotFound),
         }
     }
 
-    /// `taken` (what [`Node::take_restorable`] found), unless the broker's
-    /// revocations refuse it (D-084): the node's own record did not, and the
-    /// broker keeps those of every server, across restarts. Asked before an
-    /// entry taken is restored and before a session found connected is
-    /// probed, so that a refused restore never disconnects a session; asked
-    /// again after a wait (a probe, a promise), for a remote disconnect sent
-    /// meanwhile to another server. A broker that cannot answer refuses: the
-    /// client is authenticated instead. An entry taken stays taken: its
-    /// client gets a new session.
-    fn check_broker_revocations(
-        &self,
-        broker: &dyn Broker,
-        taken: Result<(CacheEntryIn, Vec<u8>), Unrestored>,
-    ) -> Result<(CacheEntryIn, Vec<u8>), Unrestored> {
-        let (ids, authenticated_at) = match &taken {
-            Ok((entry, _)) => (&entry.ids, entry.authenticated_at),
-            Err(Unrestored::Connected { ids, authenticated_at, .. }) => (ids, *authenticated_at),
-            Err(_) => return taken,
-        };
-        // The later of the two times decides: the node's own did not refuse.
-        match broker.revoked_at(ids) {
+    /// Check every server's revocations after consuming the verified entry.
+    /// If the broker cannot answer, authenticate afresh (D-084).
+    fn check_broker_revocations(&self, broker: &dyn Broker, entry: CacheEntryIn) -> Result<CacheEntryIn, Unrestored> {
+        match broker.revoked_at(&entry.ids) {
             Err(e) => Err(Unrestored::RevocationStore(e.message)),
-            Ok(Some(at)) if revocations::covers(at, authenticated_at) => Err(Unrestored::Revoked),
-            Ok(_) => taken,
+            Ok(Some(at)) if revocations::covers(at, entry.authenticated_at) => Err(Unrestored::Revoked),
+            Ok(_) => Ok(entry),
         }
     }
 
@@ -1563,8 +1459,7 @@ impl Node {
     /// whether it did. Decided, and the welcome queued, under its entry's
     /// lock, so that its disconnect comes after a welcome, never instead of
     /// one: after it, the disconnect writes the entry; before it, it finds
-    /// the restore given back (see [`Node::restore_from_cache`]) and the
-    /// session closed, so no welcome follows. Nothing on a frame's way to
+    /// the restore unfinished and the session closed, so no welcome follows. Nothing on a frame's way to
     /// the connection takes that lock again: a disconnect it starts (a slow
     /// client, a failed write) runs on another thread. A welcome its queue
     /// refuses (a client too slow, a connection that failed) is not one: the
@@ -1574,7 +1469,7 @@ impl Node {
         if !s.is_closed()
             && s.send_taken(&Reply {
                 kind: WELCOME_TYPE.to_owned(),
-                sid: s.get_id(),
+                sid: s.signed_sid(),
                 restored: true,
                 restored_ids: s.subscriptions().channels(),
                 ..Default::default()
@@ -1588,324 +1483,23 @@ impl Node {
         false
     }
 
-    /// Gives back what a restore took, for a client that left before it was
-    /// welcomed under its new id: the entry, written again under its
-    /// session id `prev_sid` (an entry of identifiers disconnected remotely
-    /// meanwhile stays taken, D-084), and the `presence` it moved to the new
-    /// id (D-143). The client comes back with the same id.
-    fn put_back(
-        &self,
-        s: &Session,
-        broker: &dyn Broker,
-        prev_sid: &str,
-        cache: CacheWrite,
-        data: Vec<u8>,
-        presence: &[String],
-    ) {
-        log_debug!(s.logger(), "skip restore result: closed");
-        self.write_cache_as(self.writable(cache), || {
-            if let Err(e) = broker.commit_session(prev_sid, &data) {
-                log_error!(s.logger(), "failed to put session back in cache", "old_sid" => prev_sid, "error" => e.message);
-            }
-        });
-        if !presence.is_empty()
-            && let Err(e) = broker.restore_presence(&s.get_id(), prev_sid, presence)
-        {
-            log_debug!(s.logger(), "failed to put presence back", "old_sid" => prev_sid, "error" => e.message);
-        }
-    }
-
-    /// Waits before a restore takes the entry of `sid`, found connected to
-    /// the server run `run`, again; `false` when it does not: the session
-    /// stays connected. Its client may have closed and come back at once,
-    /// before the session's disconnect wrote its entry again
-    /// ([`RELEASE_WAITS`]); or its connection may be gone without the server
-    /// knowing yet (a client that moved to another network): the session is
-    /// probed (D-195), and a session whose client does not answer is
-    /// disconnected, which writes its entry again. The restore tries again
-    /// until the probe's timeout and [`PROBE_MARGIN`] have passed, and ends
-    /// once the session stays (it answered, or the probe could not tell), or
-    /// when the server it is connected to does not confirm the probe within
-    /// [`PROBE_ACK_TIMEOUT`]. Another restore of a session probed for one
-    /// ends at once. Each wait gives the command pool seat up, as a broker
-    /// wait does (D-036).
-    fn await_release<'a>(
-        &'a self,
-        release: &mut ReleaseWait<'a>,
-        broker: &dyn Broker,
-        sid: &str,
-        run: &str,
-        ids: &str,
-    ) -> bool {
-        if release.probing.is_none() {
-            let now = self.clock.now();
-            let Some(probing) = self.probe_connected(broker, sid, run, ids) else { return false };
-            if let Probing::Probe { probe, .. } = &probing {
-                release.until = Some(now + PROBE_TIMEOUT + PROBE_MARGIN);
-                release.ack_until = (probe.state() == ProbeState::Asked).then(|| now + PROBE_ACK_TIMEOUT);
-            }
-            release.probing = Some(probing);
-        }
-        let probe = match &release.probing {
-            Some(Probing::Probe { probe, .. }) => Some(probe.clone()),
-            _ => None,
-        };
-        let now = self.clock.now();
-        let left = |until: Option<Instant>| until.map(|until| until.saturating_duration_since(now));
-        // Stopping settles the probe as the session staying, unless the session
-        // went first or the restore promised another server to wait longer.
-        let give_up = || probe.as_ref().is_none_or(|probe| probe.give_up(now));
-        let state = probe.as_ref().map(|probe| probe.state());
-        // Until when it tries: the probe's time, or longer if it promised so.
-        let until = release.until.max(probe.as_ref().and_then(|probe| probe.held_until()));
-        match state {
-            Some(ProbeState::Stays) => return false,
-            Some(ProbeState::Asked) if left(release.ack_until).is_some_and(|left| left.is_zero()) && give_up() => {
-                return false;
-            }
-            // Its disconnect writes the entry within a broker round trip.
-            Some(ProbeState::Gone) if !release.gone => {
-                release.gone = true;
-                release.waits = RELEASE_WAITS.iter();
-            }
-            _ => {}
-        }
-        let mut pause = match release.waits.next() {
-            Some(pause) => *pause,
-            None => match left(until).filter(|left| !left.is_zero()) {
-                // The last try comes when the probe's time is up.
-                Some(left) => left.min(PROBE_POLL),
-                None if release.gone || give_up() => return false,
-                // The session went as the time ran out.
-                None => {
-                    release.gone = true;
-                    release.waits = RELEASE_WAITS.iter();
-                    *release.waits.next().expect("release waits")
-                }
-            },
-        };
-        // Not past the time to confirm: once it has passed, the restore polls
-        // as when it waits for the entry, never without pause.
-        if probe.as_ref().is_some_and(|probe| probe.state() == ProbeState::Asked)
-            && let Some(left) = left(release.ack_until).filter(|left| !left.is_zero())
-        {
-            pause = pause.min(left);
-        }
-        match (probe, state) {
-            (Some(probe), Some(from)) => {
-                cabby_core::utils::blocking::wait(|| probe.wait_change(from, pause)) != ProbeState::Stays
-            }
-            _ => {
-                cabby_core::utils::blocking::wait(|| std::thread::sleep(pause));
-                true
-            }
-        }
-    }
-
-    /// Waits before a restore that promised another server to wait for the
-    /// disconnect of a session it probed ([`Probe::hold`]) tries again;
-    /// `false` once the promise has run out (or there is none), or the
-    /// session stays.
-    fn await_promise(&self, release: &ReleaseWait<'_>) -> bool {
-        let Some(Probing::Probe { probe, .. }) = &release.probing else { return false };
-        let state = probe.state();
-        let left = probe.held_until().map(|until| until.saturating_duration_since(self.clock.now()));
-        match left.filter(|left| !left.is_zero()) {
-            Some(left) if state != ProbeState::Stays => {
-                cabby_core::utils::blocking::wait(|| probe.wait_change(state, left.min(PROBE_POLL)))
-                    != ProbeState::Stays
-            }
-            _ => false,
-        }
-    }
-
-    /// Probes the session `sid`, found connected to the server run `run`
-    /// (D-195): this server pings it when it is connected here; otherwise
-    /// (a broker that every server shares) the server it is connected to is
-    /// asked to, with a [`PROBE_COMMAND`]. `None` when another restore waits
-    /// for a probe of the session already.
-    fn probe_connected(&self, broker: &dyn Broker, sid: &str, run: &str, ids: &str) -> Option<Probing<'_>> {
-        let mut probing = lock(&self.probing);
-        if probing.contains_key(sid) {
-            return None;
-        }
-        let remote = (run != self.instance).then(|| RemoteProbe {
-            attempt: self.probe_attempts.fetch_add(1, Ordering::Relaxed) + 1,
-            probe: Arc::new(Probe::new(ProbeState::Asked)),
-        });
-        let probe = match &remote {
-            Some(remote) => remote.probe.clone(),
-            None => match self
-                .hub
-                .find_session(ids, sid)
-                .and_then(|s| s.probe(PROBE_TIMEOUT, self.probe_holdoff(), Some(Awaiting::Here)))
-            {
-                Some(probe) => probe,
-                None => return Some(Probing::Not),
-            },
-        };
-        let request = remote.as_ref().map(|remote| ProbeRequest {
-            sid: sid.to_owned(),
-            identifiers: ids.to_owned(),
-            run: run.to_owned(),
-            from: self.instance.clone(),
-            attempt: remote.attempt,
-        });
-        probing.insert(sid.to_owned(), remote);
-        drop(probing);
-        let waiter = ProbeWaiter { node: self, sid: sid.to_owned(), probe: probe.clone() };
-        if let Some(request) = request
-            && let Err(e) = broker.handle_command(&request.command())
-        {
-            log_debug!(self.log, "failed to ask for a session probe", "old_sid" => sid, "error" => e.message);
-            return Some(Probing::Not);
-        }
-        Some(Probing::Probe { probe, _waiter: waiter })
-    }
-
-    /// A [`PROBE_COMMAND`] from another server's restore, for a session
-    /// connected to this run of the server: it is probed (and disconnected if
-    /// its client does not answer), and the asking server told
-    /// [`ProbeAnswer::Pending`] at once, then [`ProbeAnswer::Alive`] if it
-    /// stays. A session that cannot be probed stays; one no longer here is
-    /// leaving, and its entry is written once it has gone.
-    fn probe_for_restore(&self, cmd: &RemoteCommandMessage) {
-        let Some(request) =
-            self.decode_probe_command::<ProbeRequest>(cmd).filter(|request| request.run == self.instance)
-        else {
-            return;
-        };
-        let broker = self.broker();
-        let session = self.hub.find_session(&request.identifiers, &request.sid);
-        // Asked before the session is disconnected for it.
-        let awaiting = Awaiting::Remote(request.clone(), self.probe_checks.clone(), broker.clone());
-        let answer = match session.map(|s| (s.probe(PROBE_TIMEOUT, self.probe_holdoff(), Some(awaiting)), s)) {
-            Some((Some(probe), s)) => {
-                log_debug!(s.logger(), "probing the session for a restore on another server");
-                let (broker, alive) = (broker.clone(), request.reply(ProbeAnswer::Alive));
-                probe.on_settled(Box::new(move |outcome| {
-                    if outcome == ProbeState::Stays {
-                        publish_probe_command(broker, alive);
-                    }
-                }));
-                (probe.state() != ProbeState::Stays).then_some(ProbeAnswer::Pending)
-            }
-            // Connected over a transport that cannot be probed: it stays.
-            Some((None, s)) if s.is_connected() && !s.is_closed() => Some(ProbeAnswer::Alive),
-            // Leaving (or gone): its entry is written once it has gone.
-            Some((None, _)) | None => Some(ProbeAnswer::Pending),
-        };
-        if let Some(answer) = answer {
-            publish_probe_command(broker, request.reply(answer));
-        }
-    }
-
-    /// A [`PROBE_CHECK_COMMAND`] for a restore of this run of the server:
-    /// the session's server is about to disconnect the session. A restore
-    /// still waiting for that attempt promises to wait
-    /// [`PROBE_CHECK_WINDOW`] and [`PROBE_MARGIN`] more, and says so; one
-    /// that has stopped says nothing.
-    fn probe_checked(&self, cmd: &RemoteCommandMessage) {
-        let Some(request) =
-            self.decode_probe_command::<ProbeRequest>(cmd).filter(|request| request.from == self.instance)
-        else {
-            return;
-        };
-        let waiting = lock(&self.probing)
-            .get(&request.sid)
-            .cloned()
-            .flatten()
-            .filter(|remote| remote.attempt == request.attempt)
-            .is_some_and(|remote| remote.probe.hold(self.clock.now() + PROBE_CHECK_WINDOW + PROBE_MARGIN));
-        if waiting {
-            publish_probe_command(self.broker(), request.waiting());
-        }
-    }
-
-    /// A [`PROBE_WAITING_COMMAND`]: a restore on another server answered this
-    /// run of the server's question.
-    fn probe_still_waited(&self, cmd: &RemoteCommandMessage) {
-        if let Some(request) =
-            self.decode_probe_command::<ProbeRequest>(cmd).filter(|request| request.run == self.instance)
-        {
-            self.probe_checks.answered(&request.attempt_key());
-        }
-    }
-
-    /// What a probe command carries.
-    fn decode_probe_command<T: for<'de> serde::Deserialize<'de>>(&self, cmd: &RemoteCommandMessage) -> Option<T> {
-        decode(cmd)
-            .inspect_err(|e| {
-                log_warn!(self.log, "failed to parse a session probe command", "data" => cmd.log_value(), "error" => e.to_string());
-            })
-            .ok()
-    }
-
-    /// How long a session that stayed through a probe is not probed again:
-    /// the sessions TTL, at least [`PROBE_HOLDOFF_FLOOR`].
-    fn probe_holdoff(&self) -> Duration {
-        self.sessions_ttl().max(PROBE_HOLDOFF_FLOOR)
-    }
-
-    /// A [`PROBE_REPLY_COMMAND`] for a restore of this run of the server.
-    fn probe_answered(&self, cmd: &RemoteCommandMessage) {
-        let Some(reply) = self.decode_probe_command::<ProbeReply>(cmd).filter(|reply| reply.to == self.instance) else {
-            return;
-        };
-        // A reply to an earlier attempt for the session (late) is not this one's.
-        let Some(RemoteProbe { probe, .. }) =
-            lock(&self.probing).get(&reply.sid).cloned().flatten().filter(|remote| remote.attempt == reply.attempt)
-        else {
-            return;
-        };
-        match reply.answer {
-            ProbeAnswer::Pending => probe.acknowledge(),
-            ProbeAnswer::Alive => {
-                probe.settle(ProbeState::Stays);
-            }
-        }
-    }
-
-    fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: String) -> bool {
+    fn restore_from_cache(&self, s: &Arc<Session>, prev_sid: &str, token: &str) -> bool {
         let sid = s.get_id();
         let broker = self.broker();
-        let mut release =
-            ReleaseWait { waits: RELEASE_WAITS.iter(), probing: None, until: None, ack_until: None, gone: false };
-        let (entry, data) = loop {
-            let taken = self.take_restorable(broker.as_ref(), &prev_sid);
-            let why = match self.check_broker_revocations(broker.as_ref(), taken) {
-                Ok(entry) => break entry,
-                Err(why) => why,
-            };
-            let again = match &why {
-                _ if s.is_closed() => false,
-                Unrestored::Connected { run, ids, .. } => {
-                    self.await_release(&mut release, broker.as_ref(), &prev_sid, run, ids)
-                }
-                // It promised another server to wait (D-195): it keeps trying
-                // until then, unless the outcome is final.
-                Unrestored::NotFound | Unrestored::FetchFailed(_) | Unrestored::KeptChanging => {
-                    self.await_promise(&release)
-                }
-                _ => false,
-            };
-            if !again {
-                why.log(s, &prev_sid);
+        let entry = match self
+            .take_restorable(broker.as_ref(), prev_sid, token)
+            .and_then(|entry| self.check_broker_revocations(broker.as_ref(), entry))
+        {
+            Ok(entry) => entry,
+            Err(why) => {
+                why.log(s, prev_sid);
                 if matches!(why, Unrestored::RevocationStore(_)) && !s.is_closed() {
                     self.metrics.counter_increment(METRICS_FAILED_RESTORES_REVOCATION_STORE);
                 }
                 return false;
             }
         };
-
-        // What the entry was authenticated with, to give it back.
-        let cache = CacheWrite { identifiers: entry.ids.clone(), authenticated_at: entry.authenticated_at };
-        // Until the session is welcomed, its entry is the one taken here,
-        // given back under the previous id if the session goes before: its
-        // disconnect writes no entry of its own and makes no Disconnect call
-        // (its client comes back with the previous id). A session that a
-        // remote disconnect closes meanwhile makes no Disconnect call either,
-        // and its entry is not given back (D-084).
+        // A move is final, even when the client leaves before its welcome.
         *s.cache_entry() = EntryState::Restoring;
 
         let mut resubscribed = Vec::new();
@@ -1926,12 +1520,12 @@ impl Node {
                     drop(reg);
                     // Not restored: the session holds its own entry.
                     *s.cache_entry() = EntryState::Held;
-                    Unrestored::Revoked.log(s, &prev_sid);
+                    Unrestored::Revoked.log(s, prev_sid);
                     return false;
                 }
                 let authenticated_at = entry.authenticated_at;
                 s.apply_cache_entry(entry);
-                log_debug!(s.logger(), "session restored", "old_sid" => &prev_sid);
+                log_debug!(s.logger(), "session restored", "old_sid" => prev_sid);
                 s.set_connected(true);
                 s.mark_authenticated(authenticated_at);
 
@@ -1960,21 +1554,13 @@ impl Node {
             .collect();
         if !presence.is_empty() {
             let _joining = s.is_pusher().then(|| JoiningPusherSocket::enter(sid.clone()));
-            if let Err(e) = broker.restore_presence(&prev_sid, &sid, &presence) {
-                log_debug!(s.logger(), "failed to restore presence", "old_sid" => &prev_sid, "error" => e.message);
+            if let Err(e) = broker.restore_presence(prev_sid, &sid, &presence) {
+                log_debug!(s.logger(), "failed to restore presence", "old_sid" => prev_sid, "error" => e.message);
             }
         }
 
-        // A client counts as welcomed once its welcome is queued on the
-        // connection, the last point the server knows of: one whose
-        // connection drops after that, before the welcome reaches it, has
-        // used the old id.
         if !self.welcomes(s) {
-            self.put_back(s, broker.as_ref(), &prev_sid, cache, data, &presence);
-            // Registered above, then closed: its reader reads no more, so
-            // nothing else detaches it when its connection failed before it
-            // was registered (a failed write leaves an unregistered session
-            // open). Given back, it makes no Disconnect call.
+            // A failed connection may have closed before registration.
             s.disconnect_from_node();
             return false;
         }
@@ -2585,13 +2171,8 @@ impl Node {
     }
 
     pub fn execute_remote_command(&self, msg: &RemoteCommandMessage) {
-        match msg.command.as_str() {
-            WHISPER_COMMAND => return self.deliver_whisper(msg),
-            PROBE_COMMAND => return self.probe_for_restore(msg),
-            PROBE_REPLY_COMMAND => return self.probe_answered(msg),
-            PROBE_CHECK_COMMAND => return self.probe_checked(msg),
-            PROBE_WAITING_COMMAND => return self.probe_still_waited(msg),
-            _ => {}
+        if msg.command == WHISPER_COMMAND {
+            return self.deliver_whisper(msg);
         }
         self.metrics.counter_increment(METRICS_REMOTE_COMMANDS);
         if msg.command == "disconnect" {
@@ -2648,29 +2229,20 @@ impl Node {
         }
 
         let sid = s.get_id();
-        let given_back = {
-            // The entry's last write: after a commit still on its way to the
-            // broker (it holds the lock), and no later one is made. None for
-            // a restored session that was not welcomed: its restore gives the
-            // entry back under the previous id.
+        let unfinished = {
             let mut entry = s.cache_entry();
             let was = std::mem::replace(&mut *entry, EntryState::Released);
-            if s.non_recoverable() {
-                // Closed by a remote disconnect: the entry must not be restored.
-                let _ = broker.delete_session(&sid);
-            } else if was == EntryState::Held && !self.write_entry(s) {
-                // Written again rather than touched: the entry no longer says
-                // that the session is connected, so it can be restored. A
-                // failed write would leave it saying so until it expires.
-                self.release_later(s, RELEASE_RETRY, self.clock.now() + self.sessions_ttl());
+            if !s.is_moved() {
+                if s.non_recoverable() {
+                    let _ = broker.delete_session(&sid);
+                } else if was == EntryState::Held {
+                    self.write_entry(s);
+                }
             }
             was == EntryState::Restoring
         };
         let _ = broker.touch_presence(&sid);
-
-        // A restore given back makes no Disconnect call: the session's client
-        // was never welcomed under its id, and comes back with the previous one.
-        if given_back || !s.is_disconnectable() {
+        if unfinished || !s.is_disconnectable() {
             return Ok(());
         }
         let at_once = {
@@ -2682,47 +2254,6 @@ impl Node {
         } else {
             // Upstream has no disconnector until `SetDisconnector` (a nil field).
             read(&self.disconnector).map_or(Ok(()), |d| d.enqueue(s.clone()))
-        }
-    }
-
-    /// Writes the entry of `s`, a disconnected session whose write of it
-    /// failed, again in `delay`, unless that is after `until` (the sessions
-    /// TTL after the disconnect). The timer hands the write to the command
-    /// pool, where its broker calls give the seat up (D-036).
-    fn release_later(&self, s: &Arc<Session>, delay: Duration, until: Instant) {
-        if self.clock.now() + delay > until {
-            return;
-        }
-        let (node, s) = (s.node(), s.clone());
-        self.clock.after(
-            delay,
-            Box::new(move || {
-                super::tasks::execute(Box::new(move || {
-                    if let Some(node) = node.upgrade() {
-                        node.release(&s, delay, until);
-                    }
-                }));
-            }),
-        );
-    }
-
-    /// [`Node::release_later`]'s write: only while the entry still says
-    /// that the session is connected (a failed write that did reach the
-    /// broker, its answer lost, left an entry that a restore may have taken
-    /// since); tried again after twice `delay` when the read or the write
-    /// fails.
-    fn release(&self, s: &Arc<Session>, delay: Duration, until: Instant) {
-        let _entry = s.cache_entry();
-        let written = match self.broker().restore_session(&s.get_id()) {
-            Ok(Some(data)) if decode_cache_entry(&data).is_ok_and(|entry| entry.live.is_some()) => self.write_entry(s),
-            Ok(_) => true,
-            Err(e) => {
-                log_error!(s.logger(), "failed to read session from cache", "error" => e.message);
-                false
-            }
-        };
-        if !written {
-            self.release_later(s, delay * 2, until);
         }
     }
 
@@ -2855,7 +2386,7 @@ impl Node {
         let mut dirty = false;
         // The application may list streams in a reply that is not a success (a
         // rejected subscription, a failed action): they are ignored, as in
-        // AnyCable 1.6.22.
+        // AnyCable 1.6.23.
         let streams =
             if reply.status == Status::Success { self.carried_streams(s, &reply.streams) } else { (&[][..]).into() };
 
@@ -2981,7 +2512,13 @@ impl Node {
         if !broadcasts.is_empty() {
             let broker = self.broker();
             for broadcast in broadcasts {
-                let _ = broker.handle_broadcast(broadcast);
+                if broadcast.meta.as_ref().is_some_and(|m| m.excluded_sid() != m.exclude_socket) {
+                    let mut clean = broadcast.clone();
+                    clean.strip_restore_token();
+                    let _ = broker.handle_broadcast(&clean);
+                } else {
+                    let _ = broker.handle_broadcast(broadcast);
+                }
             }
         }
 
@@ -3053,21 +2590,6 @@ fn process_stats() -> (u64, u64) {
             .unwrap_or(0)
     };
     (field("Threads:"), field("VmRSS:") * 1024)
-}
-
-/// Sends `cmd` (a probe command: an answer, a question or its answer) to the
-/// other servers, from the command pool (publishing may wait for room in the
-/// queue; the caller may be a pub/sub or io thread).
-fn publish_probe_command(broker: Arc<dyn Broker>, cmd: RemoteCommandMessage) {
-    super::tasks::execute(Box::new(move || {
-        if let Err(e) = broker.handle_command(&cmd) {
-            crate::metrics::log(
-                cabby_core::logger::Level::Debug,
-                "failed to send a session probe command",
-                &[cabby_core::logger::Attr::new("error", LogValue::String(e.message))],
-            );
-        }
-    }));
 }
 
 /// Upstream `HandleCommand`: dispatches a client command; `pong` only keeps the

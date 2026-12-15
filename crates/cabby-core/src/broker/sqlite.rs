@@ -490,7 +490,7 @@ impl Broker for SqliteBroker {
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
         let data = session.to_cache_entry()?;
         let _order = lock(&self.session_writes);
-        let expires_at_ms = self.memory.commit_session_data(sid, data.clone());
+        let expires_at_ms = self.memory.commit_session_data(sid, data.clone())?;
         self.enqueue(WriteOp::SessionCommit { sid: sid.to_owned(), data, expires_at_ms });
         Ok(())
     }
@@ -510,7 +510,7 @@ impl Broker for SqliteBroker {
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         let _order = lock(&self.session_writes);
-        if let Some(expires_at_ms) = self.memory.touch_session_deadline(sid) {
+        if let Some(expires_at_ms) = self.memory.touch_session_deadline(sid)? {
             self.enqueue(WriteOp::SessionTouch { sid: sid.to_owned(), expires_at_ms });
         }
         Ok(())

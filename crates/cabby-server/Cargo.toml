@@ -29,6 +29,7 @@ mruby = ["cabby-mruby-sys/vendored"]
 cabby-core.workspace = true
 cabby-mruby-sys.workspace = true
 async-nats.workspace = true
+data-encoding.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 md5.workspace = true

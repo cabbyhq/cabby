@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::root;
 
 pub const PATH: &str = "compat/test-map.json";
-pub const COMMIT: &str = "ef995afbfa177e8e0b789cc651c7d11a550ccc70";
-pub const SHORT: &str = "ef995afb";
+pub const COMMIT: &str = "e93f02aa6fea82a6576e317f81be2eaff4a011d4";
+pub const SHORT: &str = "e93f02aa";
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Manifest {

@@ -1,44 +1,38 @@
 //! upstream file: server/request_info_test.go
 
-use cabby_testkit::reference::server::{RequestInfo, fetch_uid};
+use cabby_testkit::reference::server::{RequestInfo, fetch_request_id};
 
 use crate::support::{new_request, set_header};
 
-mod test_fetch_uid {
+mod test_fetch_request_id {
     use super::*;
 
-    /// upstream: server/request_info_test.go#TestFetchUID/Without_request_id
+    /// upstream: server/request_info_test.go#TestFetchRequestID/Without_request_id
     #[test]
     fn without_request_id() {
         let req = new_request("GET", "/");
-        let uid = fetch_uid(&req).unwrap_or_default();
-
-        assert_ne!("", uid);
+        assert_eq!("", fetch_request_id(&req).unwrap());
     }
-
-    /// upstream: server/request_info_test.go#TestFetchUID/With_request_id
+    /// upstream: server/request_info_test.go#TestFetchRequestID/With_request_id
     #[test]
     fn with_request_id() {
-        let mut req = new_request("GET", "/");
-        set_header(&mut req, "x-request-id", "external-request-id");
-
-        let uid = fetch_uid(&req).unwrap_or_default();
-
-        assert_eq!("external-request-id", uid);
+        for val in
+            ["external-request-id", "1700000000.424242", "f058ebd6-02f7-4d3f-942e-904344e8cde5", "Zm9vYmFy/+=", "a:b_c"]
+        {
+            let mut req = new_request("GET", "/");
+            set_header(&mut req, "x-request-id", val);
+            assert_eq!(val, fetch_request_id(&req).unwrap());
+        }
     }
-
-    /// upstream: server/request_info_test.go#TestFetchUID/With_invalid_request_id
+    /// upstream: server/request_info_test.go#TestFetchRequestID/With_invalid_request_id
     #[test]
     fn with_invalid_request_id() {
-        for val in ["a".repeat(129), "with space".into(), "new\tline".into(), "юникод".into()] {
+        for val in
+            [&"a".repeat(129)[..], "with space", "new\tline", "юникод", r#"a","user_id":"1"#, "<script>", "a\\b", "a'b"]
+        {
             let mut req = new_request("GET", "/");
-            set_header(&mut req, "x-request-id", &val);
-
-            let uid = fetch_uid(&req);
-
-            let uid = uid.expect("require.NoError");
-            assert_ne!("", uid);
-            assert_ne!(val, uid);
+            set_header(&mut req, "x-request-id", val);
+            assert_eq!("", fetch_request_id(&req).unwrap());
         }
     }
 }

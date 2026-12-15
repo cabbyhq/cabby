@@ -52,7 +52,7 @@ Every `#[test]` has at least one doc annotation immediately above it:
 
 The path after `#` is the **Go runtime name** as printed by `go test -json`: spaces become `_`
 (e.g. `TestNewCommandMessage/With_connection,_channel_state_and_data`). Look the exact IDs up in
-`compat/test-map.json` (`"id": "ef995afb:<file>#<path>"`; the annotation omits the `ef995afb:`
+`compat/test-map.json` (`"id": "e93f02aa:<file>#<path>"`; the annotation omits the `e93f02aa:`
 prefix, the pinned commit's first 8 hex digits). Table-driven rows have their own runtime IDs there too. `cargo xtask inventory` fails on
 unknown IDs and on tests without annotations.
 

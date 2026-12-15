@@ -456,8 +456,9 @@ enum Lua {
     Claim,
     /// See [`presence::RECORD_LUA`].
     Record,
-    /// See [`TAKE_LUA`].
-    Take,
+    CommitSession,
+    MoveSession,
+    TouchSession,
     /// See [`REVOKE_LUA`].
     Revoke,
 }
@@ -591,18 +592,35 @@ return {1, epoch, low, latest, out, 0}
 "#
 );
 
-/// A session's state taken for a restore. KEYS: the session. ARGV: the
-/// state as read. Deletes the key while it still holds that state and
-/// returns 1; 0 when it holds another one, or none (written or taken
-/// meanwhile). Run again after a lost reply, it finds the key gone: the take
-/// then fails, and the client gets a new session.
-pub const TAKE_LUA: &str = r#"
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-  redis.call('DEL', KEYS[1])
-  return 1
-end
+/// Each script operates on one session key, including in Redis Cluster.
+/// The marker cannot be a JSON session. Commit and touch return 1 for moved.
+pub const COMMIT_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == '~moved~' then return 1 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 return 0
 "#;
+
+pub const MOVE_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], '~moved~', 'EX', ARGV[2])
+return 1
+"#;
+
+pub const TOUCH_LUA: &str = r#"
+local value = redis.call('GET', KEYS[1])
+if not value then return 0 end
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+if value == '~moved~' then return 1 end
+return 0
+"#;
+
+fn session_reply(value: &Value) -> Result<(), BrokerError> {
+    match int(value) {
+        Some(0) => Ok(()),
+        Some(1) => Err(BrokerError::session_moved()),
+        _ => Err(unexpected("session", value)),
+    }
+}
 
 /// A remote disconnect kept (D-084). KEYS: the identifiers' revocation.
 /// ARGV: its time (unix microseconds), the revocation TTL (seconds). Keeps
@@ -619,7 +637,7 @@ return 1
 "#;
 
 impl Lua {
-    const ALL: [Lua; 13] = [
+    const ALL: [Lua; 15] = [
         Lua::Add,
         Lua::Read,
         Lua::Join,
@@ -631,7 +649,9 @@ impl Lua {
         Lua::Index,
         Lua::Claim,
         Lua::Record,
-        Lua::Take,
+        Lua::CommitSession,
+        Lua::MoveSession,
+        Lua::TouchSession,
         Lua::Revoke,
     ];
 
@@ -648,7 +668,9 @@ impl Lua {
             Lua::Index => presence::INDEX_LUA,
             Lua::Claim => presence::CLAIM_LUA,
             Lua::Record => presence::RECORD_LUA,
-            Lua::Take => TAKE_LUA,
+            Lua::CommitSession => COMMIT_LUA,
+            Lua::MoveSession => MOVE_LUA,
+            Lua::TouchSession => TOUCH_LUA,
             Lua::Revoke => REVOKE_LUA,
         }
     }
@@ -1851,9 +1873,14 @@ impl RedisBroker {
         StreamMessage { stream: stream.to_owned(), data: item.data, offset: item.offset, epoch: item.epoch, meta: None }
     }
 
-    /// `EXPIRE` of a session's entry ([`Broker::touch_session`]).
+    fn session_eval(&self, sid: &str, lua: Lua, data: Option<Vec<u8>>) -> Call {
+        let mut args: Vec<_> = data.into_iter().collect();
+        args.push(ttl_secs(self.conf.sessions_ttl).to_string().into_bytes());
+        Call::Eval { lua, keys: vec![self.inner.keys.session(sid)], args }
+    }
+
     fn touch_call(&self, sid: &str) -> Call {
-        self.session_call("EXPIRE", sid).arg(ttl_secs(self.conf.sessions_ttl)).into()
+        self.session_eval(sid, Lua::TouchSession, None)
     }
 
     /// The command `name` on a session's entry.
@@ -2020,8 +2047,14 @@ impl Broker for RedisBroker {
 
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
         let data = session.to_cache_entry().map_err(|e| err(format!("failed to serialize session, cause: {e}")))?;
-        let c = self.session_call("SET", sid).arg(data).arg("EX").arg(ttl_secs(self.conf.sessions_ttl));
-        self.inner.op(|| "failed to save session to Redis".to_owned(), vec![c.into()], Mode::RETRY, |_| Ok(()))
+        let call = self.session_eval(sid, Lua::CommitSession, Some(data));
+        let reply = self.inner.op(
+            || "failed to save session to Redis".to_owned(),
+            vec![call],
+            Mode::RETRY,
+            |v| Ok(v[0].clone()),
+        )?;
+        session_reply(&reply)
     }
 
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
@@ -2032,19 +2065,20 @@ impl Broker for RedisBroker {
             Mode::RETRY,
             |v| match &v[0] {
                 Value::Nil => Ok(None),
-                other => bytes(other).map(|b| Some(b.to_vec())).ok_or_else(|| unexpected("session", other)),
+                other => bytes(other)
+                    .map(|b| (b != cabby_core::broker::MOVED_SESSION).then(|| b.to_vec()))
+                    .ok_or_else(|| unexpected("session", other)),
             },
         )
     }
 
-    /// A `GET`, then [`TAKE_LUA`] with what it read.
+    /// A `GET`, then [`MOVE_LUA`] with what it read.
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         take_by_compare(
             take,
             || Ok(self.restore_session(sid)?.map(|data| (data, ()))),
             |data, ()| {
-                let call =
-                    Call::Eval { lua: Lua::Take, keys: vec![self.inner.keys.session(sid)], args: vec![data.to_vec()] };
+                let call = self.session_eval(sid, Lua::MoveSession, Some(data.to_vec()));
                 let what = || "failed to take session from Redis".to_owned();
                 self.inner.op(what, vec![call], Mode::RETRY, |v| {
                     int(&v[0]).map(|n| n == 1).ok_or_else(|| unexpected("session take", &v[0]))
@@ -2054,26 +2088,23 @@ impl Broker for RedisBroker {
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
-        self.inner.op(
-            || "failed to touch session in Redis".to_owned(),
-            vec![self.touch_call(sid)],
-            Mode::RETRY,
-            |_| Ok(()),
-        )
+        self.touch_sessions(&[sid.to_owned()])
+            .map_err(|e| e.first)
+            .and_then(|moved| if moved.is_empty() { Ok(()) } else { Err(BrokerError::session_moved()) })
     }
 
-    /// One operation: the `EXPIRE`s pipelined (on a cluster, sent at once).
-    /// Redis runs each of them (one without a key does nothing); a failed
-    /// operation counts every session as not touched.
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
+    /// Pipeline one conditional refresh per key, retaining each reply.
+    fn touch_sessions(&self, sids: &[String]) -> Result<Vec<String>, TouchFailures> {
         if sids.is_empty() {
-            return Ok(());
+            return Ok(vec![]);
         }
         let calls = sids.iter().map(|sid| self.touch_call(sid)).collect();
         let mode = Mode { idempotent: true, parallel: true };
-        self.inner
-            .op(|| format!("failed to touch {} sessions in Redis", sids.len()), calls, mode, |_| Ok(()))
-            .map_err(|e| TouchFailures::all(sids.len(), e))
+        let results = self
+            .inner
+            .op_each(|| format!("failed to touch {} sessions in Redis", sids.len()), calls, mode)
+            .map_err(|e| TouchFailures::all(sids.len(), e))?;
+        TouchFailures::of(sids, results.into_iter().map(|r| r.and_then(|v| session_reply(&v))))
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
@@ -2735,7 +2766,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
         let e = cluster.broker.touch_sessions(&[healthy.clone(), sid.clone()]).unwrap_err().first;
         assert!(e.message.ends_with("cause: operation timed out after 1s"), "{e}");
-        let touch = format!("EXPIRE {}", inner.keys.session(&healthy));
+        let touch = format!("EVALSHA 0123456789abcdef0123456789abcdef01234567 1 {}", inner.keys.session(&healthy));
         assert_eq!(1, cluster.masters[0].count(&touch), "the batch's call on the healthy master ran");
         cluster.succeeds(&healthy);
         cluster.times_out(&other);

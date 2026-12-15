@@ -1,7 +1,7 @@
 {
   "upstream": "https://github.com/anycable/anycable",
-  "commit": "ef995afbfa177e8e0b789cc651c7d11a550ccc70",
-  "generated_on": "2026-11-28",
+  "commit": "e93f02aa6fea82a6576e317f81be2eaff4a011d4",
+  "generated_on": "2026-12-15",
   "status": "file_inventory_only",
   "note": "Case enumeration and test execution have not been performed. External AnyT cases and Go Benchmark/Example/Fuzz functions must be inventoried separately. Case-level mapping and statuses now live in test-map.json; file status here is a coarse summary.",
   "files": [
@@ -67,13 +67,13 @@
     },
     {
       "path": "broker/memory_test.go",
-      "blob_sha": "7613efb19f9b818b9ca475660d7f438340a8623d",
+      "blob_sha": "534c556326dca4e8d58e6349be42d7e928a33d94",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
     {
       "path": "broker/nats_test.go",
-      "blob_sha": "757ca975487a325f81f2b7b81e8e817174ab27ea",
+      "blob_sha": "6ebf94f098c3c68c6c3f1a785d7390376d2d4c5b",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -97,7 +97,7 @@
     },
     {
       "path": "cli/session_options_test.go",
-      "blob_sha": "c6adde69df38aaf2aa40dbd9940ce92e2f93074f",
+      "blob_sha": "e9d738162bc99d2abd660b968d68c233b066d16a",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -157,7 +157,7 @@
     },
     {
       "path": "ds/integration_test.go",
-      "blob_sha": "c0bd2ddcd86c1ca0f59828f019b83618c08f48d0",
+      "blob_sha": "905d0e86c2af9b8da1151dd9282a2a4ab85c09e3",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -343,7 +343,7 @@
     },
     {
       "path": "features/mruby_printers.testfile",
-      "blob_sha": "e006c9290fb5f79d283264dd23eae9dff1eec686",
+      "blob_sha": "c938c39b842d3b8bf4a5444ea38d44dd4ee827db",
       "status": "unreviewed",
       "kind": "feature"
     },
@@ -361,13 +361,13 @@
     },
     {
       "path": "features/pusher-presence.testfile",
-      "blob_sha": "608894bda513286e44c045b55952f2f060a31f3f",
+      "blob_sha": "836d18a2b646cd23e185acd0bdc67023678a573a",
       "status": "unreviewed",
       "kind": "feature"
     },
     {
       "path": "features/pusher-private.testfile",
-      "blob_sha": "6ed76b8352a014278507728cc576c3824ce7bc58",
+      "blob_sha": "477ae95a6bcf1893385f1ae407d2c0120f5c54b4",
       "status": "unreviewed",
       "kind": "feature"
     },
@@ -415,7 +415,7 @@
     },
     {
       "path": "hub/hub_test.go",
-      "blob_sha": "a3232cbaddfd5211a5d784304409cbbba544e201",
+      "blob_sha": "7b299e45c8efe64857c882bfc5f01418e5fc11b7",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -493,7 +493,7 @@
     },
     {
       "path": "node/broker_integration_test.go",
-      "blob_sha": "a0c2910431f1ad7d8063845751a34ea00bd08cda",
+      "blob_sha": "3725e97cab5c01a56f51d18cdb7438adda6cfe9e",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -517,13 +517,13 @@
     },
     {
       "path": "node/node_test.go",
-      "blob_sha": "8cc75914afadcb1a8216f509f3be8d651dc90b83",
+      "blob_sha": "a36e2ba1abba5ec0b5abbc7809ed095a128547b1",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
     {
       "path": "node/session_test.go",
-      "blob_sha": "8dbc7185a42b93191fae38f9d2a429538bf704da",
+      "blob_sha": "f990ee788f82aa5200166c6c3eebace70a8eed10",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -589,7 +589,7 @@
     },
     {
       "path": "pusher/verifier_test.go",
-      "blob_sha": "902122b00d3e736a7008791d241426323ec7f0b6",
+      "blob_sha": "086fdaa919458e08fb0f312b3560f6e14e67908e",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -631,7 +631,7 @@
     },
     {
       "path": "rpc/rpc_test.go",
-      "blob_sha": "4d7bdb72b374058bbfce03da9e327c530728de44",
+      "blob_sha": "dbe426c056adcc7d90cd31561db500890fc292f5",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -655,7 +655,7 @@
     },
     {
       "path": "server/request_info_test.go",
-      "blob_sha": "845e80457bc90e56a092377b119119777d1204ab",
+      "blob_sha": "09f0628fb3fd4fb83f85b8df865afa0cf5c9ae3a",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
@@ -685,19 +685,19 @@
     },
     {
       "path": "sse/handler_test.go",
-      "blob_sha": "2c43c466d9e3a46f7160961fd7daf1d567c4a66e",
+      "blob_sha": "d8e69d6f638b0a73cd76ae691e92edb37cfa39eb",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
     {
       "path": "streams/config_test.go",
-      "blob_sha": "e99a4dfc2ceed006057f4339fff3d885e6652694",
+      "blob_sha": "a067c9844a432e9c20587f3f2bde76222360bf7b",
       "status": "unreviewed",
       "kind": "server_go_test"
     },
     {
       "path": "streams/controller_test.go",
-      "blob_sha": "aea4948d41802f50640933154c66c6f0fb72eaf2",
+      "blob_sha": "6ea57fe1f9a3cdcea1ca37b8233808b21d701956",
       "status": "unreviewed",
       "kind": "server_go_test"
     },

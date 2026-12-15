@@ -589,8 +589,9 @@ impl Controller for MockController {
         Ok(())
     }
 
-    fn authenticate(&self, sid: &str, _env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
-        self.calls.lock().unwrap().push(vec!["Authenticate".into(), sid.into()]);
+    fn authenticate(&self, _: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+        let sid = &cabby_server::server::query_param(&env.unwrap().url, "tid");
+        self.calls.lock().unwrap().push(vec!["Authenticate".into(), sid.to_owned()]);
         let found = self.authenticate.lock().unwrap().iter().find(|(s, _)| s == sid).map(|(_, r)| r.clone());
         match found {
             Some(res) => Outcome { result: Some(res), error: None },
@@ -598,8 +599,9 @@ impl Controller for MockController {
         }
     }
 
-    fn subscribe(&self, sid: &str, _env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
-        self.calls.lock().unwrap().push(vec!["Subscribe".into(), sid.into(), ids.into(), channel.into()]);
+    fn subscribe(&self, _: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
+        let sid = &cabby_server::server::query_param(&env.unwrap().url, "tid");
+        self.calls.lock().unwrap().push(vec!["Subscribe".into(), sid.to_owned(), ids.into(), channel.into()]);
         let key = (sid.to_owned(), ids.to_owned(), channel.to_owned());
         let found = self.subscribe.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, r)| r.clone());
         match found {
@@ -761,10 +763,7 @@ pub fn sse_handler(node: &Node, conf: &rs::Config) -> Handler {
     match &node.rust {
         Some(n) => {
             let extractor: rs::SharedHeadersExtractor = Arc::new(DefaultHeadersExtractor::default());
-            // The translated upstream tests key the controller by session id:
-            // Cabby's handler runs with `request_id_as_session_id` (D-137).
-            let conf = rs::Config { request_id_as_session_id: true, ..conf.clone() };
-            let h = rs::sse_handler(n.clone(), None, shutdown.clone(), Some(extractor), &conf);
+            let h = rs::sse_handler(n.clone(), None, shutdown.clone(), Some(extractor), conf);
             Handler { rust: Some(Arc::new(h)), shutdown, go: None }
         }
         None => {

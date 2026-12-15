@@ -32,21 +32,17 @@ fn start(fake: &FakeRpc, extra: &[&str], env: &[(&str, &str)]) -> Sut {
     Sut::try_start(&args, env).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// Asserts that `sid` is a generated session id (21 URL-safe characters).
+/// Asserts that `sid` is a generated session id (21 ASCII letters and digits).
 fn assert_generated(sid: &str, request_id: &str) {
     assert_ne!(request_id, sid);
     assert_eq!(21, sid.len(), "{sid}");
-    if cabby() {
-        assert!(sid.bytes().all(|b| b.is_ascii_alphanumeric()), "{sid}");
-    } else {
-        assert!(sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'), "{sid}");
-    }
+    assert!(sid.bytes().all(|b| b.is_ascii_alphanumeric()), "{sid}");
 }
 
 /// Asserts the session id the server picks for a request with
 /// `X-Request-ID: <request_id>` (D-137).
 fn assert_session_id(sid: &str, request_id: &str, opt_out: bool) {
-    if cabby() && !opt_out {
+    if !cabby() || !opt_out {
         assert_generated(sid, request_id);
     } else {
         assert_eq!(request_id, sid);
@@ -96,19 +92,19 @@ fn log_lines_of(sut: &Sut, sid: &str, marker: &str) -> Vec<String> {
 fn assert_request_id_logged(sut: &Sut, sid: &str, marker: &str, request_id: &str, logged: bool) {
     let lines = log_lines_of(sut, sid, marker);
     let attr = format!("request_id={request_id}");
-    if cabby() && logged {
+    if logged {
         let line = lines.iter().find(|l| l.contains(marker)).expect("marker line");
         assert!(line.contains(&attr), "{line}");
     } else {
-        assert!(lines.iter().all(|l| !l.contains("request_id=")), "{lines:#?}");
+        assert!(lines.iter().all(|l| !l.contains(&attr)), "{lines:#?}");
     }
     let out = sut.process.output();
-    assert_eq!(cabby() && logged, out.contains(&attr), "{out}");
+    assert_eq!(logged, out.contains(&attr), "{out}");
 }
 
-/// regression-for: server/request_info_test.go#TestFetchUID/With_request_id
+/// regression-for: server/request_info_test.go#TestFetchRequestID/With_request_id
 /// note: Deviation D-137: a WebSocket connection with a valid `X-Request-ID` gets a session id the server generates (21 characters) on Cabby. The application's Connect call carries that id (`sid` metadata), and welcomes the client with it.
-/// note: Cabby's debug lines of the session (`WebSocket session established`) name the header as `request_id=` next to `sid=`; Go's have no `request_id`.
+/// note: Cabby's debug lines of the session (`WebSocket session established`) name the header as `request_id=` next to `sid=`.
 #[test]
 fn deviation_d137_websocket_session_id_is_chosen_by_the_server() {
     let fake = session_app();
@@ -121,7 +117,7 @@ fn deviation_d137_websocket_session_id_is_chosen_by_the_server() {
     assert_request_id_logged(&sut, &sid, "WebSocket session established", "req-d137-ws", true);
 }
 
-/// regression-for: server/request_info_test.go#TestFetchUID/With_request_id
+/// regression-for: server/request_info_test.go#TestFetchRequestID/With_request_id
 /// note: Deviation D-137: with `CABBY_REQUEST_ID_AS_SESSION_ID=true`, a valid `X-Request-ID` is the session id on Cabby; no `request_id=` is logged, since it is the `sid`.
 #[test]
 fn deviation_d137_request_id_as_session_id_keeps_the_header_as_the_session_id() {
@@ -129,11 +125,11 @@ fn deviation_d137_request_id_as_session_id_keeps_the_header_as_the_session_id() 
     let sut = start(&fake, &[], &[REQUEST_ID_AS_SESSION_ID]);
     let sid = websocket_sid(&sut, &[("X-Request-ID", "req-d137-opt-out")]);
     assert_session_id(&sid, "req-d137-opt-out", true);
-    assert_request_id_logged(&sut, &sid, "WebSocket session established", "req-d137-opt-out", false);
+    assert_request_id_logged(&sut, &sid, "WebSocket session established", "req-d137-opt-out", !cabby());
 }
 
-/// regression-for: server/request_info_test.go#TestFetchUID/With_invalid_request_id
-/// regression-for: server/request_info_test.go#TestFetchUID/Without_request_id
+/// regression-for: server/request_info_test.go#TestFetchRequestID/With_invalid_request_id
+/// regression-for: server/request_info_test.go#TestFetchRequestID/Without_request_id
 /// note: Deviation D-137: an `X-Request-ID` over 128 bytes is not the session id and is not logged, on Cabby with or without the opt-out; without the header the session id is generated.
 #[test]
 fn deviation_d137_an_invalid_or_missing_request_id_is_not_used() {
@@ -167,7 +163,7 @@ fn deviation_d137_sse_session_id_is_chosen_by_the_server() {
         let welcome: Value = serde_json::from_str(data).expect("welcome JSON");
         let sid = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
         assert_session_id(&sid, "req-d137-sse", opt_out);
-        assert_request_id_logged(&sut, &sid, "session established", "req-d137-sse", !opt_out);
+        assert_request_id_logged(&sut, &sid, "session established", "req-d137-sse", !cabby() || !opt_out);
     }
 }
 
@@ -187,7 +183,7 @@ fn deviation_d137_durable_streams_session_id_is_chosen_by_the_server() {
         assert_eq!(1, calls.len());
         let sid = calls[0].meta("sid").or_else(|| calls[0].meta("x-anycable-meta-sid")).expect("sid").to_owned();
         assert_session_id(&sid, "req-d137-ds", opt_out);
-        assert_request_id_logged(&sut, &sid, "session established", "req-d137-ds", !opt_out);
+        assert_request_id_logged(&sut, &sid, "session established", "req-d137-ds", !cabby() || !opt_out);
     }
 }
 
@@ -212,16 +208,12 @@ fn deviation_d137_pusher_socket_id_is_chosen_by_the_server() {
         assert_eq!("pusher:connection_established", established["event"], "{established}");
         let data: Value = serde_json::from_str(established["data"].as_str().expect("data")).expect("data JSON");
         let socket_id = data["socket_id"].as_str().expect("socket_id").to_owned();
-        if cabby() {
-            assert_request_id_logged(&sut, &socket_id, "WebSocket session established", "1234.5678", true);
-            drop(ws);
-            assert_request_id_logged(&sut, &socket_id, "WebSocket session completed", "1234.5678", true);
-            assert_ne!("1234.5678", socket_id);
-            let (a, b) = socket_id.split_once('.').expect("<digits>.<digits>");
-            assert!([a, b].iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())), "{socket_id}");
-        } else {
-            assert_eq!("1234.5678", socket_id);
-        }
+        assert_request_id_logged(&sut, &socket_id, "WebSocket session established", "1234.5678", true);
+        drop(ws);
+        assert_request_id_logged(&sut, &socket_id, "WebSocket session completed", "1234.5678", true);
+        assert_ne!("1234.5678", socket_id);
+        let (a, b) = socket_id.split_once('.').expect("<digits>.<digits>");
+        assert!([a, b].iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())), "{socket_id}");
     }
 }
 
@@ -254,7 +246,7 @@ fn deviation_d137_a_session_with_a_generated_id_restores() {
     let ext = "actioncable-v1-ext-json";
     let (client, welcome) = connect(&sut, ext, &[("X-Request-ID", "req-d137-first")]);
     let first = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
-    assert_session_id(&first, "req-d137-first", false);
+    assert_session_id(first.rsplit_once("--").unwrap().0, "req-d137-first", false);
     client.close(true);
     let connects = fake.call_count(Method::Connect);
 
@@ -263,7 +255,7 @@ fn deviation_d137_a_session_with_a_generated_id_restores() {
     assert_eq!(Some(true), welcome["restored"].as_bool(), "the session is restored: {welcome}");
     assert_eq!(connects, fake.call_count(Method::Connect), "restoring the session called the application");
     let second = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
-    assert_session_id(&second, "req-d137-second", false);
+    assert_session_id(second.rsplit_once("--").unwrap().0, "req-d137-second", false);
     assert_ne!(first, second);
 
     if cabby() {
@@ -271,5 +263,62 @@ fn deviation_d137_a_session_with_a_generated_id_restores() {
         let (_new, welcome) = connect(&sut, ext, &[("X-AnyCable-Restore-Sid", "req-d137-second")]);
         assert_eq!(None, welcome["restored"].as_bool(), "the request id is not a session id: {welcome}");
         assert_eq!([Some(1), Some(1)], restore_counters(&sut, [Some(1), Some(1)]));
+    }
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionWithToken
+/// regression-for: hub/hub_test.go#TestBroadcastMessage/Broadcast_with_exclude_socket
+/// note: D-238. Debug logs and RPC requests use bare session IDs. Cabby's log and RPC filtering are not observable on Go.
+#[test]
+fn restore_tokens_stay_out_of_logs() {
+    if !cabby() {
+        unimplemented!("not_observable: Cabby's restore credential filtering");
+    }
+    let fake = session_app();
+    let sut = start(&fake, &["--broker=memory", "--headers=x-anycable-restore-sid,x-cabby-restore-sid"], &[]);
+    let protocol = "actioncable-v1-ext-json";
+    let (mut client, welcome) = connect(&sut, protocol, &[("X-Request-ID", "foo--bar")]);
+    let signed = welcome["sid"].as_str().unwrap();
+    let (bare, token) = signed.rsplit_once("--").unwrap();
+    assert_generated(bare, "foo--bar");
+    cabby_testkit::sqlite_broker::subscribe(&mut client, "exclude");
+    let msg = serde_json::json!({"stream":"exclude","data":"1","meta":{"exclude_socket":signed}});
+    let batch = serde_json::json!([msg]);
+    let whisper = serde_json::json!({"command":"whisper","payload":msg});
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], sut.broadcast_port));
+    for body in [msg, batch, whisper] {
+        let response = raw_http::request(
+            addr,
+            "POST",
+            "/_broadcast",
+            &[("Content-Type", "application/json")],
+            Some(body.to_string().as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(201, response.status);
+    }
+    let (restored, welcome) = connect(&sut, protocol, &[("X-AnyCable-Restore-Sid", signed)]);
+    assert_eq!(true, welcome["restored"]);
+    let (new_sid, new_token) = welcome["sid"].as_str().unwrap().rsplit_once("--").unwrap();
+    log_lines_of(&sut, new_sid, "session restored");
+    let opts = Options {
+        protocol: protocol.into(),
+        ignore: vec!["ping".into()],
+        headers: vec![("X-Cabby-Restore-Sid".into(), signed.into()), ("X-AnyCable-Restore-Sid".into(), signed.into())],
+        ..Options::default()
+    };
+    let mut replay = CableClient::connect(&format!("ws://{}/cable?sid={signed}&keep=1", sut.addr()), opts).unwrap();
+    let fresh = replay.receive_within(DEADLINE).unwrap();
+    assert_eq!(None, fresh.get("restored"));
+    let calls = fake.calls_of(Method::Connect);
+    assert_eq!(2, calls.len());
+    assert_eq!(Some(bare), calls[0].meta("sid").or_else(|| calls[0].meta("x-anycable-meta-sid")));
+    assert!(!format!("{calls:?}").contains(token));
+    assert!(format!("{calls:?}").contains("keep=1"));
+    drop((restored, client, replay));
+    log_lines_of(&sut, new_sid, "WebSocket session completed");
+    let out = sut.process.output();
+    for secret in [token, new_token] {
+        assert_eq!(0, out.matches(secret).count(), "credential in debug output");
     }
 }

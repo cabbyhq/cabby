@@ -157,11 +157,11 @@ struct Sql {
     positions: String,
     commit: String,
     restore: String,
-    /// `$1`: the session, `$2`: its state as read. Deletes it while it still
-    /// holds that state; returns a row when it did.
+    /// `$1`: the session, `$2`: its state as read, `$3`: moved marker,
+    /// `$4`: TTL in ms. Returns a row only if the move succeeded.
     take: String,
-    /// `$1`: the sessions, `$2`: the TTL in ms. Extends each of their entries
-    /// that has not expired.
+    /// `$1`: the sessions, `$2`: the TTL in ms, `$3`: moved marker.
+    /// Refreshes each unexpired entry and returns its ID and moved flag.
     touch: String,
     delete: String,
     /// `$1`: the identifiers' [`revocation_key`], `$2`: the time (unix
@@ -278,15 +278,16 @@ impl Sql {
                  ON CONFLICT (key) DO UPDATE SET value = m.value RETURNING value"
             ),
             commit: format!(
-                "INSERT INTO {sessions} (sid, data, expires_at_ms) VALUES ($1, $2, {NOW_MS} + $3) \
-                 ON CONFLICT (sid) DO UPDATE SET data = EXCLUDED.data, expires_at_ms = EXCLUDED.expires_at_ms"
+                "INSERT INTO {sessions} AS cached (sid, data, expires_at_ms) VALUES ($1, $2, {NOW_MS} + $3) \
+                 ON CONFLICT (sid) DO UPDATE SET data = EXCLUDED.data, expires_at_ms = EXCLUDED.expires_at_ms \
+                 WHERE cached.data <> $4 OR cached.expires_at_ms <= {NOW_MS} RETURNING sid"
             ),
-            restore: format!("SELECT data FROM {sessions} WHERE sid = $1 AND expires_at_ms > {NOW_MS}"),
+            restore: format!("SELECT data FROM {sessions} WHERE sid = $1 AND data <> $2 AND expires_at_ms > {NOW_MS}"),
             take: format!(
-                "DELETE FROM {sessions} WHERE sid = $1 AND data = $2 AND expires_at_ms > {NOW_MS} RETURNING sid"
+                "UPDATE {sessions} SET data = $3, expires_at_ms = {NOW_MS} + $4 WHERE sid = $1 AND data = $2 AND expires_at_ms > {NOW_MS} RETURNING sid"
             ),
             touch: format!(
-                "UPDATE {sessions} SET expires_at_ms = {NOW_MS} + $2 WHERE sid = ANY($1) AND expires_at_ms > {NOW_MS}"
+                "UPDATE {sessions} SET expires_at_ms = {NOW_MS} + $2 WHERE sid = ANY($1) AND expires_at_ms > {NOW_MS} RETURNING sid, (data = $3)"
             ),
             delete: format!("DELETE FROM {sessions} WHERE sid = $1"),
             // An expired row is replaced, whatever its time.
@@ -476,11 +477,19 @@ impl PostgresBroker {
 
     /// Extends the entries of `sids` that have not expired by `sessions_ttl`,
     /// in one statement; `what` names a failure.
-    fn touch(&self, sids: Vec<String>, what: &str) -> Result<(), BrokerError> {
+    fn touch(&self, sids: Vec<String>, what: &str) -> Result<Vec<String>, BrokerError> {
         let ttl_ms = ttl(self.inner.conf.sessions_ttl).saturating_mul(1000);
-        let params: Params = vec![Box::new(sids), Box::new(ttl_ms)];
-        run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.touch, &params).await.map(drop) })
-            .map_err(|e| decorate(what, &e))
+        let params: Params = vec![Box::new(sids), Box::new(ttl_ms), Box::new(cabby_core::broker::MOVED_SESSION)];
+        run(&self.inner, |inner| async move {
+            let mut moved = Vec::new();
+            for row in inner.pool.query(&inner.sql.touch, &params).await? {
+                if row.try_get::<_, bool>(1)? {
+                    moved.push(row.try_get::<_, String>(0)?);
+                }
+            }
+            Ok(moved)
+        })
+        .map_err(|e| decorate(what, &e))
     }
 
     /// Deletes expired rows now (the background task does it every
@@ -865,13 +874,19 @@ impl Broker for PostgresBroker {
     fn commit_session(&self, sid: &str, session: &dyn Cacheable) -> Result<(), BrokerError> {
         let data = session.to_cache_entry().map_err(|e| err(format!("failed to serialize session, cause: {e}")))?;
         let ttl_ms = ttl(self.inner.conf.sessions_ttl).saturating_mul(1000);
-        let params: Params = vec![Box::new(sid.to_owned()), Box::new(data), Box::new(ttl_ms)];
-        run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.commit, &params).await.map(drop) })
-            .map_err(|e| decorate("failed to save session to Postgres", &e))
+        let params: Params = vec![
+            Box::new(sid.to_owned()),
+            Box::new(data),
+            Box::new(ttl_ms),
+            Box::new(cabby_core::broker::MOVED_SESSION),
+        ];
+        let rows = run(&self.inner, |inner| async move { inner.pool.query(&inner.sql.commit, &params).await })
+            .map_err(|e| decorate("failed to save session to Postgres", &e))?;
+        if rows.is_empty() { Err(BrokerError::session_moved()) } else { Ok(()) }
     }
 
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
-        let params: Params = vec![Box::new(sid.to_owned())];
+        let params: Params = vec![Box::new(sid.to_owned()), Box::new(cabby_core::broker::MOVED_SESSION)];
         run(&self.inner, |inner| async move {
             let rows = inner.pool.query(&inner.sql.restore, &params).await?;
             Ok(rows.first().map(|r| r.try_get::<_, Vec<u8>>(0)).transpose()?)
@@ -879,13 +894,18 @@ impl Broker for PostgresBroker {
         .map_err(|e| decorate("failed to restore session from Postgres", &e))
     }
 
-    /// A read, then a delete of the row while it still holds what was read.
+    /// A read, then a move of the row while it still holds what was read.
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         take_by_compare(
             take,
             || Ok(self.restore_session(sid)?.map(|data| (data, ()))),
             |data, ()| {
-                let params: Params = vec![Box::new(sid.to_owned()), Box::new(data.to_vec())];
+                let params: Params = vec![
+                    Box::new(sid.to_owned()),
+                    Box::new(data.to_vec()),
+                    Box::new(cabby_core::broker::MOVED_SESSION),
+                    Box::new(ttl(self.inner.conf.sessions_ttl).saturating_mul(1000)),
+                ];
                 run(
                     &self.inner,
                     |inner| async move { Ok(!inner.pool.query(&inner.sql.take, &params).await?.is_empty()) },
@@ -896,15 +916,19 @@ impl Broker for PostgresBroker {
     }
 
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
-        self.touch(vec![sid.to_owned()], "failed to touch session in Postgres")
+        if self.touch(vec![sid.to_owned()], "failed to touch session in Postgres")?.is_empty() {
+            Ok(())
+        } else {
+            Err(BrokerError::session_moved())
+        }
     }
 
     /// One statement for the batch: each entry is extended as a touch of it
     /// alone extends it (not once expired), and a session without one is
     /// skipped.
-    fn touch_sessions(&self, sids: &[String]) -> Result<(), TouchFailures> {
+    fn touch_sessions(&self, sids: &[String]) -> Result<Vec<String>, TouchFailures> {
         if sids.is_empty() {
-            return Ok(());
+            return Ok(vec![]);
         }
         self.touch(sids.to_vec(), &format!("failed to touch {} sessions in Postgres", sids.len()))
             .map_err(|e| TouchFailures::all(sids.len(), e))

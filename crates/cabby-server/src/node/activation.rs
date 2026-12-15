@@ -134,7 +134,7 @@ mod tests {
         f.spawn_subscribe(&previous, "chat", None).join().unwrap();
         previous.disconnect("", CLOSE_ABNORMAL_CLOSURE);
 
-        let s = f.client("b", vec![cached(), SessionOption::PrevSid("a".into())]);
+        let s = f.client("b", vec![cached(), SessionOption::PrevSid(previous.signed_sid())]);
         let restore = {
             let (node, s) = (f.node.clone(), s.clone());
             std::thread::spawn(move || node.authenticate(&s, &[]).map(|res| res.map(|res| res.status)))

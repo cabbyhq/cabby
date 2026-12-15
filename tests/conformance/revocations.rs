@@ -104,6 +104,7 @@ impl Store {
 
     /// The cache entry of the session `sid`, as text.
     fn session(&self, sid: &str) -> Option<String> {
+        let sid = sid.rsplit_once("--").map_or(sid, |(id, _)| id);
         match self {
             Store::Redis(scope) => scope.command(&["GET", &format!("{}:sess:{sid}", scope.prefix)]).ok()?.as_text(),
             Store::Cluster { prefix } => {
@@ -120,12 +121,11 @@ impl Store {
         }
     }
 
-    /// Waits until the entry of the session `sid` is in the store and no
-    /// longer says that the session is connected: its server writes it
-    /// again when the session disconnects.
-    fn await_released(&self, sid: &str) {
-        services::wait_until("the session's entry, released by its disconnect", DEADLINE, || {
-            self.session(sid).filter(|entry| !entry.contains(r#""live":"#)).map(drop)
+    /// Waits for the signed entry, including asynchronous SQLite writes.
+    fn await_cached(&self, sid: &str) {
+        let (_, token) = sid.rsplit_once("--").unwrap();
+        services::wait_until("the signed session's cache entry", DEADLINE, || {
+            (serde_json::from_str::<Value>(&self.session(sid)?).ok()?["tok"] == token).then_some(())
         })
         .unwrap_or_else(|e| panic!("{e:#}"));
     }
@@ -251,14 +251,14 @@ fn start_with(mut args: Vec<String>, fake: &FakeRpc) -> Sut {
     Sut::try_start(&args, &[]).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// A session of `sut`, subscribed and gone, with its entry released in the
+/// A session of `sut`, subscribed and gone, with its entry in the
 /// store: its session ID.
 pub(crate) fn session_gone(store: &Store, sut: &Sut) -> String {
     let (mut client, welcome) = ext::connect(sut, None);
     ext::subscribe(&mut client, &services::unique("chat"));
     let sid = welcome["sid"].as_str().expect("sid in the welcome").to_owned();
     drop(client);
-    store.await_released(&sid);
+    store.await_cached(&sid);
     sid
 }
 
@@ -284,7 +284,7 @@ pub(crate) fn assert_refused_as_disconnected(sut: &Sut, fake: &FakeRpc, prev_sid
     let welcome = restore(sut, prev_sid);
     assert_eq!(None, welcome["restored"].as_bool(), "{welcome}");
     assert_eq!(connects + 1, fake.call_count(Method::Connect), "authenticated again");
-    let line = format!("old_sid={prev_sid}");
+    let line = format!("old_sid={}", prev_sid.rsplit_once("--").unwrap().0);
     let deadline = Instant::now() + DEADLINE;
     while !sut.process.output().lines().any(|l| l.contains("not restored: disconnected remotely") && l.contains(&line))
     {
@@ -678,5 +678,59 @@ fn deviation_d213_ds_a_remote_disconnect_refuses_a_connect_in_flight() {
         })
         .unwrap_or_else(|e| panic!("{query}: {e:#}"));
         assert_eq!((401, false), (res.status, res.text().contains("kept")), "{query}: {}", res.text());
+    }
+}
+
+/// regression-for: node/node_test.go#TestRestoreSessionDisconnectsMoved/Disconnected_on_touch
+/// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
+/// note: D-237 and D-084. Across all five brokers a failed credential leaves the entry usable, a move closes only its former owner and a remote disconnect refuses both credentials. Cabby's additional brokers and debug output are not observable on Go.
+#[test]
+fn a_session_moves_once_and_a_remote_disconnect_covers_its_successor() {
+    ext::rust_only();
+    let exercise = |mut args: Vec<String>| {
+        let ids = identifiers("move");
+        let fake = app(&ids);
+        args.push("--sessions_ttl=4".into());
+        let sut = start_with(args, &fake);
+        let (mut old, first) = ext::connect(&sut, None);
+        let stream = services::unique("moves");
+        ext::subscribe(&mut old, &stream);
+        let signed = first["sid"].as_str().unwrap();
+        let (bare, token) = signed.rsplit_once("--").unwrap();
+        assert_eq!(26, token.len());
+        assert!(token.bytes().all(|b| b.is_ascii_uppercase() || matches!(b, b'2'..=b'7')));
+        for invalid in [bare.to_owned(), format!("{bare}--"), format!("{bare}--WRONGTOKEN")] {
+            assert_eq!(None, restore(&sut, &invalid).get("restored"));
+        }
+        let count = fake.call_count(Method::Connect);
+        assert_eq!(4, count);
+        let (mut new, second) = ext::connect(&sut, Some(signed));
+        assert_eq!(true, second["restored"]);
+        assert_eq!(count, fake.call_count(Method::Connect));
+        let next = second["sid"].as_str().unwrap();
+        let (_, next_token) = next.rsplit_once("--").unwrap();
+        assert_ne!(token, next_token);
+        assert_eq!(
+            json!({"type":"disconnect","reason":"session_moved","reconnect":true}),
+            old.receive_within(DEADLINE).expect("moved on keepalive")
+        );
+        assert_eq!(201, remote_disconnect(&sut, &ids));
+        assert_eq!(
+            json!({"type":"disconnect","reason":"remote","reconnect":true}),
+            new.receive_within(DEADLINE).expect("remote disconnect")
+        );
+        for credential in [signed, next] {
+            assert_eq!(None, restore(&sut, credential).get("restored"));
+        }
+        assert_eq!(count + 2, fake.call_count(Method::Connect));
+        let log = sut.process.output();
+        assert!(log.contains(&format!("old_sid={bare}")));
+        for secret in [token, next_token, "WRONGTOKEN"] {
+            assert_eq!(0, log.matches(secret).count(), "restore token in debug logs");
+        }
+    };
+    exercise(vec!["--broadcast_adapter=http".into(), "--broker=memory".into()]);
+    for store in [Store::sqlite("move"), Store::redis("move"), Store::postgres("move"), Store::nats()] {
+        exercise(store.args());
     }
 }

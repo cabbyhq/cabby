@@ -56,12 +56,14 @@ tests:
               summary: "Cabby a has no clients"
               description: "clients_num has been 0 for 5 minutes after averaging at least 10 over the previous hour."
 
-  # 2/s no_pong disconnects fire; 10/s server_restart disconnects do not.
+  # 2/s no_pong disconnects fire; 10/s server_restart and session_moved disconnects do not.
   - interval: 1m
     input_series:
       - series: 'anycable_go_disconnects_total{instance="a", reason="no_pong"}'
         values: '0+120x20'
       - series: 'anycable_go_disconnects_total{instance="a", reason="server_restart"}'
+        values: '0+600x20'
+      - series: 'anycable_go_disconnects_total{instance="a", reason="session_moved"}'
         values: '0+600x20'
     alert_rule_test:
       - eval_time: 16m

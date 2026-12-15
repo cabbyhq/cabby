@@ -173,7 +173,7 @@ mod test_sse_handler {
             },
         );
 
-        let req = TestRequest::new("GET", "/?channel=room_1").header("X-Request-ID", "sid-fail");
+        let req = TestRequest::new("GET", "/?channel=room_1&tid=sid-fail");
 
         let w = f.handler.serve(&req, REQUEST_TIMEOUT);
 
@@ -196,7 +196,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"chat_1"}"#, "messages_1"),
         );
 
-        let req = TestRequest::new("GET", "/?identifier=chat_1").header("X-Request-ID", "sid-gut");
+        let req = TestRequest::new("GET", "/?identifier=chat_1&tid=sid-gut");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         let sw = f.handler.serve_streaming(&req, REQUEST_TIMEOUT);
@@ -234,7 +234,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"turbo_1"}"#, "chat_1"),
         );
 
-        let req = TestRequest::new("GET", "/?turbo_signed_stream_name=chat_1").header("X-Request-ID", "sid-turbo");
+        let req = TestRequest::new("GET", "/?turbo_signed_stream_name=chat_1&tid=sid-turbo");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         let sw = f.handler.serve_streaming(&req, REQUEST_TIMEOUT);
@@ -267,7 +267,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"chat_1"}"#, "chat_1"),
         );
 
-        let req = TestRequest::new("GET", "/?stream=chat_1").header("X-Request-ID", "sid-public-stream");
+        let req = TestRequest::new("GET", "/?stream=chat_1&tid=sid-public-stream");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         let sw = f.handler.serve_streaming(&req, REQUEST_TIMEOUT);
@@ -300,7 +300,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"secret_chat_1"}"#, "chat_1"),
         );
 
-        let req = TestRequest::new("GET", "/?signed_stream=secretto").header("X-Request-ID", "sid-signed-stream");
+        let req = TestRequest::new("GET", "/?signed_stream=secretto&tid=sid-signed-stream");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         let sw = f.handler.serve_streaming(&req, REQUEST_TIMEOUT);
@@ -335,7 +335,7 @@ mod test_sse_handler {
             },
         );
 
-        let req = TestRequest::new("GET", "/?channel=room_1").header("X-Request-ID", "sid-reject");
+        let req = TestRequest::new("GET", "/?channel=room_1&tid=sid-reject");
 
         let w = f.handler.serve(&req, REQUEST_TIMEOUT);
 
@@ -373,7 +373,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"chat_1"}"#, "messages_1"),
         );
 
-        let req = TestRequest::new("GET", "/?identifier=chat_1&raw=t").header("X-Request-ID", "sid-gut-raw");
+        let req = TestRequest::new("GET", "/?identifier=chat_1&raw=t&tid=sid-gut-raw");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         let sw = f.handler.serve_streaming(&req, REQUEST_TIMEOUT);
@@ -412,7 +412,7 @@ mod test_sse_handler {
 
         let ping_handler = sse_handler(&f.node, &ping_conf);
 
-        let req = TestRequest::new("GET", "/?identifier=chat_1&raw=t").header("X-Request-ID", "sid-gut-raw-ping");
+        let req = TestRequest::new("GET", "/?identifier=chat_1&raw=t&tid=sid-gut-raw-ping");
 
         // The node's ping interval is 3s, so the first ping would arrive in 1.5-4.5s if
         // the custom interval wasn't applied.
@@ -447,7 +447,7 @@ mod test_sse_handler {
 
         let ping_handler = sse_handler(&f.node, &ping_conf);
 
-        let req = TestRequest::new("GET", "/?identifier=chat_1").header("X-Request-ID", "sid-gut-comment-ping");
+        let req = TestRequest::new("GET", "/?identifier=chat_1&tid=sid-gut-comment-ping");
 
         // The node's ping interval is 3s, so the first ping would arrive in 1.5-4.5s if
         // the custom interval wasn't applied.
@@ -476,7 +476,7 @@ mod test_sse_handler {
 
         f.controller.on_authenticate("sid-post-no-op", welcome("se2023-09-06"));
 
-        let req = TestRequest::new("POST", "/").header("X-Request-ID", "sid-post-no-op");
+        let req = TestRequest::new("POST", "/?tid=sid-post-no-op");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         // shutdownCtx, shutdownFn := context.WithCancel(...): the handler's own context.
@@ -521,7 +521,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"presence_1"}"#, "presence_1"),
         );
 
-        let req = TestRequest::new("POST", "/").header("X-Request-ID", "sid-post").body(
+        let req = TestRequest::new("POST", "/?tid=sid-post").body(
             "{\"command\":\"subscribe\",\"identifier\":\"chat_1\"}\n{\"command\":\"subscribe\",\"identifier\":\"presence_1\"}",
         );
         let deadline = Deadline::after(REQUEST_TIMEOUT);
@@ -567,7 +567,7 @@ mod test_sse_handler {
             confirmed(r#"{"type":"confirm","identifier":"chat_1"}"#, "messages_1"),
         );
 
-        let req = TestRequest::new("GET", "/?identifier=chat_1").header("X-Request-ID", "sid-status");
+        let req = TestRequest::new("GET", "/?identifier=chat_1&tid=sid-status");
         let deadline = Deadline::after(REQUEST_TIMEOUT);
 
         let sw = f.handler.serve_streaming(&req, REQUEST_TIMEOUT);

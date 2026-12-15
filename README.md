@@ -84,7 +84,8 @@ and [building from source](docs/development.md#build-from-source).
 - **Rails and browsers:** the `cabby-rails` gem and the `@cabby/web` client; AnyCable's and
   Pusher's libraries work too
 - **History and session recovery:** in memory, SQLite, [Redis](docs/redis-broker.md),
-  [PostgreSQL](docs/postgres.md) or NATS
+  [PostgreSQL](docs/postgres.md) or NATS. [Session restore](docs/configuration.md#session-restore)
+  uses the signed `sid` from the latest welcome and moves the session to one new connection.
 - **Several nodes:** Redis, PostgreSQL or NATS pub/sub
 - **Security and operations:** JWT, signed streams, presence, [Prometheus metrics](docs/metrics.md)
   with a [Grafana dashboard and alert rules](docs/monitoring/README.md)

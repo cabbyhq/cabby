@@ -18,6 +18,7 @@ struct GoConfig {
     secret: String,
     public: bool,
     whisper: bool,
+    no_whisper: bool,
     presence: bool,
     #[serde(rename = "PubSubChannel")]
     pubsub_channel: String,
@@ -33,6 +34,7 @@ impl From<&Config> for GoConfig {
             secret: c.secret.clone(),
             public: c.public,
             whisper: c.whisper,
+            no_whisper: c.no_whisper,
             presence: c.presence,
             pubsub_channel: c.pubsub_channel.clone(),
             turbo: c.turbo,
@@ -49,7 +51,7 @@ impl From<GoConfig> for Config {
             secret: g.secret,
             public: g.public,
             whisper: g.whisper,
-            no_whisper: false, // Not in the 1.6.22 config.
+            no_whisper: g.no_whisper,
             presence: g.presence,
             pubsub_channel: g.pubsub_channel,
             turbo: g.turbo,

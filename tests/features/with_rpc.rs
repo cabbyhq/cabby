@@ -81,6 +81,7 @@ fn metrics() {
 }
 
 /// upstream: features/mruby_printers.testfile#scenario
+/// note: The comparison builds both servers with mruby enabled, so the upstream MRUBY_GO=false skip does not apply.
 /// note: clients stay connected until the printer reports 2 connections (the clients_num gauge is refreshed periodically); inherent window: pings at --ping_interval=3
 #[test]
 fn mruby_printers() {

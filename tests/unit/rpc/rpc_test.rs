@@ -26,6 +26,7 @@ use super::helpers::{DEADLINE, elapse, eventually, map, strings};
 /// Upstream `NewTestController`: default config, a barrier of 5, an always-ready
 /// client state, and a client talking to the fake.
 struct TestController {
+    metrics: Metrics,
     fake: FakeRpc,
     controller: Controller,
 }
@@ -42,7 +43,7 @@ fn new_test_controller_with(dial: impl FnOnce(&FakeRpc) -> Dial) -> TestControll
     let metrics = Metrics::new(0);
     let controller = Controller::new(&metrics, &config, dial(&fake)).expect("controller");
     controller.start().expect("start");
-    TestController { fake, controller }
+    TestController { fake, controller, metrics }
 }
 
 fn env(url: &str, headers: &[(&str, &str)]) -> protos::Env {
@@ -197,6 +198,19 @@ mod test_authenticate {
         assert!(out.result.is_none());
 
         assert!(calls_with(&t.fake, expected) > 0);
+    }
+    /// upstream: rpc/rpc_test.go#TestAuthenticate/Canceled_during_RPC_with_gRPC_status_error
+    #[test]
+    fn canceled_during_rpc_with_grpc_status_error() {
+        let url = "/cancel-cables-3";
+        let canceled = Ctx::background();
+        let t = new_test_controller_with(|fake| Dial::cancel_with_status(fake.grpc_target(), &canceled));
+        t.fake.on(Method::Connect).with_request(connect_request(url, &[])).reply(protos::ConnectionResponse::default());
+        let out = t.controller.authenticate(&canceled, "42", &session(url, &[]));
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.result.is_none());
+        assert_eq!(1, t.metrics.counter(metric_names::RPC_CANCELED).unwrap().value());
+        assert_eq!(0, t.metrics.counter(metric_names::RPC_FAILURES).unwrap().value());
     }
 }
 

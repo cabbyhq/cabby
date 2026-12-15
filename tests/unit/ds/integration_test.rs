@@ -198,30 +198,24 @@ fn assert_stream_status(err: &Error, op: &str, status: u16) {
 }
 
 /// `TestDSIntegration_Authenticate`'s setup: the controller's expectations are
-/// replaced by a failing and a passing `Authenticate` per request id.
+/// replaced by a failing and a passing `Authenticate` in order.
 fn setup_authenticate() -> IntegrationServer {
     let s = setup_integration_server();
 
     // Reset mocks
     s.n.reset_controller();
     s.n.on_shutdown();
-    s.n.on_authenticate(
-        Some("sid-fail"),
-        ConnectResult {
-            status: Status::Failure,
-            transmissions: vec![r#"{"type":"disconnect"}"#.into()],
-            ..Default::default()
-        },
-    );
-    s.n.on_authenticate(
-        Some("sid-pass"),
-        ConnectResult {
-            identifier: "ds2026".into(),
-            status: Status::Success,
-            transmissions: vec![r#"{"type":"welcome"}"#.into()],
-            ..Default::default()
-        },
-    );
+    s.n.on_authenticate_once(ConnectResult {
+        status: Status::Failure,
+        transmissions: vec![r#"{"type":"disconnect"}"#.into()],
+        ..Default::default()
+    });
+    s.n.on_authenticate_once(ConnectResult {
+        identifier: "ds2026".into(),
+        status: Status::Success,
+        transmissions: vec![r#"{"type":"welcome"}"#.into()],
+        ..Default::default()
+    });
     s
 }
 
@@ -232,13 +226,13 @@ fn test_ds_integration_authenticate() {
 
     let stream = s.client().stream("/ds/test-stream");
 
-    let err = stream.head(&[("x-request-id", "sid-fail")]).expect_err("rejected");
+    let err = stream.head(&[]).expect_err("rejected");
     // Upstream's check, kept as written: the message also holds the URL, so a
     // port containing "401" satisfies it (the regression test checks the status).
     assert!(err.to_string().contains("401"), "{err}");
 
     let stream = s.client().stream("/ds/test-stream");
-    stream.head(&[("x-request-id", "sid-pass")]).expect("HEAD");
+    stream.head(&[]).expect("HEAD");
     s.finish();
 }
 
@@ -250,10 +244,10 @@ fn test_ds_integration_authenticate_rejects_with_status_401() {
 
     let stream = s.client().stream("/ds/test-stream");
 
-    let err = stream.head(&[("x-request-id", "sid-fail")]).expect_err("rejected");
+    let err = stream.head(&[]).expect_err("rejected");
     assert_stream_status(&err, "head", 401);
 
-    stream.head(&[("x-request-id", "sid-pass")]).expect("HEAD");
+    stream.head(&[]).expect("HEAD");
     s.finish();
 }
 

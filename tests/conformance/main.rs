@@ -3,7 +3,7 @@
 //! same contracts through the network interface.
 //!
 //! Scenarios derived from AnyCable (https://github.com/anycable/anycable) at commit
-//! ef995afbfa177e8e0b789cc651c7d11a550ccc70. Copyright 2016-2026 Vladimir
+//! e93f02aa6fea82a6576e317f81be2eaff4a011d4. Copyright 2016-2026 Vladimir
 //! Dementyev. MIT License; see compat/licenses/anycable-MIT-LICENSE.
 //!
 //! The `anyt_*` modules port the AnyT conformance scenarios of anyt-core 1.4.0
@@ -47,7 +47,6 @@ mod revocations;
 mod rpc_sessions;
 mod seams;
 mod session_ids;
-mod session_probe;
 mod sqlite;
 mod sse;
 mod threads;

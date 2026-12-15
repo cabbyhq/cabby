@@ -167,18 +167,19 @@ impl RpcService for ForwardingService {
 /// `func(...) error { cancel(); return canceledCtx.Err() }`.
 #[derive(Debug, Clone)]
 pub struct CancelOnCall {
+    status: bool,
     inner: TonicRpcClient,
     session: CancellationToken,
 }
 
 impl CancelOnCall {
     pub fn new(target: &str, session: CancellationToken) -> Self {
-        Self { inner: TonicRpcClient::new(target), session }
+        Self { inner: TonicRpcClient::new(target), session, status: false }
     }
 
     /// A dialer returning this client with [`AlwaysReady`].
-    pub fn dialer(target: &str, session: CancellationToken) -> Dialer {
-        let client: Arc<dyn RpcClient> = Arc::new(Self::new(target, session));
+    pub fn dialer(target: &str, session: CancellationToken, status: bool) -> Dialer {
+        let client: Arc<dyn RpcClient> = Arc::new(Self { status, ..Self::new(target, session) });
         Arc::new(move |_config| Ok((Arc::clone(&client), Arc::new(AlwaysReady) as Arc<dyn ClientHelper>)))
     }
 
@@ -186,6 +187,12 @@ impl CancelOnCall {
         // The forwarded reply only serves to record the call; it is discarded.
         let _ = forwarded.await;
         self.session.cancel();
+        if self.status {
+            return Err(ClientError::Status(RpcStatus {
+                code: tonic::Code::Cancelled,
+                message: "context canceled".into(),
+            }));
+        }
         Err(ClientError::Canceled)
     }
 }

@@ -430,6 +430,12 @@ impl MemoryBroker {
         }
     }
 
+    pub fn move_session(&self, sid: &str) -> Result<bool, BrokerError> {
+        match self.rust() {
+            Some(b) => b.move_session(sid),
+            None => self.go("MoveSession", json!({"sid":sid})).into_result(|v| v.as_bool().unwrap()),
+        }
+    }
     pub fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         match self.rust() {
             Some(b) => b.touch_session(sid),
@@ -729,6 +735,12 @@ impl NatsBroker {
         }
     }
 
+    pub fn move_session(&self, sid: &str) -> Result<bool, BrokerError> {
+        match &self.rust {
+            Some(b) => b.move_session(sid),
+            None => self.go("MoveSession", json!({"sid":sid})).into_result(|v| v.as_bool().unwrap()),
+        }
+    }
     pub fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         match &self.rust {
             Some(b) => b.touch_session(sid),

@@ -287,7 +287,7 @@ pub fn new_config_from_cli_with(
         return Ok((Config::default(), true));
     }
     if !app.version.is_empty() && parsed.bool(&flags, "version") {
-        // `cabby 0.7.2 (AnyCable 1.6.22 compatible)` (D-059): the program name,
+        // `cabby 0.7.2 (AnyCable 1.6.23 compatible)` (D-059): the program name,
         // then the version (an embedder's `CliOption::Version` keeps its text).
         emit(&format!("{} {}\n", app.name, app.version));
         return Ok((Config::default(), true));
@@ -328,7 +328,7 @@ pub fn new_config_from_cli_with(
     let mut c = finalize(state, &mut emit)?;
     c.startup_notes.splice(0..0, file_notes.into_iter().chain(env_notes));
 
-    // TTLs beyond a year would overflow duration arithmetic (AnyCable 1.6.22).
+    // TTLs beyond a year would overflow duration arithmetic (AnyCable 1.6.23).
     c.broker.validate().map_err(|e| CliError(e.message))?;
     check_api_secret(&c)?;
     c.rpc.check_tls().map_err(CliError)?;
@@ -1819,7 +1819,7 @@ mod tests {
     fn deviation_d059_help_and_version_name_cabby() {
         let (res, out) = run(&["-v"], &[]);
         assert!(res.unwrap().1);
-        assert_eq!(out, format!("cabby {} (AnyCable 1.6.22 compatible)\n", env!("CARGO_PKG_VERSION")));
+        assert_eq!(out, format!("cabby {} (AnyCable 1.6.23 compatible)\n", env!("CARGO_PKG_VERSION")));
         let (res, out) = run(&["--help"], &[]);
         assert!(res.unwrap().1);
         assert!(

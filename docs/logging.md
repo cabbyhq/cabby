@@ -5,7 +5,9 @@ and context attributes (`nodeid`, `context=…`, `sid=…`, `component=hub`, `pr
 …). This page describes how logging is wired and lists every log call site of the Go
 reference (anycable/anycable@26a1a703, 1.6.21; Go line numbers are that commit's) with its
 Cabby counterpart. AnyCable 1.6.22 (ef995afb) added one call site, listed with its line at
-that commit, and changed the text of the `?pi=` warning. It closes review finding H7.
+that commit, and changed the text of the `?pi=` warning. In AnyCable 1.6.23 (`e93f02aa`),
+restore logs identify the old session by its bare id. Cabby omits `old_sid` for malformed
+credentials and removes the token from broadcast and whisper socket exclusions (D-238).
 
 ## How it works
 
@@ -66,8 +68,9 @@ client path adds one.
 | D-053 | embedded NATS server records come from the child process |
 | D-148 | `Redis stream handler failed` once per pending entry, then at debug level as `Redis stream handler failed again` |
 | D-056 | `failed to handle incoming message` with `error="too many deeply nested messages in progress"` for a deep message dropped at the cap |
-| D-137 | a session's lines name a [valid request id](configuration.md#session-ids) as `request_id=` after `sid=`. With `--request_id_as_session_id`, the header becomes the `sid` and nothing is added, except on Pusher connections which always keep their socket id |
-| D-172, D-231 | startup and `cabby doctor` warn about public streams with whispers and shared signing keys that give access to presence or whispers through the [direct channel](configuration.md#direct-stream-subscriptions) |
+| D-137 | a session's lines name a [valid request id](configuration.md#session-ids) as `request_id=` after `sid=`. With `--request_id_as_session_id`, the header becomes the `sid` and nothing is added, except on Pusher connections and when the header contains `--` |
+| D-239 | WebSocket establishment and completion omit the node context and empty request IDs. The public whisper warning describes which subscriptions receive messages |
+| D-172, D-239 | startup and `cabby doctor` warn about public streams with whispers and shared signing keys that give access to presence or whispers through the [direct channel](configuration.md#direct-stream-subscriptions) |
 | D-140 | an unsubscribe with no presence to remove logs `DBG no presence to remove`, not `ERR failed to remove presence` |
 | D-161 | `no subprotocol negotiated` masks the token of a `cabby-token.` or `anycable-token.` entry in `client=` |
 | D-162 | with every origin allowed, a startup warning outside the public mode, and a longer public mode warning |

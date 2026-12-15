@@ -17,7 +17,7 @@ use crate::metrics::Instrumenter;
 use crate::node::DisconnectReason;
 use crate::server::{
     self, ConnInfo, Handler, HeadersExtractor, HttpRequest, Request, RequestInfo, Response, ResponseFuture,
-    SocketReads, logged_protocols,
+    logged_protocols,
 };
 
 /// Called when a session ends (upstream `callback`).
@@ -221,7 +221,6 @@ impl Inner {
         on_upgrade: hyper::upgrade::OnUpgrade,
         request: HttpRequest,
         subprotocol: String,
-        reads: SocketReads,
     ) {
         let upgraded = match on_upgrade.await {
             Ok(upgraded) => upgraded,
@@ -232,7 +231,7 @@ impl Inner {
         };
         let socket = connection::GorillaFrames::new(TokioIo::new(upgraded));
         let stream = WebSocketStream::from_raw_socket(socket, Role::Server, Some(self.ws_config)).await;
-        let (conn, io_loop) = connection::connect(stream, subprotocol, reads);
+        let (conn, io_loop) = connection::connect(stream, subprotocol);
 
         let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
         match RequestInfo::for_session(&request, extractor, self.request_id_as_session_id) {
@@ -270,11 +269,6 @@ impl Handler for WebsocketHandler {
 
         let on_upgrade = hyper::upgrade::on(&mut req);
         let conn: ConnInfo = server::conn_info(&req);
-        // Cabby's own server gives every upgrade request (one with an
-        // `Upgrade` header, which the handshake requires) its socket's read
-        // count. On an embedding application's server there is none: a probe
-        // (D-195) then cannot see part of a frame, only whole ones.
-        let reads = req.extensions().get::<SocketReads>().cloned().unwrap_or_default();
         let (parts, _body) = req.into_parts();
         let request = HttpRequest::from_parts(&parts, &conn);
 
@@ -296,7 +290,7 @@ impl Handler for WebsocketHandler {
         }
         headers.insert("x-cabby-version", http::HeaderValue::from_static(crate::version::CABBY));
 
-        tokio::spawn(Arc::clone(&self.inner).serve_upgraded(on_upgrade, request, subprotocol, reads));
+        tokio::spawn(Arc::clone(&self.inner).serve_upgraded(on_upgrade, request, subprotocol));
         Box::pin(std::future::ready(resp))
     }
 }

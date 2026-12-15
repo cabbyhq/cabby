@@ -229,6 +229,8 @@ func init() {
 			out = brokerReply(b.HistorySince(a.Stream, a.Ts))
 		case "CommitSession":
 			out = brokerReply(nil, b.CommitSession(a.Sid, &bytesCacheable{a.Data}))
+		case "MoveSession":
+			out = brokerReply(b.MoveSession(a.Sid))
 		case "RestoreSession":
 			out = brokerReply(b.RestoreSession(a.Sid))
 		case "TouchSession":
@@ -314,6 +316,8 @@ func init() {
 			return brokerReply(nil, b.SetEpoch(a.Epoch)), nil
 		case "CommitSession":
 			return brokerReply(nil, b.CommitSession(a.Sid, &bytesCacheable{a.Data})), nil
+		case "MoveSession":
+			return brokerReply(b.MoveSession(a.Sid)), nil
 		case "RestoreSession":
 			return brokerReply(b.RestoreSession(a.Sid)), nil
 		case "TouchSession":

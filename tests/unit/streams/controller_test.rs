@@ -201,6 +201,41 @@ mod test_streams_controller {
             res.istate.as_ref().and_then(|s| s.get(WHISPER_STREAM_STATE)).map(String::as_str)
         );
     }
+
+    /// upstream: streams/controller_test.go#TestStreamsController/Subscribe_-_public_-_whisper
+    #[test]
+    fn subscribe_public_whisper() {
+        let mut conf = new_config();
+        conf.public = true;
+        let subject = new_streams_controller(&conf);
+        let res = subject.subscribe("42", None, "name=jack", r#"{"channel":"$pubsub","stream_name":"chat:2021"}"#);
+        assert_eq!(None, res.error);
+        let res = res.result.unwrap();
+        assert_eq!(Status::Success, res.status);
+        assert_eq!("chat:2021", res.istate.unwrap()[WHISPER_STREAM_STATE]);
+    }
+
+    /// upstream: streams/controller_test.go#TestStreamsController/Subscribe_-_whispers_disabled
+    #[test]
+    fn subscribe_whispers_disabled() {
+        let mut conf = new_config();
+        conf.public = true;
+        conf.secret = KEY.into();
+        conf.whisper = true;
+        conf.no_whisper = true;
+        let subject = new_streams_controller(&conf);
+        for id in [
+            r#"{"channel":"$pubsub","stream_name":"chat:2021"}"#.to_owned(),
+            format!(r#"{{"channel":"$pubsub","signed_stream_name":"{STREAM}"}}"#),
+        ] {
+            let res = subject.subscribe("42", None, "name=jack", &id);
+            assert_eq!(None, res.error);
+            let res = res.result.unwrap();
+            assert_eq!(Status::Success, res.status);
+            assert_eq!(vec!["chat:2021"], res.streams);
+            assert!(!res.istate.unwrap_or_default().contains_key(WHISPER_STREAM_STATE));
+        }
+    }
 }
 
 /// Shared by the Turbo and CableReady suites, which differ only in the

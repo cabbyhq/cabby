@@ -88,7 +88,7 @@ fn a_session_touched_while_clients_disconnect_at_shutdown_is_on_disk() {
     sq::stop_gracefully(&mut sut);
     drop(client);
 
-    let expiry = sq::session_expiry_ms(&db, &sid).expect("the session is on disk");
+    let expiry = sq::session_expiry_ms(&db, sid.rsplit_once("--").unwrap().0).expect("the session is on disk");
     let sessions_ttl_ms = 300 * 1000;
     assert!(
         expiry >= stopping_at + sessions_ttl_ms,

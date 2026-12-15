@@ -213,14 +213,14 @@ fn require_authenticated_session(
 enum RestoreCase {
     HubSubscriptions,
     States,
-    Expired,
+    Twice,
 }
 
 /// Upstream `sharedIntegrationRestore` up to the restored welcome, then one subtest.
 ///
 /// SETUP: a session subscribes to channels/streams, receives broadcasts, then
 /// disconnects. EXECUTE: a new session restores from its sid. TEST 1: hub
-/// subscriptions; TEST 2: connection/channel state; TEST 3: an expired cache
+/// subscriptions; TEST 2: connection/channel state; TEST 3: a second restore
 /// is not restored (`controller.Authenticate` runs instead).
 fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<'_>, case: RestoreCase) {
     let sid = "s18";
@@ -241,7 +241,7 @@ fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<
         ret_connect(&ConnectResult {
             identifier: ids.into(),
             status: Status::Success,
-            transmissions: vec![r#"{"type":"welcome"}"#.into()],
+            transmissions: vec![r#"{"type":"welcome","sid":"s18"}"#.into()],
             cstate: Some(map(&[("city", "Napoli")])),
             ..Default::default()
         }),
@@ -249,7 +249,8 @@ fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<
 
     node.authenticate(&prev_session).expect("authenticate");
 
-    require_receive(&prev_session, r#"{"type":"welcome"}"#);
+    let restore_sid = prev_session.signed_sid();
+    require_receive(&prev_session, &format!(r#"{{"type":"welcome","sid":"{restore_sid}"}}"#));
 
     // Subscribe the channels
     controller.on(Expect::new(
@@ -303,11 +304,11 @@ fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<
     let session = new_mock_session_with_env(
         "s21",
         node,
-        &format!("ws://test.anycable.io/cable?sid={sid}"),
+        &format!("ws://test.anycable.io/cable?sid={restore_sid}"),
         None,
         vec![
             SessionOpt::KeepaliveIntervals(Duration::from_millis(500), Duration::ZERO),
-            SessionOpt::PrevSid(sid.into()),
+            SessionOpt::PrevSid(restore_sid.clone()),
         ],
     );
 
@@ -318,7 +319,7 @@ fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<
     let welcome: Value = serde_json::from_slice(&welcome_msg).expect("welcome JSON");
 
     assert_eq!(json!("welcome"), welcome["type"]);
-    assert_eq!(json!("s21"), welcome["sid"]);
+    assert_eq!(session.signed_sid(), welcome["sid"]);
     assert_eq!(json!(true), welcome["restored"]);
     let restored_ids = welcome["restored_ids"].as_array().cloned().unwrap_or_default();
     assert!(restored_ids.contains(&json!("chat_1")), "{welcome}");
@@ -358,7 +359,7 @@ fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<
             require_receive(&session, "city:Napoli");
             require_receive(&session, "locale:it");
         }
-        RestoreCase::Expired => {
+        RestoreCase::Twice => {
             controller.on(Expect::new(
                 "Authenticate",
                 vec![eq("s42"), any()],
@@ -368,15 +369,13 @@ fn shared_integration_restore(node: &TestNode, controller: &TestMock, rig: &Rig<
             let new_session = new_mock_session_with_env(
                 "s42",
                 node,
-                &format!("ws://test.anycable.io/cable?sid={sid}"),
+                &format!("ws://test.anycable.io/cable?sid={restore_sid}"),
                 None,
                 vec![
                     SessionOpt::KeepaliveIntervals(Duration::from_millis(500), Duration::ZERO),
-                    SessionOpt::PrevSid(sid.into()),
+                    SessionOpt::PrevSid(restore_sid.clone()),
                 ],
             );
-
-            rig.sleep(Duration::from_secs(4));
 
             node.authenticate(&new_session).expect("authenticate");
 
@@ -405,7 +404,7 @@ mod test_integration_restore_memory {
 
     /// upstream: node/broker_integration_test.go#TestIntegrationRestore_Memory/Restore_hub_subscriptions
     /// upstream: node/broker_integration_test.go#TestIntegrationRestore_Memory
-    /// note: prev_session (pingInterval = 0, startTimers) is node.NewSession(WithPingInterval(0), WithKeepaliveIntervals) on Go, which starts the timers at creation; s21 follows NewMockSession with exported API; the controller is a bridge-built mocks.Controller; Go waits in real time (its memory broker and timers use the wall clock), Rust advances a controlled clock.
+    /// note: prev_session (pingInterval = 0, startTimers) is node.NewSession(WithPingInterval(0), WithKeepaliveIntervals) on Go, which starts the timers at creation; s21 follows NewMockSession with the broker assigned through reflection; the controller is a bridge-built mocks.Controller; Go waits in real time (its memory broker and timers use the wall clock), Rust advances a controlled clock.
     #[test]
     fn restore_hub_subscriptions() {
         restore_memory(RestoreCase::HubSubscriptions);
@@ -419,12 +418,12 @@ mod test_integration_restore_memory {
         restore_memory(RestoreCase::States);
     }
 
-    /// upstream: node/broker_integration_test.go#TestIntegrationRestore_Memory/Not_restored_when_cache_expired
+    /// upstream: node/broker_integration_test.go#TestIntegrationRestore_Memory/Not_restored_twice
     /// upstream: node/broker_integration_test.go#TestIntegrationRestore_Memory
     /// note: as Restore_hub_subscriptions; s42 follows NewMockSession with exported API.
     #[test]
-    fn not_restored_when_cache_expired() {
-        restore_memory(RestoreCase::Expired);
+    fn not_restored_twice() {
+        restore_memory(RestoreCase::Twice);
     }
 }
 
@@ -447,12 +446,12 @@ mod test_integration_restore_nats {
         restore_nats(RestoreCase::States);
     }
 
-    /// upstream: node/broker_integration_test.go#TestIntegrationRestore_NATS/Not_restored_when_cache_expired
+    /// upstream: node/broker_integration_test.go#TestIntegrationRestore_NATS/Not_restored_twice
     /// upstream: node/broker_integration_test.go#TestIntegrationRestore_NATS
     /// note: as Restore_hub_subscriptions.
     #[test]
-    fn not_restored_when_cache_expired() {
-        restore_nats(RestoreCase::Expired);
+    fn not_restored_twice() {
+        restore_nats(RestoreCase::Twice);
     }
 }
 

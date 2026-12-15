@@ -172,12 +172,12 @@ pub fn headers_from_request(extractor: &DefaultHeadersExtractor, req: &HttpReque
     }
 }
 
-/// `FetchUID(req)`.
-pub fn fetch_uid(req: &HttpRequest) -> Result<String, RequestError> {
+/// `FetchRequestID(req)`.
+pub fn fetch_request_id(req: &HttpRequest) -> Result<String, RequestError> {
     match backend() {
-        Backend::Rust => rs::fetch_uid(req),
+        Backend::Rust => Ok(rs::fetch_request_id(req).to_owned()),
         Backend::Go => {
-            let p: GoParsed<String> = bridge::call("server.FetchUID", json!({"Request": go_request(req)}));
+            let p: GoParsed<String> = bridge::call("server.FetchRequestID", json!({"Request": go_request(req)}));
             p.into_result(RequestError).map(Option::unwrap_or_default)
         }
     }

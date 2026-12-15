@@ -318,6 +318,7 @@ dependencies = [
  "cabby-bench",
  "cabby-core",
  "cabby-mruby-sys",
+ "data-encoding",
  "futures-util",
  "getrandom 0.4.3",
  "hmac",

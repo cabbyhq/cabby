@@ -1162,13 +1162,14 @@ mod test_restore_session {
         let cached = prev_session.to_cache_entry().expect("cache entry");
 
         broker.on(Expect::new("RestoreSession", vec![eq("114")], ret_cache(&cached)));
+        broker.on(Expect::new("MoveSession", vec![eq("114")], Ret::Json(json!(true))));
         broker.on(Expect::new("CommitSession", vec![any(), any()], Ret::Unit));
         broker.on(Expect::new("Subscribe", vec![any()], Ret::EchoFirst));
 
         let session = new_mock_session(
             "214",
             &node,
-            vec![SessionOpt::KeepaliveIntervals(KEEPALIVE, KEEPALIVE), SessionOpt::PrevSid("114".into())],
+            vec![SessionOpt::KeepaliveIntervals(KEEPALIVE, KEEPALIVE), SessionOpt::PrevSid(prev_session.signed_sid())],
         );
 
         f(&node, &broker, session);
@@ -1179,10 +1180,11 @@ mod test_restore_session {
     /// note: on Go, mock sessions follow NewMockSession with exported API (BuildSession, WithExecutor, SetID, Log, SetIdentifiers, options, go SendMessages; timers not started); the testify mocks.Broker is built in the bridge; subscriptions are arranged and read through the cache entry (RestoreFromCache / ToCacheEntry); env merges are called on GetEnv(); hub.Broadcast is node.Broadcast.
     #[test]
     fn successful_restore_via_header() {
-        setup(|node, _, session| {
+        setup(|node, broker, session| {
             let res = node.authenticate(&session).expect("authenticate");
             assert_eq!(Status::Success, res.expect("a result").status);
 
+            broker.assert_called("MoveSession", &[json!("114")]);
             let streams = session.streams_for("fruits_channel").unwrap_or_default();
             assert!(streams.contains(&"arancia".to_owned()));
             assert!(streams.contains(&"limoni".to_owned()));
@@ -1194,7 +1196,11 @@ mod test_restore_session {
             let welcome = session.read_string().expect("welcome");
 
             assert_eq!(
-                r#"{"type":"welcome","sid":"214","restored":true,"restored_ids":["fruits_channel"]}"#, welcome,
+                format!(
+                    r#"{{"type":"welcome","sid":"{}","restored":true,"restored_ids":["fruits_channel"]}}"#,
+                    session.signed_sid()
+                ),
+                welcome,
                 "Sent message is invalid"
             );
 
@@ -1256,7 +1262,7 @@ mod test_restore_session {
         let session = new_mock_session(
             "154",
             &node,
-            vec![SessionOpt::KeepaliveIntervals(KEEPALIVE, KEEPALIVE), SessionOpt::PrevSid("114".into())],
+            vec![SessionOpt::KeepaliveIntervals(KEEPALIVE, KEEPALIVE), SessionOpt::PrevSid("114--missing".into())],
         );
 
         let res = node.authenticate(&session).expect("authenticate");
@@ -1309,7 +1315,7 @@ fn test_restore_session_after_remote_disconnect() {
         &node,
         "/cable",
         Some(map(&[("id", "user-114")])),
-        vec![keepalive, SessionOpt::PrevSid("114".into())],
+        vec![keepalive, SessionOpt::PrevSid(prev.signed_sid())],
     );
 
     let res = node.authenticate(&session).expect("require.NoError");
@@ -1493,4 +1499,134 @@ fn test_unsubscribe_releases_broker_streams() {
 
     broker.assert_called("Unsubscribe", &[json!("streamo")]);
     assert!(!session.has_channel("test_channel"));
+}
+
+fn with_restore_node(test: impl FnOnce(&TestNode)) {
+    let node = new_mock_node();
+    let br = new_memory_broker_for(&node, &cabby_testkit::reference::broker::new_config());
+    node.set_broker(&br);
+    br.start().unwrap();
+    let _hub = node.run_hub();
+    test(&node);
+    br.shutdown().unwrap();
+}
+
+fn resume(node: &TestNode, sid: &str, prev: Option<&str>) -> (TestSession, String) {
+    let mut opts = vec![SessionOpt::KeepaliveIntervals(Duration::from_secs(60), Duration::from_secs(60))];
+    if let Some(prev) = prev {
+        opts.push(SessionOpt::PrevSid(prev.into()));
+    }
+    let s = new_session_with_timers(sid, node, "/cable", Some(map(&[("id", "user-114")])), opts);
+    assert_eq!(Status::Success, node.authenticate(&s).unwrap().unwrap().status);
+    let welcome = s.read_string().unwrap();
+    (s, welcome)
+}
+
+/// upstream: node/node_test.go#TestRestoreSessionWithToken
+#[test]
+fn test_restore_session_with_token() {
+    with_restore_node(|node| {
+        let (prev, _) = resume(node, "114", None);
+        for bad in ["114", "114--wrong", "114--"] {
+            assert_eq!("welcome", resume(node, "214", Some(bad)).1);
+        }
+        let (restored, welcome) = resume(node, "314", Some(&prev.signed_sid()));
+        assert!(welcome.contains(r#""restored":true"#));
+        assert_eq!("welcome", resume(node, "414", Some(&prev.signed_sid())).1);
+        assert!(resume(node, "514", Some(&restored.signed_sid())).1.contains(r#""restored":true"#));
+    });
+}
+
+mod test_restore_session_disconnects_moved {
+    use super::*;
+    fn assert_moved(s: &TestSession, skip: usize) {
+        let messages = read_messages(s, skip + 1).unwrap();
+        assert_eq!(r#"{"type":"disconnect","reason":"session_moved","reconnect":true}"#, messages[skip]);
+        assert!(s.is_closed());
+        if cabby_testkit::backend() == cabby_testkit::Backend::Rust {
+            assert!(s.rust_with("private moved flag").is_moved());
+        }
+    }
+
+    /// upstream: node/node_test.go#TestRestoreSessionDisconnectsMoved
+    /// upstream: node/node_test.go#TestRestoreSessionDisconnectsMoved/Disconnected_on_commit
+    /// note: Go exposes the disconnect and closed state, but the moved flag is private.
+    #[test]
+    fn disconnected_on_commit() {
+        with_restore_node(|node| {
+            let (prev, _) = resume(node, "114", None);
+            let (restored, welcome) = resume(node, "214", Some(&prev.signed_sid()));
+            assert!(welcome.contains(r#""restored":true"#));
+            node.subscribe(&prev, &msg("test_channel")).unwrap();
+            assert_moved(&prev, 1);
+            assert_eq!("welcome", resume(node, "314", Some(&prev.signed_sid())).1);
+            assert!(resume(node, "414", Some(&restored.signed_sid())).1.contains(r#""restored":true"#));
+        });
+    }
+
+    /// upstream: node/node_test.go#TestRestoreSessionDisconnectsMoved
+    /// upstream: node/node_test.go#TestRestoreSessionDisconnectsMoved/Disconnected_on_touch
+    /// note: Fire the expire timer with the node clock. Go's handleTimerEvent is private.
+    #[test]
+    fn disconnected_on_touch() {
+        with_restore_node(|node| {
+            let (prev, _) = resume(node, "115", None);
+            let (_, welcome) = resume(node, "215", Some(&prev.signed_sid()));
+            assert!(welcome.contains(r#""restored":true"#));
+            node.timers().advance(Duration::from_secs(60));
+            assert_moved(&prev, 0);
+        });
+    }
+}
+
+mod test_authenticate_signs_welcome {
+    use super::*;
+    fn authenticate(
+        node: &TestNode,
+        sid: &str,
+        opts: Vec<SessionOpt>,
+        reads: usize,
+    ) -> (TestSession, Option<ConnectResult>, Vec<String>) {
+        let controller = new_mock_controller();
+        node.set_controller(&controller);
+        let res = ConnectResult {
+            identifier: "user-114".into(),
+            status: Status::Success,
+            transmissions: vec![format!(r#"{{"type":"welcome","sid":"{sid}"}}"#), format!(r#"{{"message":"{sid}"}}"#)],
+            ..Default::default()
+        };
+        controller.on(Expect::new("Authenticate", vec![eq(sid), any()], ret_connect(&res)));
+        let s = new_mock_session(sid, node, opts);
+        let result = node.authenticate(&s).unwrap();
+        let messages = read_messages(&s, reads).unwrap();
+        (s, result, messages)
+    }
+
+    /// upstream: node/node_test.go#TestAuthenticateSignsWelcome
+    /// upstream: node/node_test.go#TestAuthenticateSignsWelcome/resumable_session
+    #[test]
+    fn resumable_session() {
+        with_restore_node(|node| {
+            let keep = SessionOpt::KeepaliveIntervals(Duration::from_secs(60), Duration::ZERO);
+            let (s, res, messages) = authenticate(node, "114", vec![keep.clone()], 2);
+            let signed = s.signed_sid();
+            assert_eq!(
+                vec![format!(r#"{{"type":"welcome","sid":"{signed}"}}"#), r#"{"message":"114"}"#.to_owned()],
+                messages
+            );
+            assert_eq!(r#"{"type":"welcome","sid":"114"}"#, res.unwrap().transmissions[0]);
+            let (_, _, messages) = authenticate(node, "214", vec![keep, SessionOpt::PrevSid(signed)], 1);
+            assert!(messages[0].contains(r#""restored":true"#));
+        });
+    }
+
+    /// upstream: node/node_test.go#TestAuthenticateSignsWelcome
+    /// upstream: node/node_test.go#TestAuthenticateSignsWelcome/non-resumable_session
+    #[test]
+    fn non_resumable_session() {
+        with_restore_node(|node| {
+            let (_, _, messages) = authenticate(node, "314", vec![], 2);
+            assert_eq!(vec![r#"{"type":"welcome","sid":"314"}"#, r#"{"message":"314"}"#], messages);
+        });
+    }
 }

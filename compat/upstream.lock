@@ -3,8 +3,8 @@
 
 [reference]
 repository = "https://github.com/anycable/anycable"
-commit = "ef995afbfa177e8e0b789cc651c7d11a550ccc70"
-commit_date = "2026-11-27"
+commit = "e93f02aa6fea82a6576e317f81be2eaff4a011d4"
+commit_date = "2026-12-10"
 go_module = "github.com/anycable/anycable-go"
 license = "MIT"                      # MIT-LICENSE; notices preserved for translated tests
 checkout = "compat/reference"        # created by `cargo xtask reference-checkout`, not committed

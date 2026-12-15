@@ -350,7 +350,7 @@ fn sessions() {
     assert_eq!(Ok(None), broker.restore_session("unknown"));
     assert_eq!(Ok(()), broker.touch_session("unknown"));
 
-    // Deletion (as in AnyCable 1.6.22's NATS broker): gone for every node.
+    // Deletion (as in AnyCable 1.6.23's NATS broker): gone for every node.
     broker.commit_session("test567", &TestCacheable("delete-me".into())).expect("commit");
     assert_eq!(Ok(()), broker.delete_session("test567"));
     assert_eq!(Ok(()), broker.delete_session("unknown"));
@@ -392,7 +392,7 @@ fn several_sessions_are_touched_in_one_operation() {
         assert!((25..=30).contains(&sess), "session TTL {sess} of {key}");
     }
     assert_eq!(-2, ttl(&scope, &format!("{}:sess:unknown", scope.prefix)), "nothing is created");
-    assert_eq!(Ok(()), broker.touch_sessions(&[]));
+    assert_eq!(Ok(vec![]), broker.touch_sessions(&[]));
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
@@ -1162,6 +1162,10 @@ fn a_frozen_cluster_master_holds_up_only_its_own_slots() {
     // A cluster that does not mark the frozen master as failed.
     let cluster =
         FrozenMaster::start("frozen", false, "--cluster-node-timeout 600000 --cluster-require-full-coverage no");
+    // Prime the commit script on this master. A first EVALSHA on a cold
+    // master could return NOSCRIPT after the caller has already timed out.
+    let warm = format!("{{{}}}warm", cluster.frozen_tag);
+    cluster.broker.commit_session(&warm, &TestCacheable("warm".into())).unwrap();
     cluster.topology.freeze(cluster.frozen).expect("freeze");
     let late = format!("{{{}}}late", cluster.frozen_tag);
     let e = cluster.broker.commit_session(&late, &TestCacheable("late".into())).unwrap_err();

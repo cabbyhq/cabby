@@ -63,7 +63,6 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
-use super::probe::{Awaiting, PROBE_MARGIN, Probe, ProbeState};
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, DisconnectReason, METRICS_DATA_RECEIVED,
     METRICS_DATA_SENT, METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT,
@@ -141,35 +140,6 @@ pub trait Connection: Send + Sync {
     /// thread (see the module docs).
     fn nonblocking(&self) -> bool {
         false
-    }
-
-    /// Whether the client answers [`Connection::write_ping`] (a WebSocket
-    /// client answers each ping frame with a pong), so that a ping left
-    /// unanswered tells that the connection is gone ([`Session::probe`]).
-    fn answers_pings(&self) -> bool {
-        false
-    }
-
-    /// Queues a ping for a probe of the connection ([`Session::probe`]) with
-    /// the write limit `timeout`, and calls `written` once it has been
-    /// written to the socket (never, if the connection fails first). A
-    /// transport may let a later probe share a ping still queued: it then
-    /// calls only the later probe's `written`.
-    fn write_probe(&self, timeout: Duration, written: Box<dyn FnOnce() + Send>) -> Result<(), ConnectionError> {
-        self.write_ping(deadline_after(timeout))?;
-        written();
-        Ok(())
-    }
-
-    /// Gives the verdict on a probe whose time is up ([`Session::probe`]):
-    /// `verdict(true)` when the transport was free to read the client's
-    /// frames and no byte came from the client since the ping was written,
-    /// `false` when an answer could not have been read (a message it handed
-    /// over still being handled, frames being written) or bytes came (part
-    /// of a frame counts). A transport that answers pings takes it
-    /// where it reads, between its writes.
-    fn probe_verdict(&self, verdict: Box<dyn FnOnce(bool) + Send>) {
-        verdict(true);
     }
 
     /// Queues a text or binary frame without blocking: `Ok(false)` when the
@@ -361,7 +331,7 @@ struct Lifecycle {
     /// cache entry and carried over by restores (D-084).
     authenticated_at: Option<i64>,
     /// A remote disconnect closed the session: its cache entry is marked
-    /// unrecoverable and deleted when it disconnects (AnyCable 1.6.22).
+    /// unrecoverable and deleted when it disconnects (AnyCable 1.6.23).
     unrecoverable: bool,
     /// Why the server ends the session, once it has decided to (D-199).
     disconnect_reason: Option<DisconnectReason>,
@@ -393,44 +363,6 @@ struct Timers {
     armed: Option<(TimerEvent, Instant)>,
     timer: Option<Box<dyn Timer>>,
     generation: u64,
-    /// The last probe of the connection ([`Session::probe`]); none for a
-    /// session never probed.
-    probe: Option<Box<ProbeSlot>>,
-    /// Run before and after the next probe's disconnect is decided (tests).
-    #[cfg(test)]
-    probe_commit_hooks: Option<ProbeCommitHooks>,
-}
-
-/// A probe of the session's connection, kept while it is pending and, once
-/// the session stays, for the holdoff after (coalescing probes).
-struct ProbeSlot {
-    probe: Arc<Probe>,
-    /// How long the client has to answer once the ping is written.
-    timeout: Duration,
-    /// How long no new probe is made once the session stays.
-    holdoff: Duration,
-    /// When it was asked for.
-    asked_at: Instant,
-    /// Its timeout, from when the ping is written until the client answers
-    /// or it fires.
-    timer: Option<Box<dyn Timer>>,
-    /// Until when the probe stands for new ones: set once the session stays.
-    holdoff_until: Option<Instant>,
-}
-
-impl ProbeSlot {
-    /// The session stays (now): the probe, to settle outside the lock,
-    /// unless it was settled already.
-    fn stays(&mut self, now: Instant) -> Option<Arc<Probe>> {
-        if self.holdoff_until.is_some() || self.probe.state().is_settled() {
-            return None;
-        }
-        if let Some(timer) = self.timer.take() {
-            timer.stop();
-        }
-        self.holdoff_until = Some(now + self.holdoff);
-        Some(self.probe.clone())
-    }
 }
 
 impl Timers {
@@ -453,20 +385,12 @@ impl Timers {
         }
         best
     }
-
-    /// The client gave a sign of life (a pong, any message): a pending probe
-    /// is answered; it is returned, to settle outside the lock.
-    #[must_use]
-    fn heard_from_client(&mut self, clock: &Arc<dyn Clock>) -> Option<Arc<Probe>> {
-        self.probe.as_deref_mut()?.stays(clock.now())
-    }
 }
 
 impl Drop for Timers {
     /// A session dropped without having been closed leaves no timer behind.
     fn drop(&mut self) {
-        let probe = self.probe.take().and_then(|slot| slot.timer);
-        for timer in self.timer.take().into_iter().chain(probe) {
+        if let Some(timer) = self.timer.take() {
             timer.stop();
         }
     }
@@ -521,6 +445,8 @@ pub struct Session {
     lifecycle: Mutex<Lifecycle>,
     close_token: CancellationToken,
     connected: AtomicBool,
+    moved: AtomicBool,
+    restore_token: String,
     /// Serializes hub registration with disconnects (upstream `rmu`).
     registration: Mutex<()>,
     /// Held across each write of the session's cache entry, from its
@@ -573,10 +499,7 @@ struct CacheEntryOut<'a> {
     /// Cabby only (D-084); Go ignores unknown fields when it restores an entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     authenticated_at: Option<i64>,
-    /// Cabby only: the run of the server the session is connected to
-    /// ([`Node::instance`]); left out by the write of its disconnect.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    live: Option<&'a str>,
+    tok: &'a str,
 }
 
 /// A decoded cache entry.
@@ -589,9 +512,7 @@ pub(super) struct CacheEntryIn {
     disconnectable: bool,
     pub(super) unrecoverable: bool,
     pub(super) authenticated_at: Option<i64>,
-    /// The run of the server the session was connected to when the entry
-    /// was written, if it was.
-    pub(super) live: Option<String>,
+    tok: String,
 }
 
 /// Upstream `RestoreFromCache`'s error for an entry marked unrecoverable.
@@ -608,14 +529,20 @@ pub(super) enum EntryState {
     Held,
     /// No one yet: a restore took the entry and has not welcomed the session.
     /// A session that goes meanwhile writes no entry and makes no Disconnect
-    /// call; the restore gives the entry back under the previous id.
+    /// call. Its previous credential has already been consumed.
     Restoring,
     /// No one: the session's disconnect made the entry's last write, or none
-    /// for a restore given back.
+    /// for a restore that closed before the welcome.
     Released,
 }
 
 impl CacheEntryIn {
+    pub(super) fn verify_restore_token(&self, token: &str) -> bool {
+        !self.tok.is_empty()
+            && !token.is_empty()
+            && cabby_core::utils::constant_time_eq(self.tok.as_bytes(), token.as_bytes())
+    }
+
     /// The streams of its subscriptions.
     pub(super) fn streams(&self) -> impl Iterator<Item = &str> {
         self.subs.values().flatten().map(String::as_str)
@@ -628,7 +555,7 @@ impl CacheEntryIn {
 /// AnyCable 1.6.21 and Cabby 0.5.3 and earlier, is read as `disc` (D-125).
 pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeError> {
     const FIELDS: [&str; 9] =
-        ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable", "live"];
+        ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable", "tok"];
     let value: Value = serde_json::from_slice(cached).map_err(json_error)?;
     let mut entry = CacheEntryIn::default();
     let Value::Object(map) = value else {
@@ -655,7 +582,7 @@ pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeErro
             Some(4 | 7) => entry.disconnectable = serde_json::from_value(v).map_err(json_error)?,
             Some(5) => entry.authenticated_at = serde_json::from_value(v).map_err(json_error)?,
             Some(6) => entry.unrecoverable = serde_json::from_value(v).map_err(json_error)?,
-            Some(8) => entry.live = Some(serde_json::from_value(v).map_err(json_error)?),
+            Some(8) => entry.tok = serde_json::from_value(v).map_err(json_error)?,
             _ => {}
         }
     }
@@ -718,6 +645,12 @@ impl Session {
             lifecycle: Mutex::new(Lifecycle::default()),
             close_token: CancellationToken::new(),
             connected: AtomicBool::new(false),
+            moved: AtomicBool::new(false),
+            restore_token: {
+                let mut bytes = [0; 16];
+                getrandom::fill(&mut bytes).expect("the OS random number generator failed");
+                data_encoding::BASE32_NOPAD.encode(&bytes)
+            },
             registration: Mutex::new(()),
             cache_entry: Mutex::new(EntryState::Held),
             write_lock: Mutex::new(()),
@@ -1181,8 +1114,12 @@ impl Session {
                         // Sent by the node's sender thread: a broker that does not
                         // answer holds no timer thread.
                         Some(node) => node.queue_session_touch(self),
-                        None if self.is_authenticated() => {
-                            let _ = b.touch_session(&self.get_id());
+                        None if self.is_authenticated()
+                            && b.touch_session(&self.get_id()).is_err_and(|e| e.is_session_moved())
+                            && self.mark_moved() =>
+                        {
+                            self.disconnect_moved();
+                            return;
                         }
                         None => {}
                     }
@@ -1277,37 +1214,22 @@ impl Session {
     /// A client message arrived: the client is alive (upstream `keepalive`).
     pub(super) fn keepalive(&self) {
         let clock = self.settings().clock.clone();
-        let answered = {
-            let mut t = lock(&self.timers);
-            if t.pong.take().is_some() {
-                self.arm_pong(&mut t, &clock);
-            }
-            t.heard_from_client(&clock)
-        };
-        settle_stays(answered);
+        let mut t = lock(&self.timers);
+        if t.pong.take().is_some() {
+            self.arm_pong(&mut t, &clock);
+        }
     }
 
     /// Pushes the pong deadline by one timeout (upstream `resetPong`).
     pub(super) fn reset_pong(&self) {
-        self.heard_pong(true);
-    }
-
-    /// A pong (or a command) arrived: it answers a pending probe and, when
-    /// `counts`, pushes the pong deadline by one timeout.
-    fn heard_pong(&self, counts: bool) {
         let (pong_timeout, clock) = {
             let s = self.settings();
             (s.pong_timeout, s.clock.clone())
         };
-        let answered = {
-            let mut t = lock(&self.timers);
-            if counts && let Some(pong) = t.pong {
-                t.pong = Some(pong.checked_add(pong_timeout).unwrap_or(pong));
-                self.arm_pong(&mut t, &clock);
-            }
-            t.heard_from_client(&clock)
-        };
-        settle_stays(answered);
+        let mut t = lock(&self.timers);
+        let Some(pong) = t.pong else { return };
+        t.pong = Some(pong.checked_add(pong_timeout).unwrap_or(pong));
+        self.arm_pong(&mut t, &clock);
     }
 
     fn handle_no_pong(self: &Arc<Self>) {
@@ -1320,211 +1242,11 @@ impl Session {
             self.schedule();
             return;
         }
-        self.disconnect_for_no_pong();
-    }
-
-    /// Disconnects the session as one whose client stopped answering pings.
-    fn disconnect_for_no_pong(self: &Arc<Self>) {
         self.logger().log(cabby_core::logger::Level::Warn, "disconnecting session due to no pongs", &[]);
         // Before the disconnect message, whose write may fail too.
         self.note_disconnect_reason(DisconnectReason::NoPong);
         self.send(&DisconnectMessage::new(NO_PONG_REASON, true));
         self.disconnect("No Pong", CLOSE_NORMAL_CLOSURE);
-    }
-
-    /// Probes the connection (D-195): pings the client (a WebSocket ping
-    /// frame, which the client does not see as a message) to find out
-    /// whether the connection is still there. Once the ping has been written
-    /// to the socket the client has `timeout` to give a sign of life (a pong,
-    /// even after an undecodable message, or any message); then the session
-    /// stays ([`ProbeState::Stays`]). A ping written later than
-    /// [`PROBE_MARGIN`] after the probe was asked for, or a connection that
-    /// was not free to read at the deadline ([`Connection::probe_verdict`]),
-    /// cannot tell in time: the session stays too. Otherwise the session is disconnected as
-    /// for missing pongs, its disconnect writing its cache entry without the
-    /// mark that it is connected ([`ProbeState::Gone`], as when it closes
-    /// first). One probe at a time: one asked for while another is pending,
-    /// or within `holdoff` of one the session stayed through, is that one.
-    /// `None` when the transport does not answer pings or the session is not
-    /// connected.
-    pub(super) fn probe(
-        self: &Arc<Self>,
-        timeout: Duration,
-        holdoff: Duration,
-        awaiting: Option<Awaiting>,
-    ) -> Option<Arc<Probe>> {
-        if !self.conn.answers_pings() || !self.is_connected() {
-            return None;
-        }
-        let (clock, write_timeout) = {
-            let s = self.settings();
-            (s.clock.clone(), s.write_timeout)
-        };
-        let now = clock.now();
-        let probe = {
-            let mut t = lock(&self.timers);
-            if t.stopped {
-                return None;
-            }
-            // The pending probe, or one the session stayed through within
-            // the holdoff (not one a restore merely stopped waiting for).
-            let existing = t
-                .probe
-                .as_deref()
-                .filter(|slot| !slot.probe.state().is_settled() || slot.holdoff_until.is_some_and(|until| now < until))
-                .map(|slot| slot.probe.clone());
-            let probe = existing.clone().unwrap_or_else(|| {
-                if let Some(timer) = t.probe.take().and_then(|slot| slot.timer) {
-                    timer.stop();
-                }
-                let probe = Arc::new(Probe::new(ProbeState::Pending));
-                t.probe = Some(Box::new(ProbeSlot {
-                    probe: probe.clone(),
-                    timeout,
-                    holdoff,
-                    asked_at: now,
-                    timer: None,
-                    holdoff_until: None,
-                }));
-                probe
-            });
-            // Known before a new probe's ping goes out: its verdict needs a
-            // restore that waits.
-            if let Some(awaiting) = awaiting {
-                probe.awaited_by(awaiting);
-            }
-            if existing.is_some() {
-                return existing;
-            }
-            probe
-        };
-        log_debug!(self.logger(), "probing the connection");
-        let (me, written) = (self.me.clone(), probe.clone());
-        let flushed = Box::new(move || {
-            if let Some(session) = me.upgrade() {
-                session.probe_written(&written);
-            }
-        });
-        if let Err(e) = self.conn.write_probe(write_timeout, flushed) {
-            // The connection failed: the session goes, on the command pool
-            // (the caller may be a pub/sub thread).
-            self.note_failure(&e);
-            let me = self.clone();
-            super::tasks::execute(Box::new(move || me.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE)));
-        }
-        Some(probe)
-    }
-
-    /// The ping of `probe` has been written: the client's time to answer
-    /// starts, unless the write came too late for the restore waiting for it.
-    fn probe_written(self: &Arc<Self>, probe: &Arc<Probe>) {
-        let clock = self.settings().clock.clone();
-        let now = clock.now();
-        let late = {
-            let mut t = lock(&self.timers);
-            let Some(slot) = t.probe.as_deref_mut().filter(|slot| Arc::ptr_eq(&slot.probe, probe)) else { return };
-            if slot.holdoff_until.is_some() || slot.timer.is_some() || probe.state().is_settled() {
-                return;
-            }
-            if now.saturating_duration_since(slot.asked_at) > PROBE_MARGIN {
-                slot.stays(now)
-            } else {
-                let (me, unanswered) = (self.me.clone(), probe.clone());
-                slot.timer = Some(clock.after(
-                    slot.timeout,
-                    Box::new(move || {
-                        if let Some(session) = me.upgrade() {
-                            session.probe_unanswered(&unanswered);
-                        }
-                    }),
-                ));
-                return;
-            }
-        };
-        log_debug!(self.logger(), "the probe's ping was written too late to tell");
-        settle_stays(late);
-    }
-
-    /// The timeout of `probe` fired: the connection gives its verdict.
-    fn probe_unanswered(self: &Arc<Self>, probe: &Arc<Probe>) {
-        let fired = lock(&self.timers)
-            .probe
-            .as_deref_mut()
-            .filter(|slot| Arc::ptr_eq(&slot.probe, probe))
-            .and_then(|slot| slot.timer.take());
-        if fired.is_none() {
-            return;
-        }
-        let (me, unanswered) = (self.me.clone(), probe.clone());
-        self.conn.probe_verdict(Box::new(move |free| {
-            if let Some(session) = me.upgrade() {
-                session.probe_verdict(&unanswered, free);
-            }
-        }));
-    }
-
-    /// The verdict on `probe`, whose time is up (possibly on the transport's
-    /// io loop): a connection that was not free to read could not tell (the
-    /// session stays); otherwise the session is disconnected, on the command
-    /// pool, if that still may be ([`Session::commit_probe`]).
-    fn probe_verdict(self: &Arc<Self>, probe: &Arc<Probe>, free: bool) {
-        if !free {
-            self.probe_inconclusive(probe);
-            return;
-        }
-        let (me, probe) = (self.clone(), probe.clone());
-        super::tasks::execute(Box::new(move || me.commit_probe(&probe)));
-    }
-
-    /// Disconnects the session for its unanswered `probe`, if a restore still
-    /// waits for it: one on this server, or one on another server that
-    /// answers when asked ([`Probe::confirm_gone`]); one on this server that
-    /// stopped waiting, with no restore on another server, has settled the
-    /// probe, as a pong that came meanwhile has. No clocks are
-    /// compared: the session goes only where it settles the probe as gone.
-    fn commit_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
-        #[cfg(test)]
-        let hooks = lock(&self.timers).probe_commit_hooks.take().map(|(before, after)| {
-            before();
-            after
-        });
-        self.decide_probe(probe);
-        #[cfg(test)]
-        if let Some(after) = hooks {
-            after();
-        }
-    }
-
-    /// [`Session::commit_probe`]'s decision.
-    fn decide_probe(self: &Arc<Self>, probe: &Arc<Probe>) {
-        if probe.confirm_gone() {
-            log_debug!(self.logger(), "the connection did not answer its probe");
-            self.disconnect_for_no_pong();
-        } else {
-            log_debug!(self.logger(), "no restore waits for the probe any more");
-        }
-    }
-
-    /// `probe` could not tell (its connection was not free to read): the
-    /// session stays, and is held off.
-    fn probe_inconclusive(&self, probe: &Arc<Probe>) {
-        let now = self.clock_now();
-        let stays = lock(&self.timers)
-            .probe
-            .as_deref_mut()
-            .filter(|slot| Arc::ptr_eq(&slot.probe, probe))
-            .and_then(|slot| slot.stays(now));
-        if stays.is_some() {
-            log_debug!(self.logger(), "the probe could not tell");
-        }
-        settle_stays(stays);
-    }
-
-    /// Runs `before` (which may hold it back) and `after` around the next
-    /// probe's disconnect decision (tests).
-    #[cfg(test)]
-    pub(super) fn hook_probe_commit(&self, before: Box<dyn FnOnce() + Send>, after: Box<dyn FnOnce() + Send>) {
-        lock(&self.timers).probe_commit_hooks = Some((before, after));
     }
 
     /// Answers a client ping (upstream `handleClientPing`).
@@ -1634,7 +1356,53 @@ impl Session {
 
     pub fn is_resumeable(&self) -> bool {
         let s = self.settings();
-        !s.resume_interval.is_zero() && !s.inactive
+        !s.resume_interval.is_zero() && !s.inactive && !self.is_moved() && !self.is_pusher()
+    }
+
+    pub fn is_moved(&self) -> bool {
+        self.moved.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_moved(&self) -> bool {
+        !self.moved.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn disconnect_moved(self: &Arc<Self>) {
+        let reason = DisconnectReason::SessionMoved.label();
+        self.disconnect_with_message(&DisconnectMessage::new(reason, true), reason);
+    }
+
+    pub(super) fn signed_sid(&self) -> String {
+        format!("{}--{}", self.get_id(), self.restore_token)
+    }
+
+    /// Change only the top-level sid value, retaining the application's
+    /// spacing, key order, number formatting and other occurrences of the ID.
+    pub fn sign_welcome(&self, msg: &str) -> String {
+        #[derive(serde::Deserialize)]
+        struct Welcome<'a> {
+            #[serde(rename = "type")]
+            kind: String,
+            #[serde(borrow)]
+            sid: &'a serde_json::value::RawValue,
+        }
+        let Ok(welcome) = serde_json::from_str::<Welcome>(msg) else { return msg.to_owned() };
+        let raw = welcome.sid.get();
+        let uid = self.get_id();
+        if welcome.kind != cabby_core::common::WELCOME_TYPE
+            || !serde_json::from_str::<String>(raw).is_ok_and(|id| id == uid)
+        {
+            return msg.to_owned();
+        }
+        let offset = raw.as_ptr() as usize - msg.as_ptr() as usize;
+        let mut signed = msg.to_owned();
+        signed.replace_range(offset..offset + raw.len(), &cabby_core::gojson::to_string(&self.signed_sid()));
+        signed
+    }
+
+    /// Whether a serialized cache entry accepts a restore credential.
+    pub fn verify_cache_token(cached: &[u8], token: &str) -> bool {
+        decode_cache_entry(cached).is_ok_and(|entry| entry.verify_restore_token(token))
     }
 
     pub fn get_id(&self) -> String {
@@ -1707,11 +1475,6 @@ impl Session {
     /// Holds the registration lock (upstream `rmu`) for the node.
     pub(super) fn registration(&self) -> MutexGuard<'_, ()> {
         lock(&self.registration)
-    }
-
-    /// The node of [`Session::new`].
-    pub(super) fn node(&self) -> Weak<Node> {
-        self.settings().node.clone()
     }
 
     /// Holds the lock of the session's cache entry writes, waiting for a
@@ -2141,7 +1904,7 @@ impl Session {
 
     /// A remote disconnect: the session's cache entry is rewritten marked
     /// unrecoverable (other nodes refuse it), and the node deletes it when the
-    /// session disconnects, as in AnyCable 1.6.22. Only cached sessions write
+    /// session disconnects, as in AnyCable 1.6.23. Only cached sessions write
     /// (D-083); writing an unrecoverable entry needs no revocation check
     /// (D-084), since no node restores it.
     fn mark_unrecoverable_in_cache(&self) {
@@ -2157,7 +1920,11 @@ impl Session {
         if let Some(b) = broker
             && let Err(e) = b.commit_session(&self.get_id(), self)
         {
-            log_error!(self.logger(), "failed to persist session in cache", "error" => e.message);
+            if e.is_session_moved() {
+                self.mark_moved();
+            } else {
+                log_error!(self.logger(), "failed to persist session in cache", "error" => e.message);
+            }
         }
     }
 
@@ -2226,19 +1993,12 @@ impl Session {
         }
         self.conn.closing();
 
-        let probe = {
+        {
             let mut t = lock(&self.timers);
             t.stopped = true;
             if let Some(timer) = t.timer.take() {
                 timer.stop();
             }
-            t.probe.take()
-        };
-        if let Some(slot) = probe {
-            if let Some(timer) = slot.timer {
-                timer.stop();
-            }
-            slot.probe.settle(ProbeState::Gone);
         }
 
         self.close_token.cancel();
@@ -2319,10 +2079,10 @@ impl Session {
 
     /// Native pong received (upstream `HandleNativePong`). As upstream, where
     /// nothing reads them, they no longer count after an undecodable message.
-    /// It answers a probe all the same (D-195).
     pub fn handle_native_pong(&self) {
-        let counts = !lock(&self.lifecycle).discarding;
-        self.heard_pong(counts);
+        if !lock(&self.lifecycle).discarding {
+            self.reset_pong();
+        }
     }
 
     pub fn write_internal_state(&self, key: &str, val: Value) {
@@ -2331,18 +2091,6 @@ impl Session {
 
     pub fn read_internal_state(&self, key: &str) -> Option<Value> {
         lock(&self.lifecycle).internal_state.as_ref().and_then(|m| m.get(key).cloned())
-    }
-}
-
-/// What [`Session::hook_probe_commit`] runs.
-#[cfg(test)]
-type ProbeCommitHooks = (Box<dyn FnOnce() + Send>, Box<dyn FnOnce() + Send>);
-
-/// Settles a probe the session stays through (taken under the timers lock,
-/// settled outside it: its observers may publish an answer).
-fn settle_stays(probe: Option<Arc<Probe>>) {
-    if let Some(probe) = probe {
-        probe.settle(ProbeState::Stays);
     }
 }
 
@@ -2692,12 +2440,10 @@ impl cabby_core::hub::HubSession for Session {
 /// `Disconnectable` (upstream `ToCacheEntry`).
 impl Cacheable for Session {
     fn to_cache_entry(&self) -> Result<Vec<u8>, BrokerError> {
-        let (disconnectable, unrecoverable, authenticated_at, closed) = {
+        let (disconnectable, unrecoverable, authenticated_at) = {
             let l = lock(&self.lifecycle);
-            (l.disconnect_interest, l.unrecoverable, l.authenticated_at, l.closed)
+            (l.disconnect_interest, l.unrecoverable, l.authenticated_at)
         };
-        // A closed session no longer holds its entry (its disconnect writes it).
-        let node = if closed { None } else { self.settings().node.upgrade() };
         let subs: BTreeMap<String, Vec<String>> = self.subscriptions.to_map().into_iter().collect();
         let env = lock(&self.env);
         let entry = CacheEntryOut {
@@ -2713,7 +2459,7 @@ impl Cacheable for Session {
             disconnectable,
             unrecoverable,
             authenticated_at,
-            live: node.as_deref().map(Node::instance),
+            tok: &self.restore_token,
         };
         Ok(cabby_core::gojson::to_vec(&entry))
     }
@@ -3002,7 +2748,7 @@ mod tests {
     }
 
     /// Pins D-054: huge pong, keepalive and write intervals are capped at ten
-    /// years; pings at a day, as in AnyCable 1.6.22.
+    /// years; pings at a day, as in AnyCable 1.6.23.
     #[test]
     fn timer_intervals_are_capped() {
         let clock = TestClock::new();
@@ -3381,12 +3127,14 @@ mod tests {
             env.merge_connection_state(&[("b".into(), "2".into()), ("a".into(), "1".into())].into())
         });
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
+        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
         assert_eq!(r#"{"ids":"user:1","subs":{"chat":["s1"]},"cstate":{"a":"1","b":"2"},"istate":{}}"#, entry);
 
-        // `disc` and `unrec` are written when set (AnyCable 1.6.22).
+        // `disc` and `unrec` are written when set (AnyCable 1.6.23).
         s.mark_disconnectable(true);
         s.mark_unrecoverable();
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
+        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
         assert_eq!(
             r#"{"ids":"user:1","subs":{"chat":["s1"]},"cstate":{"a":"1","b":"2"},"istate":{},"disc":true,"unrec":true}"#,
             entry
@@ -3394,7 +3142,7 @@ mod tests {
     }
 
     /// An entry marked unrecoverable is not restored, and nothing of it is
-    /// applied, as in AnyCable 1.6.22.
+    /// applied, as in AnyCable 1.6.23.
     #[test]
     fn unrecoverable_entries_are_not_restored() {
         let clock = TestClock::new();
@@ -3408,7 +3156,7 @@ mod tests {
 
     /// Pins D-125: entries written by AnyCable 1.6.21 and Cabby 0.5.3 and earlier keep
     /// their Disconnect interest under `Disconnectable`; Cabby reads that key as
-    /// `disc` (AnyCable 1.6.22 ignores it).
+    /// `disc` (AnyCable 1.6.23 ignores it).
     #[test]
     fn deviation_d125_the_disconnectable_key_of_older_entries_is_read() {
         assert!(decode_cache_entry(br#"{"ids":"x","Disconnectable":true}"#).unwrap().disconnectable);
@@ -3426,6 +3174,7 @@ mod tests {
         s.set_identifiers("user:1");
         s.mark_authenticated(Some(1_800_000_000_000_000));
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
+        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
         assert_eq!(r#"{"ids":"user:1","subs":{},"cstate":{},"istate":{},"authenticated_at":1800000000000000}"#, entry);
         assert_eq!(Some(1_800_000_000_000_000), decode_cache_entry(entry.as_bytes()).unwrap().authenticated_at);
         assert_eq!(None, decode_cache_entry(br#"{"ids":"x"}"#).unwrap().authenticated_at);
@@ -3633,57 +3382,6 @@ mod tests {
             s.handle_native_pong();
             assert_eq!(count, lock(&s.timers).pong.expect("a pong deadline") > deadline);
         }
-    }
-
-    /// A [`Recorder`] whose client answers pings (a WebSocket).
-    struct Pinged(Recorder);
-
-    impl Connection for Pinged {
-        fn write(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
-            self.0.write(msg, deadline)
-        }
-        fn write_binary(&self, msg: &[u8], deadline: Instant) -> Result<(), ConnectionError> {
-            self.0.write(msg, deadline)
-        }
-        fn write_ping(&self, deadline: Instant) -> Result<(), ConnectionError> {
-            self.0.write_ping(deadline)
-        }
-        fn read(&self) -> Result<Vec<u8>, ConnectionError> {
-            self.0.read()
-        }
-        fn close(&self, code: i32, reason: &str) {
-            self.0.close(code, reason);
-        }
-        fn answers_pings(&self) -> bool {
-            true
-        }
-    }
-
-    /// Deviation D-195 with D-074: after an undecodable message a native pong
-    /// no longer pushes the pong deadline, but it still answers a probe: the
-    /// session stays.
-    #[test]
-    fn deviation_d195_a_native_pong_answers_a_probe_after_an_undecodable_message() {
-        let clock = TestClock::new();
-        let (tx, frames) = channel();
-        let s = Session::build(Arc::new(Pinged(Recorder { tx: Mutex::new(tx) })), SessionEnv::new("/cable", None));
-        write(&s.settings).clock = Arc::new(clock.clone());
-        s.send_messages();
-        s.set_connected(true);
-        let reader = s.reader(Box::new(|| {}));
-        reader.message(Bytes::from_static(b"not json"), Box::new(()));
-        let due = Instant::now() + Duration::from_secs(5);
-        while !lock(&reader.inner.state).discarding {
-            assert!(Instant::now() < due, "the message is handled");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-
-        let probe = s.probe(Duration::from_secs(1), Duration::from_secs(60), None).expect("a probe");
-        s.handle_native_pong();
-        assert_eq!(ProbeState::Stays, probe.state());
-        clock.advance(Duration::from_secs(2));
-        assert!(!s.is_closed());
-        assert!(frames.try_recv().is_err(), "no frame for the session");
     }
 
     /// Handles pongs as the node does, on the transport's thread.

@@ -657,6 +657,7 @@ impl TestMock {
                 broker_err(r).map(|()| Some(json_of(r)).filter(|v| !v.is_null()).map(|v| messages_of(&v)))
             }),
             "HistoryFrom" => Self::reg(mock, inner, e, |r, _| broker_err(r).map(|()| messages_of(&json_of(r)))),
+            "MoveSession" => Self::reg(mock, inner, e, |r, _| broker_err(r).map(|()| json_of(r).as_bool().unwrap())),
             "RestoreSession" => Self::reg(mock, inner, e, |r, _| {
                 broker_err(r).map(|()| json_of(r).as_str().map(|s| s.as_bytes().to_vec()))
             }),
@@ -1767,6 +1768,24 @@ impl TestSession {
 
     fn simple(&self, method: &str, args: Value) -> Value {
         self.go(method, args)
+    }
+
+    pub fn restore_token(&self) -> String {
+        let data: Value = serde_json::from_slice(&self.to_cache_entry().unwrap()).unwrap();
+        data["tok"].as_str().unwrap().to_owned()
+    }
+
+    pub fn signed_sid(&self) -> String {
+        format!("{}--{}", self.get_id(), self.restore_token())
+    }
+
+    pub fn verify_cache_token(&self, data: &[u8], token: &str) -> bool {
+        self.rust_with("cacheEntry.verifyRestoreToken is private");
+        Session::verify_cache_token(data, token)
+    }
+
+    pub fn sign_welcome(&self, msg: &str) -> String {
+        self.rust_with("Session.signWelcome is private").sign_welcome(msg)
     }
 
     pub fn get_id(&self) -> String {
