@@ -317,6 +317,10 @@ impl<'a> OriginParts<'a> {
     /// `None` where Go's `url.Parse` fails or yields no host.
     fn parse(raw: &'a str) -> Option<Self> {
         let raw = raw.split('#').next().unwrap_or_default();
+        // Go refuses a control character before the fragment.
+        if raw.bytes().any(|b| b < b' ' || b == 0x7f) {
+            return None;
+        }
         // Scheme: a letter, then letters, digits, `+`, `-` or `.`, then `:`.
         let colon = raw.find(':')?;
         let scheme = &raw[..colon];
@@ -572,6 +576,28 @@ mod tests {
                 assert!(!none.allows(origin), "{setting:?} {origin:?}");
             }
         }
+    }
+
+    /// Go's `url.Parse` refuses a control character (tab, CR and LF among
+    /// them) before the fragment, so such an `Origin` matches no entry, as in
+    /// Go. Before, one after the host (in the path, the query or the
+    /// userinfo) matched the host's entry.
+    #[test]
+    fn origins_with_control_characters_match_no_entry() {
+        let matcher = AllowedOrigins::new("example.com,https://app.example.com");
+        for origin in [
+            "http://example.com/\r\n",
+            "http://example.com/\t",
+            "https://app.example.com?\n",
+            "http://example.com/\x7f",
+            "http://u\r@example.com",
+            "http://example.com\x00",
+        ] {
+            assert!(!matcher.allows(origin), "{origin:?}");
+            assert!(!AllowedOrigins::new("*").allows(origin), "{origin:?}");
+        }
+        // Go does not check the fragment for them.
+        assert!(matcher.allows("http://example.com#\t"));
     }
 
     /// Pins D-207: SSE and Durable Streams refuse an `Origin` the setting does

@@ -182,7 +182,10 @@ fn decode_with<'de, S: DeserializeSeed<'de>>(raw: &'de [u8], seed: S) -> Result<
     let mut de = gojson::deep::deserializer(raw).map_err(DecodeError)?;
     let res = seed.deserialize(&mut de).and_then(|value| de.end().map(|()| value));
     // Go checks the syntax before decoding: a syntax error wins over a type error.
-    res.map_err(|e| gojson::syntax::syntax_error(raw).map_or_else(|| decode_error(e), DecodeError))
+    let value = res.map_err(|e| gojson::syntax::syntax_error(raw).map_or_else(|| decode_error(e), DecodeError))?;
+    // Fields not read were skipped without a nesting limit.
+    gojson::deep::check_go_depth(raw).map_err(DecodeError)?;
+    Ok(value)
 }
 
 /// Decodes a Go struct value in place: `null` leaves it untouched, an object merges
@@ -683,6 +686,26 @@ mod tests {
             decode_message(br#"{"presence":{"id":"1","info":"x"},"history":{"streams":{"a":{"offset":2}}}}"#).unwrap();
         assert_eq!(Some(json!("x")), msg.presence.unwrap().info);
         assert_eq!(2, msg.history.streams["a"].offset);
+    }
+
+    /// Go checks the whole document before decoding it, its nesting
+    /// included: a document nested deeper than Go's limit fails, also when
+    /// the deep part is a field Cabby does not read. Before, such a field was
+    /// skipped without counting its levels on an ordinary thread, and the
+    /// message decoded.
+    #[test]
+    fn documents_nested_past_go_limit_fail_in_fields_not_read() {
+        use crate::gojson::deep::MAX_NESTING_DEPTH;
+        let unknown = |n: usize| format!(r#"{{"command":"message","x":{}{}}}"#, "[".repeat(n), "]".repeat(n));
+        let err = |s: &str| Err(DecodeError(format!("invalid character '{s}' exceeded max depth")));
+
+        assert_eq!("message", decode_message(unknown(MAX_NESTING_DEPTH - 1).as_bytes()).unwrap().command);
+        assert_eq!(err("["), decode_message(unknown(MAX_NESTING_DEPTH).as_bytes()).map(|_| ()));
+        let reply = format!(
+            r#"{{"type":"ping","x":{}}}"#,
+            r#"{"a":"#.repeat(MAX_NESTING_DEPTH) + &"}".repeat(MAX_NESTING_DEPTH)
+        );
+        assert_eq!(err("{"), decode_reply(reply.as_bytes()).map(|_| ()));
     }
 
     #[test]

@@ -299,6 +299,9 @@ pub fn decode_string_fields<const N: usize>(
     }
     let decoded = de.deserialize_any(StringFields { type_name, fields }).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
+    // Unknown keys were skipped without a nesting limit; Go's check of the
+    // whole document wins over a type error.
+    deep::check_go_depth(input.as_bytes())?;
     decoded
 }
 
@@ -320,6 +323,17 @@ mod tests {
         assert!(d(r#""a""#).is_err());
         assert!(d("{").is_err());
         assert!(d(r#"{} x"#).is_err());
+    }
+
+    /// A document nested deeper than Go's limit fails, also when the deep
+    /// part is a key Go ignores. Before, it decoded.
+    #[test]
+    fn string_fields_nested_past_go_limit_fail() {
+        use deep::MAX_NESTING_DEPTH;
+        let doc = |n: usize| format!(r#"{{"channel":"a","x":{}{}}}"#, "[".repeat(n), "]".repeat(n));
+        let d = |s: &str| decode_string_fields(s, "T", &["channel"]);
+        assert_eq!(Ok(["a".to_owned()]), d(&doc(MAX_NESTING_DEPTH - 1)));
+        assert_eq!(Err("invalid character '[' exceeded max depth".to_owned()), d(&doc(MAX_NESTING_DEPTH)));
     }
 
     #[test]

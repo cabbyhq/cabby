@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/cabby-bench", "crates/cabby-core", "crates/cabby-mruby-sys", "crates/cabby-server", "crates/cabby-testkit", "tests", "tools/xtask"]
+members = ["crates/cabby-bench", "crates/cabby-core", "crates/cabby-fuzz-harness", "crates/cabby-mruby-sys", "crates/cabby-server", "crates/cabby-testkit", "tests", "tools/xtask"]
+# The cargo-fuzz package (nightly, libfuzzer-sys) is a workspace of its own, so
+# its dependencies stay out of this lockfile, cargo-deny and the MSRV build.
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"

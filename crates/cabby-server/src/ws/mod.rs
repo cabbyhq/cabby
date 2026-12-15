@@ -55,6 +55,8 @@ pub use connection::{
 };
 pub(crate) use handler::session_callback;
 pub use handler::{SessionCallback, SessionHandler, SharedHeadersExtractor, WebsocketHandler, websocket_handler};
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use {connection::fuzzing as connection_fuzzing, handler::websocket_config};
 
 /// Origin policy built from the comma-separated `allowed_origins` setting.
 #[derive(Debug, Clone)]

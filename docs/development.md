@@ -26,6 +26,8 @@ crates/cabby-server    node, RPC, WebSocket/SSE/Pusher/durable streams, adapters
 crates/cabby-mruby-sys vendored mruby 1.2.0 and its FFI boundary
 crates/cabby-bench     external load harness (benchmarks and soak tests)
 crates/cabby-testkit   backend selection, Go reference bridge, fake RPC, process supervision
+crates/cabby-fuzz-harness  wire-parser fuzz targets and their checks (run by fuzz/ and on the corpora)
+fuzz/                  cargo-fuzz targets, seed corpora and regression inputs (a workspace of its own)
 tests/                 translated upstream tests (unit/<go package>, conformance, features)
 tools/xtask            inventory, compatibility runner, reports
 bench/                 other servers under test (Action Cable, Soketi, Reverb)
@@ -62,6 +64,10 @@ When you add or re-annotate a test under `tests/`, record the manifest with Go:
 `mise exec go@1.27.3 -- cargo xtask inventory`, then `cargo xtask test --backend go --record` and
 `--backend rust --record` (a filter limits both to the new test). Releases are built locally with
 `compat/scripts/release.sh` ([`docs/releasing.md`](releasing.md)).
+
+The wire parsers have cargo-fuzz targets ([`fuzz/README.md`](../fuzz/README.md)).
+`cargo test -p cabby-fuzz-harness --test corpus_replay` replays their committed inputs on stable
+Rust; `compat/scripts/fuzz-smoke.sh` runs each target for a bounded time (nightly and cargo-fuzz).
 
 Stress and worst-case scenarios (thread and memory peaks, mass disconnects) run only in a
 container with hard limits, through `cargo xtask stress`: see

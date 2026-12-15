@@ -738,7 +738,10 @@ fn identifier_json(pairs: &[(&str, &str)]) -> String {
 /// `subscribeCommandFromGetRequest`); public and signed streams are
 /// subscribed through `streams_channel`. The parameter that names the
 /// subscription must be valid UTF-8 once decoded (D-120).
-fn subscribe_command_from_get_request(req: &Request, streams_channel: &str) -> Result<Option<Message>, Error> {
+pub(crate) fn subscribe_command_from_get_request(
+    req: &Request,
+    streams_channel: &str,
+) -> Result<Option<Message>, Error> {
     let mut identifier = name_param(req, IDENTIFIER_PARAM)?;
 
     if identifier.is_empty() {
@@ -843,7 +846,7 @@ fn body_too_large() -> Error {
 
 /// The commands of a POST body: one JSON command per non-empty line (upstream
 /// `subscribeCommandFromPostRequest`).
-fn subscribe_commands_from_post_body(body: &[u8]) -> Result<Vec<Message>, Error> {
+pub(crate) fn subscribe_commands_from_post_body(body: &[u8]) -> Result<Vec<Message>, Error> {
     if body.len() > DEFAULT_MAX_BODY_SIZE {
         return Err(body_too_large());
     }

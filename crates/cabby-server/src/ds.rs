@@ -736,7 +736,7 @@ impl NodeEncoder for SseDataEncoder {
 
 /// The offset and the rest of a `<offset>\n<rest>` frame ([`PollEncoder`],
 /// [`SseDataEncoder`]); `None` for other frames (pings).
-fn split_frame(frame: &[u8]) -> Option<(&str, &[u8])> {
+pub(crate) fn split_frame(frame: &[u8]) -> Option<(&str, &[u8])> {
     let pos = frame.iter().position(|b| *b == b'\n')?;
     let offset = std::str::from_utf8(&frame[..pos]).ok()?;
     Some((offset, &frame[pos + 1..]))
@@ -794,7 +794,7 @@ impl Watermark {
 }
 
 /// `(offset, epoch)` of an encoded `<offset>::<epoch>`.
-fn frame_position(offset: &str) -> Option<(u64, &str)> {
+pub(crate) fn frame_position(offset: &str) -> Option<(u64, &str)> {
     let (offset, epoch) = offset.split_once(OFFSET_SEPARATOR)?;
     Some((offset.parse().ok()?, epoch))
 }

@@ -1204,6 +1204,134 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GorillaFrames<S> {
     }
 }
 
+/// Reading client bytes through [`GorillaFrames`] and tungstenite without a
+/// network, for the fuzz harness.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) mod fuzzing {
+    use std::future::Future;
+
+    use tokio::io::ReadBuf;
+    use tungstenite::protocol::{Role, WebSocketConfig};
+
+    use super::*;
+
+    /// An in-memory socket: reads hand out the input in the given chunks (cut
+    /// further to the reader's buffer), writes take everything.
+    struct Chunks(VecDeque<Vec<u8>>);
+
+    impl Chunks {
+        fn new(chunks: Vec<Vec<u8>>) -> Self {
+            Self(chunks.into_iter().filter(|c| !c.is_empty()).collect())
+        }
+    }
+
+    impl AsyncRead for Chunks {
+        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            if let Some(front) = self.0.front_mut() {
+                let n = front.len().min(buf.remaining());
+                buf.put_slice(&front[..n]);
+                front.drain(..n);
+                if front.is_empty() {
+                    self.0.pop_front();
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Chunks {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Polls `fut` once: over [`Chunks`] nothing waits.
+    fn ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("a read from memory waited"),
+        }
+    }
+
+    /// What reading bytes through the frame scanner gives: the bytes passed on
+    /// before the error, the protocol error and the close frame received.
+    pub(crate) type Scanned = (usize, Option<String>, Option<(u16, String)>);
+
+    /// Reads `chunks` through [`GorillaFrames`]' `poll_read` into a 4 KiB
+    /// buffer until the end of the input or an error.
+    pub(crate) fn scan_reads(chunks: Vec<Vec<u8>>) -> Scanned {
+        let mut frames = GorillaFrames::new(Chunks::new(chunks));
+        let mut buf = vec![0; 4096];
+        let mut delivered = 0;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        loop {
+            let mut read = ReadBuf::new(&mut buf);
+            match Pin::new(&mut frames).poll_read(&mut cx, &mut read) {
+                Poll::Ready(Ok(())) if read.filled().is_empty() => break,
+                Poll::Ready(Ok(())) => delivered += read.filled().len(),
+                Poll::Ready(Err(_)) => break,
+                Poll::Pending => panic!("a read from memory waited"),
+            }
+        }
+        (delivered, frames.protocol_error.clone(), frames.close.clone())
+    }
+
+    /// [`GorillaFrames::scan`] in one call: the error with the bytes before
+    /// the offending frame, and the close frame received.
+    pub(crate) type ScannedOnce = (Result<(), (usize, String)>, Option<(u16, String)>);
+
+    /// [`GorillaFrames::scan`] of `data` in one call.
+    pub(crate) fn scan_once(data: &[u8]) -> ScannedOnce {
+        let mut frames = GorillaFrames::new(());
+        let result = frames.scan(data);
+        (result, frames.close)
+    }
+
+    /// A message read: its opcode (1 text, 2 binary, 9 ping, 10 pong) and payload.
+    pub(crate) type ReadMessage = (u8, Vec<u8>);
+
+    /// Reads `chunks` as a server through [`GorillaFrames`] and tungstenite with
+    /// `config`: the messages up to the end, and how reading ended (the close
+    /// frame, the protocol error or tungstenite's error, or `eof`).
+    pub(crate) fn read_messages(chunks: Vec<Vec<u8>>, config: WebSocketConfig) -> (Vec<ReadMessage>, String) {
+        let stream = GorillaFrames::new(Chunks::new(chunks));
+        let mut ws = ready(WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)));
+        let mut messages = Vec::new();
+        let end = loop {
+            match ready(ws.next()) {
+                Some(Ok(Message::Text(text))) => messages.push((1, text.as_bytes().to_vec())),
+                Some(Ok(Message::Binary(data))) => messages.push((2, data.to_vec())),
+                Some(Ok(Message::Ping(data))) => messages.push((9, data.to_vec())),
+                Some(Ok(Message::Pong(data))) => messages.push((10, data.to_vec())),
+                Some(Ok(Message::Frame(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    let close = ws.get_ref().close.clone().unwrap_or_else(|| match frame {
+                        Some(f) => (u16::from(f.code), f.reason.to_string()),
+                        None => (1005, String::new()),
+                    });
+                    break format!("close {} {:?}", close.0, close.1);
+                }
+                Some(Err(WsError::Io(e))) => match ws.get_ref().protocol_error.clone() {
+                    Some(message) => break format!("websocket: {message}"),
+                    None => break format!("io: {e}"),
+                },
+                Some(Err(e)) => break e.to_string(),
+                None => break "eof".to_owned(),
+            }
+        };
+        (messages, end)
+    }
+}
+
 /// The close frame for `code` (none for 1005, which cannot be sent); the reason is
 /// cut to fit a control frame.
 fn close_frame(code: i32, reason: &str) -> Option<CloseFrame> {

@@ -131,6 +131,13 @@ pub fn threads_started_here() -> u64 {
     STARTED.with(Cell::get)
 }
 
+/// Lets the current thread decode as a [`with_deep_nesting`] thread does. Only
+/// for a thread whose stack fits Go's limit (the fuzz harness's worker).
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn enter_deep_thread() {
+    DEEP.with(|d| d.set(true));
+}
+
 /// Whether the current thread may decode beyond serde_json's default limit.
 pub fn is_deep_thread() -> bool {
     DEEP.with(Cell::get)
@@ -180,7 +187,7 @@ fn check_depth(raw: &[u8], limit: usize) -> Result<(), String> {
 
 /// Whether arrays and objects in `value` nest deeper than `limit` (looks at no
 /// more than `limit` levels).
-fn nests_deeper(value: &Value, limit: usize) -> bool {
+pub(crate) fn nests_deeper(value: &Value, limit: usize) -> bool {
     match value {
         Value::Array(items) => limit == 0 || items.iter().any(|v| nests_deeper(v, limit - 1)),
         Value::Object(map) => limit == 0 || map.values().any(|v| nests_deeper(v, limit - 1)),
@@ -193,6 +200,19 @@ fn nests_deeper(value: &Value, limit: usize) -> bool {
 /// too deep does, D-011).
 pub fn bounded(value: &Value) -> Value {
     if nests_deeper(value, MAX_KEPT_DEPTH) { Value::String(super::to_string(value)) } else { value.clone() }
+}
+
+/// Go's nesting check for a document serde_json decoded on an ordinary
+/// thread: serde_json skips the values a decoder does not read without
+/// counting their levels, so a document nested deeper than
+/// [`MAX_NESTING_DEPTH`], which Go refuses, may decode there. Only a document
+/// longer than the limit can nest that deep. (A [`deserializer`] on a
+/// deep-nesting thread checks before decoding.)
+pub fn check_go_depth(raw: &[u8]) -> Result<(), String> {
+    if raw.len() <= MAX_NESTING_DEPTH || is_deep_thread() {
+        return Ok(());
+    }
+    check_depth(raw, MAX_NESTING_DEPTH)
 }
 
 /// A serde_json deserializer over `raw` with the current thread's nesting limit:

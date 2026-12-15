@@ -301,6 +301,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cabby-fuzz-harness"
+version = "0.8.0"
+dependencies = [
+ "base64",
+ "cabby-core",
+ "cabby-server",
+ "hmac",
+ "http",
+ "md-5",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cabby-mruby-sys"
 version = "0.8.0"
 dependencies = [

@@ -1,0 +1,39 @@
+name: Fuzz
+
+# Runs every cargo-fuzz target (fuzz/README.md) for a bounded time. Every
+# change already replays the committed corpora on stable Rust in CI
+# (`cargo test -p cabby-fuzz-harness --test corpus_replay`).
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target (at most 3600)
+        required: false
+        default: "300"
+
+# The job only reads the repository (checkout); it writes nothing to GitHub.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz wire parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked --version 0.13.1
+      - name: Run every target
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '300' }}
+        run: compat/scripts/fuzz-smoke.sh

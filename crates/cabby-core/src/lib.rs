@@ -6,6 +6,9 @@ pub mod broadcast;
 pub mod broker;
 pub mod common;
 pub mod encoders;
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod gojson;
 pub mod gourl;
 pub mod hub;

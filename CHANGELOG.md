@@ -22,6 +22,11 @@ Differences from the AnyCable Go server are listed by ID in
 - The [security policy](SECURITY.md) explains private reporting and supported versions.
   The [versioning and compatibility policy](docs/policy.md) covers Cabby's external
   interfaces and compatibility with AnyCable.
+- Fuzz targets for the parsers that read client and HTTP input: URLs and allowed origins,
+  JSON nesting, WebSocket frames, JWTs, signed messages, the Pusher protocol and REST API,
+  SSE and Durable Streams ([`fuzz/README.md`](fuzz/README.md)). CI replays the committed
+  seed and regression inputs on every change, and a weekly workflow runs each target for a
+  bounded time (`compat/scripts/fuzz-smoke.sh`).
 
 ### Changed
 
@@ -49,6 +54,10 @@ Differences from the AnyCable Go server are listed by ID in
   RPC call and any slot wait instead of leaving the call running (D-230).
 - Postgres schema preparation now validates `schema_version` before running DDL or table checks
   and rejects non-numeric or non-positive values instead of ignoring or overwriting them.
+- `allowed_origins` no longer allows an `Origin` with a control character (such as CR, LF
+  or a tab) in its path, query or user info. AnyCable refuses these origins.
+- Client messages, replies and identifiers with a field Cabby does not read, nested more
+  than 10,000 levels deep, are now refused as AnyCable refuses them. They were decoded.
 
 ## [0.8.0] - 2026-12-15
 

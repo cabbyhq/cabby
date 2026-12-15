@@ -11,6 +11,9 @@ license.workspace = true
 # Counters and measurement helpers for tests of other crates (enabled from their
 # dev-dependencies).
 test-support = []
+# Wire-parser entry points for the fuzz harness (`crates/cabby-fuzz-harness`);
+# not part of the public API.
+fuzzing = []
 
 [dependencies]
 async-nats.workspace = true

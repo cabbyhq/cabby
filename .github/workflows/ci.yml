@@ -92,6 +92,9 @@ jobs:
       # the cabby binary's exit status.
       - run: cargo test -p cabby-server --lib --bins --test cli_errors
       - run: cargo test -p cabby-mruby-sys --tests
+      # Every committed fuzz input (fuzz/corpus, fuzz/regressions) through the
+      # fuzz targets' checks, on stable Rust.
+      - run: cargo test -p cabby-fuzz-harness --test corpus_replay
       # The steps below run even when a unit test above failed, so one failure
       # does not hide the conformance results. Conformance needs both setup
       # steps to have succeeded, so a failed setup does not add failures of its own.

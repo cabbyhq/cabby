@@ -24,6 +24,9 @@ default = []
 # The test crates enable it, so `cargo build --workspace` has it through feature
 # unification: build releases with `-p cabby-server`.
 mruby = ["cabby-mruby-sys/vendored"]
+# Wire-parser entry points for the fuzz harness (`crates/cabby-fuzz-harness`);
+# not part of the public API.
+fuzzing = []
 
 [dependencies]
 cabby-core.workspace = true

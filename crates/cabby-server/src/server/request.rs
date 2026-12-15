@@ -319,7 +319,7 @@ impl RequestInfo {
 
 /// Keep restore credentials in the option parser only. Preserve the raw
 /// encoding and order of the other query pairs sent to the application.
-fn without_restore_credential(url: String) -> String {
+pub(crate) fn without_restore_credential(url: String) -> String {
     let Some((base, query)) = url.split_once('?') else { return url };
     let has_delimiter = |raw: &str| {
         gourl::query_unescape(raw).map_or_else(

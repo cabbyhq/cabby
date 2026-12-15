@@ -12,6 +12,9 @@ pub mod ds;
 pub mod enats;
 #[cfg(unix)]
 mod file_access;
+#[cfg(any(test, feature = "fuzzing"))]
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod healthcheck;
 mod http_client;
 mod inbox;

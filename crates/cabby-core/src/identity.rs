@@ -354,7 +354,7 @@ fn failure(transmission: &str) -> Outcome<ConnectResult> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum JwtError {
+pub(crate) enum JwtError {
     /// The signature is valid but `exp` has passed (golang-jwt `ErrTokenExpired`).
     Expired,
     /// Any other parse, signature or claims failure, with golang-jwt's error text.
@@ -445,11 +445,11 @@ fn verify_mac<M: Mac + KeyInit>(key: &[u8], signing_input: &[u8], signature: &[u
 }
 
 /// Longest token accepted, in bytes (D-079).
-const MAX_TOKEN_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_TOKEN_BYTES: usize = 128 * 1024;
 
 /// Longest header segment accepted, as encoded, in bytes (D-079). It names the
 /// algorithm, so it is decoded before the signature can be checked.
-const MAX_HEADER_SEGMENT_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_HEADER_SEGMENT_BYTES: usize = 8 * 1024;
 
 /// Parses and verifies an HMAC-signed JWT as golang-jwt v5 `jwt.Parse` does with a
 /// key function accepting only HMAC methods: structure, header, the signing
@@ -457,7 +457,7 @@ const MAX_HEADER_SEGMENT_BYTES: usize = 8 * 1024;
 /// then the time claims (`exp` and `nbf`, no leeway). Errors carry golang-jwt's
 /// text. The claims are decoded after the signature is checked, and the sizes
 /// are bounded (D-079).
-fn verify_hmac_jwt(token: &str, secret: &[u8], now: SystemTime) -> Result<Map<String, Value>, JwtError> {
+pub(crate) fn verify_hmac_jwt(token: &str, secret: &[u8], now: SystemTime) -> Result<Map<String, Value>, JwtError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(jwt_error(ERR_TOKEN_MALFORMED, "token is too long", &[]));
     }
@@ -536,7 +536,7 @@ fn verify_hmac_jwt(token: &str, secret: &[u8], now: SystemTime) -> Result<Map<St
 
 /// A NumericDate claim in Unix nanoseconds, truncated to whole seconds
 /// (golang-jwt `MapClaims.parseNumericDate`; `0` counts as absent).
-fn numeric_date(claims: &Map<String, Value>, key: &str) -> Result<Option<i128>, ()> {
+pub(crate) fn numeric_date(claims: &Map<String, Value>, key: &str) -> Result<Option<i128>, ()> {
     match claims.get(key) {
         None => Ok(None),
         Some(Value::Number(n)) => {

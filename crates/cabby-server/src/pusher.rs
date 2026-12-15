@@ -883,7 +883,7 @@ fn go_type_name(v: Option<&Value>) -> &'static str {
 
 /// Upstream `UserPresence`, decoded from the subscription's `channel_data`;
 /// it must have a user id (`null` decodes to an empty one), as in AnyCable 1.6.23.
-fn decode_user_presence(raw: &str) -> Result<PresenceEvent, ControllerError> {
+pub(crate) fn decode_user_presence(raw: &str) -> Result<PresenceEvent, ControllerError> {
     const TY: &str = "pusher.UserPresence";
     let decorate = |e: EncodeError| ControllerError::new(format!("failed to unmarshal presence data, cause: {}", e.0));
 
@@ -1290,7 +1290,7 @@ fn query_pairs(query: &str) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
 /// The string a REST request's signature covers: the method, the decoded
 /// path and every query parameter but `auth_signature`, keys lowercased and
 /// sorted, as `key=value` joined by `&`, unescaped (D-205).
-fn string_to_sign(method: &http::Method, path: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn string_to_sign(method: &http::Method, path: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut params: Vec<(Vec<u8>, &[u8])> = pairs
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.as_slice()))
@@ -1315,7 +1315,7 @@ pub type ApiRequest = http::Request<Box<dyn Read + Send>>;
 
 /// Upstream `PusherEvent` (the `POST .../events` body).
 #[derive(Debug, Default)]
-struct PusherEvent {
+pub(crate) struct PusherEvent {
     name: String,
     data: String,
     channels: Vec<String>,
@@ -1325,7 +1325,7 @@ struct PusherEvent {
 }
 
 impl PusherEvent {
-    fn decode(body: &[u8]) -> Result<Self, EncodeError> {
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, EncodeError> {
         const TY: &str = "pusher.PusherEvent";
         let value = parse_json(body)?;
         // `null` is a decode error (D-030).
@@ -1361,7 +1361,7 @@ impl PusherEvent {
     }
 
     /// The channels the event goes to: `channel`, or else `channels`.
-    fn targets(&self) -> &[String] {
+    pub(crate) fn targets(&self) -> &[String] {
         if self.channel.is_empty() { &self.channels } else { std::slice::from_ref(&self.channel) }
     }
 

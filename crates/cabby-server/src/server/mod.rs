@@ -27,6 +27,8 @@ pub use http_server::{
     for_host_port, for_port, full, not_found, read_body, read_body_within, runtime_handle, set_defaults,
     status_response,
 };
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) use request::without_restore_credential;
 pub use request::{
     CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, Cors, DefaultHeadersExtractor, HEALTH_MESSAGE, HeadersExtractor,
     HttpRequest, HttpResponse, NotUtf8, REMOTE_ADDR_HEADER, RequestError, RequestInfo, SharedHeadersExtractor,

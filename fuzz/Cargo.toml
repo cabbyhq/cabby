@@ -1,0 +1,76 @@
+# cargo-fuzz targets for Cabby's wire parsers (nightly: `cargo +nightly fuzz run
+# <target>`; see README.md and compat/scripts/fuzz-smoke.sh). A workspace of its
+# own, excluded from the main one, so libfuzzer-sys stays out of the main
+# Cargo.lock, cargo-deny and the MSRV build. The targets' code is
+# crates/cabby-fuzz-harness, which `cargo test` also runs on the corpora.
+[package]
+name = "cabby-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+cabby-fuzz-harness = { path = "../crates/cabby-fuzz-harness" }
+libfuzzer-sys = "0.4.13"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "fuzz_gourl"
+path = "fuzz_targets/fuzz_gourl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gojson_deep"
+path = "fuzz_targets/fuzz_gojson_deep.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_gorilla_frames"
+path = "fuzz_targets/fuzz_gorilla_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jwt"
+path = "fuzz_targets/fuzz_jwt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_message_verifier"
+path = "fuzz_targets/fuzz_message_verifier.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pusher"
+path = "fuzz_targets/fuzz_pusher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sse_ds"
+path = "fuzz_targets/fuzz_sse_ds.rs"
+test = false
+doc = false
+bench = false

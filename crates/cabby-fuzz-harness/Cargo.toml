@@ -1,0 +1,22 @@
+[package]
+name = "cabby-fuzz-harness"
+description = "Wire-parser fuzz targets, shared by cargo-fuzz (fuzz/) and the stable corpus replay test"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+license.workspace = true
+
+[dependencies]
+cabby-core = { workspace = true, features = ["fuzzing"] }
+cabby-server = { workspace = true, features = ["fuzzing"] }
+base64.workspace = true
+hmac.workspace = true
+http.workspace = true
+md5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
