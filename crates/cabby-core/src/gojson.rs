@@ -326,14 +326,19 @@ mod tests {
     }
 
     /// A document nested deeper than Go's limit fails, also when the deep
-    /// part is a key Go ignores. Before, it decoded.
+    /// part is a key Go ignores, on both ordinary and deep-nesting threads.
     #[test]
     fn string_fields_nested_past_go_limit_fail() {
         use deep::MAX_NESTING_DEPTH;
         let doc = |n: usize| format!(r#"{{"channel":"a","x":{}{}}}"#, "[".repeat(n), "]".repeat(n));
         let d = |s: &str| decode_string_fields(s, "T", &["channel"]);
-        assert_eq!(Ok(["a".to_owned()]), d(&doc(MAX_NESTING_DEPTH - 1)));
-        assert_eq!(Err("invalid character '[' exceeded max depth".to_owned()), d(&doc(MAX_NESTING_DEPTH)));
+        let ok_doc = doc(MAX_NESTING_DEPTH - 1);
+        let too_deep = doc(MAX_NESTING_DEPTH);
+        assert_eq!(Ok(["a".to_owned()]), d(&ok_doc));
+        assert_eq!(Err("invalid character '[' exceeded max depth".to_owned()), d(&too_deep));
+        let (deep_ok, deep_err) = deep::with_deep_nesting(|| (d(&ok_doc), d(&too_deep))).unwrap();
+        assert_eq!(Ok(["a".to_owned()]), deep_ok);
+        assert_eq!(Err("invalid character '[' exceeded max depth".to_owned()), deep_err);
     }
 
     #[test]

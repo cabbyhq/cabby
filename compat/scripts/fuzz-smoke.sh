@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-all_targets="fuzz_gourl fuzz_gojson_deep fuzz_gorilla_frames fuzz_jwt fuzz_message_verifier fuzz_pusher fuzz_sse_ds"
+all_targets=(fuzz_gourl fuzz_gojson_deep fuzz_gorilla_frames fuzz_jwt fuzz_message_verifier fuzz_pusher fuzz_sse_ds)
 
 # The longest input each target reads (TARGETS in crates/cabby-fuzz-harness).
 max_len() {
@@ -45,13 +45,13 @@ elif [ "$budget" -gt 3600 ]; then
 fi
 
 if [ "$#" -gt 0 ]; then
-  targets="$*"
+  targets=("$@")
 else
-  targets="$all_targets"
+  targets=("${all_targets[@]}")
 fi
-for target in $targets; do
+for target in "${targets[@]}"; do
   if ! max_len "$target" >/dev/null; then
-    echo "unknown fuzz target: $target (known: $all_targets)" >&2
+    echo "unknown fuzz target: $target (known: ${all_targets[*]})" >&2
     exit 2
   fi
 done
@@ -66,26 +66,24 @@ if ! rustup toolchain list 2>/dev/null | grep '^nightly' >/dev/null ||
 fi
 
 failed=""
-for target in $targets; do
+for target in "${targets[@]}"; do
   len="$(max_len "$target")"
   corpus="target/fuzz-corpus/$target"
   artifacts="fuzz/artifacts/$target"
   mkdir -p "$corpus" "$artifacts"
-  dirs="$corpus fuzz/corpus/$target"
+  dirs=("$corpus" "fuzz/corpus/$target")
   if [ -d "fuzz/regressions/$target" ]; then
-    dirs="$dirs fuzz/regressions/$target"
+    dirs+=("fuzz/regressions/$target")
   fi
   echo "== $target: ${budget}s, -max_len=$len"
-  # $dirs is split on purpose: the corpus directories are separate arguments.
-  # shellcheck disable=SC2086
-  if ! cargo +nightly fuzz run --debug-assertions "$target" $dirs -- \
+  if ! cargo +nightly fuzz run --debug-assertions "$target" "${dirs[@]}" -- \
     -max_total_time="$budget" -timeout=5 -rss_limit_mb=512 -max_len="$len" \
     -artifact_prefix="$artifacts/" -print_final_stats=1; then
     failed="$failed $target"
     for artifact in "$artifacts"/*; do
       [ -f "$artifact" ] || continue
       echo "-- $artifact (base64):"
-      base64 <"$artifact" | head -c 4096
+      head -c 3072 <"$artifact" | base64
       echo
     done
   fi
@@ -95,4 +93,4 @@ if [ -n "$failed" ]; then
   echo "fuzz targets failed:$failed" >&2
   exit 1
 fi
-echo "fuzz smoke passed: $targets"
+echo "fuzz smoke passed: ${targets[*]}"

@@ -183,8 +183,11 @@ fn decode_with<'de, S: DeserializeSeed<'de>>(raw: &'de [u8], seed: S) -> Result<
     let res = seed.deserialize(&mut de).and_then(|value| de.end().map(|()| value));
     // Go checks the syntax before decoding: a syntax error wins over a type error.
     let value = res.map_err(|e| gojson::syntax::syntax_error(raw).map_or_else(|| decode_error(e), DecodeError))?;
-    // Fields not read were skipped without a nesting limit.
-    gojson::deep::check_go_depth(raw).map_err(DecodeError)?;
+    // Fields not read were skipped without a nesting limit on ordinary threads;
+    // deep-nesting threads already ran `check_depth` inside `deserializer`.
+    if !gojson::deep::is_deep_thread() {
+        gojson::deep::check_go_depth(raw).map_err(DecodeError)?;
+    }
     Ok(value)
 }
 

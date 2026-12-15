@@ -202,14 +202,12 @@ pub fn bounded(value: &Value) -> Value {
     if nests_deeper(value, MAX_KEPT_DEPTH) { Value::String(super::to_string(value)) } else { value.clone() }
 }
 
-/// Go's nesting check for a document serde_json decoded on an ordinary
-/// thread: serde_json skips the values a decoder does not read without
-/// counting their levels, so a document nested deeper than
-/// [`MAX_NESTING_DEPTH`], which Go refuses, may decode there. Only a document
-/// longer than the limit can nest that deep. (A [`deserializer`] on a
-/// deep-nesting thread checks before decoding.)
-pub fn check_go_depth(raw: &[u8]) -> Result<(), String> {
-    if raw.len() <= MAX_NESTING_DEPTH || is_deep_thread() {
+/// Go's nesting check for a document serde_json decoded directly: serde_json
+/// skips the values a decoder does not read without counting their levels, so
+/// a document nested deeper than [`MAX_NESTING_DEPTH`], which Go refuses, may
+/// decode there. Only a document longer than the limit can nest that deep.
+pub(crate) fn check_go_depth(raw: &[u8]) -> Result<(), String> {
+    if raw.len() <= MAX_NESTING_DEPTH {
         return Ok(());
     }
     check_depth(raw, MAX_NESTING_DEPTH)

@@ -179,6 +179,12 @@ fn deep_thread(doc: &[u8]) -> Kept {
     }
     let message = Message::from_json(doc);
     let reply = Reply::from_json(doc);
+    if let Ok(text) = std::str::from_utf8(doc) {
+        let fields = gojson::decode_string_fields(text, "T", &["channel", "stream_name"]);
+        if depth > MAX_NESTING_DEPTH {
+            assert!(fields.is_err(), "string fields nested {depth} levels decoded on the deep thread");
+        }
+    }
     if depth > MAX_NESTING_DEPTH {
         assert!(message.is_err() && reply.is_err(), "a document nested {depth} levels decoded on the deep thread");
     }

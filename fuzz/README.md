@@ -22,9 +22,10 @@ This directory is a Cargo workspace of its own, excluded from the main one:
 | `fuzz_sse_ds` | 65536 | SSE subscribe requests and output, and Durable Streams parameters, offsets, cursors and frames |
 
 Inputs with several fields separate them with NUL bytes. A target with modes
-reads the mode from the first byte: an ASCII digit selects its mode, and any
-other byte skips the input. The module comment of each target in
-`crates/cabby-fuzz-harness/src/` describes its fields and modes.
+reads the mode from the first byte: an ASCII digit selects its mode directly
+(other bytes map modulo the number of modes), and an empty input is skipped.
+The module comment of each target in `crates/cabby-fuzz-harness/src/`
+describes its fields and modes.
 
 ## Corpora and regressions
 
@@ -63,7 +64,8 @@ New corpus entries go to `target/fuzz-corpus/<target>/`, and crashes go to
 To run a target by hand, always pass limits, for example:
 
 ```sh
-cargo +nightly fuzz run fuzz_gourl fuzz/corpus/fuzz_gourl -- \
+mkdir -p target/fuzz-corpus/fuzz_gourl
+cargo +nightly fuzz run fuzz_gourl target/fuzz-corpus/fuzz_gourl fuzz/corpus/fuzz_gourl -- \
   -max_total_time=60 -timeout=5 -rss_limit_mb=512 -max_len=8192
 ```
 
