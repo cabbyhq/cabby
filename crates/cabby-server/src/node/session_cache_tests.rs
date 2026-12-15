@@ -847,9 +847,16 @@ fn v080_only_the_matching_token_consumes_the_entry() {
 fn v072_sqlite_revocation_blocks_a_restore_with_a_matching_token() {
     use cabby_core::broker::{NoopObserver, SqliteBroker, SqliteOptions, revocation_key};
 
-    let dir = std::env::temp_dir().join(format!("cabby-upgrade-{}", cabby_core::utils::nanoid(12)));
-    std::fs::create_dir(&dir).unwrap();
-    let options = SqliteOptions::new(dir.join("cabby.db"));
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = TempDir(std::env::temp_dir().join(format!("cabby-upgrade-{}", cabby_core::utils::nanoid(12))));
+    std::fs::create_dir(&dir.0).unwrap();
+    let options = SqliteOptions::new(dir.0.join("cabby.db"));
     let db = rusqlite::Connection::open(&options.path).unwrap();
     db.execute_batch(include_str!("../../../cabby-core/tests/fixtures/sqlite/meta.sql")).unwrap();
     db.execute_batch(include_str!("../../../cabby-core/tests/fixtures/sqlite/schema_v1.sql")).unwrap();
@@ -876,7 +883,6 @@ fn v072_sqlite_revocation_blocks_a_restore_with_a_matching_token() {
     assert_eq!(r#"{"user":"bob"}"#, client.session.get_identifiers());
     assert_eq!(None, broker.restore_session("old").unwrap(), "the credential was verified and consumed");
     broker.shutdown().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Authenticated sessions commit and are restored without the application.

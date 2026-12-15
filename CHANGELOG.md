@@ -14,6 +14,8 @@ Differences from the AnyCable Go server are listed by ID in
 
 - `Node::weak_presenter` and `Node::weak_subscriber_handler` helpers for embedders wiring
   brokers and subscribers without keeping an `Arc<Node>` alive past shutdown.
+- SQLite, Postgres and session-cache upgrade and rollback tests covering schemas from `0.3.0`
+  through `0.8.0`, plus [rollback guidance for 0.8 to 0.7.2](docs/upgrading-to-0-8.md#rolling-back-to-072).
 
 ### Fixed
 
@@ -23,6 +25,8 @@ Differences from the AnyCable Go server are listed by ID in
   caller's handles frees `Arc<Node>`.
 - A `DisconnectQueue` shutdown that reaches its timeout now cancels an in-flight Disconnect
   RPC call and any slot wait instead of leaving the call running (D-230).
+- Postgres schema preparation now validates `schema_version` before running DDL or table checks
+  and rejects non-numeric or non-positive values instead of ignoring or overwriting them.
 
 ## [0.8.0] - 2026-12-15
 
@@ -66,11 +70,6 @@ and client history/`to_others` recipes.
 Upgrade every node together. Restore requires the full signed `sid`. Clients with an old id
 authenticate through the application on their first reconnect after the upgrade. Store the
 new welcome's `sid` for subsequent reconnects.
-
-Before [rolling back to 0.7.2](docs/upgrading-to-0-8.md#rolling-back-to-072), let cached
-0.8 sessions expire or clear them. Cabby 0.7.2 looks up the full signed `sid` as a cache key
-and misses the entry. Given the bare ID, it ignores `tok` and can restore the session without
-checking the token.
 
 ### Fixed
 

@@ -68,7 +68,7 @@ fn clean_upgrades_keep_history_positions_sessions_and_revocations() {
         let history = broker.history_since("chat", 0).unwrap().unwrap();
         let rows: Vec<_> = history.iter().map(|m| (m.offset, m.data.as_str())).collect();
         assert_eq!([(41, "first"), (42, "second")], rows.as_slice(), "{tag}");
-        assert_eq!(Some(b"cached".to_vec()), broker.restore_session("sid").unwrap());
+        assert_eq!(Some(b"cached".to_vec()), broker.restore_session("sid").unwrap(), "{tag}");
         assert_eq!(revocations.then_some(T0 * 1_000_000), broker.revoked_at("alice").unwrap(), "{tag}");
         broker
             .handle_broadcast(&StreamMessage { stream: "chat".into(), data: "third".into(), ..Default::default() })
@@ -123,7 +123,7 @@ fn earlier_loaders_read_an_upgraded_file_with_extra_tables_and_metadata() {
     assert_eq!(1, store::load_revocations(&db, T0 * 1000).unwrap().len());
 
     // v0.3.0 through v0.6.x create meta if absent and skip SCHEMA_V1
-    // once installed. Its CREATE TABLE statements run only at version 0.
+    // once installed. SCHEMA_V1's CREATE TABLE statements run only at version 0.
     db.execute_batch(META).unwrap();
     store::migrate(&db, &[V1]).unwrap();
     let [meta, streams, tail, sessions]: [&str; 4] = LOAD.lines().collect::<Vec<_>>().try_into().unwrap();

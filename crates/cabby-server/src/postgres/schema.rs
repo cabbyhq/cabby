@@ -382,7 +382,21 @@ async fn stored_version(
     let sql = format!("SELECT value FROM {} WHERE key = 'schema_version'", n.table(META));
     let row = client.query_opt(&sql, &[]).await.map_err(step("read the schema version", limits.lock))?;
     let value: Option<String> = row.map(|r| r.try_get(0)).transpose().map_err(db)?;
-    Ok(value.and_then(|v| v.parse().ok()))
+    let Some(raw) = value else { return Ok(None) };
+    match raw.parse::<i64>() {
+        Ok(version) if version >= 1 => Ok(Some(version)),
+        _ => Err(PgError(format!("{} has invalid schema version {raw:?}", n.table_display(META)))),
+    }
+}
+
+async fn check_version(client: &impl tokio_postgres::GenericClient, n: &Names, limits: &Limits) -> Result<(), PgError> {
+    if relation_exists(client, &n.table(META)).await?
+        && let Some(version) = stored_version(client, n, limits).await?
+        && version > SCHEMA_VERSION
+    {
+        return Err(newer(n, version));
+    }
+    Ok(())
 }
 
 fn newer(n: &Names, version: i64) -> PgError {
@@ -402,7 +416,9 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
     tx.batch_execute(&set_lock_timeout(limits.lock)).await.map_err(db)?;
     let has_schema =
         tx.query_opt("SELECT 1 FROM pg_namespace WHERE nspname = $1", &[&n.schema]).await.map_err(db)?.is_some();
-    if !has_schema {
+    if has_schema {
+        check_version(&tx, n, limits).await?;
+    } else {
         let sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&n.schema));
         tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
     }
@@ -431,11 +447,6 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
             let sql = add_column_sql(n, table, column, kind);
             tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
         }
-    }
-    if let Some(version) = stored_version(&tx, n, limits).await?
-        && version > SCHEMA_VERSION
-    {
-        return Err(newer(n, version));
     }
     if !trigger_exists(&tx, n).await? {
         let sql = trigger_ddl(n);
@@ -481,6 +492,7 @@ async fn check(
     limits: &Limits,
 ) -> Result<(), PgError> {
     let tx = begin(client, limits, limits.lock).await?;
+    check_version(&tx, n, limits).await?;
     for table in needed {
         if !relation_exists(&tx, &n.table(table)).await? {
             return Err(PgError(format!(
@@ -497,12 +509,6 @@ async fn check(
                 add_column_sql(n, table, column, kind)
             )));
         }
-    }
-    if relation_exists(&tx, &n.table(META)).await?
-        && let Some(version) = stored_version(&tx, n, limits).await?
-        && version > SCHEMA_VERSION
-    {
-        return Err(newer(n, version));
     }
     if needed.contains(&BROADCASTS) && !trigger_exists(&tx, n).await? {
         log_warn!(

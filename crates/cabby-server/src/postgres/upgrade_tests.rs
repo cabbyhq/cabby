@@ -287,20 +287,49 @@ fn earlier_nodes_can_prepare_read_and_write_the_current_schema() {
 }
 
 #[test]
-fn newer_versions_are_refused_with_or_without_auto_migration() {
+fn newer_and_invalid_versions_are_refused_before_ddl_or_table_checks() {
     let Some(url) = test_url() else { return };
     let db = Database::new(&url);
     db.install(V080);
-    db.execute("UPDATE cabby_meta SET value = '2' WHERE key = 'schema_version'");
-    for auto in [true, false] {
-        let error = db.broker(auto).start().unwrap_err();
-        assert_eq!(
+    // Drop a v1 table to prove version refusal runs before DDL or missing-table checks.
+    db.execute("DROP TABLE cabby_revocations");
+    let cases = [
+        (
+            "2",
             format!(
                 "failed to start Postgres broker, cause: {}.cabby_meta has schema version 2, newer than this Cabby supports (1)",
                 db.pg.schema
             ),
-            error.message
-        );
-        assert_eq!("2", db.query("SELECT value FROM cabby_meta WHERE key='schema_version'", &[]).get::<_, &str>(0));
+        ),
+        (
+            "one",
+            format!(
+                "failed to start Postgres broker, cause: {}.cabby_meta has invalid schema version \"one\"",
+                db.pg.schema
+            ),
+        ),
+        (
+            "-1",
+            format!(
+                "failed to start Postgres broker, cause: {}.cabby_meta has invalid schema version \"-1\"",
+                db.pg.schema
+            ),
+        ),
+    ];
+    for (raw, expected) in cases {
+        db.execute(&format!("UPDATE cabby_meta SET value = '{raw}' WHERE key = 'schema_version'"));
+        for auto in [true, false] {
+            let error = db.broker(auto).start().unwrap_err();
+            assert_eq!(expected, error.message, "raw={raw} auto={auto}");
+            assert_eq!(
+                raw,
+                db.query("SELECT value FROM cabby_meta WHERE key='schema_version'", &[]).get::<_, &str>(0),
+                "raw={raw} auto={auto}"
+            );
+            assert!(
+                !db.query("SELECT to_regclass('cabby_revocations') IS NOT NULL", &[]).get::<_, bool>(0),
+                "version refusal must run before creating tables (raw={raw} auto={auto})"
+            );
+        }
     }
 }
