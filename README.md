@@ -92,7 +92,10 @@ and [building from source](docs/development.md#build-from-source).
 Configuration: [`docs/configuration.md`](docs/configuration.md); check one, and the services it
 uses, with [`cabby doctor`](docs/doctor.md). Pusher clients:
 [`docs/pusher.md`](docs/pusher.md). Delivery order and presence:
-[`docs/delivery.md`](docs/delivery.md). Moving an existing deployment:
+[`docs/delivery.md`](docs/delivery.md). Running on one node with no Redis, from Docker to a Grafana
+dashboard in about 15 minutes, or on Rails 8 with Kamal or Laravel:
+[`docs/zero-redis.md`](docs/zero-redis.md). Patterns for pages that use history:
+[`docs/recipes.md`](docs/recipes.md). Moving an existing deployment:
 [Migrating from AnyCable](https://docs.cabbyhq.com/migrating-from-anycable). Building and testing:
 [`docs/development.md`](docs/development.md). Third-party licenses:
 [`docs/third-party.md`](docs/third-party.md).

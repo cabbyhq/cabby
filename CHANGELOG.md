@@ -21,6 +21,12 @@ Differences from the AnyCable Go server are listed by ID in
   generates a Homebrew formula.
 - A [Helm chart](deploy/helm/cabby) for Kubernetes, [Render and Railway deployment
   guides](docs/deploy.md) and updated [Kamal examples](docs/deploy-kamal.md).
+- A guide to running Cabby on one node without Redis, with the SQLite broker and HTTP broadcasts:
+  a Docker Compose trial with a Grafana dashboard, then Rails 8 with Kamal and Laravel coming
+  from Reverb or Pusher ([`docs/zero-redis.md`](docs/zero-redis.md)).
+- Two recipes for pages that use history: reloading the state when a catch-up reports
+  `{ ok: false }`, and message ids with `to_others`
+  ([`docs/recipes.md`](docs/recipes.md)).
 
 ### Changed
 
