@@ -97,7 +97,7 @@ fn freeze_env_vars() {
                 && !var.ends_with('_')
                 && var.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                 && !var.starts_with("CABBY_TEST_")
-                && !matches!(var, "CABBY_NATS_SERVER_BIN" | "CABBY_UPDATE_FREEZE")
+                && var != "CABBY_UPDATE_FREEZE"
                 && !bound.contains(var)
             {
                 direct.insert(format!("non-flag {var}"));

@@ -212,7 +212,10 @@ an empty string. In that case the API listens on `127.0.0.1` without a secret an
 `--host` with an API secret or application secret. In Docker, loopback limits access to the
 container. On the main port (`--api_port=0` or equal to `--port`), an empty API host keeps
 the main listener's address. The API and HTTP broadcast endpoint can share the same
-loopback address and port.
+loopback address and port. If a loopback API without a secret is given the same port as
+another endpoint listening on a different host (such as `--metrics_port`, `--pusher_api_port`,
+or a secured `--http_broadcast_port` on `--host=0.0.0.0`), Cabby refuses to start until you
+set `--api_secret`, `--api_host`, or use a different port.
 
 The HTTP broadcast endpoint listens on `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host`
 under `[http_broadcast]`). Empty, the default, it listens on `--host` when a secret is set and on
@@ -220,8 +223,8 @@ under `[http_broadcast]`). Empty, the default, it listens on `--host` when a sec
 (deviation D-211). `127.0.0.1` is IPv4 only: use `127.0.0.1` in the broadcast URL your application
 posts to, rather than a `localhost` that may resolve to `::1`, or set `--http_broadcast_host=::1`.
 On a port another endpoint is configured on (the main port, the default with a secret,
-`--pusher_api_port`, or `--api_port` or `--metrics_port` when the API or metrics endpoint has no
-host of its own) the endpoint shares that endpoint's server and listens on `--host`; an
+`--pusher_api_port`, `--metrics_port` without `--metrics_host`, or `--api_port` when the API
+listens on `--host`) the endpoint shares that endpoint's server and listens on `--host`; an
 `--http_broadcast_host` that differs is then ignored, with a warning. To take broadcasts without a
 secret from other hosts, as from another container, set `--http_broadcast_host=0.0.0.0` and make
 sure only your application can reach the port. The host is picked at startup, after presets, so
@@ -690,7 +693,7 @@ a larger body is answered `413`. `0` turns the limit off. As in AnyCable 1.6.23:
 
 The meaning of zero depends on the endpoint.
 
-- `http_broadcast.max_body_size = 0` and `api.max_body_size = 0` allow unlimited request bodies.
+- `http_broadcast.max_body_size <= 0` and `api.max_body_size <= 0` allow unlimited request bodies.
 - `ws.max_message_size <= 0` allows unlimited WebSocket message sizes.
 - `pusher.max_body_size <= 0` sets a zero-byte limit. The Pusher REST API returns `413`
   for a nonempty body. Set this limit under `[pusher]` in TOML.

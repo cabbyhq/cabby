@@ -162,13 +162,15 @@ impl HttpResponse {
 }
 
 /// What `Prepare` derives from the configuration.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Prepared {
     /// `Bearer <secret>`, or empty when requests are not authenticated.
     auth_header: String,
     /// `Some(origins)` when CORS is enabled.
     cors_hosts: Option<http_server::AllowedOrigins>,
 }
+
+cabby_core::redacted_debug!(Prepared, show[cors_hosts], hide[auth_header]);
 
 impl Prepared {
     /// Derives the authorization token (from `secret_base` when there is no
