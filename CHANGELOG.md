@@ -20,6 +20,11 @@ Differences from the AnyCable Go server are listed by ID in
   The [versioning and compatibility policy](docs/policy.md) covers Cabby's external
   interfaces and compatibility with AnyCable.
 
+### Changed
+
+- Releases now require the Rust unit, conformance and NATS broker tests to pass on
+  both native Linux amd64 and arm64 runners.
+
 ### Fixed
 
 - Shutting down an embedded `Node`, `Runner`, or `HttpServer` now releases internal

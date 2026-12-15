@@ -43,17 +43,22 @@ mruby (D-062), and no artifact contains `nats-server`.
   multi-platform images). The Debian tests install systemd from the Debian repositories.
 - `CABBY_DEB_EMAIL` overrides the Debian `Maintainer` address. With `--publish`, the address
   must use the `cabbyhq.com` domain. Dry runs default to a placeholder.
-- For publishing only: `gh` logged in with write access to `cabbyhq/cabby-releases`, and
+- For publishing only: `gh` logged in with access to Actions runs in `cabbyhq/cabby`
+  and write access to `cabbyhq/cabby-releases`, and
   `docker login ghcr.io` with a token that has `write:packages` for the `cabbyhq` organization
   and for `ghcr.io/danig2k/cabby`.
 
 ## Cutting a release
 
-1. **Gates.** CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`; a
-   release waits until every job passes on both: "Format and lint", "Unit tests, Rust
-   backend", "mruby binding under AddressSanitizer", "Translated tests against Go,
-   inventory integrity" and "Pusher clients". Releases are then built and checked
-   locally with `compat/scripts/release.sh`. On an up-to-date `main`, run:
+1. **Gates.** Every job in [CI](../.github/workflows/ci.yml) must pass on the pull request
+   and on `main`. The Rust backend matrix runs the unit tests, conformance suite and NATS
+   broker tests on native Linux amd64 (`ubuntu-latest`) and arm64 (`ubuntu-24.04-arm`).
+   `--publish` requires a successful CI run for the release commit's latest push to `main`
+   and checks that both Rust jobs ran and passed in that run. A skipped job blocks publication.
+   Both Debian packages must also pass installation and verification in fresh containers
+   on `linux/amd64` and `linux/arm64` before the script creates the draft.
+
+   On an up-to-date `main`, run:
 
    ```sh
    cargo fmt --all -- --check
@@ -82,7 +87,9 @@ mruby (D-062), and no artifact contains `nats-server`.
    compat/scripts/release.sh
    ```
 
-   It builds and checks everything and publishes nothing. The artifacts land in
+   With no arguments or with `--dry-run`, the script warns and continues if it cannot
+   verify CI, including when the commit has yet to reach `main` or GitHub is unavailable.
+   It builds and checks the artifacts locally and publishes nothing. The artifacts land in
    `target/release-dist/<version>/`; look at the archives and `notes.md` (the release notes,
    which name the source commit).
 

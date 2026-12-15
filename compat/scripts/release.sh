@@ -2,7 +2,7 @@
 # Builds a Cabby release on a macOS (Apple silicon) machine with Docker Desktop
 # (docs/releasing.md):
 #
-#   compat/scripts/release.sh             dry run (the default): build, package, check
+#   compat/scripts/release.sh --dry-run   the default: build, package, check
 #   compat/scripts/release.sh --publish   the same, then a draft release and the
 #                                         :<version> image
 #   compat/scripts/release.sh --promote   after reviewing the draft: publish it and
@@ -29,7 +29,8 @@
 #      volume at /var/lib/cabby), then builds the multi-arch image (linux/amd64,
 #      linux/arm64) with the desktop-linux builder.
 # --publish first refuses unless the CHANGELOG section is dated, the tree is clean,
-# HEAD is origin/main, gh may push to cabbyhq/cabby-releases, and neither the
+# HEAD is origin/main, CI passed there with both native Linux Rust jobs,
+# gh may push to cabbyhq/cabby-releases, and neither the
 # release v<version> nor the image <image>:<version> exists yet. Then it runs the
 # dry run, creates the draft release with the archives, .deb files and SHA256SUMS, and pushes
 # the image as :<version> only, to each name in IMAGES.
@@ -64,11 +65,11 @@ ARCHIVE_FILES=(cabby LICENSE THIRD_PARTY_LICENSES.md README.md CHANGELOG.md)
 
 mode=dry-run
 case "${1:-}" in
-  "") ;;
+  "" | --dry-run) ;;
   --publish) mode=publish ;;
   --promote) mode=promote ;;
   -h | --help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
-  *) echo "usage: $0 [--publish | --promote]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--dry-run | --publish | --promote]" >&2; exit 2 ;;
 esac
 
 step() { printf '\n==> %s\n' "$*"; }
@@ -78,6 +79,26 @@ version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' C
 [ -n "$version" ] || fail "no [workspace.package] version in Cargo.toml"
 release_exists() { gh release view "v$version" --repo "$RELEASES_REPO" >/dev/null 2>&1; }
 image_exists() { docker buildx imagetools inspect "$1:$version" >/dev/null 2>&1; }
+
+check_ci() {
+  local run jobs runner
+  # Check the newest main push, even if an older run for this commit passed.
+  run="$(gh run list --repo "$SOURCE_REPO" --workflow ci.yml --branch main --event push \
+    --commit "$commit" --limit 1 --json databaseId,status,conclusion \
+    --jq '.[0] | select(.status == "completed" and .conclusion == "success") | .databaseId')" || return 1
+  [ -n "$run" ] || return 1
+
+  # A successful workflow can have skipped jobs. Match both the matrix job
+  # name and the runner label so each architecture must actually have run.
+  jobs="$(gh api --paginate "repos/$SOURCE_REPO/actions/runs/$run/jobs?filter=latest" --jq '
+    .jobs[] | select(.status == "completed" and .conclusion == "success")
+    | "\(.name) \(.labels[])"
+  ')" || return 1
+  for runner in ubuntu-latest ubuntu-24.04-arm; do
+    grep -Fxq "Unit tests, Rust backend ($runner) $runner" <<<"$jobs" || return 1
+  done
+  echo "CI passed: https://github.com/$SOURCE_REPO/actions/runs/$run"
+}
 
 if [ "$mode" = promote ]; then
   step "promote $version"
@@ -137,9 +158,15 @@ if [ "$mode" = publish ]; then
     fail "gh may not push to $RELEASES_REPO"
   ! release_exists || fail "the release v$version already exists in $RELEASES_REPO"
   for img in "${IMAGES[@]}"; do ! image_exists "$img" || fail "the image $img:$version already exists"; done
-  echo "publishing $version from $commit"
 elif [ "$dated" != true ]; then
   echo "note: the CHANGELOG section is not dated yet (fine for a dry run, required for --publish)"
+fi
+
+step "CI for $commit"
+if ! check_ci; then
+  message="could not verify successful CI on main for $commit including Rust on ubuntu-latest and ubuntu-24.04-arm"
+  [ "$mode" = dry-run ] || fail "$message"
+  echo "warning: $message" >&2
 fi
 out="$root/target/release-dist/$version"
 rm -rf "$out"
@@ -260,7 +287,7 @@ for t in "${LINUX_TARGETS[@]}"; do
     -v "$root/dist/deb:/deb:ro" -v "$root/target/$t/release:/bin-dist:ro" -v "$out:/notices:ro" \
     "$DEBIAN" sh /deb/build.sh "$deb_version" "$arch" >"$deb"
   docker run --rm --platform "linux/$arch" -v "$deb:/cabby.deb:ro" -v "$root/dist/deb:/deb:ro" \
-    "$DEBIAN" bash /deb/verify.sh "$expected"
+    "$DEBIAN" bash /deb/verify.sh "$expected" || fail "Debian package verification failed on linux/$arch"
 done
 
 step "checksums and Homebrew formula"
@@ -323,7 +350,10 @@ post() {
 }
 on_8090="$(post "$p8090")"
 on_8080="$(post "$p8080")"
-[ "$on_8090" = 201 ] && [ "$on_8080" = 404 ] || { docker logs "$cid"; fail "broadcasts: 8090 answered $on_8090, 8080 answered $on_8080"; }
+if [ "$on_8090" != 201 ] || [ "$on_8080" != 404 ]; then
+  docker logs "$cid"
+  fail "broadcasts: 8090 answered $on_8090, 8080 answered $on_8080"
+fi
 echo "image: broadcasts on 8090 ($on_8090), not on 8080 ($on_8080)"
 
 # The SQLite broker on a new named volume at /var/lib/cabby: the volume takes the
@@ -339,7 +369,7 @@ echo "$files"
 grep -qx '700 65532:65532 /data' <<<"$files" || fail "the volume is not nonroot's with mode 0700"
 echo "image: SQLite broker on a named volume; healthy; database and lock file created"
 
-multiarch=(docker buildx build --builder "$BUILDER" --platform linux/amd64,linux/arm64 --build-arg "VERSION=$version")
+multiarch=(docker buildx build --builder "$BUILDER" --platform "linux/amd64,linux/arm64" --build-arg "VERSION=$version")
 for img in "${IMAGES[@]}"; do multiarch+=(-t "$img:$version"); done
 if [ "$mode" = dry-run ]; then
   # Build both platforms, keep nothing: no local image carries a release tag.
