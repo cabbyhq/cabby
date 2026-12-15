@@ -7,27 +7,42 @@
 //! the router wrap it on the same thread), so the node publishes the session's
 //! close signal for the duration of the call ([`with_close_context`]) and
 //! controllers that can be cancelled (the RPC controller) read it
-//! ([`close_context`]). `Disconnect` runs without one, as upstream
-//! (`context.Background()`).
+//! ([`close_context`]). Queued disconnects have their own cancellation
+//! signal so shutdown can interrupt a wait for an RPC slot.
 
 use std::cell::RefCell;
 
 use tokio_util::sync::CancellationToken;
 
 thread_local! {
+    static DISCONNECT: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
     static CURRENT: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
 }
 
 /// Runs `call` with `token` as the close signal of the session it serves.
 pub fn with_close_context<R>(token: CancellationToken, call: impl FnOnce() -> R) -> R {
-    struct Restore(Option<CancellationToken>);
+    scoped(&CURRENT, token, call)
+}
+
+pub(super) fn with_disconnect_context<R>(token: CancellationToken, call: impl FnOnce() -> R) -> R {
+    scoped(&DISCONNECT, token, call)
+}
+
+pub(crate) fn disconnect_context() -> Option<CancellationToken> {
+    DISCONNECT.with(|c| c.borrow().clone())
+}
+
+type Signal = &'static std::thread::LocalKey<RefCell<Option<CancellationToken>>>;
+
+fn scoped<R>(signal: Signal, token: CancellationToken, call: impl FnOnce() -> R) -> R {
+    struct Restore(Signal, Option<CancellationToken>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            let prev = self.0.take();
-            CURRENT.with(|c| *c.borrow_mut() = prev);
+            let prev = self.1.take();
+            self.0.with(|c| *c.borrow_mut() = prev);
         }
     }
-    let _restore = Restore(CURRENT.with(|c| c.borrow_mut().replace(token)));
+    let _restore = Restore(signal, signal.with(|c| c.borrow_mut().replace(token)));
     call()
 }
 

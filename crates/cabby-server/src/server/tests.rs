@@ -758,6 +758,65 @@ fn a_connection_cap_too_large_to_count_starts_the_server() {
     }
 }
 
+#[test]
+fn a_shut_down_server_lets_go_of_its_handlers() {
+    for started in [false, true] {
+        let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        let handler = Arc::new(health_endpoint());
+        let weak = Arc::downgrade(&handler);
+        server.setup_handler_arc("/health", handler);
+        if started {
+            assert_eq!(200, get(start(&server), "/health").status);
+        }
+        assert!(weak.upgrade().is_some());
+        runtime_handle().block_on(server.shutdown_graceful(IO_DEADLINE)).unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+#[test]
+fn a_shutdown_timeout_releases_routes_and_preserves_the_current_request() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    let (handler, entered, release) = gated_handler();
+    let handler = Arc::new(handler);
+    let weak = Arc::downgrade(&handler);
+    server.setup_handler_arc("/slow", handler);
+    let mut stream = connect(start(&server));
+    write!(stream, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    entered.recv_timeout(IO_DEADLINE).unwrap();
+    let result = runtime_handle().block_on(server.shutdown_graceful(Duration::from_millis(100)));
+    assert!(result.is_err());
+    crate::node::test_support::wait_until("routes released", || weak.upgrade().is_none());
+    release.notify_one();
+    assert_eq!(200, read_response(&mut stream).status);
+}
+
+#[test]
+fn for_port_after_a_stop_builds_a_new_server() {
+    let reserved = cabby_bench::ports::reserve();
+    let port = reserved.get().to_string();
+    let old = for_port(&port).unwrap();
+    old.start().unwrap();
+    runtime_handle().block_on(old.shutdown_graceful(IO_DEADLINE)).unwrap();
+    let new = for_port(&port).unwrap();
+    assert!(!Arc::ptr_eq(&old, &new));
+    new.start().unwrap();
+    // A separate server for the same address can finish shutting down late.
+    HttpServer::new("127.0.0.1", &port, None, 0).unwrap().shutdown();
+    assert!(Arc::ptr_eq(&new, &for_port(&port).unwrap()));
+    runtime_handle().block_on(new.shutdown_graceful(IO_DEADLINE)).unwrap();
+}
+
+#[test]
+fn mounting_a_handler_after_shutdown_does_not_retain_it() {
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.shutdown();
+    let handler = Arc::new(health_endpoint());
+    let weak = Arc::downgrade(&handler);
+    server.setup_handler_arc("/late", handler);
+    assert!(weak.upgrade().is_none());
+}
+
 /// A graceful shutdown returns once the listener is closed: right after it,
 /// a connection is refused, every time (the accept loop is not left to stop
 /// at its next poll).

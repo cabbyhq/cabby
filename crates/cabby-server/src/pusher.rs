@@ -1197,7 +1197,7 @@ pub fn session_handler(
     presence_ttl: i64,
 ) -> ws::SessionHandler {
     let executor: Arc<dyn NodeExecutor> =
-        Arc::new(Executor::new(node.clone(), Verifier::new(&conf.app_key, &conf.secret)));
+        Arc::new(Executor::new(node.weak() as Arc<dyn NodeExecutor>, Verifier::new(&conf.app_key, &conf.secret)));
     let presence_interval = Duration::from_millis(u64::try_from(presence_ttl.saturating_mul(500)).unwrap_or(0));
     let ws_config = ws_config.clone();
 

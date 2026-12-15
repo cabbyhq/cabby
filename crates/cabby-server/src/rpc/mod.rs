@@ -782,6 +782,11 @@ impl Controller {
             return Ok(());
         }
         let _slot = Slot(&self.barrier);
+        // A released slot and cancellation can become ready together.
+        if ctx.err().is_some() {
+            self.metrics.counter_increment(RPC_CANCELED);
+            return Ok(());
+        }
 
         let request = protocol::new_disconnect_message(env, id, subscriptions);
         self.metrics.counter_increment(RPC_CALLS);

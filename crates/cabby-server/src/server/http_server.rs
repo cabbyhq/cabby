@@ -860,7 +860,6 @@ pub struct HttpServer {
     max_conn: usize,
     inner: Arc<Inner>,
     state: Mutex<State>,
-    register: Mutex<()>,
 }
 
 impl std::fmt::Debug for HttpServer {
@@ -909,20 +908,22 @@ impl HttpServer {
                 }
             }),
             state: Mutex::default(),
-            register: Mutex::new(()),
         }))
     }
 
     /// Mounts `handler` at `path`: an exact path, or `prefix/*` for everything
     /// under `prefix/` (upstream `SetupHandler`). Registering a path again
-    /// replaces its handler.
+    /// replaces its handler. A stopped server ignores new handlers.
     pub fn setup_handler(&self, path: &str, handler: impl Handler) {
         self.setup_handler_arc(path, Arc::new(handler));
     }
 
     /// [`HttpServer::setup_handler`] with a shared handler.
     pub fn setup_handler_arc(&self, path: &str, handler: Arc<dyn Handler>) {
-        let _guard = self.register.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return;
+        }
         let (path, prefix) = match path.strip_suffix('*') {
             Some(prefix) => (prefix.to_owned(), true),
             None => (path.to_owned(), false),
@@ -968,7 +969,7 @@ impl HttpServer {
     /// blocks instead). Returns once listening; a second call is a no-op.
     pub fn start(&self) -> Result<(), ServerError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.started {
+        if state.started || state.stopped {
             return Ok(());
         }
         let listener =
@@ -1082,7 +1083,27 @@ impl HttpServer {
         }
         state.stopped = true;
         drop(state);
+        {
+            let mut servers = registry().lock().unwrap_or_else(|e| e.into_inner());
+            if servers.get(&self.port).is_some_and(|entry| Arc::ptr_eq(&entry.inner, &self.inner)) {
+                servers.remove(&self.port);
+            }
+        }
         self.inner.shutdown.cancel();
+    }
+
+    /// Release the handlers after the listener closes, even if the caller
+    /// runs out of time or drops the graceful shutdown future.
+    pub(crate) fn release_handlers(&self) {
+        if !self.running() || self.inner.listener_closed.is_cancelled() {
+            self.inner.routes.store(Arc::new(Vec::new()));
+        } else {
+            let inner = Arc::clone(&self.inner);
+            runtime_handle().spawn(async move {
+                inner.listener_closed.cancelled().await;
+                inner.routes.store(Arc::new(Vec::new()));
+            });
+        }
     }
 
     /// [`HttpServer::shutdown`], then waits up to `timeout` for the listener
@@ -1090,7 +1111,15 @@ impl HttpServer {
     /// returns) and for open HTTP connections to finish (upstream
     /// `Shutdown(ctx)`).
     pub async fn shutdown_graceful(&self, timeout: Duration) -> Result<(), ServerError> {
+        struct ReleaseHandlers<'a>(&'a HttpServer);
+        impl Drop for ReleaseHandlers<'_> {
+            fn drop(&mut self) {
+                self.0.release_handlers();
+            }
+        }
+
         self.shutdown();
+        let _release = ReleaseHandlers(self);
         let deadline = tokio::time::Instant::now() + timeout;
         let deadline_exceeded = || ServerError("context deadline exceeded".to_owned());
         if self.running() && tokio::time::timeout_at(deadline, self.inner.listener_closed.cancelled()).await.is_err() {

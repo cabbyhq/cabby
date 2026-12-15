@@ -564,6 +564,7 @@ pub struct Node {
     /// Identifiers disconnected remotely: their earlier sessions are not
     /// restored or written to the cache (D-084).
     revocations: Revocations,
+    revocation_writes: InFlight,
     /// The numbered presence announcements delivered to the node's sessions
     /// (D-143): a copy or an older one of the same member is dropped.
     delivered_presence: DeliveredPresence,
@@ -629,6 +630,7 @@ impl Node {
             pusher_channel_reserved: AtomicBool::new(false),
             activations: Arc::new(Activations::new()),
             revocations: Revocations::new(),
+            revocation_writes: InFlight::default(),
             delivered_presence: DeliveredPresence::default(),
             sessions_ttl_ms: AtomicU64::new(
                 u64::try_from(cabby_core::broker::Config::new().sessions_ttl).unwrap_or(0).saturating_mul(1000),
@@ -779,6 +781,15 @@ impl Node {
         );
     }
 
+    /// Reproduce a drain that closed a session before running out of time
+    /// to detach it. The hub can already have removed it by shutdown.
+    #[cfg(test)]
+    pub(crate) fn leave_for_shutdown(&self, session: Arc<Session>) {
+        assert!(session.close_for_restart());
+        self.hub.remove_session(&session);
+        lock(&self.drain_left).push(session);
+    }
+
     /// Disconnects active sessions, then stops the hub, the disconnector and the
     /// controller (upstream `Shutdown(ctx)`); fails when called twice.
     pub fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
@@ -791,12 +802,13 @@ impl Node {
         }
         self.lifecycle_changed.notify_all();
 
-        // The drain's sessions left to detach are still in the hub.
+        let left = std::mem::take(&mut *lock(&self.drain_left));
         let active = self.hub.size();
-        if active > 0 {
+        if active > 0 || !left.is_empty() {
             log_info!(self.log, "closing active connections", "num" => active);
-            self.disconnect_all(ctx);
+            self.disconnect_all(ctx, left);
         }
+        self.touches.shutdown();
         self.hub.shutdown();
 
         if let Some(d) = read(&self.disconnector)
@@ -807,6 +819,10 @@ impl Node {
         // After the queue, which holds the oldest sessions.
         if !self.draining.wait(ctx) {
             log_warn!(self.log, "terminated while finishing the drain's disconnects");
+        }
+
+        if !self.revocation_writes.wait(ctx) {
+            log_warn!(self.log, "terminated while recording remote disconnects");
         }
 
         if let Err(e) = self.controller().shutdown() {
@@ -820,12 +836,14 @@ impl Node {
     /// on a pool of `shutdown_disconnect_pool_size` workers, until all are done or
     /// `ctx` ends, and at most 30 s when it has no deadline (upstream
     /// unexported `disconnectAll`).
-    fn disconnect_all(&self, ctx: &Context) {
+    fn disconnect_all(&self, ctx: &Context, left: Vec<Arc<Session>>) {
+        if context_done(ctx) {
+            return;
+        }
         let closing = InFlight::default();
         // Counted before any is scheduled, so the wait below covers them all.
         // The open sessions first, then the drain's sessions left, which are
         // closed already: they are detached.
-        let left = std::mem::take(&mut *lock(&self.drain_left));
         let sessions: Vec<_> = (self.hub.sessions().into_iter().map(|s| (s, false)))
             .chain(left.into_iter().map(|s| (s, true)))
             .map(|(s, closed)| (s, closed, closing.enter()))
@@ -1201,7 +1219,7 @@ impl Node {
     /// answered. A session that closed since its touch was queued is
     /// skipped: its disconnect writes the entry itself, as a keepalive timer
     /// does nothing for a closed session.
-    pub(super) fn touch_sessions(&self, sessions: &[Arc<Session>]) -> Result<(), TouchFailures> {
+    pub(super) fn touch_sessions(self: Arc<Self>, sessions: &[Arc<Session>]) -> Result<(), TouchFailures> {
         let (sids, caches): (Vec<String>, Vec<CacheWrite>) = sessions
             .iter()
             .filter(|s| !s.is_closed())
@@ -1210,8 +1228,12 @@ impl Node {
         if sids.is_empty() {
             return Ok(());
         }
-        let touched = self.broker().touch_sessions(&sids);
-        caches.iter().for_each(|cache| self.cache_written(cache));
+        // A broker may still be waiting for a reply after shutdown.
+        let (node, broker) = (Arc::downgrade(&self), self.broker());
+        drop(self);
+        let touched = broker.touch_sessions(&sids);
+        let Some(node) = node.upgrade() else { return touched.map(drop) };
+        caches.iter().for_each(|cache| node.cache_written(cache));
         let moved = match &touched {
             Ok(ids) => ids,
             Err(e) => &e.moved,
@@ -2259,24 +2281,30 @@ impl Node {
 
     /// Calls the controller's Disconnect now (upstream `DisconnectNow`).
     pub fn disconnect_now(&self, s: &Arc<Session>) -> Result<(), NodeError> {
+        self.disconnect_call(s)()
+    }
+
+    /// Snapshot the callback arguments so a blocked controller need not hold
+    /// the session or its node.
+    pub(super) fn disconnect_call(&self, s: &Session) -> impl FnOnce() -> Result<(), NodeError> + use<> {
         let subscriptions = s.subscriptions().channels();
-        let env = s.get_env();
+        let (env, sid, log) = (s.get_env(), s.get_id(), s.logger());
+        let controller = self.controller();
+        move || {
+            log_debug!(log, "disconnect",
+                "ids" => &env.identifiers,
+                "url" => filtered_url(&env.url).log_value(),
+                "headers" => filtered_map(sorted_headers(&env).as_ref()).log_value(),
+                "subscriptions" => subscriptions.len());
 
-        log_debug!(s.logger(), "disconnect",
-            "ids" => &env.identifiers,
-            "url" => filtered_url(&env.url).log_value(),
-            "headers" => filtered_map(sorted_headers(&env).as_ref()).log_value(),
-            "subscriptions" => subscriptions.len());
-
-        let res = self.controller().disconnect(&s.get_id(), Some(&env), &env.identifiers, &subscriptions);
-
-        if let Err(e) = &res {
-            log_error!(s.logger(), "controller disconnect failed", "error" => e.to_string());
+            let res = controller.disconnect(&sid, Some(&env), &env.identifiers, &subscriptions);
+            if let Err(e) = &res {
+                log_error!(log, "controller disconnect failed", "error" => e.to_string());
+            } else {
+                log_debug!(log, "controller disconnect succeeded");
+            }
+            res.map_err(|e| NodeError(e.message))
         }
-
-        log_debug!(s.logger(), "controller disconnect succeeded");
-
-        res.map_err(|e| NodeError(e.message))
     }
 
     /// Disconnects the identifiers' sessions (upstream `RemoteDisconnect`).
@@ -2311,7 +2339,9 @@ impl Node {
     fn record_revocation_later(&self, identifiers: &str, at: i64) {
         let (broker, identifiers) = (self.broker(), identifiers.to_owned());
         let (log, metrics) = (self.log.clone(), self.metrics.clone());
+        let write = self.revocation_writes.enter();
         super::tasks::execute(Box::new(move || {
+            let _write = write;
             if let Err(e) = keep_revocation(&*broker, &*metrics, &identifiers, at) {
                 log_warn!(log, "failed to keep a remote disconnect", "error" => e.message.as_str());
             }
@@ -2698,6 +2728,16 @@ impl SubscriberHandler for Node {
 pub(crate) struct WeakNode(Weak<Node>);
 
 impl Node {
+    /// A presence presenter that stops forwarding events when the node is dropped.
+    pub fn weak_presenter(self: &Arc<Self>) -> Arc<dyn Presenter> {
+        self.weak()
+    }
+
+    /// A pub/sub handler that stops forwarding messages when the node is dropped.
+    pub fn weak_subscriber_handler(self: &Arc<Self>) -> Arc<dyn SubscriberHandler> {
+        self.weak()
+    }
+
     /// The node held weakly, as its broker and its pub/sub subscriber take it
     /// ([`WeakNode`]).
     pub(crate) fn weak(self: &Arc<Self>) -> Arc<WeakNode> {
@@ -2710,6 +2750,28 @@ impl WeakNode {
         if let Some(node) = self.0.upgrade() {
             f(&node);
         }
+    }
+}
+
+impl Executor for WeakNode {
+    fn handle_command(&self, session: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        self.0.upgrade().map_or(Ok(()), |node| node.handle_command(session, msg))
+    }
+
+    fn disconnect(&self, session: &Arc<Session>) -> Result<(), NodeError> {
+        self.0.upgrade().map_or(Ok(()), |node| node.disconnect(session))
+    }
+
+    fn is_inline(&self, msg: &Message) -> bool {
+        self.0.upgrade().is_some_and(|node| node.is_inline(msg))
+    }
+
+    fn clock(&self) -> Option<Arc<dyn Clock>> {
+        self.0.upgrade().map(|node| node.clock())
+    }
+
+    fn admits_deep_message(&self, session: &Arc<Session>) -> bool {
+        self.0.upgrade().is_some_and(|node| node.admits_deep_message(session))
     }
 }
 

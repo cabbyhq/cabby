@@ -503,8 +503,9 @@ impl Controller for RpcController {
         subscriptions: &[String],
     ) -> Result<(), ControllerError> {
         let env = env_or_default(env);
-        // Upstream: `context.Background()` (the session is gone already).
-        self.call(self.inner.disconnect(&Context::default(), sid, &env, ids, subscriptions)).map_err(controller_error)
+        let cancel = crate::node::call_context::disconnect_context().unwrap_or_default();
+        let ctx = Context { cancel, ..Context::default() };
+        self.call(self.inner.disconnect(&ctx, sid, &env, ids, subscriptions)).map_err(controller_error)
     }
 }
 
@@ -686,7 +687,7 @@ mod tests {
             ..rpc::Config::new()
         };
         let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
-        let inner = rpc::Controller::new(metrics, config).expect("a controller");
+        let inner = rpc::Controller::new(metrics.clone(), config).expect("a controller");
         inner.start().expect("started");
         let controller: Arc<dyn Controller> = Arc::new(RpcController::new(inner, crate::server::runtime_handle()));
 
@@ -709,8 +710,13 @@ mod tests {
 
         let res = done.recv_timeout(Duration::from_secs(5));
         assert!(started.try_recv().is_err(), "the queued call never had a slot");
+        crate::node::test_support::wait_until("the slot wait was cancelled", || {
+            metrics.counter(rpc::metric_names::RPC_CANCELED).unwrap().value() == 1
+        });
         release.add_permits(2);
         assert_eq!(Ok(Err(NodeError("had no time to invoke Disconnect calls: ~1".into()))), res);
         assert!(holder.join().expect("the other call").is_ok());
+        drop(node);
+        assert_eq!(Err(mpsc::RecvTimeoutError::Disconnected), started.recv_timeout(Duration::from_secs(5)));
     }
 }

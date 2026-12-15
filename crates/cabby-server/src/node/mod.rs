@@ -56,6 +56,8 @@ mod tasks;
 pub(crate) mod test_support;
 mod touches;
 #[cfg(test)]
+mod weak_expiry_tests;
+#[cfg(test)]
 mod whisper_tests;
 
 /// The canonical `node.Controller` (defined in `cabby_core::common` because

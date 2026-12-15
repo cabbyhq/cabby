@@ -715,7 +715,7 @@ impl Session {
             let config = node.config();
             let mut s = write(&session.settings);
             s.metrics = node.instrumenter();
-            s.executor = Some(node.clone() as Arc<dyn Executor>);
+            s.executor = Some(node.weak() as Arc<dyn Executor>);
             s.broker = Some(node.broker());
             s.clock = node.clock();
             s.ping_interval = ping_interval_from_seconds(config.ping_interval);

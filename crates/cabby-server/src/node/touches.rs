@@ -74,6 +74,7 @@ impl Tally {
 #[derive(Default)]
 struct State {
     sessions: VecDeque<Arc<Session>>,
+    closed: bool,
     /// A sender thread runs.
     sending: bool,
     /// Touches that found the queue full.
@@ -100,7 +101,7 @@ impl Queue {
         let st = lock(&self.state);
         let (mut st, _) = self
             .queued
-            .wait_timeout_while(st, IDLE_TIMEOUT, |st| st.sessions.is_empty())
+            .wait_timeout_while(st, IDLE_TIMEOUT, |st| !st.closed && st.sessions.is_empty())
             .unwrap_or_else(PoisonError::into_inner);
         if st.sessions.is_empty() {
             st.sending = false;
@@ -137,12 +138,25 @@ impl Touches {
         Self { queue: Arc::new(Queue::new(capacity, log)) }
     }
 
+    /// Discards pending touches and wakes an idle sender.
+    pub(super) fn shutdown(&self) {
+        let sessions = {
+            let mut st = lock(&self.queue.state);
+            st.closed = true;
+            std::mem::take(&mut st.sessions)
+        };
+        self.queue.queued.notify_all();
+        for session in sessions {
+            session.touch_queued.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// Queues `session`'s touch, sent on `node`'s behalf by the sender thread
     /// (started when none runs); nothing to do when its touch is queued
     /// already, dropped when the queue is full.
     pub(super) fn push(&self, node: &Arc<Node>, session: Arc<Session>) {
         let mut st = lock(&self.queue.state);
-        if session.touch_queued.load(Ordering::Relaxed) {
+        if st.closed || session.touch_queued.load(Ordering::Relaxed) {
             return;
         }
         if st.sessions.len() >= self.queue.capacity {
@@ -221,6 +235,21 @@ mod tests {
         let touches = Touches::with_capacity(capacity, Logger::default());
         lock(&touches.queue.state).sending = true;
         touches
+    }
+
+    #[test]
+    fn shutdown_wakes_an_idle_sender() {
+        let node = Node::new(Config::new(), Vec::new());
+        let touches = Touches::new(Logger::default());
+        let session = session(&node, "client");
+        touches.push(&node, session.clone());
+        crate::node::test_support::wait_until("the sender took its batch", || {
+            !session.touch_queued.load(Ordering::Relaxed)
+        });
+        touches.shutdown();
+        crate::node::test_support::wait_until("the sender stopped", || !lock(&touches.queue.state).sending);
+        touches.push(&node, session);
+        assert!(!lock(&touches.queue.state).sending);
     }
 
     /// Touches past the queue's capacity are dropped and counted; the count
