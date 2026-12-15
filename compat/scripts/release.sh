@@ -13,17 +13,17 @@
 #      CHANGELOG.md has a section for the version (compat/scripts/release-meta.sh);
 #   2. builds `cabby` without mruby (`-p cabby-server --no-default-features`) for
 #      x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu against glibc 2.28
-#      (cargo zigbuild), plus `cabby-healthcheck` for the image, and natively for
-#      aarch64-apple-darwin, with every local path remapped (RUSTFLAGS);
-#   3. fails if a binary still contains a local path (/Users/..., /home/... other
-#      than /home/builder), or if a Linux binary needs a glibc symbol newer than 2.28
-#      (objdump -T in Docker), and runs each binary's --version;
+#      (cargo zigbuild), plus `cabby-healthcheck` for the image and Debian, and for
+#      aarch64-apple-darwin and x86_64-apple-darwin, with local paths remapped;
+#   3. checks for local paths and glibc symbols newer than 2.28, and runs each
+#      server's --version (Intel macOS under Rosetta when available);
 #   4. writes THIRD_PARTY_LICENSES.md (cargo-about), the release LICENSE (Cabby's plus
 #      AnyCable's notice), README.md (dist/README.md) and the release notes, which
 #      name the source commit;
 #   5. packs cabby-<version>-<triple>.tar.gz with exactly cabby, LICENSE,
 #      THIRD_PARTY_LICENSES.md, README.md and CHANGELOG.md at the archive root (bsdtar,
-#      root-owned, no macOS metadata), checks each listing, and writes SHA256SUMS;
+#      root-owned, no macOS metadata), checks each listing, builds and tests the
+#      .deb packages, writes SHA256SUMS and generates the Homebrew formula;
 #   6. builds the image for the native platform and tests it (non-root, healthy,
 #      broadcasts on 8090 and not on 8080 with a secret, the SQLite broker on a named
 #      volume at /var/lib/cabby), then builds the multi-arch image (linux/amd64,
@@ -31,7 +31,7 @@
 # --publish first refuses unless the CHANGELOG section is dated, the tree is clean,
 # HEAD is origin/main, gh may push to cabbyhq/cabby-releases, and neither the
 # release v<version> nor the image <image>:<version> exists yet. Then it runs the
-# dry run, creates the draft release with the archives and SHA256SUMS, and pushes
+# dry run, creates the draft release with the archives, .deb files and SHA256SUMS, and pushes
 # the image as :<version> only, to each name in IMAGES.
 # --promote refuses unless the draft and every :<version> image exist, then publishes
 # the draft and points each :latest at its :<version> image (a pre-release keeps
@@ -53,11 +53,13 @@ IMAGES=(ghcr.io/cabbyhq/cabby ghcr.io/danig2k/cabby)
 RELEASES_REPO="cabbyhq/cabby-releases"
 SOURCE_REPO="cabbyhq/cabby"
 LINUX_TARGETS=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
-MAC_TARGET="aarch64-apple-darwin"
+MAC_TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
 GLIBC_MAX="2.28"
 # Pinned by digest: Alpine with binutils for objdump. The Linux binaries run in the
 # release image's base, read from the Dockerfile.
 ALPINE="alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
+# Multi-platform Debian 12 index for dpkg-deb and the install tests.
+DEBIAN="debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75"
 ARCHIVE_FILES=(cabby LICENSE THIRD_PARTY_LICENSES.md README.md CHANGELOG.md)
 
 mode=dry-run
@@ -100,7 +102,8 @@ if [ "$mode" = promote ]; then
   exit 0
 fi
 
-[ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || fail "run this on macOS on Apple silicon (the $MAC_TARGET build is native)"
+[ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || fail "run this on macOS on Apple silicon"
+command -v ruby >/dev/null || fail "Ruby is needed for the Homebrew formula"
 command -v mise >/dev/null || fail "mise is needed for the pinned tools"
 docker info >/dev/null 2>&1 || fail "Docker isn't running"
 docker buildx inspect "$BUILDER" >/dev/null 2>&1 || fail "no buildx builder named $BUILDER (Docker Desktop)"
@@ -114,6 +117,13 @@ echo "$meta"
 prerelease="$(sed -n 's/^prerelease=//p' <<<"$meta")"
 dated="$(sed -n 's/^dated=//p' <<<"$meta")"
 commit="$(git rev-parse HEAD)"
+deb_version="${version/-/~}" # Debian sorts ~rc.1 before the final version.
+if [ "$mode" = dry-run ] && [ -z "${CABBY_DEB_EMAIL:-}" ]; then
+  export CABBY_DEB_EMAIL=cabby@example.invalid
+else
+  [[ "${CABBY_DEB_EMAIL:-}" =~ ^[a-zA-Z0-9._+-]+@cabbyhq\.com$ ]] ||
+    fail "set CABBY_DEB_EMAIL to the approved cabbyhq.com Debian maintainer address"
+fi
 if [ "$mode" = publish ]; then
   step "publishing checks"
   [ "$dated" = true ] || fail "the CHANGELOG.md section for $version has no date (## [$version] - YYYY-MM-DD)"
@@ -140,21 +150,27 @@ step "build"
 # No local path may end up in a binary: the home directory, the registry sources
 # and this checkout are remapped (a later --remap-path-prefix wins over an earlier).
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-export RUSTFLAGS="--remap-path-prefix=$HOME=/home/builder --remap-path-prefix=$cargo_home/registry/src=/cargo/registry/src --remap-path-prefix=$root=/build/cabby"
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+export RUSTFLAGS="--remap-path-prefix=$HOME=/builder --remap-path-prefix=$cargo_home/registry/src=/cargo/registry/src --remap-path-prefix=$root=/build/cabby"
 for t in "${LINUX_TARGETS[@]}"; do
   mise exec "$ZIG" "$ZIGBUILD" -- cargo zigbuild --release --locked -p cabby-server \
     --bin cabby --bin cabby-healthcheck --no-default-features --target "$t.$GLIBC_MAX"
 done
-mise exec -- cargo build --release --locked -p cabby-server --bin cabby --no-default-features --target "$MAC_TARGET"
-unset RUSTFLAGS
+for t in "${MAC_TARGETS[@]}"; do
+  mise exec -- cargo build --release --locked -p cabby-server --bin cabby --no-default-features --target "$t"
+done
+unset RUSTFLAGS CARGO_PROFILE_RELEASE_STRIP
 bins=()
 for t in "${LINUX_TARGETS[@]}"; do bins+=("target/$t/release/cabby" "target/$t/release/cabby-healthcheck"); done
-bins+=("target/$MAC_TARGET/release/cabby")
+for t in "${MAC_TARGETS[@]}"; do bins+=("target/$t/release/cabby"); done
 
 step "no local paths in the binaries"
 for b in "${bins[@]}"; do
-  leaks="$(strings -a "$b" | grep -oE '/(Users|home)/[^/[:space:]"]*' | grep -vx '/home/builder' | sort -u || true)"
-  [ -z "$leaks" ] || fail "$b contains local paths: $(tr '\n' ' ' <<<"$leaks")"
+  if LC_ALL=C grep -aE '/(Users|home)/' "$b" >/dev/null; then
+    fail "$b contains local paths"
+  else
+    [ "$?" = 1 ] || fail "could not scan $b"
+  fi
   echo "$b: clean"
 done
 
@@ -174,9 +190,18 @@ for t in "${LINUX_TARGETS[@]}"; do
   [ "$got" = "$expected" ] || fail "$t --version printed '$got'"
   echo "$t: newest glibc symbol GLIBC_$newest; $got"
 done
-got="$("target/$MAC_TARGET/release/cabby" --version)"
-[ "$got" = "$expected" ] || fail "$MAC_TARGET --version printed '$got'"
-echo "$MAC_TARGET: $got"
+for t in "${MAC_TARGETS[@]}"; do
+  case "$t" in x86_64-*) arch=x86_64 ;; aarch64-*) arch=arm64 ;; esac
+  bin="target/$t/release/cabby"
+  [ "$(lipo -archs "$bin")" = "$arch" ] || fail "$bin: unexpected architecture"
+  if [ "$arch" = x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+    echo "warning: Rosetta unavailable, skipping $t --version" >&2
+    continue
+  fi
+  got="$(arch "-$arch" "$bin" --version)"
+  [ "$got" = "$expected" ] || fail "$t --version printed '$got'"
+  echo "$t: $got"
+done
 
 step "notices, README and release notes"
 mise exec "$CARGO_ABOUT" -- env OUT="$out/THIRD_PARTY_LICENSES.md" compat/scripts/third-party-licenses.sh
@@ -188,13 +213,13 @@ grep -q '^## sqlite-PUBLIC-DOMAIN' "$out/THIRD_PARTY_LICENSES.md" || fail "THIRD
   printf 'released under the MIT License reproduced below.\n\n'
   cat compat/licenses/anycable-MIT-LICENSE
 } >"$out/LICENSE"
-sed "s/@VERSION@/$version/g" dist/README.md >"$out/README.md"
+sed "s/@VERSION@/$version/g; s/@DEB_VERSION@/$deb_version/g" dist/README.md >"$out/README.md"
 {
   compat/scripts/release-meta.sh notes "$version"
   echo
   echo "### Install"
   echo
-  echo "Download the archive for your platform and \`SHA256SUMS\`, then check it with"
+  echo "Download the archive or Debian package for your platform and \`SHA256SUMS\`, then check it with"
   echo "\`shasum -a 256 -c SHA256SUMS --ignore-missing\` (or \`sha256sum -c --ignore-missing\`)."
   echo "Docker: \`docker pull ${IMAGES[0]}:$version\`. Guides: https://docs.cabbyhq.com/install"
   echo
@@ -203,7 +228,7 @@ sed "s/@VERSION@/$version/g" dist/README.md >"$out/README.md"
 
 step "archives"
 export COPYFILE_DISABLE=1 # macOS tar: no AppleDouble ._ entries
-for t in "${LINUX_TARGETS[@]}" "$MAC_TARGET"; do
+for t in "${LINUX_TARGETS[@]}" "${MAC_TARGETS[@]}"; do
   name="cabby-$version-$t"
   stage="$out/stage/$name"
   mkdir -p "$stage"
@@ -222,7 +247,27 @@ for t in "${LINUX_TARGETS[@]}" "$MAC_TARGET"; do
   [ "$(awk '{print $3 ":" $4}' <<<"$listing" | sort -u)" = "root:root" ] || fail "$name.tar.gz: entries not owned by root"
   awk '$NF == "cabby"' <<<"$listing" | grep -q '^-rwxr-xr-x' || fail "$name.tar.gz: cabby is not executable"
 done
-(cd "$out" && shasum -a 256 cabby-*.tar.gz | LC_ALL=C sort -k2 >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+
+step "Debian packages"
+epoch="$(git show -s --format=%ct "$commit")"
+for t in "${LINUX_TARGETS[@]}"; do
+  case "$t" in x86_64-*) arch=amd64 ;; aarch64-*) arch=arm64 ;; esac
+  deb="$out/cabby_${deb_version}_$arch.deb"
+  docker run --rm -e SOURCE_DATE_EPOCH="$epoch" -e CABBY_DEB_EMAIL \
+    -v "$root/dist/deb:/deb:ro" -v "$root/target/$t/release:/bin-dist:ro" -v "$out:/notices:ro" \
+    "$DEBIAN" sh /deb/build.sh "$deb_version" "$arch" >"$deb"
+  docker run --rm --platform "linux/$arch" -v "$deb:/cabby.deb:ro" -v "$root/dist/deb:/deb:ro" \
+    "$DEBIAN" bash /deb/verify.sh "$expected"
+done
+
+step "checksums and Homebrew formula"
+(
+  cd "$out"
+  shasum -a 256 cabby-*.tar.gz cabby_*.deb | LC_ALL=C sort -k2 >SHA256SUMS
+  shasum -a 256 -c SHA256SUMS
+  ruby "$root/dist/homebrew/generate.rb" "$version"
+  ruby -c cabby.rb
+)
 
 step "image"
 ctx="$out/image"
@@ -301,14 +346,15 @@ if [ "$mode" = dry-run ]; then
   echo
   echo "Not published. With --publish this would create a draft release v$version in $RELEASES_REPO"
   echo "from commit $commit with the files below, and push :$version to ${IMAGES[*]}:"
-  (cd "$out" && ls cabby-*.tar.gz SHA256SUMS)
+  (cd "$out" && ls cabby-*.tar.gz cabby_*.deb SHA256SUMS)
   exit 0
 fi
 
 step "publish"
 flags=(--draft --title "Cabby $version" --notes-file "$out/notes.md")
 [ "$prerelease" = true ] && flags+=(--prerelease)
-gh release create "v$version" --repo "$RELEASES_REPO" "${flags[@]}" "$out"/cabby-*.tar.gz "$out/SHA256SUMS"
+gh release create "v$version" --repo "$RELEASES_REPO" "${flags[@]}" \
+  "$out"/cabby-*.tar.gz "$out"/cabby_*.deb "$out/SHA256SUMS"
 "${multiarch[@]}" --push "$ctx"
 echo
 echo "Created the draft v$version and pushed :$version to ${IMAGES[*]}. Review the draft, then run:"

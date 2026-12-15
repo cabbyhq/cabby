@@ -1,0 +1,16 @@
+# Local starter configuration. Set your application secret and allowed origins
+# before listening beyond loopback. Restart cabby.service after editing.
+broadcast_adapters = ["http"]
+
+[server]
+host = "127.0.0.1"
+allowed_origins = "http://localhost:3000"
+
+[rpc]
+implementation = "none"
+
+[broker]
+adapter = "sqlite"
+
+[sqlite]
+path = "/var/lib/cabby/cabby.db"

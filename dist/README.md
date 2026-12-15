@@ -11,7 +11,7 @@ Documentation: https://docs.cabbyhq.com/install
 ### Binary
 
 Builds are available for Linux (x86_64 and arm64, glibc 2.28 or newer) and macOS (Apple
-silicon). Download a tarball and `SHA256SUMS` from
+silicon and Intel). Download a tarball and `SHA256SUMS` from
 https://github.com/cabbyhq/cabby-releases/releases, then:
 
 ```sh
@@ -23,6 +23,23 @@ tar -xzf cabby-@VERSION@-x86_64-unknown-linux-gnu.tar.gz
 
 The default broadcast adapters are `http,redis`, so a standalone binary needs
 `--broadcast_adapter=http` unless Redis is running on `localhost:6379`.
+
+### Debian
+
+Download the `.deb` for your architecture and `SHA256SUMS` from the same release. On Debian 12
+with systemd, install the package from the download directory and start the service.
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+sudo apt install ./cabby_@DEB_VERSION@_$(dpkg --print-architecture).deb
+sudo systemctl enable --now cabby.service
+cabby-healthcheck
+```
+
+The starter configuration listens on loopback and uses HTTP broadcasts and SQLite. Edit
+`/etc/cabby/cabby.toml` as root, set a secret and your application's origins before listening
+on other addresses, and run `sudo systemctl restart cabby`. Systemd creates `/var/lib/cabby`
+for the database. Purging the package removes the configuration and leaves the data in place.
 
 ### Docker
 

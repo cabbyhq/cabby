@@ -1,0 +1,28 @@
+[Unit]
+Description=Cabby WebSocket server
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=cabby
+StateDirectoryMode=0700
+ConfigurationDirectory=cabby
+ConfigurationDirectoryMode=0750
+# Let systemd read the root-only conffile and pass a copy to the dynamic user.
+LoadCredential=cabby.toml:/etc/cabby/cabby.toml
+ExecStart=/usr/bin/cabby --config-path %d/cabby.toml
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
