@@ -223,13 +223,22 @@ fn enats_texts(raw: &str) -> Vec<(&'static str, String)> {
         ..crate::enats::Config::new()
     };
     let service = crate::enats::Service::new(&enats);
+    // `server_name()` appends a random 3-character suffix that can coincide with
+    // a 3-character password slice followed by `,` in `description()`. Replace
+    // only that suffix so the redacted address prefix is still checked.
+    let server_name = service.server_name();
+    let stable_name = match server_name.rsplit_once('-') {
+        Some((prefix, suffix)) if suffix.len() == 3 => format!("{prefix}-___"),
+        _ => server_name.clone(),
+    };
+    let description = service.description().replace(&server_name, &stable_name);
     let mut config = crate::config::Config::new();
     config.nats.servers = raw.to_owned();
     config.embedded_nats = enats.clone();
     let mut out = vec![
         ("enats started log", crate::enats::started_message(raw)),
-        ("enats server name", service.server_name()),
-        ("enats description", service.description()),
+        ("enats server name", stable_name),
+        ("enats description", description),
         ("enats config debug", format!("{enats:?}")),
         ("config debug", format!("{config:?}")),
     ];
