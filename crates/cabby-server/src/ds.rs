@@ -134,9 +134,14 @@ pub struct Config {
     #[serde(skip, default = "crate::ws::default_max_pending_size")]
     pub max_pending_size: u64,
     /// The channel a stream is subscribed through (`[streams]
-    /// pubsub_channel`, not part of the TOML section; empty: `$pubsub`).
-    #[serde(skip)]
+    /// pubsub_channel`, not part of the TOML section; empty disables live
+    /// reads).
+    #[serde(skip, default = "default_pubsub_channel")]
     pub pubsub_channel: String,
+}
+
+fn default_pubsub_channel() -> String {
+    PUBSUB_CHANNEL.to_owned()
 }
 
 cabby_core::toml_section!(Config, "ds.Config" {
@@ -1583,19 +1588,19 @@ impl Handler {
             return None;
         }
 
-        // Live reads need a streams pub/sub channel; reject cleanly when
-        // `--no_pubsub_channel` cleared it (D-231).
-        if !params.live_mode.is_empty() && self.config.streams_channel().is_empty() {
-            log(Level::Debug, "live reads require a pubsub channel", &[]);
-            status(400);
-            return None;
-        }
-
         // A page on an origin that is not allowed, as a WebSocket upgrade (D-207).
         if self.allowed_hosts.refuses(req.header("Origin"), req.header("Sec-Fetch-Site")) {
             log(Level::Debug, "request origin not allowed", &[]);
             DisconnectReason::Origin.count(self.node.instrumenter().as_ref());
             status(403);
+            return None;
+        }
+
+        // Live reads need a streams pub/sub channel; reject cleanly when
+        // `--no_pubsub_channel` cleared it (D-231).
+        if !params.live_mode.is_empty() && self.config.streams_channel().is_empty() {
+            log(Level::Debug, "live reads require a pubsub channel", &[]);
+            status(400);
             return None;
         }
 

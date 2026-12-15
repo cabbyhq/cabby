@@ -115,8 +115,12 @@ pub struct Config {
     /// The channel of the streams a GET request names with `stream` or
     /// `signed_stream` (`[streams] pubsub_channel`, not part of the TOML
     /// section; empty disables direct stream parameters).
-    #[serde(skip)]
+    #[serde(skip, default = "default_pubsub_channel")]
     pub pubsub_channel: String,
+}
+
+fn default_pubsub_channel() -> String {
+    SIGNED_STREAM_CHANNEL.to_owned()
 }
 
 impl Config {
