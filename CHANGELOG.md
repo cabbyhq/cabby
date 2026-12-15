@@ -8,7 +8,12 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-15
+
+Cabby 0.9.0 is the pre-1.0 freeze candidate. It pins external configuration, wire, metric and
+storage contracts, adds wire-parser fuzzing with stable CI corpus replay, adds SQLite and
+Postgres upgrade/rollback suites from 0.3.0 onward, cleans up embedded shutdown reference
+cycles, enables native Linux arm64 CI, and publishes security and stability policies.
 
 ### Added
 
@@ -30,17 +35,14 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Changed
 
-- Releases now require the Rust unit, conformance and NATS broker tests to pass on
-  both native Linux amd64 and arm64 runners.
-
-### Changed
-
 - A dedicated API port without a secret now listens on `127.0.0.1` by default. Set
   `--api_host` to choose another address.
 - `--ws_max_pending_size` now overrides `CABBY_WS_MAX_PENDING_SIZE`, then
   `ANYCABLE_WS_MAX_PENDING_SIZE`, then the TOML value under `[ws]`.
 - Configuration files using the reserved top-level key `apps` fail to load even without
   `--strict-config`.
+- Releases now require the Rust unit, conformance and NATS broker tests to pass on
+  both native Linux amd64 and arm64 runners.
 
 ### Fixed
 
