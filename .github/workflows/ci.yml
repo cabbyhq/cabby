@@ -49,6 +49,17 @@ jobs:
       # alone here, or unification turns mruby back on.
       - run: cargo clippy -p cabby-server --all-targets -- -D warnings
       - run: cargo xtask check-inputs
+      - name: Install cargo-deny
+        working-directory: ${{ runner.temp }}
+        run: |
+          version=0.20.2 # compat/scripts/check-deps.sh
+          tool=cargo-deny-$version-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 -o cargo-deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$tool.tar.gz"
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  cargo-deny.tgz" | sha256sum -c -
+          tar -xzf cargo-deny.tgz "$tool/cargo-deny"
+          echo "$PWD/$tool" >> "$GITHUB_PATH"
+      - name: Check dependency licenses, bans and advisories
+        run: compat/scripts/check-deps.sh
       # docs/monitoring: promtool (pinned, checksum-verified) checks and tests the alert rules,
       # jq the dashboard's structure. Last, so that a failed download hides no lint result, and run
       # even when a lint step failed. The metric names they use are checked by a unit test.

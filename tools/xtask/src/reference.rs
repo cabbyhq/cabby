@@ -89,6 +89,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 }
 
 pub fn check_inputs() -> Result<()> {
+    let policy = std::fs::read_to_string(root().join("SECURITY.md")).context("reading SECURITY.md")?;
+    check_security_policy(&policy)?;
+    println!("SECURITY.md passes reporting policy checks");
+
     let l = lock()?;
     // The manifest and the xtask's case IDs must follow the pin (see `migrate_ids`).
     let recorded = crate::manifest::load()?.upstream.commit;
@@ -126,6 +130,27 @@ pub fn check_inputs() -> Result<()> {
     }
     println!("no telemetry strings under crates/ (D-058)");
     Ok(())
+}
+
+const REPORT_URL: &str = "https://github.com/cabbyhq/cabby/security/advisories/new";
+
+fn check_security_policy(policy: &str) -> Result<()> {
+    if !policy.contains(REPORT_URL) {
+        bail!("SECURITY.md must include {REPORT_URL}");
+    }
+    if policy.contains('@') || policy.contains("GHSA-") {
+        bail!("SECURITY.md must not contain '@' or 'GHSA-'");
+    }
+    Ok(())
+}
+
+#[test]
+fn security_policy_requires_the_reporting_url_and_rejects_forbidden_strings() {
+    assert!(check_security_policy(&format!("[Report privately]({REPORT_URL})")).is_ok());
+    assert!(check_security_policy("Report privately").is_err());
+    for forbidden in ["@", "GHSA-"] {
+        assert!(check_security_policy(&format!("{REPORT_URL}\n{forbidden}")).is_err());
+    }
 }
 
 /// Strings that must not appear in Cabby's sources: D-058 removed telemetry, and

@@ -1,0 +1,37 @@
+# Versioning and compatibility
+
+## Versioning and stability
+
+During `0.x`, minor releases can include breaking changes. Check the
+[changelog](../CHANGELOG.md) before upgrading.
+
+Starting with `1.0.0`, Cabby follows [Semantic Versioning](https://semver.org/) for its
+external interfaces. Breaking changes require a major release. Minor releases can add
+backward-compatible features, and patch releases contain backward-compatible fixes.
+
+The policy covers these interfaces.
+
+- **Configuration** includes CLI flags, `CABBY_*` and `ANYCABLE_*` environment variables,
+  and TOML configuration keys.
+- **Wire protocols** include Action Cable v1 and its extended protocol
+  (`actioncable-v1-ext-json`), Pusher v7, SSE and Durable Streams.
+- **Prometheus metric names** are stable within a major release. Cabby may add an
+  `app` label for multi-app deployments.
+- **PostgreSQL and SQLite storage schemas** evolve through additive changes while
+  `schema_version = 1`. Breaking schema changes increment `schema_version`.
+
+The internal Rust crates `cabby-core` and `cabby-server` use `publish = false`. Their
+APIs remain **unstable** at `1.0.0`. Rust callers should expect changes until Cabby
+stabilizes a dedicated public facade crate.
+
+## Upstream AnyCable compatibility
+
+Cabby maintains wire compatibility with AnyCable clients and RPC backends. The
+[upstream lockfile](../compat/upstream.lock) pins the `anycable-go` revision used for
+compatibility tests. [Intentional differences](../compat/deviations.md) describe where
+Cabby's behavior differs and why.
+
+For changes after `anycable-go` `1.6.23`, we review each change for its effect on
+clients, RPC backends and existing Cabby deployments. Where defaults or architecture
+differ, we may adapt the change or keep Cabby's existing behavior and document the
+difference.

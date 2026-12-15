@@ -41,7 +41,7 @@ enum Cmd {
         /// Extra filter passed to each test binary.
         filter: Option<String>,
     },
-    /// Verify vendored upstream inputs (rpc.proto) against upstream.lock.
+    /// Verify pinned inputs, vendored sources and the security reporting policy.
     CheckInputs,
     /// Run the mruby binding's tests (cabby-mruby-sys) under AddressSanitizer
     /// (x86_64 Linux; docs/mruby.md).

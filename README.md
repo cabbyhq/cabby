@@ -101,6 +101,12 @@ dashboard in about 15 minutes, or on Rails 8 with Kamal or Laravel:
 [`docs/development.md`](docs/development.md). Third-party licenses:
 [`docs/third-party.md`](docs/third-party.md).
 
+## Compatibility and security
+
+See the [versioning and compatibility policy](docs/policy.md) for upgrade guarantees and
+how Cabby tracks AnyCable. To report a suspected vulnerability privately, follow the
+[security policy](SECURITY.md).
+
 ## License and attribution
 
 Cabby is released under the [MIT License](LICENSE).

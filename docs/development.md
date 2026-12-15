@@ -46,7 +46,8 @@ mise install
 eval "$(compat/scripts/services.sh start)"   # Redis + NATS for integration tests (CABBY_TEST_*)
 cargo xtask test --backend rust         # translated tests against Cabby
 cargo xtask report --by-package
-compat/scripts/check-deps.sh            # dependency licenses and bans (cargo-deny)
+cargo xtask check-inputs                # pinned inputs, vendored sources and SECURITY.md
+compat/scripts/check-deps.sh            # dependency licenses, bans and advisories (cargo-deny)
 ```
 
 The Go reference server needs Go 1.27.3 (`mise exec go@1.27.3 -- …`, as below):

@@ -16,6 +16,9 @@ Differences from the AnyCable Go server are listed by ID in
   brokers and subscribers without keeping an `Arc<Node>` alive past shutdown.
 - SQLite, Postgres and session-cache upgrade and rollback tests covering schemas from `0.3.0`
   through `0.8.0`, plus [rollback guidance for 0.8 to 0.7.2](docs/upgrading-to-0-8.md#rolling-back-to-072).
+- The [security policy](SECURITY.md) explains private reporting and supported versions.
+  The [versioning and compatibility policy](docs/policy.md) covers Cabby's external
+  interfaces and compatibility with AnyCable.
 
 ### Fixed
 
