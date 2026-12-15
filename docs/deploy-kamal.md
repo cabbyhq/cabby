@@ -4,6 +4,8 @@ Cabby runs as a [Kamal](https://kamal-deploy.org) accessory next to your Rails a
 assumes HTTP RPC through the [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) gem (the app
 mounts `/_cabby`, as in the README's quick start) and a Kamal service called `myapp`. An app on
 `anycable-rails` works the same way: see [With anycable-rails](#with-anycable-rails).
+For [Render or Railway](deploy.md) and [Kubernetes](../deploy/helm/cabby/README.md), see the
+other deployment guides.
 
 ## config/deploy.yml
 
@@ -15,21 +17,29 @@ env:
 accessories:
   cabby:
     image: ghcr.io/cabbyhq/cabby:0.7.2
-    host: 203.0.113.10                 # a host of your web role, or a dedicated one
+    host: 203.0.113.10                 # the same host as the app in this example
     port: "8080:8080"                  # WebSocket /cable; terminate TLS in front of it
+    options:
+      stop-timeout: 45
     env:
       clear:
         CABBY_RPC_HOST: "https://app.example.com/_cabby"      # your app's public URL
         CABBY_ALLOWED_ORIGINS: "app.example.com"              # restrict WebSocket origins
         CABBY_BROADCAST_ADAPTER: http
+        CABBY_HTTP_BROADCAST_HOST: "0.0.0.0"
         CABBY_HTTP_BROADCAST_PORT: 8090  # broadcasts on 8090, kept inside the Docker network
+        CABBY_SHUTDOWN_DELAY: 10
+        CABBY_SHUTDOWN_DRAIN_WINDOW: 20
+        CABBY_SHUTDOWN_TIMEOUT: 40
       secret:
         - CABBY_SECRET
 ```
 
-`CABBY_HTTP_BROADCAST_PORT` matters: with a secret set, Cabby serves HTTP broadcasts on the main
-port (8080, the published one) unless a broadcast port is given. Setting it to 8090 keeps
-broadcasts off the public port, where the app below expects them.
+With a secret, Cabby serves broadcasts on the main port unless you set
+`CABBY_HTTP_BROADCAST_PORT`. Give broadcasts their own port first. On that port,
+`CABBY_HTTP_BROADCAST_HOST` (`--http_broadcast_host`) binds the listener to the container's
+network interfaces. Leave 8090 unpublished and set a nonempty shared secret. Without the
+secret, this explicit bind lets anyone on the network broadcast.
 
 ## .kamal/secrets
 
@@ -57,9 +67,30 @@ authorized without extra settings.
 ```sh
 kamal accessory boot cabby
 kamal accessory logs cabby
+kamal accessory exec --reuse cabby /usr/local/bin/cabby doctor
 ```
 
 The log has a line like `Accept broadcast requests at http://…:8090/_broadcast (authorization required)`.
+[`cabby doctor`](doctor.md) checks the running container's environment and contacts the RPC
+endpoint and any configured backends. It exits with 1 if a check fails.
+
+## Replacing a container
+
+Point the load balancer's health check at `/health` on 8080. On SIGTERM it returns 503 for
+the 10-second delay, then the main listener closes. Cabby spreads client disconnects over
+the next 20 seconds (`--shutdown_drain_window`), leaving at least 10 seconds of the 40-second
+timeout for cleanup. Docker's `stop-timeout` gives it 45 seconds in all. Adjust the delay to
+cover the load balancer's removal time ([Shutdown](configuration.md#shutdown)).
+
+A single accessory has downtime during replacement. With several nodes and a shared backend,
+replace one host at a time and wait for the replacement to pass its health check.
+
+## Monitoring
+
+To scrape from the same Docker network, set `CABBY_METRICS_HTTP: /metrics` and
+`CABBY_METRICS_PORT: 9090` under the accessory's `env.clear`. Scrape
+`http://myapp-cabby:9090/metrics` with job name `cabby` for the
+[dashboard and alert rules](monitoring/README.md). Leave 9090 unpublished.
 
 ## Notes
 
@@ -118,6 +149,8 @@ accessories:
       - 203.0.113.10
       - 203.0.113.11
     port: "8080:8080"
+    options:
+      stop-timeout: 45
     files:
       - config/postgres-ca.pem:/etc/cabby/postgres-ca.pem   # the database server's CA
     env:
@@ -125,7 +158,11 @@ accessories:
         CABBY_RPC_HOST: "https://app.example.com/_cabby"
         CABBY_ALLOWED_ORIGINS: "app.example.com"
         CABBY_BROADCAST_ADAPTER: http,postgres   # HTTP broadcasts and the outbox table
+        CABBY_HTTP_BROADCAST_HOST: "0.0.0.0"
         CABBY_HTTP_BROADCAST_PORT: 8090
+        CABBY_SHUTDOWN_DELAY: 10
+        CABBY_SHUTDOWN_DRAIN_WINDOW: 20
+        CABBY_SHUTDOWN_TIMEOUT: 40
         CABBY_PUBSUB: postgres                   # nodes share broadcasts
         CABBY_BROKER: postgres                   # shared history and session recovery
         CABBY_POSTGRES_TLS_CA_CERT_PATH: /etc/cabby/postgres-ca.pem

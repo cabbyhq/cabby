@@ -1,0 +1,54 @@
+image:
+  repository: ghcr.io/cabbyhq/cabby
+  tag: "" # Defaults to Chart.appVersion
+
+# Required keys: CABBY_SECRET, CABBY_RPC_HOST, CABBY_ALLOWED_ORIGINS.
+# Shared brokers need one more key in the same Secret (see README).
+existingSecret: cabby
+replicaCount: 1
+broker: memory # memory, sqlite, redis, postgres or nats
+sqlite:
+  existingClaim: "" # Required for sqlite, mounted at /var/lib/cabby
+
+# Seconds from SIGTERM. Kubernetes also waits before sending the signal.
+shutdown:
+  delay: 5
+  drainWindow: 10
+  timeout: 30
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecretName: ""
+  annotations: {}
+
+metrics:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    labels: {} # Additional labels selected by your Prometheus installation
+
+# 8080 accepts client traffic. By default only pods in this namespace
+# can reach 8090 and (if enabled) 9090 when this policy is enabled.
+networkPolicy:
+  enabled: false
+  broadcastFrom:
+    - podSelector: {}
+  metricsFrom:
+    - podSelector: {}
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70

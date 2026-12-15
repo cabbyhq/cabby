@@ -1,0 +1,5 @@
+ingress:
+  enabled: true
+  host: ws.example.com
+  className: nginx
+  tlsSecretName: cabby-tls

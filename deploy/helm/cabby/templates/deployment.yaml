@@ -1,0 +1,118 @@
+{{- include "cabby.validate" . -}}
+{{- $s := .Values.shutdown -}}
+{{- $preStop := max 1 $s.delay $s.drainWindow -}}
+{{- $broker := .Values.broker -}}
+{{- $backend := get (dict "redis" "CABBY_REDIS_URL" "postgres" "CABBY_POSTGRES_URL" "nats" "CABBY_NATS_SERVERS") $broker -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cabby.name" . }}
+  labels:
+    {{- include "cabby.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  strategy:
+    {{- if $backend }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- else }}
+    # Never split broadcasts between independent nodes or share a SQLite file.
+    type: Recreate
+    {{- end }}
+  selector:
+    matchLabels:
+      {{- include "cabby.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "cabby.selector" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Grace starts before preStop. Cabby's timeout starts after it, at SIGTERM.
+      terminationGracePeriodSeconds: {{ add $preStop $s.timeout 5 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cabby
+          image: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - --port=8080
+            - --broadcast_adapter=http
+            - --http_broadcast_host=0.0.0.0
+            - --http_broadcast_port=8090
+            - --broker={{ $broker }}
+            {{- if $backend }}
+            - --pubsub={{ $broker }}
+            {{- else if eq $broker "sqlite" }}
+            - --sqlite_path=/var/lib/cabby/cabby.sqlite3
+            {{- end }}
+            - --shutdown_delay={{ $s.delay }}
+            - --shutdown_drain_window={{ $s.drainWindow }}
+            - --shutdown_timeout={{ $s.timeout }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics_http=/metrics
+            - --metrics_port=9090
+            {{- end }}
+          env:
+            {{- range compact (list "CABBY_SECRET" "CABBY_RPC_HOST" "CABBY_ALLOWED_ORIGINS" $backend) }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.existingSecret | quote }}
+                  key: {{ . }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: broadcast
+              containerPort: 8090
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: 9090
+            {{- end }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ $preStop }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            # A planned shutdown may return 503 and then close the listener.
+            failureThreshold: {{ add 2 (div $s.timeout 10) }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if eq $broker "sqlite" }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/cabby
+          {{- end }}
+      {{- if eq $broker "sqlite" }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ required "sqlite.existingClaim is required for SQLite" .Values.sqlite.existingClaim | quote }}
+      {{- end }}

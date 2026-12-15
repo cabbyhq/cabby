@@ -19,6 +19,8 @@ Differences from the AnyCable Go server are listed by ID in
 - Releases now include an Intel macOS archive and Debian packages for amd64 and arm64
   with a systemd service, and release binaries strip symbols. The release script also
   generates a Homebrew formula.
+- A [Helm chart](deploy/helm/cabby) for Kubernetes, [Render and Railway deployment
+  guides](docs/deploy.md) and updated [Kamal examples](docs/deploy-kamal.md).
 
 ### Changed
 

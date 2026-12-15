@@ -1,0 +1,25 @@
+broker: redis
+replicaCount: 3
+shutdown:
+  delay: 10
+  drainWindow: 20
+  timeout: 40
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: prometheus
+networkPolicy:
+  enabled: true
+  broadcastFrom:
+    - podSelector:
+        matchLabels:
+          app: rails
+  metricsFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2

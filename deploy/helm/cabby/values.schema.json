@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "image", "existingSecret", "replicaCount", "broker", "sqlite", "shutdown", "resources",
+    "ingress", "metrics", "networkPolicy", "podDisruptionBudget", "autoscaling"
+  ],
+  "definitions": {
+    "positive": { "type": "integer", "minimum": 1 },
+    "seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+    "strings": { "type": "object", "additionalProperties": { "type": "string" } },
+    "peers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "podSelector": { "type": "object" },
+          "namespaceSelector": { "type": "object" }
+        }
+      }
+    }
+  },
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" }
+      }
+    },
+    "existingSecret": { "type": "string", "minLength": 1 },
+    "replicaCount": { "$ref": "#/definitions/positive" },
+    "broker": { "enum": ["memory", "sqlite", "redis", "postgres", "nats"] },
+    "sqlite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "existingClaim": { "type": "string" } }
+    },
+    "shutdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["delay", "drainWindow", "timeout"],
+      "properties": {
+        "delay": { "$ref": "#/definitions/seconds" },
+        "drainWindow": { "$ref": "#/definitions/seconds" },
+        "timeout": { "$ref": "#/definitions/seconds" }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "requests": { "type": "object" },
+        "limits": { "type": "object" }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "host": { "type": "string" },
+        "className": { "type": "string" },
+        "tlsSecretName": { "type": "string" },
+        "annotations": { "$ref": "#/definitions/strings" }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "serviceMonitor"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "labels": { "$ref": "#/definitions/strings" }
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "broadcastFrom", "metricsFrom"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "broadcastFrom": { "$ref": "#/definitions/peers" },
+        "metricsFrom": { "$ref": "#/definitions/peers" }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "minAvailable"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minAvailable": { "$ref": "#/definitions/positive" }
+      }
+    },
+    "autoscaling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "minReplicas", "maxReplicas", "targetCPUUtilizationPercentage"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minReplicas": { "$ref": "#/definitions/positive" },
+        "maxReplicas": { "$ref": "#/definitions/positive" },
+        "targetCPUUtilizationPercentage": { "$ref": "#/definitions/positive" }
+      }
+    }
+  }
+}

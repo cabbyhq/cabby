@@ -1,0 +1,18 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "cabby.name" . }}
+  labels:
+    {{- $labels := include "cabby.labels" . | fromYaml }}
+    {{- merge $labels (.Values.metrics.serviceMonitor.labels | default dict) | toYaml | nindent 4 }}
+spec:
+  jobLabel: app.kubernetes.io/name
+  selector:
+    matchLabels:
+      {{- include "cabby.selector" . | nindent 6 }}
+      app.kubernetes.io/component: internal
+  endpoints:
+    - port: metrics
+      path: /metrics
+{{- end }}
