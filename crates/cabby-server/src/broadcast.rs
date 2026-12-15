@@ -371,9 +371,11 @@ impl Broadcaster for HttpBroadcaster {
             log(Level::Info, LOOPBACK_ONLY, &[]);
         }
 
-        server
-            .start_and_announce("broadcasting HTTP server")
-            .map_err(|e| BroadcastError(format!("broadcasting HTTP server at {} stopped: {e}", server.address())))?;
+        if let Err(e) = server.start_and_announce("broadcasting HTTP server") {
+            server.shutdown();
+            server.release_handlers();
+            return Err(BroadcastError(format!("broadcasting HTTP server at {} stopped: {e}", server.address())));
+        }
         *self.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
         Ok(())
     }

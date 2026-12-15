@@ -101,7 +101,7 @@ const UNIX_START_MICROS: i64 = 1_800_000_000_000_000;
 /// `touch <sid>`). Stalled, its session cache calls wait as a broker that
 /// does not answer does (through `blocking::wait`, as the network brokers
 /// wait for a reply).
-struct RecordingBroker {
+pub(super) struct RecordingBroker {
     credentials: Mutex<HashMap<String, String>>,
     nodes: Mutex<Vec<std::sync::Weak<Node>>>,
     commands: Mutex<Vec<RemoteCommandMessage>>,
@@ -157,7 +157,7 @@ impl RecordingBroker {
         lock(&self.commands).iter().any(|c| c.command == command)
     }
 
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Self::with_sharing(false)
     }
 
@@ -204,11 +204,11 @@ impl RecordingBroker {
     }
 
     /// Session cache calls wait until [`RecordingBroker::resume`].
-    fn stall(&self) {
+    pub(super) fn stall(&self) {
         lock(&self.stall).0 = true;
     }
 
-    fn resume(&self) {
+    pub(super) fn resume(&self) {
         lock(&self.stall).0 = false;
         self.stall_changed.notify_all();
     }
@@ -219,7 +219,7 @@ impl RecordingBroker {
     }
 
     /// Waits until `n` calls are waiting.
-    fn wait_stalled(&self, n: usize) {
+    pub(super) fn wait_stalled(&self, n: usize) {
         let st = lock(&self.stall);
         let (st, _) = self.stall_changed.wait_timeout_while(st, WAIT, |(_, waiting)| *waiting < n).unwrap();
         assert!(st.1 >= n, "{} calls wait for the broker, expected {n}", st.1);
@@ -410,6 +410,7 @@ impl Broker for RecordingBroker {
         self.shared
     }
     fn record_revocation(&self, identifiers: &str, at: i64) -> Result<(), BrokerError> {
+        self.call();
         self.revocation_failure()?;
         if self.failing_revocation_writes.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
             return Err(BrokerError { message: "database is locked".into() });
@@ -1378,7 +1379,7 @@ fn a_batch_of_touches_returns_the_failures() {
     let (alice, _) = rig.connect("alice-1", Some("alice"), None);
     rig.broker.fail_touches.store(true, Ordering::SeqCst);
 
-    let failures = rig.node.touch_sessions(&[Arc::clone(&alice.session)]).expect_err("the touch fails");
+    let failures = rig.node.clone().touch_sessions(&[Arc::clone(&alice.session)]).expect_err("the touch fails");
 
     assert_eq!((1, "no answer"), (failures.failed, failures.first.message.as_str()));
 }
@@ -2221,7 +2222,7 @@ fn a_batch_disconnects_only_moved_sessions() {
         let (_, first) = other.connect(&format!("{sid}2"), None, Some(sid));
         assert!(is_restored(&first));
     }
-    rig.node.touch_sessions(&[a.session.clone(), b.session.clone(), c.session.clone()]).unwrap();
+    rig.node.clone().touch_sessions(&[a.session.clone(), b.session.clone(), c.session.clone()]).unwrap();
     for moved in [&a, &c] {
         assert!(moved.session.is_moved());
         assert_eq!(Some(&disconnection_message("session_moved", true)), moved.until_close().last());

@@ -349,8 +349,8 @@ impl Runner {
             .filter(|&(on, port, _)| on && port != 0)
             .map(|(_, port, _)| server::for_port(&port.to_string()).map_err(|e| CliError(e.0)))
             .collect::<Result<Vec<_>, _>>()?;
-        let held = HeldServers::new(std::iter::once(ws_server.clone()).chain(others));
-        let node = self.build_node(Hosting::Served)?;
+        let mut held = HeldServers::new(std::iter::once(ws_server.clone()).chain(others));
+        let node = self.start_node(Hosting::Served, &mut held)?;
         let metrics_server = self.mount_metrics()?;
 
         let ws_handler = default_websocket_handler(node.clone(), &c);
@@ -439,6 +439,13 @@ impl Runner {
     }
 
     fn build_node(&mut self, hosting: Hosting) -> Result<Arc<Node>, CliError> {
+        let mut held = HeldServers::default();
+        let node = self.start_node(hosting, &mut held)?;
+        held.release();
+        Ok(node)
+    }
+
+    fn start_node(&mut self, hosting: Hosting, held: &mut HeldServers) -> Result<Arc<Node>, CliError> {
         let _guard = self.runtime.enter();
         let metrics = self.metrics.clone();
         {
@@ -487,6 +494,7 @@ impl Runner {
                 .map_err(|e| decorate(e, DISCONNECTOR_FAILED))?;
         }
         node.set_disconnector(disconnector);
+        held.node = Some(node.clone());
 
         if self.config.embedded_nats.enabled {
             let service = Arc::new(crate::enats::Service::new(&self.config.embedded_nats));
@@ -548,6 +556,7 @@ impl Runner {
                 // shutdown ends at the first failed step, and the node and the
                 // broker are still to stop.
                 let srv = server::for_port(&self.config.http_broadcast.port.to_string()).map_err(|e| CliError(e.0))?;
+                held.broadcast = Some(srv.clone());
                 let stop_server = self.server_shutdown(srv);
                 let step: Arc<dyn Shutdownable> = Arc::new(ShutdownFn(move || {
                     if let Err(e) = stop_server.shutdown() {
@@ -1549,33 +1558,43 @@ enum BroadcastListener {
 /// mounts the routes. Released, they accept; dropped unreleased (the start
 /// failed), they shut down first, so that no connection waiting in a backlog
 /// reaches a server set up halfway.
-struct HeldServers(Vec<(Arc<HttpServer>, server::AcceptHold)>);
+#[derive(Default)]
+struct HeldServers {
+    servers: Vec<(Arc<HttpServer>, server::AcceptHold)>,
+    // The broadcast listener may start on its own port, including when embedded.
+    broadcast: Option<Arc<HttpServer>>,
+    node: Option<Arc<Node>>,
+}
 
 impl HeldServers {
     fn new(servers: impl IntoIterator<Item = Arc<HttpServer>>) -> Self {
-        Self(
-            servers
-                .into_iter()
-                .map(|server| {
-                    let hold = server.hold();
-                    (server, hold)
-                })
-                .collect(),
-        )
+        let servers = servers
+            .into_iter()
+            .map(|server| {
+                let hold = server.hold();
+                (server, hold)
+            })
+            .collect();
+        Self { servers, broadcast: None, node: None }
     }
 
-    /// Lets the servers accept.
+    /// Lets the servers accept and leaves shutdown to the runner.
     fn release(mut self) {
-        self.0.clear();
+        self.servers.clear();
+        self.broadcast = None;
+        self.node = None;
     }
 }
 
 impl Drop for HeldServers {
     fn drop(&mut self) {
-        // Before the holds go, with the vector. One not started stays as it
-        // is: stopped, it would never listen.
-        for (server, _) in self.0.iter().filter(|(server, _)| server.running()) {
+        // A failed start can leave routes even on a server that never bound.
+        for server in self.servers.iter().map(|(server, _)| server).chain(&self.broadcast) {
             server.shutdown();
+            server.release_handlers();
+        }
+        if let Some(node) = &self.node {
+            let _ = node.shutdown(&Context::default());
         }
     }
 }
@@ -1867,6 +1886,7 @@ mod tests {
     use cabby_core::common::{CommandResult, ConnectResult, ControllerError, Outcome, SessionEnv, Status};
 
     use super::*;
+    use crate::node::test_support::{TestDatabase, assert_node_dropped, prepare_shutdown};
     use crate::server::tests::support;
 
     fn cli_config(args: &[&str]) -> Config {
@@ -2180,12 +2200,115 @@ mod tests {
             }
             drop(runner);
 
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while node.upgrade().is_some() {
-                assert!(Instant::now() < deadline, "the node is still alive ({broker})");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            assert_node_dropped(&node, support::IO_DEADLINE);
         }
+    }
+
+    fn shutdown_runner(port: u16, db: Option<&TestDatabase>) -> Runner {
+        let mut config = cli_config(&[
+            "cabby",
+            "--host=127.0.0.1",
+            &format!("--port={port}"),
+            "--public",
+            "--public_streams",
+            "--sse",
+            "--ds",
+            "--pusher_app_id=a",
+            "--pusher_app_key=k",
+            "--pusher_secret=s",
+            "--disconnect_rate=1",
+            "--disconnect_workers_num=1",
+            "--broadcast_adapter=http",
+            &format!("--http_broadcast_port={port}"),
+            "--broker=memory",
+        ]);
+        if let Some(db) = db {
+            config.broker.adapter = "sqlite".into();
+            config.sqlite.path = db.path().display().to_string();
+        }
+        Runner::new(config, null_runner_options()).unwrap()
+    }
+
+    fn open_websocket(
+        addr: std::net::SocketAddr,
+        path: &str,
+        welcome: &str,
+    ) -> tungstenite::WebSocket<std::net::TcpStream> {
+        let (mut socket, _) = tungstenite::client(format!("ws://{addr}{path}"), support::connect(addr)).unwrap();
+        let message = socket.read().unwrap();
+        assert!(message.to_text().is_ok_and(|text| text.contains(welcome)), "{message:?}");
+        socket
+    }
+
+    fn publish(port: u16) {
+        let post = Probe { request: "POST /_broadcast", headers: "", body: PUBLISH, status: 201 };
+        assert_eq!(201, support::read_response(&mut send(port, &post)).status);
+    }
+
+    fn embedded_shutdown(db: Option<&TestDatabase>) {
+        let port = cabby_bench::ports::reserve();
+        let embedded = shutdown_runner(port.get(), db).embed().unwrap();
+        let weak = Arc::downgrade(&embedded.node);
+        let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+        server.setup_handler("/cable", embedded.websocket_handler());
+        let _ws = open_websocket(support::start(&server), "/cable", "welcome");
+        publish(port.get());
+        prepare_shutdown(&embedded.node);
+        let sessions = embedded.node.hub().sessions();
+        embedded.shutdown(&Context::default().with_timeout(support::IO_DEADLINE)).unwrap();
+        server::runtime_handle().block_on(server.shutdown_graceful(support::IO_DEADLINE)).unwrap();
+        drop(embedded);
+        assert_node_dropped(&weak, support::IO_DEADLINE);
+        assert!(!sessions.is_empty() && sessions.iter().all(|s| s.is_closed()));
+    }
+
+    #[test]
+    fn an_embedded_node_is_dropped_after_shutdown_memory() {
+        embedded_shutdown(None);
+    }
+
+    #[test]
+    fn an_embedded_node_is_dropped_after_shutdown_sqlite() {
+        embedded_shutdown(Some(&TestDatabase::new()));
+    }
+
+    fn served_shutdown(db: Option<&TestDatabase>) {
+        let port = cabby_bench::ports::reserve();
+        let mut runner = shutdown_runner(port.get(), db);
+        runner.start_serving().unwrap();
+        let server = server::for_port(&port.get().to_string()).unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port.get()));
+        let _ws = open_websocket(addr, "/cable", "welcome");
+        let _pusher = open_websocket(addr, "/app/k", "pusher:connection_established");
+        let mut events =
+            send(port.get(), &Probe { request: "GET /events?stream=s", headers: "", body: "", status: 200 });
+        assert_eq!(200, support::read_response(&mut events).status);
+        publish(port.get());
+        assert_eq!(200, support::get(addr, "/ds/s?offset=-1").status);
+        let node = runner.node().unwrap();
+        let weak = Arc::downgrade(&node);
+        let sessions = node.hub().sessions();
+        assert!(sessions.iter().any(|s| s.is_pusher()));
+        prepare_shutdown(&node);
+        for step in runner.shutdownables() {
+            step.shutdown().unwrap();
+        }
+        assert_eq!(0, node.disconnector().size());
+        drop(node);
+        drop(runner);
+        assert_node_dropped(&weak, support::IO_DEADLINE);
+        assert!(server.stopped());
+        assert!(sessions.iter().all(|s| s.is_closed()));
+    }
+
+    #[test]
+    fn a_stopped_runner_lets_go_of_its_node_memory() {
+        served_shutdown(None);
+    }
+
+    #[test]
+    fn a_stopped_runner_lets_go_of_its_node_sqlite() {
+        served_shutdown(Some(&TestDatabase::new()));
     }
 
     /// The Prometheus server of a `--metrics_port` other than the main port
@@ -2273,7 +2396,6 @@ mod tests {
         ];
         let mut unexpected = Vec::new();
         for (args, on_main, probes) in cases {
-            // Ports of their own: a stopped server stays the server for its port.
             let ports = cabby_bench::ports::reserve_n::<2>();
             let [main, other] = ports.each_ref().map(cabby_bench::ports::Port::get);
             let args = args(main, other);
@@ -2346,8 +2468,7 @@ mod tests {
 
     /// A server held while it starts and whose start then fails shuts down
     /// before it would accept: a connection waiting in its backlog is
-    /// closed unanswered. A held server that was not started yet is left
-    /// as it is, so a later start can still listen.
+    /// closed unanswered. A later start gets a fresh server in either case.
     #[test]
     fn a_held_server_whose_start_fails_closes_unanswered() {
         let reserved = cabby_bench::ports::reserve();
@@ -2364,7 +2485,10 @@ mod tests {
         // Closed, or reset, without a byte of an answer.
         let _ = waiting.read_to_end(&mut read);
         assert!(read.is_empty(), "{}", String::from_utf8_lossy(&read));
-        assert!(server::for_port(&main.to_string()).expect("the main server").stopped());
+        let fresh = server::for_port(&main.to_string()).expect("a fresh server");
+        assert!(!fresh.stopped());
+        fresh.start().expect("the same port can be reused");
+        server::runtime_handle().block_on(fresh.shutdown_graceful(support::IO_DEADLINE)).unwrap();
 
         let ports = cabby_bench::ports::reserve_n::<2>();
         let [main, own] = ports.each_ref().map(cabby_bench::ports::Port::get);
@@ -2372,7 +2496,11 @@ mod tests {
         drop(release);
         let starting = start_serving(main, &[format!("--http_broadcast_port={own}")], controller);
         assert!(starting.join().expect("the start").is_err(), "the start fails");
-        assert!(!server::for_port(&main.to_string()).expect("the main server").stopped());
+        for port in [main, own] {
+            let fresh = server::for_port(&port.to_string()).unwrap();
+            assert!(!fresh.stopped() && !fresh.running());
+            fresh.shutdown();
+        }
     }
 
     /// A request: its request line without the version, its header lines
@@ -2775,7 +2903,7 @@ mod tests {
         let node = Node::new(crate::node::Config::new(), Vec::new());
         let broker: Arc<dyn core_broker::Broker> = Arc::new(core_broker::Memory::new(
             None,
-            Some(node.clone()),
+            Some(node.weak_presenter()),
             &core_broker::Config::new(),
             Arc::new(core_broker::SystemClock),
         ));

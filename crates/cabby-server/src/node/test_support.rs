@@ -495,3 +495,56 @@ impl Controller for Auth {
         Ok(())
     }
 }
+
+/// Allow background tasks to finish releasing their handles.
+pub(crate) fn assert_node_dropped(weak: &Weak<Node>, within: Duration) {
+    let deadline = Instant::now() + within;
+    while weak.upgrade().is_some() {
+        assert!(Instant::now() < deadline, "node still has {} strong references", weak.strong_count());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A separate database for each test, including its lock and journal.
+pub(crate) struct TestDatabase(std::path::PathBuf);
+
+impl TestDatabase {
+    pub(crate) fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("cabby-shutdown-{}", Session::generate_id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self) -> std::path::PathBuf {
+        self.0.join("cabby.db")
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Leave work for each session queue while the real runner is serving.
+pub(crate) fn prepare_shutdown(node: &Arc<Node>) {
+    let client = |sid| {
+        let session = Session::new(node, Arc::new(RecConn(Arc::default())), "/cable", None, sid, vec![]);
+        node.authenticated(&session, sid);
+        session
+    };
+    let cached = client("cached");
+    cached.set_resume_interval(Duration::from_secs(30));
+    node.queue_session_touch(&cached);
+    node.leave_for_shutdown(client("drained"));
+    for sid in ["departed-a", "departed-b", "departed-c"] {
+        let session = client(sid);
+        session.mark_disconnectable(true);
+        session.disconnect("", 1000);
+    }
+    wait_until("queued disconnects", || node.disconnector().size() > 0);
+    node.remote_disconnect(&cabby_core::common::RemoteDisconnectMessage {
+        identifier: "cached".into(),
+        reconnect: false,
+    });
+}
