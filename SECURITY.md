@@ -19,11 +19,12 @@ Include the following in your private report.
 
 | Version | Security fixes |
 | --- | --- |
-| `0.9.x` (release candidate) | Supported |
+| `0.8.x` (current release) | Supported until `0.9.x` is released |
+| `0.9.x` (release candidate) | Supported until `1.0.0` is released |
 | Latest `1.x` minor release | Supported |
-| `< 0.9.0` | Not supported — upgrade to the latest release |
+| Earlier releases | Not supported — upgrade to the latest release |
 
-Starting with `1.0.0`, security fixes target the latest minor release line.
+Once `1.0.0` is released, security fixes target only the latest `1.x` minor release line (older minors and `0.x` releases are no longer supported).
 
 ## In scope
 

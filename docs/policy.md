@@ -31,7 +31,7 @@ Cabby maintains wire compatibility with AnyCable clients and RPC backends. The
 compatibility tests. [Intentional differences](../compat/deviations.md) describe where
 Cabby's behavior differs and why.
 
-For changes after `anycable-go` `1.6.23`, we review each change for its effect on
-clients, RPC backends and existing Cabby deployments. Where defaults or architecture
-differ, we may adapt the change or keep Cabby's existing behavior and document the
-difference.
+For upstream changes beyond the revision pinned in [upstream.lock](../compat/upstream.lock)
+(currently `anycable-go` `1.6.23`), we review each change for its effect on clients, RPC
+backends and existing Cabby deployments. Where defaults or architecture differ, we may
+adapt the change or keep Cabby's existing behavior and document the difference.

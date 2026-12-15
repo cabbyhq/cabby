@@ -10,9 +10,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 version=0.20.2
 if [ "$(cargo deny --version 2>/dev/null)" = "cargo-deny $version" ]; then
-  exec cargo deny --locked check licenses bans advisories
+  exec cargo deny --locked check licenses bans advisories sources
 elif command -v mise >/dev/null; then
-  exec mise exec "cargo:cargo-deny@$version" -- cargo deny --locked check licenses bans advisories
+  exec mise exec "cargo:cargo-deny@$version" -- cargo deny --locked check licenses bans advisories sources
 else
   echo "cargo-deny $version is needed: cargo install --locked cargo-deny --version $version" >&2
   exit 1

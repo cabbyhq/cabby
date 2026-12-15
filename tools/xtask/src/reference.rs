@@ -134,12 +134,17 @@ pub fn check_inputs() -> Result<()> {
 
 const REPORT_URL: &str = "https://github.com/cabbyhq/cabby/security/advisories/new";
 
+const FORBIDDEN_IN_SECURITY_POLICY: &[&str] = &["@", "\u{ff20}", "ghsa-", "mailto:", "&#64;", "&#x40;", "%40"];
+
 fn check_security_policy(policy: &str) -> Result<()> {
     if !policy.contains(REPORT_URL) {
         bail!("SECURITY.md must include {REPORT_URL}");
     }
-    if policy.contains('@') || policy.contains("GHSA-") {
-        bail!("SECURITY.md must not contain '@' or 'GHSA-'");
+    let lower = policy.to_ascii_lowercase();
+    for forbidden in FORBIDDEN_IN_SECURITY_POLICY {
+        if lower.contains(forbidden) {
+            bail!("SECURITY.md must not contain '{forbidden}'");
+        }
     }
     Ok(())
 }
@@ -148,8 +153,22 @@ fn check_security_policy(policy: &str) -> Result<()> {
 fn security_policy_requires_the_reporting_url_and_rejects_forbidden_strings() {
     assert!(check_security_policy(&format!("[Report privately]({REPORT_URL})")).is_ok());
     assert!(check_security_policy("Report privately").is_err());
-    for forbidden in ["@", "GHSA-"] {
-        assert!(check_security_policy(&format!("{REPORT_URL}\n{forbidden}")).is_err());
+    for forbidden in [
+        "@",
+        "\u{ff20}",
+        "GHSA-",
+        "ghsa-1234-5678-9abc",
+        "mailto:sec",
+        "MAILTO:sec",
+        "&#64;",
+        "&#x40;",
+        "&#X40;",
+        "%40",
+    ] {
+        assert!(
+            check_security_policy(&format!("{REPORT_URL}\n{forbidden}")).is_err(),
+            "expected rejection for {forbidden}"
+        );
     }
 }
 
