@@ -243,7 +243,7 @@ grep -q '^## sqlite-PUBLIC-DOMAIN' "$out/THIRD_PARTY_LICENSES.md" || fail "THIRD
   printf 'released under the MIT License reproduced below.\n\n'
   cat compat/licenses/anycable-MIT-LICENSE
 } >"$out/LICENSE"
-sed "s/@VERSION@/$version/g; s/@DEB_VERSION@/$deb_version/g" dist/README.md >"$out/README.md"
+sed "s/@VERSION@/$version/g" dist/README.md >"$out/README.md"
 {
   compat/scripts/release-meta.sh notes "$version"
   echo
@@ -282,7 +282,10 @@ step "Debian packages"
 epoch="$(git show -s --format=%ct "$commit")"
 for t in "${LINUX_TARGETS[@]}"; do
   case "$t" in x86_64-*) arch=amd64 ;; aarch64-*) arch=arm64 ;; esac
-  deb="$out/cabby_${deb_version}_$arch.deb"
+  # Name the file with $version rather than $deb_version: GitHub Releases
+  # rewrites '~' to '.' in uploaded asset names, which would mismatch SHA256SUMS.
+  # DEBIAN/control still carries $deb_version so dpkg sorts pre-releases first.
+  deb="$out/cabby_${version}_$arch.deb"
   docker run --rm --network none -e SOURCE_DATE_EPOCH="$epoch" -e CABBY_DEB_EMAIL \
     -v "$root/dist/deb:/deb:ro" -v "$root/target/$t/release:/bin-dist:ro" -v "$out:/notices:ro" \
     "$DEBIAN" sh /deb/build.sh "$deb_version" "$arch" >"$deb"

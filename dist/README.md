@@ -31,7 +31,7 @@ with systemd, install the package from the download directory and start the serv
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS
-sudo apt install ./cabby_@DEB_VERSION@_$(dpkg --print-architecture).deb
+sudo apt install ./cabby_@VERSION@_$(dpkg --print-architecture).deb
 sudo systemctl enable --now cabby.service
 cabby-healthcheck
 ```
