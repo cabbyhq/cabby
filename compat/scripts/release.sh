@@ -122,8 +122,9 @@ deb_version="${version/-/$tilde}" # Debian sorts ~rc.1 before the final version.
 if [ "$mode" = dry-run ] && [ -z "${CABBY_DEB_EMAIL:-}" ]; then
   export CABBY_DEB_EMAIL=cabby@example.invalid
 else
-  [[ "${CABBY_DEB_EMAIL:-}" =~ ^[a-zA-Z0-9._+-]+@cabbyhq\.com$ ]] ||
-    fail "set CABBY_DEB_EMAIL to the approved cabbyhq.com Debian maintainer address"
+  export CABBY_DEB_EMAIL="${CABBY_DEB_EMAIL:-daniele@cabbyhq.com}"
+  [[ "$CABBY_DEB_EMAIL" =~ ^[a-zA-Z0-9._+-]+@cabbyhq\.com$ ]] ||
+    fail "set CABBY_DEB_EMAIL to a cabbyhq.com Debian maintainer address (default: daniele@cabbyhq.com)"
 fi
 if [ "$mode" = publish ]; then
   step "publishing checks"

@@ -41,8 +41,8 @@ mruby (D-062), and no artifact contains `nats-server`.
   cargo-deny 0.20.2. Rust and `protoc` come from `mise.toml`.
 - Docker Desktop with the `desktop-linux` buildx builder and the containerd image store (for
   multi-platform images). The Debian tests install systemd from the Debian repositories.
-- Export `CABBY_DEB_EMAIL` with the approved cabbyhq.com address for the public Debian
-  Maintainer field before `--publish`. Dry runs default to `cabby@example.invalid`.
+- `CABBY_DEB_EMAIL` sets the Debian `Maintainer` address (`daniele@cabbyhq.com` by default on
+  `--publish`; dry runs default to `cabby@example.invalid`).
 - For publishing only: `gh` logged in with write access to `cabbyhq/cabby-releases`, and
   `docker login ghcr.io` with a token that has `write:packages` for the `cabbyhq` organization
   and for `ghcr.io/danig2k/cabby`.
