@@ -157,13 +157,14 @@ impl Config {
             poll_interval: 10,
             sse_ttl: 60,
             max_pending_size: crate::ws::DEFAULT_MAX_PENDING_SIZE,
+            pubsub_channel: PUBSUB_CHANNEL.to_owned(),
             ..Default::default()
         }
     }
 
     /// The channel a stream is subscribed through ([`Config::pubsub_channel`]).
     pub fn streams_channel(&self) -> &str {
-        if self.pubsub_channel.is_empty() { PUBSUB_CHANNEL } else { &self.pubsub_channel }
+        &self.pubsub_channel
     }
 
     /// Renders the settings as an annotated TOML section body (upstream `ToToml`).
@@ -1582,6 +1583,14 @@ impl Handler {
             return None;
         }
 
+        // Live reads need a streams pub/sub channel; reject cleanly when
+        // `--no_pubsub_channel` cleared it (D-231).
+        if !params.live_mode.is_empty() && self.config.streams_channel().is_empty() {
+            log(Level::Debug, "live reads require a pubsub channel", &[]);
+            status(400);
+            return None;
+        }
+
         // A page on an origin that is not allowed, as a WebSocket upgrade (D-207).
         if self.allowed_hosts.refuses(req.header("Origin"), req.header("Sec-Fetch-Site")) {
             log(Level::Debug, "request origin not allowed", &[]);
@@ -2576,13 +2585,30 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
     /// read ends after the history.
     #[test]
     fn a_live_read_whose_subscription_is_rejected_fails() {
-        let endpoint = served_with_streams_channel("streams", "");
+        let endpoint = served_with_streams_channel("streams", "$pubsub");
         let started = Instant::now();
         let poll = request(endpoint.addr, "GET", "/ds/s?offset=now&live=long-poll");
         assert!(poll.starts_with("http/1.1 500"), "{poll}");
         let sse = request(endpoint.addr, "GET", "/ds/s?offset=-1&live=sse");
         assert!(sse.starts_with("http/1.1 200") && sse.contains(r#"{"n":1}"#), "{sse}");
         assert!(started.elapsed() < Duration::from_secs(4), "answered before the poll interval");
+        assert_eq!(0, endpoint.node.hub().streams_size());
+    }
+
+    /// Pins D-231: with `--no_pubsub_channel` (`pubsub_channel = ""`), live
+    /// Durable Streams reads are answered `400` without subscribing, while
+    /// non-live history and `HEAD` reads still verify names and succeed.
+    #[test]
+    fn deviation_d231_disabled_pubsub_channel_rejects_live_reads_only() {
+        let endpoint = served_with_streams_channel("streams", "");
+        let history = request(endpoint.addr, "GET", "/ds/s?offset=-1");
+        assert!(history.starts_with("http/1.1 200") && history.contains(r#"{"n":1}"#), "{history}");
+        let head = request(endpoint.addr, "HEAD", "/ds/s");
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        let poll = request(endpoint.addr, "GET", "/ds/s?offset=now&live=long-poll");
+        assert!(poll.starts_with("http/1.1 400"), "{poll}");
+        let sse = request(endpoint.addr, "GET", "/ds/s?offset=-1&live=sse");
+        assert!(sse.starts_with("http/1.1 400"), "{sse}");
         assert_eq!(0, endpoint.node.hub().streams_size());
     }
 

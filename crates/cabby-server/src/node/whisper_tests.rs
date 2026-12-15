@@ -439,3 +439,72 @@ fn a_whisper_needs_the_subscription() {
     cluster.marker();
     assert_eq!(Vec::<String>::new(), peer.messages_before_marker());
 }
+
+/// Pins D-231: `--no_streams_whisper` turns off whispers on both public and
+/// signed `$pubsub` subscriptions (they can neither send nor receive whispers)
+/// while leaving application-channel whispers on the same stream working.
+#[test]
+fn deviation_d231_no_streams_whisper_blocks_pubsub_but_keeps_app_whispers() {
+    let mut conf = streams::Config::new();
+    conf.secret = SECRET.to_owned();
+    conf.public = true;
+    conf.whisper = true;
+    conf.no_whisper = true;
+    let mut router = RouterController::new(Arc::new(AppChannel));
+    router.route(&conf.pubsub_channel, Arc::new(StreamsController::for_config(&conf))).expect("route");
+
+    let wire = Arc::new(Wire::default());
+    let node = Node::new(Config::new(), vec![super::NodeOption::Controller(Arc::new(router))]);
+    node.set_broker(Arc::new(Legacy::new(wire.clone())));
+    node.start().expect("node start");
+    lock(&wire.nodes).push(Arc::downgrade(&node));
+
+    let subscribe = |sid: &str, identifier: String| {
+        let rec = Arc::new(Rec::default());
+        let session = Session::new(&node, Arc::new(RecConn(rec.clone())), "/cable", None, sid, Vec::new());
+        node.authenticated(&session, sid);
+        let msg = Message { command: "subscribe".into(), identifier: identifier.clone(), ..Default::default() };
+        node.subscribe(&session, &msg).expect("subscribe");
+        rec.wait_frames(1);
+        assert_eq!(vec![format!("confirm_subscription:{identifier}")], rec.frames());
+        (session, rec, identifier)
+    };
+
+    let public_id = json!({"channel": "$pubsub", "stream_name": STREAM}).to_string();
+    let (pub_sender, pub_rec, pub_id) = subscribe("pub-sender", public_id);
+    let (signed_sender, signed_rec, signed_id) = subscribe("signed-sender", pubsub());
+    let (app_sender, app_sender_rec, app_id) = subscribe("app-sender", app(true));
+    let (_app_peer, app_peer_rec, _) = subscribe("app-peer", app(true));
+
+    for (session, id) in [(&pub_sender, &pub_id), (&signed_sender, &signed_id)] {
+        let whisper = Message {
+            command: "whisper".into(),
+            identifier: id.clone(),
+            data: Some(MessageData::Json(json!("blocked"))),
+            ..Default::default()
+        };
+        node.whisper(session, &whisper).expect("disabled pubsub whisper is ignored");
+    }
+    assert!(wire.published().is_empty(), "disabled pubsub whispers must publish nothing");
+
+    let app_whisper = Message {
+        command: "whisper".into(),
+        identifier: app_id,
+        data: Some(MessageData::Json(json!("psst"))),
+        ..Default::default()
+    };
+    node.whisper(&app_sender, &app_whisper).expect("app channel whisper still works");
+    wire.broadcast(&StreamMessage { stream: STREAM.to_owned(), data: "\"marker\"".to_owned(), ..Default::default() });
+
+    for (name, rec, expected) in [
+        ("pub", &pub_rec, vec![MARKER.to_owned()]),
+        ("signed", &signed_rec, vec![MARKER.to_owned()]),
+        ("app-sender", &app_sender_rec, vec![MARKER.to_owned()]),
+        ("app-peer", &app_peer_rec, vec![WHISPERED.to_owned(), MARKER.to_owned()]),
+    ] {
+        rec.wait_frames(1 + expected.len());
+        let got: Vec<String> = rec.frames().into_iter().skip(1).collect();
+        assert_eq!(expected, got, "{name}");
+    }
+    node.shutdown(&crate::rpc::Context::default()).expect("shutdown");
+}

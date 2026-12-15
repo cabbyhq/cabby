@@ -114,7 +114,7 @@ pub struct Config {
     pub max_pending_size: u64,
     /// The channel of the streams a GET request names with `stream` or
     /// `signed_stream` (`[streams] pubsub_channel`, not part of the TOML
-    /// section; empty: `$pubsub`).
+    /// section; empty disables direct stream parameters).
     #[serde(skip)]
     pub pubsub_channel: String,
 }
@@ -126,13 +126,14 @@ impl Config {
             enabled: false,
             path: "/events".to_owned(),
             max_pending_size: crate::ws::DEFAULT_MAX_PENDING_SIZE,
+            pubsub_channel: SIGNED_STREAM_CHANNEL.to_owned(),
             ..Default::default()
         }
     }
 
     /// The channel of public and signed streams ([`Config::pubsub_channel`]).
     fn streams_channel(&self) -> &str {
-        if self.pubsub_channel.is_empty() { SIGNED_STREAM_CHANNEL } else { &self.pubsub_channel }
+        &self.pubsub_channel
     }
 
     /// Renders the settings as an annotated TOML section body (upstream `ToToml`).
@@ -744,6 +745,9 @@ fn subscribe_command_from_get_request(req: &Request, streams_channel: &str) -> R
     if identifier.is_empty() {
         let stream = name_param(req, PUBLIC_STREAM_PARAM)?;
         if !stream.is_empty() {
+            if streams_channel.is_empty() {
+                return Err(Error("pubsub channel is disabled".to_owned()));
+            }
             identifier = identifier_json(&[("channel", streams_channel), ("stream_name", &stream)]);
         }
     }
@@ -752,6 +756,9 @@ fn subscribe_command_from_get_request(req: &Request, streams_channel: &str) -> R
     if identifier.is_empty() {
         let stream = name_param(req, SIGNED_STREAM_PARAM)?;
         if !stream.is_empty() {
+            if streams_channel.is_empty() {
+                return Err(Error("pubsub channel is disabled".to_owned()));
+            }
             identifier = identifier_json(&[("channel", streams_channel), ("signed_stream_name", &stream)]);
         }
     }
@@ -1778,8 +1785,8 @@ mod tests {
     }
 
     /// A GET request's public and signed streams are subscribed through the
-    /// configured streams channel (`[streams] pubsub_channel`), `$pubsub`
-    /// when it is empty; other subscriptions keep their channel.
+    /// configured streams channel (`[streams] pubsub_channel`); an empty
+    /// channel disables them while other subscriptions keep their channel.
     #[test]
     fn get_requests_subscribe_streams_through_the_configured_channel() {
         let identifier = |target: &str, pubsub_channel: &str| {
@@ -1788,12 +1795,38 @@ mod tests {
         };
         assert_eq!(r#"{"channel":"streams","stream_name":"s1"}"#, identifier("/?stream=s1", "streams"));
         assert_eq!(r#"{"channel":"streams","signed_stream_name":"x"}"#, identifier("/?signed_stream=x", "streams"));
-        assert_eq!(r#"{"channel":"$pubsub","stream_name":"s1"}"#, identifier("/?stream=s1", ""));
+        assert_eq!(r#"{"channel":"$pubsub","stream_name":"s1"}"#, identifier("/?stream=s1", "$pubsub"));
+        let disabled = Config { pubsub_channel: String::new(), ..Config::new() };
+        assert!(subscribe_command_from_get_request(&get("/?stream=s1", &[]), disabled.streams_channel()).is_err());
+        assert!(
+            subscribe_command_from_get_request(&get("/?signed_stream=x", &[]), disabled.streams_channel()).is_err()
+        );
         assert_eq!(
             r#"{"channel":"Turbo::StreamsChannel","signed_stream_name":"t"}"#,
-            identifier("/?turbo_signed_stream_name=t", "streams")
+            identifier("/?turbo_signed_stream_name=t", "")
         );
-        assert_eq!(r#"{"channel":"room"}"#, identifier("/?channel=room", "streams"));
+        assert_eq!(r#"{"channel":"room"}"#, identifier("/?channel=room", ""));
+    }
+
+    /// Pins D-231: with `--no_pubsub_channel`, SSE GET requests naming
+    /// `stream` or `signed_stream` are answered 400 without calling the app,
+    /// while `channel` subscriptions keep working.
+    #[test]
+    fn deviation_d231_disabled_pubsub_channel_rejects_stream_params() {
+        use std::io::BufRead;
+        let mut config = Config::new();
+        config.pubsub_channel.clear();
+        let endpoint = Served::new(App::new(true), &config, BODY_READ_TIMEOUT);
+        for target in ["/events?stream=s1", "/events?signed_stream=tok"] {
+            let (mut stream, sent) = endpoint.send(&format!("GET {target} HTTP/1.1"));
+            assert_eq!(400, answered_without_the_body(&mut stream, sent).status, "{target}");
+        }
+        let (stream, _) = endpoint.send("GET /events?channel=room HTTP/1.1");
+        let mut reader = std::io::BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 200"), "{status_line}");
+        read_until(&mut reader, "confirm_subscription");
     }
 
     #[test]

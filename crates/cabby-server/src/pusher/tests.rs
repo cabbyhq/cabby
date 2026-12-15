@@ -998,6 +998,26 @@ fn a_public_stream_whisper_does_not_reach_pusher_subscribers() {
     assert_eq!(r#"{"event":"marker","data":"{}","channel":"orders"}"#, recv(&mut pusher));
 }
 
+/// Pins D-231: `--no_streams_whisper` affects `$pubsub` only; Pusher client
+/// events on private channels keep working.
+#[test]
+fn deviation_d231_no_streams_whisper_leaves_pusher_client_events_working() {
+    let mut streams = cabby_core::streams::Config::new();
+    streams.public = true;
+    streams.whisper = true;
+    streams.no_whisper = true;
+    let app = app_with_pubsub(&streams);
+    let (mut a, a_id) = app.connect();
+    let (mut b, b_id) = app.connect();
+    assert!(app.subscribe(&mut a, &a_id, "private-room", None).contains("subscription_succeeded"));
+    assert!(app.subscribe(&mut b, &b_id, "private-room", None).contains("subscription_succeeded"));
+
+    send(&mut a, &json!({"event": "client-typing", "channel": "private-room", "data": {"user": "a"}}).to_string());
+    let got: Value = serde_json::from_str(&recv(&mut b)).expect("client event");
+    assert_eq!(json!("client-typing"), got["event"]);
+    assert_eq!(json!("private-room"), got["channel"]);
+}
+
 /// A presence subscription that fails (its `channel_data` names no user)
 /// leaves the session no channel state for that channel.
 #[test]

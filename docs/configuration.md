@@ -464,9 +464,10 @@ names. Two switches control new subscriptions. Both default to false.
 | `--no_pubsub_channel` | `CABBY_NO_PUBSUB_CHANNEL=true` or `ANYCABLE_NO_PUBSUB_CHANNEL=true` | `pubsub_channel = ""` | Removes the built-in route, including a custom channel name. Turbo Streams, CableReady and application channels remain available. |
 
 For example, a server that handles only Turbo Streams can use `--turbo_streams` with
-`--no_pubsub_channel`. With the built-in route off, subscriptions to `$pubsub` go to the
-application like other unregistered channels. SSE stream subscriptions and live Durable Streams
-reads also use that route. Durable Streams still checks names separately for history reads.
+`--no_pubsub_channel`. With the built-in route off, WebSocket subscriptions to `$pubsub` go to the
+application like other unregistered channels; SSE requests naming `stream` or `signed_stream` and
+live Durable Streams reads (`live=long-poll`, `live=sse`) are answered `400`, while non-live
+Durable Streams history and `HEAD` reads still verify stream names separately.
 Restoring a session retains its cached subscriptions and channel state.
 
 ## Public streams

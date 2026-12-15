@@ -844,18 +844,28 @@ mod tests {
 
         fn command<'a>(
             &'a self,
-            _: &'a Context,
+            ctx: &'a Context,
             _: protos::CommandMessage,
         ) -> BoxFuture<'a, Result<protos::CommandResponse, ClientError>> {
-            unreachable!()
+            Box::pin(async move {
+                if self.cancel_session {
+                    ctx.cancel.cancel();
+                }
+                Err(ClientError::status(Code::Cancelled, "context canceled"))
+            })
         }
 
         fn disconnect<'a>(
             &'a self,
-            _: &'a Context,
+            ctx: &'a Context,
             _: protos::DisconnectRequest,
         ) -> BoxFuture<'a, Result<protos::DisconnectResponse, ClientError>> {
-            unreachable!()
+            Box::pin(async move {
+                if self.cancel_session {
+                    ctx.cancel.cancel();
+                }
+                Err(ClientError::status(Code::Cancelled, "context canceled"))
+            })
         }
     }
 
@@ -890,6 +900,19 @@ mod tests {
         let res = controller.authenticate(&Context::default(), "42", &SessionEnv::default()).await;
         assert_eq!(RpcOutcome::none(), res);
         assert_eq!(1, metrics.counter(RPC_CANCELED).unwrap().value());
+        for name in [RPC_FAILURES, RPC_TIMEOUTS, RPC_RETRIES] {
+            assert_eq!(0, metrics.counter(name).unwrap().value(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_perform_and_disconnect() {
+        let (controller, metrics) = controller(true);
+        let env = SessionEnv::default();
+        let res = controller.perform(&Context::default(), "42", &env, "ids", "ch", "{}").await;
+        assert_eq!(RpcOutcome::none(), res);
+        assert!(controller.disconnect(&Context::default(), "42", &env, "ids", &[]).await.is_ok());
+        assert_eq!(2, metrics.counter(RPC_CANCELED).unwrap().value());
         for name in [RPC_FAILURES, RPC_TIMEOUTS, RPC_RETRIES] {
             assert_eq!(0, metrics.counter(name).unwrap().value(), "{name}");
         }
