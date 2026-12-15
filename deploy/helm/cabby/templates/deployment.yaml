@@ -1,6 +1,6 @@
 {{- include "cabby.validate" . -}}
 {{- $s := .Values.shutdown -}}
-{{- $preStop := max 1 $s.delay $s.drainWindow -}}
+{{- $preStop := max 1 $s.delay -}}
 {{- $broker := .Values.broker -}}
 {{- $backend := get (dict "redis" "CABBY_REDIS_URL" "postgres" "CABBY_POSTGRES_URL" "nats" "CABBY_NATS_SERVERS") $broker -}}
 apiVersion: apps/v1
@@ -53,7 +53,6 @@ spec:
           args:
             - --port=8080
             - --broadcast_adapter=http
-            - --http_broadcast_host=0.0.0.0
             - --http_broadcast_port=8090
             - --broker={{ $broker }}
             {{- if $backend }}
@@ -94,7 +93,7 @@ spec:
               path: /health
               port: http
             periodSeconds: 2
-            failureThreshold: 1
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /health

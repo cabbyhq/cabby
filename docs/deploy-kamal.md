@@ -24,9 +24,8 @@ accessories:
     env:
       clear:
         CABBY_RPC_HOST: "https://app.example.com/_cabby"      # your app's public URL
-        CABBY_ALLOWED_ORIGINS: "app.example.com"              # restrict WebSocket origins
+        CABBY_ALLOWED_ORIGINS: "https://app.example.com"      # restrict WebSocket origins
         CABBY_BROADCAST_ADAPTER: http
-        CABBY_HTTP_BROADCAST_HOST: "0.0.0.0"
         CABBY_HTTP_BROADCAST_PORT: 8090  # broadcasts on 8090, kept inside the Docker network
         CABBY_SHUTDOWN_DELAY: 10
         CABBY_SHUTDOWN_DRAIN_WINDOW: 20
@@ -36,10 +35,9 @@ accessories:
 ```
 
 With a secret, Cabby serves broadcasts on the main port unless you set
-`CABBY_HTTP_BROADCAST_PORT`. Give broadcasts their own port first. On that port,
-`CABBY_HTTP_BROADCAST_HOST` (`--http_broadcast_host`) binds the listener to the container's
-network interfaces. Leave 8090 unpublished and set a nonempty shared secret. Without the
-secret, this explicit bind lets anyone on the network broadcast.
+`CABBY_HTTP_BROADCAST_PORT`. Give broadcasts their own port and leave 8090 unpublished. With a
+nonempty shared secret, port 8090 binds to `--host` (`0.0.0.0` in the image); without a secret,
+it binds only to `127.0.0.1` unless you explicitly override `CABBY_HTTP_BROADCAST_HOST`.
 
 ## .kamal/secrets
 
@@ -156,9 +154,8 @@ accessories:
     env:
       clear:
         CABBY_RPC_HOST: "https://app.example.com/_cabby"
-        CABBY_ALLOWED_ORIGINS: "app.example.com"
+        CABBY_ALLOWED_ORIGINS: "https://app.example.com"
         CABBY_BROADCAST_ADAPTER: http,postgres   # HTTP broadcasts and the outbox table
-        CABBY_HTTP_BROADCAST_HOST: "0.0.0.0"
         CABBY_HTTP_BROADCAST_PORT: 8090
         CABBY_SHUTDOWN_DELAY: 10
         CABBY_SHUTDOWN_DRAIN_WINDOW: 20

@@ -10,7 +10,7 @@ for Render, Railway and Kamal.
 
 Create a Secret in the release namespace. The example reads the application's existing
 `CABBY_SECRET` from a file containing the exact value without a trailing newline. Use a
-nonempty random value shared with your app. The value `none` disables the secret.
+nonempty random value shared with your app.
 
 ```sh
 kubectl create secret generic cabby \
@@ -36,7 +36,8 @@ For release `prod`, the chart creates two ClusterIP Services.
 | `http://cabby-prod-int:8090/_broadcast` | Application in the same namespace (Rails `broadcast_url`) |
 | `http://cabby-prod-int:9090/metrics` | Prometheus, with `metrics.enabled=true` |
 
-The optional Ingress routes only `/cable` and its subpaths to the first Service. Set
+The optional Ingress routes only `/cable` and its subpaths to the first Service (add paths if
+you serve SSE or Durable Streams through it). Set
 `ingress.enabled=true`, `ingress.host`, `ingress.className` and `ingress.tlsSecretName`
 ([example](ci/ingress.yaml)). Use a controller that supports WebSocket upgrades, configure
 its idle timeout for long connections and give clients `wss://<host>/cable`.
@@ -83,12 +84,12 @@ replica count (or HPA minimum) to allow voluntary evictions.
 
 ## Shutdown
 
-The kubelet waits for the longer of `shutdown.delay` and `shutdown.drainWindow` (at least
-one second) before sending SIGTERM, giving routing changes time to propagate. This uses a
-native hook because the image has no shell. The chart sets `terminationGracePeriodSeconds`
-to this wait plus `shutdown.timeout` plus five seconds, 45 seconds by default.
+The kubelet waits for `shutdown.delay` (at least one second) before sending SIGTERM, giving
+routing changes time to propagate. This uses a native hook because the image has no shell.
+The chart sets `terminationGracePeriodSeconds` to this wait plus `shutdown.timeout` plus five
+seconds, 40 seconds by default.
 
-After SIGTERM, `/health` returns 503 during the delay. Readiness fails on the first probe.
+After SIGTERM, `/health` returns 503 during the delay, and readiness fails after two probes.
 The main listener then closes and Cabby spreads disconnects over the drain window. The
 liveness threshold allows the full shutdown timeout. The chart reserves at least five
 seconds and 20% of the timeout for cleanup after the delay and window. See

@@ -25,13 +25,14 @@
     }
   },
   "properties": {
+    "global": { "type": "object" },
     "image": {
       "type": "object",
       "additionalProperties": false,
       "required": ["repository", "tag"],
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
-        "tag": { "type": "string" }
+        "tag": { "type": "string", "not": { "const": "latest" } }
       }
     },
     "existingSecret": { "type": "string", "minLength": 1 },

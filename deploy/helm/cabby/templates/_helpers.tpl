@@ -34,4 +34,11 @@ helm.sh/chart: cabby-{{ .Chart.Version }}
 {{- if and .Values.metrics.serviceMonitor.enabled (not .Values.metrics.enabled) -}}
 {{- fail "ServiceMonitor requires metrics.enabled" -}}
 {{- end -}}
+{{- $pdb := .Values.podDisruptionBudget -}}
+{{- if $pdb.enabled -}}
+{{- $minPods := ternary (int $hpa.minReplicas) (int .Values.replicaCount) $hpa.enabled -}}
+{{- if le $minPods (int $pdb.minAvailable) -}}
+{{- fail "podDisruptionBudget.minAvailable must be less than the minimum replica count" -}}
+{{- end -}}
+{{- end -}}
 {{- end }}

@@ -72,7 +72,9 @@ let you turn off public and signed stream whispers or the built-in `$pubsub` cha
 
 Prebuilt binaries for Linux and macOS are on the
 [releases page](https://github.com/cabbyhq/cabby-releases/releases); there are guides for
-[Kamal](docs/deploy-kamal.md), [Rails, Hotwire, Laravel, Node.js and Django](https://docs.cabbyhq.com/rails),
+[Kamal](docs/deploy-kamal.md), [Render and Railway](docs/deploy.md),
+[Kubernetes](deploy/helm/cabby/README.md),
+[Rails, Hotwire, Laravel, Node.js and Django](https://docs.cabbyhq.com/rails),
 and [building from source](docs/development.md#build-from-source).
 
 ## What it does
