@@ -29,6 +29,10 @@ for setting in DynamicUser=yes StateDirectory=cabby StateDirectoryMode=0700 \
   CapabilityBoundingSet= AmbientCapabilities=; do
   grep -Fxq "$setting" "$unit" || { echo "missing $setting" >&2; exit 1; }
 done
+grep -Fxq 'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX' "$unit" || {
+  echo "missing RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX" >&2
+  exit 1
+}
 [ "$(cabby --version)" = "$1" ]
 
 # Docker has no systemd as PID 1. Reproduce StateDirectory and LoadCredential
