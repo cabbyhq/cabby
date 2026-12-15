@@ -805,7 +805,7 @@ impl Node {
         let left = std::mem::take(&mut *lock(&self.drain_left));
         let active = self.hub.size();
         if active > 0 || !left.is_empty() {
-            log_info!(self.log, "closing active connections", "num" => active);
+            log_info!(self.log, "closing active connections", "num" => active + left.len());
             self.disconnect_all(ctx, left);
         }
         self.touches.shutdown();

@@ -359,8 +359,8 @@ impl Broadcaster for HttpBroadcaster {
         let conf = self.inner.conf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (port, path, secured) = (conf.port, conf.path.clone(), conf.is_secured());
         let host = conf.listen_host(&http_server::current_defaults().host).to_owned();
-        let (server, own) = http_server::for_host_port(&host, &port.to_string()).map_err(|e| BroadcastError(e.0))?;
         self.prepare()?;
+        let (server, own) = http_server::for_host_port(&host, &port.to_string()).map_err(|e| BroadcastError(e.0))?;
         server.setup_handler(&path, self.http_handler());
 
         let (level, msg) = conf.startup_record(&format!("{}{path}", server.address()));

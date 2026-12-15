@@ -8,6 +8,22 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- `Node::weak_presenter` and `Node::weak_subscriber_handler` helpers for embedders wiring
+  brokers and subscribers without keeping an `Arc<Node>` alive past shutdown.
+
+### Fixed
+
+- Shutting down an embedded `Node`, `Runner`, or `HttpServer` now releases internal
+  references (session and Pusher executors, drained sessions, touch queue, rate-limited
+  disconnect queue, pending revocation writes, and the port server registry) so dropping the
+  caller's handles frees `Arc<Node>`.
+- A `DisconnectQueue` shutdown that reaches its timeout now cancels an in-flight Disconnect
+  RPC call and any slot wait instead of leaving the call running (D-230).
+
 ## [0.8.0] - 2026-12-15
 
 Cabby 0.8.0 updates compatibility to AnyCable 1.6.23, adds signed single-use session restore

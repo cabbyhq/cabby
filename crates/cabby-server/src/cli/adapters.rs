@@ -719,4 +719,45 @@ mod tests {
         drop(node);
         assert_eq!(Err(mpsc::RecvTimeoutError::Disconnected), started.recv_timeout(Duration::from_secs(5)));
     }
+
+    /// Pins D-230: when a queued Disconnect RPC call is already in flight and
+    /// does not return before the shutdown deadline, the shutdown cancels that
+    /// call (`rpc_canceled_total` increments) instead of leaving it running.
+    #[test]
+    fn deviation_d230_the_shutdown_cancels_an_in_flight_disconnect_call_at_its_deadline() {
+        let (started_tx, started) = mpsc::channel();
+        let release = Arc::new(Semaphore::new(0));
+        let client = Arc::new(HeldDisconnects { started: Mutex::new(started_tx), release: release.clone() });
+        let dialed: rpc::Dialed = (client.clone(), client);
+        let config = rpc::Config {
+            concurrency: 2,
+            command_timeout: 0,
+            request_timeout: 0,
+            dial_fun: Some(DialFun(Arc::new(move |_| Ok(dialed.clone())))),
+            ..rpc::Config::new()
+        };
+        let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+        let inner = rpc::Controller::new(metrics.clone(), config).expect("a controller");
+        inner.start().expect("started");
+        let controller: Arc<dyn Controller> = Arc::new(RpcController::new(inner, crate::server::runtime_handle()));
+
+        let node = Node::new(NodeConfig::new(), vec![NodeOption::Controller(controller)]);
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &DisconnectQueueConfig::new()));
+        queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, "s", Vec::new())).expect("queued");
+        let (done_tx, done) = mpsc::channel();
+        {
+            let queue = queue.clone();
+            let ctx = Context::default().with_timeout(Duration::from_millis(200));
+            std::thread::spawn(move || done_tx.send(queue.shutdown(&ctx)));
+        }
+
+        started.recv_timeout(Duration::from_secs(5)).expect("the queued disconnect call started");
+        let res = done.recv_timeout(Duration::from_secs(5));
+        crate::node::test_support::wait_until("the in-flight call was cancelled", || {
+            metrics.counter(rpc::metric_names::RPC_CANCELED).unwrap().value() == 1
+        });
+        assert_eq!(Ok(Err(NodeError("had no time to invoke Disconnect calls: ~1".into()))), res);
+        release.add_permits(1);
+        drop(node);
+    }
 }

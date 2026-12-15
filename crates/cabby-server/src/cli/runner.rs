@@ -400,7 +400,7 @@ impl Runner {
             ws_server.setup_handler(&ds_path, handler);
         }
 
-        self.start_api_server(&node)?;
+        self.start_api_server(&node, &mut held)?;
         self.start_metrics(metrics_server, &ws_server)?;
 
         ws_server
@@ -940,7 +940,7 @@ impl Runner {
     }
 
     /// Upstream `startAPIServer`.
-    fn start_api_server(&mut self, node: &Arc<Node>) -> Result<(), CliError> {
+    fn start_api_server(&mut self, node: &Arc<Node>, held: &mut HeldServers) -> Result<(), CliError> {
         if !api_enabled(&self.config) {
             return Ok(());
         }
@@ -959,7 +959,8 @@ impl Runner {
                 .map_err(|e| decorate(e, "failed to initialize API server"))?,
         );
         let port = c.api.port.to_string();
-        let srv = if api_on_main_server(c) {
+        let on_main = api_on_main_server(c);
+        let srv = if on_main {
             server::for_port(&port)
         } else {
             ServerDefaults::from(&c.server).new_server(&c.api.host, &port)
@@ -967,6 +968,9 @@ impl Runner {
         .map_err(|e| decorate(format!("failed to initialize API server: {e}"), "failed to start API server"))?;
         api.start().map_err(|e| decorate(e, "failed to start API server"))?;
         srv.setup_handler(&format!("{}/*", c.api.path), server::api_handler(api.clone(), c.api.max_body_size));
+        if !on_main {
+            held.extra.push(srv.clone());
+        }
         self.log_startup_warnings(Stage::Api);
         srv.start_and_announce("API server")
             .map_err(|e| CliError(format!("API HTTP server at {} stopped: {e}", srv.address())))?;
@@ -1563,6 +1567,8 @@ struct HeldServers {
     servers: Vec<(Arc<HttpServer>, server::AcceptHold)>,
     // The broadcast listener may start on its own port, including when embedded.
     broadcast: Option<Arc<HttpServer>>,
+    // Standalone listeners started outside `port_servers` (e.g. dedicated `--api_host`).
+    extra: Vec<Arc<HttpServer>>,
     node: Option<Arc<Node>>,
 }
 
@@ -1575,13 +1581,14 @@ impl HeldServers {
                 (server, hold)
             })
             .collect();
-        Self { servers, broadcast: None, node: None }
+        Self { servers, broadcast: None, extra: Vec::new(), node: None }
     }
 
     /// Lets the servers accept and leaves shutdown to the runner.
     fn release(mut self) {
         self.servers.clear();
         self.broadcast = None;
+        self.extra.clear();
         self.node = None;
     }
 }
@@ -1589,7 +1596,7 @@ impl HeldServers {
 impl Drop for HeldServers {
     fn drop(&mut self) {
         // A failed start can leave routes even on a server that never bound.
-        for server in self.servers.iter().map(|(server, _)| server).chain(&self.broadcast) {
+        for server in self.servers.iter().map(|(server, _)| server).chain(&self.broadcast).chain(&self.extra) {
             server.shutdown();
             server.release_handlers();
         }
@@ -2672,7 +2679,9 @@ mod tests {
         let node = runner.build_node(Hosting::Served).expect("the node starts");
         let main = server::for_port(&main_port.to_string()).expect("the main server");
         runner.mount_pusher(&node, &main).expect("the Pusher API server starts");
-        runner.start_api_server(&node).expect("the API server starts");
+        let mut held = HeldServers::default();
+        runner.start_api_server(&node, &mut held).expect("the API server starts");
+        held.release();
         runner.stop_listeners_first(Arc::new(ShutdownFn(|| Ok(()))), main);
 
         let listeners =
@@ -2721,7 +2730,9 @@ mod tests {
         ];
         let mut runner = Runner::new(cli_config(&args), null_runner_options()).expect("a runner");
         let node = runner.build_node(Hosting::Served).expect("the node starts");
-        runner.start_api_server(&node).expect("the API server starts");
+        let mut held = HeldServers::default();
+        runner.start_api_server(&node, &mut held).expect("the API server starts");
+        held.release();
 
         let request = partial_post(api_port, "/api/publish", Cut::Head);
         let step = Arc::clone(&runner.listener_shutdownables[0]);
