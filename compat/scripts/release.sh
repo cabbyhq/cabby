@@ -117,7 +117,7 @@ echo "$meta"
 prerelease="$(sed -n 's/^prerelease=//p' <<<"$meta")"
 dated="$(sed -n 's/^dated=//p' <<<"$meta")"
 commit="$(git rev-parse HEAD)"
-deb_version="${version/-/~}" # Debian sorts ~rc.1 before the final version.
+deb_version="${version/-/\~}" # Debian sorts ~rc.1 before the final version.
 if [ "$mode" = dry-run ] && [ -z "${CABBY_DEB_EMAIL:-}" ]; then
   export CABBY_DEB_EMAIL=cabby@example.invalid
 else
@@ -195,6 +195,7 @@ for t in "${MAC_TARGETS[@]}"; do
   bin="target/$t/release/cabby"
   [ "$(lipo -archs "$bin")" = "$arch" ] || fail "$bin: unexpected architecture"
   if [ "$arch" = x86_64 ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+    [ "$mode" = publish ] && fail "Rosetta is required to verify $t before publishing"
     echo "warning: Rosetta unavailable, skipping $t --version" >&2
     continue
   fi
@@ -253,7 +254,7 @@ epoch="$(git show -s --format=%ct "$commit")"
 for t in "${LINUX_TARGETS[@]}"; do
   case "$t" in x86_64-*) arch=amd64 ;; aarch64-*) arch=arm64 ;; esac
   deb="$out/cabby_${deb_version}_$arch.deb"
-  docker run --rm -e SOURCE_DATE_EPOCH="$epoch" -e CABBY_DEB_EMAIL \
+  docker run --rm --network none -e SOURCE_DATE_EPOCH="$epoch" -e CABBY_DEB_EMAIL \
     -v "$root/dist/deb:/deb:ro" -v "$root/target/$t/release:/bin-dist:ro" -v "$out:/notices:ro" \
     "$DEBIAN" sh /deb/build.sh "$deb_version" "$arch" >"$deb"
   docker run --rm --platform "linux/$arch" -v "$deb:/cabby.deb:ro" -v "$root/dist/deb:/deb:ro" \

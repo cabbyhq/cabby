@@ -17,7 +17,8 @@ Differences from the AnyCable Go server are listed by ID in
   subscriptions. Both are off by default. Cabby and `cabby doctor` warn when public streams
   allow whispers ([configuration](docs/configuration.md#direct-stream-subscriptions), D-231).
 - Releases now include an Intel macOS archive and Debian packages for amd64 and arm64
-  with a systemd service. The release script also generates a Homebrew formula.
+  with a systemd service, and release binaries strip symbols. The release script also
+  generates a Homebrew formula.
 
 ### Changed
 

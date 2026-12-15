@@ -3,6 +3,23 @@
 set -eu
 version=$1
 arch=$2
+case "${CABBY_DEB_EMAIL:-}" in
+  cabby@example.invalid) ;;
+  *@cabbyhq.com)
+    printf '%s\n' "$CABBY_DEB_EMAIL" | grep -Eq '^[a-zA-Z0-9._+-]+@cabbyhq\.com$' || {
+      echo "invalid CABBY_DEB_EMAIL" >&2
+      exit 1
+    }
+    [ "$(printf '%s\n' "$CABBY_DEB_EMAIL" | wc -l)" -eq 1 ] || {
+      echo "invalid CABBY_DEB_EMAIL" >&2
+      exit 1
+    }
+    ;;
+  *)
+    echo "CABBY_DEB_EMAIL must be a cabbyhq.com address or cabby@example.invalid" >&2
+    exit 1
+    ;;
+esac
 pkg=/tmp/cabby
 install -d "$pkg/DEBIAN"
 install -m 0755 /deb/postinst /deb/prerm /deb/postrm "$pkg/DEBIAN/"
@@ -20,10 +37,12 @@ Architecture: $arch
 Section: net
 Priority: optional
 Maintainer: Cabby <$CABBY_DEB_EMAIL>
-Depends: libc6 (>= 2.28), libgcc-s1
+Depends: libc6 (>= 2.28)
 Recommends: systemd (>= 252)
 Homepage: https://cabbyhq.com
 Description: Real-time WebSocket server compatible with AnyCable clients
+ Cabby is a real-time server for Action Cable, Pusher, Server-Sent Events and
+ Durable Streams, with optional SQLite, Redis, PostgreSQL and NATS brokers.
 CONTROL
 # Normalize even files older than the commit. dpkg-deb also uses the epoch
 # for the ar headers and the control and data archives.

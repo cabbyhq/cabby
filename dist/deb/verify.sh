@@ -20,10 +20,13 @@ check_mode "$config" 600
 dpkg-query -W -f='${Conffiles}\n' cabby | grep -F " $config "
 systemd-analyze verify --recursive-errors=yes "$unit"
 for setting in DynamicUser=yes StateDirectory=cabby StateDirectoryMode=0700 \
-  ConfigurationDirectory=cabby ConfigurationDirectoryMode=0750 NoNewPrivileges=yes \
+  UMask=0077 RestartSec=2s TimeoutStopSec=45s NoNewPrivileges=yes \
   ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes \
-  ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes \
-  RestrictSUIDSGID=yes LockPersonality=yes CapabilityBoundingSet=; do
+  ProtectKernelTunables=yes ProtectKernelModules=yes ProtectKernelLogs=yes \
+  ProtectControlGroups=yes ProtectClock=yes ProtectHostname=yes \
+  RestrictNamespaces=yes RestrictRealtime=yes RestrictSUIDSGID=yes \
+  LockPersonality=yes MemoryDenyWriteExecute=yes SystemCallArchitectures=native \
+  CapabilityBoundingSet= AmbientCapabilities=; do
   grep -Fxq "$setting" "$unit" || { echo "missing $setting" >&2; exit 1; }
 done
 [ "$(cabby --version)" = "$1" ]
@@ -45,6 +48,7 @@ for _ in {1..30}; do
 done
 cabby-healthcheck
 test -s /var/lib/cabby/cabby.db
+[ "$(stat -c '%a' /var/lib/cabby/cabby.db)" = 600 ]
 kill -TERM "$pid"
 wait "$pid"
 echo "cabby-healthcheck passed; server stopped"

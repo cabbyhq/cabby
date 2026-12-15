@@ -6,12 +6,13 @@ After=network.target
 DynamicUser=yes
 StateDirectory=cabby
 StateDirectoryMode=0700
-ConfigurationDirectory=cabby
-ConfigurationDirectoryMode=0750
+UMask=0077
 # Let systemd read the root-only conffile and pass a copy to the dynamic user.
 LoadCredential=cabby.toml:/etc/cabby/cabby.toml
 ExecStart=/usr/bin/cabby --config-path %d/cabby.toml
 Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=45s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -19,10 +20,19 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
 CapabilityBoundingSet=
+AmbientCapabilities=
 
 [Install]
 WantedBy=multi-user.target

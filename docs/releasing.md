@@ -167,8 +167,9 @@ brew test "$formula"
 - `objdump -T` (in an Alpine container of the binary's platform) finds no glibc symbol newer
   than `GLIBC_2.28` in the Linux `cabby` and `cabby-healthcheck`.
 - The expected output is `cabby <version> (AnyCable 1.6.22 compatible)`. The Linux binaries
-  run in the image's base. `lipo` checks both Mac architectures. Without Rosetta the script
-  warns and skips the Intel version check. Rerun with Rosetta for the full check.
+  run in the image's base. `lipo` checks both Mac architectures. Dry runs warn and skip the
+  Intel version check when Rosetta is unavailable; `--publish` requires Rosetta so the Intel
+  binary is always executed before upload.
 - Every archive lists exactly the five files, owned by `root`, with `cabby` executable (bsdtar
   with `--no-mac-metadata --no-xattrs --format ustar` and `COPYFILE_DISABLE=1`), and
   `SHA256SUMS` verifies.
