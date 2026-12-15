@@ -117,7 +117,8 @@ echo "$meta"
 prerelease="$(sed -n 's/^prerelease=//p' <<<"$meta")"
 dated="$(sed -n 's/^dated=//p' <<<"$meta")"
 commit="$(git rev-parse HEAD)"
-deb_version="${version/-/\~}" # Debian sorts ~rc.1 before the final version.
+tilde='~'
+deb_version="${version/-/$tilde}" # Debian sorts ~rc.1 before the final version.
 if [ "$mode" = dry-run ] && [ -z "${CABBY_DEB_EMAIL:-}" ]; then
   export CABBY_DEB_EMAIL=cabby@example.invalid
 else
