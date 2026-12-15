@@ -20,7 +20,7 @@ pub struct ConfigError {
 pub const KEY_OFF: &str = "none";
 
 /// Streams settings (upstream `streams.Config`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Config {
     /// Key used to sign and verify streams.
     pub secret: String,
@@ -41,6 +41,15 @@ pub struct Config {
     /// Pusher's private and presence channels when it is mounted.
     pub refused_public_prefixes: Vec<String>,
 }
+
+crate::redacted_debug!(
+    Config,
+    show [
+        public, whisper, no_whisper, presence, pubsub_channel, turbo, cable_ready,
+        refused_public_prefixes
+    ],
+    hide [secret, turbo_secret, cable_ready_secret]
+);
 
 crate::toml_section!(Config, "streams.Config" {
     "secret" => secret,

@@ -13,7 +13,7 @@ use crate::metrics::{CABBY_NAMESPACE, Instrumenter, Metrics, PROMETHEUS_NAMESPAC
 use crate::node::{self, DisconnectReason, Node, NodeOption};
 
 /// The source files whose non-test code registers metrics: the parts
-/// [`exported`] registers, one each.
+/// [`prometheus`] registers, one each.
 const REGISTERING_FILES: [&str; 8] = [
     "cabby-server/src/broker/redis.rs",
     "cabby-server/src/cli/sqlite.rs",
@@ -25,19 +25,19 @@ const REGISTERING_FILES: [&str; 8] = [
     "cabby-server/src/sse.rs",
 ];
 
-fn workspace_path(path: &str) -> PathBuf {
+pub(super) fn workspace_path(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
 }
 
-fn read_doc(path: &str) -> String {
+pub(super) fn read_doc(path: &str) -> String {
     let full = workspace_path(&format!("docs/{path}"));
     std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{}: {e}", full.display()))
 }
 
-/// Every metric a server can export, without the namespace, and its type:
+/// The Prometheus output of every metric a server can export, using
 /// each part's own registration ([`REGISTERING_FILES`]), with every optional
 /// part (SSE, Durable Streams, gRPC, each broker that has metrics) turned on.
-fn exported() -> BTreeMap<String, String> {
+pub(super) fn prometheus() -> String {
     let registry = Arc::new(Metrics::new(Vec::new(), 0));
     let m: Arc<dyn Instrumenter> = registry.clone();
     let node = Node::new(node::Config::new(), vec![NodeOption::Instrumenter(m.clone())]);
@@ -76,9 +76,12 @@ fn exported() -> BTreeMap<String, String> {
     crate::redis::DroppedMessages::register(m.clone());
     super::sqlite::MetricsObserver::new(m);
 
+    registry.prometheus()
+}
+
+fn exported() -> BTreeMap<String, String> {
     let prefix = format!("{PROMETHEUS_NAMESPACE}_");
-    registry
-        .prometheus()
+    prometheus()
         .lines()
         .filter_map(|l| {
             let mut words = l.strip_prefix("# TYPE ")?.split_whitespace();
@@ -161,7 +164,7 @@ fn dashboard_strings(json: &str) -> String {
 }
 
 /// The `.rs` files under `dir`, recursively.
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(super) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -209,7 +212,7 @@ fn the_dashboard_and_the_alert_rules_use_exported_metrics_only() {
 /// The non-test code of a Rust source file: up to its first inline test
 /// module (`#[cfg(test)]`, then `mod name {` with any visibility); an
 /// out-of-line `mod name;` declaration does not end it.
-fn non_test_code(source: &str) -> &str {
+pub(super) fn non_test_code(source: &str) -> &str {
     let marker = "\n#[cfg(test)]\n";
     let inline_module = |line: &str| {
         let item = line.trim_end();

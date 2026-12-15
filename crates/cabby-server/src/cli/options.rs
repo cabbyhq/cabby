@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -234,18 +234,7 @@ pub fn new_config_from_cli_with(
     if app.name.is_empty() {
         app.name = program.rsplit('/').next().unwrap_or_default().to_owned();
     }
-    flags.push(Flag {
-        aliases: vec!["h".to_owned()],
-        no_default_text: true,
-        ..Flag::new("help", Val::Bool(false), "show help", Binding::Unbound)
-    });
-    if !app.version.is_empty() {
-        flags.push(Flag {
-            aliases: vec!["v".to_owned()],
-            no_default_text: true,
-            ..Flag::new("version", Val::Bool(false), "print the version", Binding::Unbound)
-        });
-    }
+    append_info_flags(&mut flags, !app.version.is_empty());
 
     let mut emit = |text: &str| {
         // Upstream ignores write errors on its output too.
@@ -727,8 +716,23 @@ fn clamp<T: TryFrom<i64> + Default>(v: i64, max: T) -> T {
     T::try_from(v).unwrap_or(if v < 0 { T::default() } else { max })
 }
 
+pub(super) fn append_info_flags(flags: &mut Vec<Flag>, version: bool) {
+    flags.push(Flag {
+        aliases: vec!["h".to_owned()],
+        no_default_text: true,
+        ..Flag::new("help", Val::Bool(false), "show help", Binding::Unbound)
+    });
+    if version {
+        flags.push(Flag {
+            aliases: vec!["v".to_owned()],
+            no_default_text: true,
+            ..Flag::new("version", Val::Bool(false), "print the version", Binding::Unbound)
+        });
+    }
+}
+
 /// Every flag, in upstream order (help and version are appended by the app).
-fn definitions(c: &Config) -> Vec<Flag> {
+pub(super) fn definitions(c: &Config) -> Vec<Flag> {
     let mut flags = vec![
         Flag::new("ignore-config-path", Val::Bool(false), "Ignore configuration files", Binding::Unbound),
         Flag::new("config-path", Val::Str(String::new()), "Path to the TOML configuration file", Binding::Unbound),
@@ -1347,9 +1351,12 @@ fn disconnector_flags(c: &Config) -> Vec<Flag> {
                 "[DEPRECATED] Graceful shutdown timeout (in seconds)",
                 |s, v| s.c.disconnect_queue.shutdown_timeout = v,
             )),
-            hidden(bool_flag("disable_disconnect", false, "Disable calling Disconnect callback", |s, v| {
-                s.c.disconnector_disabled = v
-            })),
+            hidden(bool_flag(
+                "disable_disconnect",
+                false,
+                "[Deprecated] Disable calling Disconnect callback",
+                |s, v| s.c.disconnector_disabled = v,
+            )),
         ],
     )
 }
@@ -1431,7 +1438,7 @@ fn metrics_flags(c: &Config) -> Vec<Flag> {
 
 fn ws_flags(c: &Config) -> Vec<Flag> {
     let w = &c.ws;
-    let mut flags = with_defaults(
+    with_defaults(
         WS,
         vec![
             hidden(int_flag(
@@ -1455,6 +1462,12 @@ fn ws_flags(c: &Config) -> Vec<Flag> {
                 "Maximum time to wait for a write operation to complete",
                 |s, v| s.c.ws.write_timeout = v,
             ),
+            Flag::new(
+                "ws_max_pending_size",
+                Val::Uint(w.max_pending_size),
+                "Maximum size (in bytes) of the write queue for a session before it's considered slow and disconnected (0 = unlimited)",
+                Binding::Action { init: true, set: Setter::Uint(|s, v| s.c.ws.max_pending_size = v) },
+            ),
             hidden(bool_flag(
                 "enable_ws_compression",
                 false,
@@ -1462,20 +1475,7 @@ fn ws_flags(c: &Config) -> Vec<Flag> {
                 |s, v| s.c.ws.enable_compression = v,
             )),
         ],
-    );
-    // Upstream's `withDefaults` does not handle unsigned flags: this one has no
-    // category and no environment variable, and keeps its plain destination
-    // (written while parsing, so a configuration file overrides it).
-    flags.insert(
-        4,
-        Flag::new(
-            "ws_max_pending_size",
-            Val::Uint(w.max_pending_size),
-            "Maximum size (in bytes) of the write queue for a session before it's considered slow and disconnected (0 = unlimited)",
-            Binding::Plain(Setter::Uint(|s, v| s.c.ws.max_pending_size = v)),
-        ),
-    );
-    flags
+    )
 }
 
 fn ping_flags(c: &Config) -> Vec<Flag> {
@@ -1552,7 +1552,7 @@ fn jwt_flags(c: &Config) -> Vec<Flag> {
     with_defaults(
         JWT,
         vec![
-            hidden(str_flag("jwt_id_key", "", "[Depracated]", |s, v| s.jwt_id_key = v)),
+            hidden(str_flag("jwt_id_key", "", "[Deprecated]", |s, v| s.jwt_id_key = v)),
             str_flag("jwt_secret", "", "The encryption key used to verify JWT tokens", |s, v| s.c.jwt.secret = v),
             hidden(str_flag("jwt_id_param", "", "[Deprecated]", |s, v| s.jwt_id_param = v)),
             str_flag(
@@ -1725,6 +1725,12 @@ fn api_flags(c: &Config) -> Vec<Flag> {
             int_flag("api_port", i64::from(c.api.port), "API server port (0 = use main server port)", |s, v| {
                 s.c.api.port = clamp(v, u16::MAX)
             }),
+            cabby_only(str_flag(
+                "api_host",
+                &c.api.host,
+                "Dedicated API server host (default: --host with a secret, else 127.0.0.1)",
+                |s, v| s.c.api.host = v,
+            )),
             str_flag("api_path", &c.api.path, "API endpoint base path", |s, v| s.c.api.path = v),
             str_flag("api_secret", "", "Secret token to authenticate API requests", |s, v| s.c.api.secret = v),
             int_flag(
@@ -2647,6 +2653,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ws_max_pending_size_precedence() {
+        let file = config_file("pending-precedence", "[ws]\nmax_pending_size = 100\n");
+        let size = |args: &[&str], env: &[(&str, &str)]| run_file(&file, args, env).unwrap().0.ws.max_pending_size;
+        let env = [("ANYCABLE_WS_MAX_PENDING_SIZE", "200"), ("CABBY_WS_MAX_PENDING_SIZE", "300")];
+        assert_eq!(size(&[], &[]), 100);
+        assert_eq!(size(&[], &env[..1]), 200);
+        assert_eq!(size(&[], &env), 300);
+        assert_eq!(size(&["--ws_max_pending_size=0"], &env), 0);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn api_host_precedence() {
+        let file = config_file("api-host", "[api]\nhost = '10.0.0.1'\n");
+        let host = |args: &[&str], env: &[(&str, &str)]| run_file(&file, args, env).unwrap().0.api.host;
+        let env = [("ANYCABLE_API_HOST", "ignored"), ("CABBY_API_HOST", "10.0.0.2")];
+        assert_eq!(host(&[], &env[..1]), "10.0.0.1");
+        assert_eq!(host(&[], &env), "10.0.0.2");
+        assert_eq!(host(&["--api_host=10.0.0.3"], &env), "10.0.0.3");
+        std::fs::remove_file(file).unwrap();
+    }
+
     /// `--ws_max_pending_size` (and `[ws] max_pending_size`) limits the
     /// sessions of the SSE and Durable Streams endpoints too.
     #[test]
@@ -3047,6 +3076,7 @@ mod tests {
             "CABBY_WHISPER_BURST",
             "CABBY_WHISPER_COMPAT_0_5",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
+            "CABBY_API_HOST",
         ])
         .collect();
         assert_eq!(cabby_only, expected);

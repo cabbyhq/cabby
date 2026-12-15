@@ -22,10 +22,12 @@ const GO_STD_ENCODING: GeneralPurpose =
     GeneralPurpose::new(&base64::alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true));
 
 /// Rails-compatible `MessageVerifier` (Base64 JSON payload + `--` + HMAC-SHA256 hex digest).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MessageVerifier {
     key: Vec<u8>,
 }
+
+crate::redacted_debug!(MessageVerifier, show [], hide [key]);
 
 impl MessageVerifier {
     pub fn new(key: &str) -> Self {

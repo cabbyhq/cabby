@@ -1,4 +1,6 @@
 //! Cabby server: transports, RPC, adapters, configuration.
+//!
+//! This unpublished crate’s Rust API remains unstable until a public facade is available.
 
 pub mod api;
 pub mod broadcast;

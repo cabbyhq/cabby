@@ -5,6 +5,8 @@ command-line flag, an environment variable or a TOML configuration file. What ea
 is described in the [AnyCable server documentation](https://docs.anycable.io/anycable-go/configuration)
 and at [docs.cabbyhq.com](https://docs.cabbyhq.com/configuration); `cabby --help` lists the flags.
 
+See [Stability at 1.0.0](stability.md) for the configuration and protocol compatibility commitments.
+
 ## Precedence
 
 From lowest to highest:
@@ -54,6 +56,10 @@ It holds the secrets as they are set (`--secret` and the other keys, passwords i
 it loads back: keep the printed file as private as the settings, and leave it out of logs and
 issue reports, or remove the secrets first.
 
+Cabby reserves the top-level TOML key `apps` for future multi-app configuration. A file
+containing `[apps]`, `[[apps]]`, `[apps.x]` or an assignment such as `apps = {}` fails to load
+with or without `--strict-config`. The existing `[app]` section remains available.
+
 The printed file loads back to the same settings. String values are TOML basic strings: `"` and
 `\` are escaped, and so are control characters (`\n`, `\t`, `\u0007`) and other characters
 that Go does not print as they are (` `). A metrics tag key that is not a bare TOML key is
@@ -81,6 +87,8 @@ means `false`.
 | `--redis_broker_key_prefix`, `--redis_broker_timeout` | `CABBY_REDIS_BROKER_KEY_PREFIX`, `CABBY_REDIS_BROKER_TIMEOUT` only |
 | `--redis_pubsub_channel_prefix` | `CABBY_REDIS_PUBSUB_CHANNEL_PREFIX` only |
 | `--redis_sentinel_tls` | `CABBY_REDIS_SENTINEL_TLS` only |
+| `--api_host` | `CABBY_API_HOST` only |
+| `--ws_max_pending_size` | `CABBY_WS_MAX_PENDING_SIZE`, `ANYCABLE_WS_MAX_PENDING_SIZE` |
 | `--http_broadcast_host` | `CABBY_HTTP_BROADCAST_HOST` only |
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
@@ -197,6 +205,14 @@ WRN Handle API requests at http://localhost:8080/api (no authorization): anyone 
 Set `--secret` (or `--broadcast_key` and `--api_secret`) to require authorization, or make sure
 only your application can reach these ports. With authorization the lines are logged at info
 level and end in `(authorization required)`.
+
+A nonzero `--api_port` different from `--port` gives the API a dedicated port. Set
+`--api_host` (`CABBY_API_HOST`, `host` under `[api]`) to choose its address. The default is
+an empty string. In that case the API listens on `127.0.0.1` without a secret and inherits
+`--host` with an API secret or application secret. In Docker, loopback limits access to the
+container. On the main port (`--api_port=0` or equal to `--port`), an empty API host keeps
+the main listener's address. The API and HTTP broadcast endpoint can share the same
+loopback address and port.
 
 The HTTP broadcast endpoint listens on `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host`
 under `[http_broadcast]`). Empty, the default, it listens on `--host` when a secret is set and on
@@ -672,7 +688,12 @@ a larger body is answered `413`. `0` turns the limit off. As in AnyCable 1.6.23:
 | HTTP broadcast body | `--http_broadcast_max_body_size` | `CABBY_HTTP_BROADCAST_MAX_BODY_SIZE`, `ANYCABLE_HTTP_BROADCAST_MAX_BODY_SIZE` | `max_body_size` under `[http_broadcast]` | `1048576` |
 | API body | `--api_max_body_size` | `CABBY_API_MAX_BODY_SIZE`, `ANYCABLE_API_MAX_BODY_SIZE` | `max_body_size` under `[api]` | `1048576` |
 
-The Pusher REST API keeps its own `max_body_size` key under `[pusher]` (no flag).
+The meaning of zero depends on the endpoint.
+
+- `http_broadcast.max_body_size = 0` and `api.max_body_size = 0` allow unlimited request bodies.
+- `ws.max_message_size <= 0` allows unlimited WebSocket message sizes.
+- `pusher.max_body_size <= 0` sets a zero-byte limit. The Pusher REST API returns `413`
+  for a nonempty body. Set this limit under `[pusher]` in TOML.
 
 ## Connections
 
@@ -789,6 +810,11 @@ At start-up, the server warns of a setting that is no limit though it looks set:
 a rate over 1000000000 a second, or a burst without its rate.
 
 ### Clients that read slowly or stop reading (SSE, Durable Streams)
+
+The session write queue limit applies to WebSocket, SSE and Durable Streams sessions.
+`--ws_max_pending_size` overrides `CABBY_WS_MAX_PENDING_SIZE`, which overrides
+`ANYCABLE_WS_MAX_PENDING_SIZE`. Either variable overrides `max_pending_size` under
+`[ws]`. Values are bytes, with a default of 1 MiB and `0` for unlimited.
 
 Each SSE or Durable Streams response queues up to 1 MiB for its client, and its session keeps up
 to `--ws_max_pending_size` (1 MiB) more. By default a live stream (an SSE read or a Durable

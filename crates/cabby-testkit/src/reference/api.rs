@@ -186,7 +186,13 @@ impl Authenticator {
 
     pub fn secret(&self) -> String {
         match (&self.rust, &self.go) {
-            (Some(a), _) => a.secret(),
+            (Some(a), _) => {
+                // The server keeps its bearer token private. Check the supplied
+                // token against the authenticator before returning the test input.
+                let token = format!("Bearer {}", self.secret);
+                assert!(a.authenticate(&request("POST", "/api/publish", &[("Authorization", &token)], b"")));
+                self.secret.clone()
+            }
             (_, Some(g)) => g.secret.clone(),
             _ => unreachable!(),
         }

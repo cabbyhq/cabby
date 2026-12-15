@@ -42,7 +42,7 @@ fn log(level: Level, msg: &str, attrs: &[Attr]) {
 }
 
 /// Pusher settings (upstream `pusher.Config`). TOML keys follow the upstream tags.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub app_id: String,
@@ -62,6 +62,14 @@ pub struct Config {
     /// default, allows every name (D-168).
     pub public_channel_prefix: String,
 }
+
+cabby_core::redacted_debug!(
+    Config,
+    show [
+        app_id, app_key, api_port, add_cors_headers, cors_hosts, max_body_size, public_channel_prefix
+    ],
+    hide [secret]
+);
 
 impl Config {
     /// Upstream `NewConfig()`.
@@ -155,11 +163,13 @@ use cabby_core::utils::hex;
 /// HMAC-SHA256 signatures for channel auth and the REST API (upstream `Verifier`).
 /// `app_id` is the prefix of channel auth strings (the application key, as the
 /// server constructs it); `key` is the HMAC secret.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Verifier {
     app_id: String,
     key: String,
 }
+
+cabby_core::redacted_debug!(Verifier, show[app_id], hide[key]);
 
 impl Verifier {
     pub fn new(app_id: &str, key: &str) -> Self {

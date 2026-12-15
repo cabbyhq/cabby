@@ -1,0 +1,179 @@
+--allowed_origins Str("")
+--api_host Str("")
+--api_max_body_size Int(1048576)
+--api_path Str("/api")
+--api_port Int(0)
+--api_secret Str("")
+--broadcast_adapter Str("")
+--broadcast_key Str("")
+--broker Str("")
+--cable_ready Bool(false) no-form=none
+--cable_ready_cleartext Bool(false) deprecated hidden no-form=none
+--cable_ready_key Str("") deprecated hidden
+--cable_ready_secret Str("")
+--client_command_burst Int(0)
+--client_command_rate Int(0)
+--config-path Str("")
+--debug Bool(false) no-form=none
+--disable_disconnect Bool(false) deprecated hidden no-form=none
+--disconnect_backlog_size Int(0) deprecated hidden
+--disconnect_mode Str("auto")
+--disconnect_rate Int(100) hidden
+--disconnect_timeout Int(0) deprecated hidden
+--disconnect_workers_num Int(4)
+--ds Bool(false) no-form=none
+--ds_path Str("/ds")
+--ds_poll_interval Int(10)
+--ds_skip_auth Bool(false) no-form=none
+--ds_sse_ttl Int(60)
+--embed_nats Bool(false) no-form=none
+--enable_native_pings Bool(false) no-form=none
+--enable_ws_compression Bool(false) hidden no-form=none
+--enats_addr Str("nats://127.0.0.1:4222") hidden
+--enats_cluster Str("") hidden
+--enats_cluster_name Str("anycable-cluster")
+--enats_cluster_routes Str("")
+--enats_debug Bool(false) hidden no-form=none
+--enats_gateway Str("") hidden
+--enats_gateway_advertise Str("")
+--enats_gateways Str("")
+--enats_max_payload Int(0)
+--enats_server_name Str("")
+--enats_store_dir Str("") hidden
+--enats_trace Bool(false) hidden no-form=none
+--enforce_jwt Bool(false) no-form=none
+--headers Str("cookie")
+--health-path Str("/health")
+--help Bool(false) alias=-h no-form=none
+--history_limit Int(100)
+--history_ttl Int(300)
+--host Str("localhost")
+--http_broadcast_cors Bool(false) hidden no-form=none
+--http_broadcast_host Str("")
+--http_broadcast_max_body_size Int(1048576)
+--http_broadcast_path Str("/_broadcast")
+--http_broadcast_port Int(0)
+--http_broadcast_secret Str("") deprecated hidden
+--http_rpc_secret Str("")
+--http_rpc_timeout Int(0) deprecated hidden
+--hub_gopool_size Int(16) hidden
+--idle_timeout Int(620)
+--ignore-config-path Bool(false) no-form=none
+--jwt_id_enforce Bool(false) deprecated hidden no-form=none
+--jwt_id_key Str("") deprecated hidden
+--jwt_id_param Str("") deprecated hidden
+--jwt_param Str("jid")
+--jwt_secret Str("")
+--log_format Str("text")
+--log_level Str("info")
+--max-conn Int(0)
+--max_disconnect_backlog_size Int(8192)
+--max_message_size Int(65536) hidden
+--max_subscriptions_per_session Int(0)
+--metrics_host Str("")
+--metrics_http Str("")
+--metrics_log Bool(false) no-form=none
+--metrics_log_filter Str("")
+--metrics_log_formatter Str("") hidden
+--metrics_log_interval Int(0) deprecated hidden
+--metrics_namespace Str("anycable_go")
+--metrics_port Int(0)
+--metrics_rotate_interval Int(15)
+--metrics_tags Str("")
+--nats_channel Str("__anycable__")
+--nats_dont_randomize_servers Bool(false) hidden no-form=none
+--nats_servers Str("nats://127.0.0.1:4222")
+--no_pubsub_channel Bool(false) no-form=none
+--no_streams_whisper Bool(false) no-form=none
+--noauth Bool(false) no-form=none
+--node_id Str("<generated>") hidden
+--norpc Bool(false) no-form=none
+--path Str("/cable")
+--ping_interval Int(3)
+--ping_timestamp_precision Str("s") hidden
+--pong_timeout Int(0)
+--port Int(8080)
+--postgres_auto_migrate Bool(true) no-form=none
+--postgres_channel Str("cabby_internal")
+--postgres_keepalive_interval Int(30)
+--postgres_schema Str("public")
+--postgres_table_prefix Str("cabby_")
+--postgres_tls_ca_cert_path Str("")
+--postgres_tls_verify Bool(true) no-form=none
+--postgres_unlogged Bool(true) no-form=none
+--postgres_url Str("")
+--presence_ttl Int(15)
+--presets Str("")
+--print-config Bool(false) no-form=none
+--proxy-cookies Str("")
+--public Bool(false) no-form=none
+--public_streams Bool(false) no-form=none
+--pubsub Str("")
+--pusher_api_port Int(0)
+--pusher_app_id Str("")
+--pusher_app_key Str("")
+--pusher_public_channel_prefix Str("")
+--pusher_secret Str("")
+--read_buffer_size Int(1024) hidden
+--redis_broker_key_prefix Str("__cabby__")
+--redis_broker_timeout Int(5)
+--redis_channel Str("__anycable__")
+--redis_disable_cache Bool(false) hidden no-form=none
+--redis_keepalive_interval Int(30) hidden
+--redis_pubsub_channel_prefix Str("")
+--redis_sentinel_discovery_interval Int(30) hidden
+--redis_sentinel_tls Bool(false) no-form=none
+--redis_sentinels Str("")
+--redis_tls_ca_cert_path Str("")
+--redis_tls_client_cert_path Str("")
+--redis_tls_client_key_path Str("")
+--redis_tls_verify Bool(true) no-form=none
+--redis_url Str("redis://localhost:6379")
+--redisx_group Str("bx") hidden
+--redisx_read_block_milliseconds Int(2000) hidden
+--redisx_stream Str("__anycable__")
+--request_id_as_session_id Bool(false) no-form=none
+--rpc_command_timeout Int(3000) hidden
+--rpc_concurrency Int(28)
+--rpc_enable_tls Bool(false) hidden no-form=none
+--rpc_host Str("localhost:50051")
+--rpc_impl Str("") hidden
+--rpc_max_call_recv_size Int(0) hidden
+--rpc_max_call_send_size Int(0) hidden
+--rpc_request_timeout Int(0)
+--rpc_tls_root_ca Str("") hidden
+--rpc_tls_verify Bool(true) hidden no-form=none
+--rpc_wait_timeout Int(-1)
+--secret Str("")
+--sessions_ttl Int(300)
+--shutdown_delay Int(0)
+--shutdown_drain_window Int(0)
+--shutdown_pool_size Int(16) hidden
+--shutdown_timeout Int(30)
+--sqlite_path Str("")
+--sse Bool(false) no-form=none
+--sse_comment_pings Bool(false) no-form=none
+--sse_path Str("/events")
+--ssl_cert Str("")
+--ssl_key Str("")
+--stats_refresh_interval Int(5)
+--statsd_host Str("")
+--statsd_max_packet_size Int(1400) hidden
+--statsd_prefix Str("anycable_go.")
+--statsd_tags_format Str("datadog")
+--stream_stall_timeout Int(0)
+--streams_presence Bool(true) no-form=none
+--streams_secret Str("")
+--streams_whisper Bool(false) no-form=none
+--strict-config Bool(false) no-form=none
+--turbo_rails_cleartext Bool(false) deprecated hidden no-form=none
+--turbo_rails_key Str("") deprecated hidden
+--turbo_streams Bool(false) no-form=none
+--turbo_streams_secret Str("")
+--version Bool(false) alias=-v no-form=none
+--whisper_burst Int(0)
+--whisper_compat_0_5 Bool(false) no-form=none
+--whisper_rate Int(0)
+--write_buffer_size Int(1024) hidden
+--ws_max_pending_size Uint(1048576)
+--ws_write_timeout Int(2)

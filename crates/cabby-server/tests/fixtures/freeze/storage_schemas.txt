@@ -1,0 +1,14 @@
+Postgres "public"."cabby_broadcasts" id payload created_at
+Postgres "public"."cabby_history" stream seq ts_sec data
+Postgres "public"."cabby_meta" key value
+Postgres "public"."cabby_pubsub_overflow" id payload expires_at
+Postgres "public"."cabby_revocations" identifiers_sha256 revoked_at expires_at_ms
+Postgres "public"."cabby_sessions" sid data expires_at_ms
+Postgres "public"."cabby_streams" stream max_seq deadline_sec last_ts_sec epoch
+Postgres schema_version = 1
+SQLite history stream seq ts data
+SQLite meta key value
+SQLite revocations identifiers_sha256 revoked_at expires_at_ms
+SQLite schema_version = 1
+SQLite sessions sid data expires_at_ms
+SQLite streams stream max_seq deadline

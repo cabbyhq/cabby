@@ -1,4 +1,6 @@
 //! Core of Cabby, an AnyCable-compatible server.
+//!
+//! This unpublished crate’s Rust API remains unstable until a public facade is available.
 
 pub mod broadcast;
 pub mod broker;

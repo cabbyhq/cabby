@@ -1,0 +1,13 @@
+Durable Streams query cursor
+Durable Streams query live
+Durable Streams query offset
+Durable Streams query signed
+Pusher protocol 7
+SSE query channel
+SSE query history_since
+SSE query identifier
+SSE query raw
+SSE query signed_stream
+SSE query stream
+SSE query turbo_signed_stream_name
+WebSocket (server preference) actioncable-v1-json actioncable-v1-ext-json

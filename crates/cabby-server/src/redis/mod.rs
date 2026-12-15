@@ -72,7 +72,7 @@ const DEFAULT_TCP_KEEPALIVE: Duration = Duration::from_secs(1);
 /// is decoded over it. Upstream defaults come from [`RedisConfig::new`]. The
 /// resolved host list is derived state, filled in by
 /// [`RedisConfig::to_client_options`] as upstream does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RedisConfig {
     /// Instance URL, sentinel master name, or comma-separated cluster URLs.
     pub url: String,
@@ -101,9 +101,19 @@ pub struct RedisConfig {
     sentinel_master: String,
 }
 
+cabby_core::redacted_debug!(
+    RedisConfig,
+    show [
+        sentinel_discovery_interval, keepalive_ping_interval, tls_verify, tls_ca_cert_path,
+        tls_client_cert_path, tls_client_key_path, sentinel_tls, max_reconnect_attempts, disable_cache,
+        hidden_hosts
+    ],
+    hide [url, sentinels, hosts, sentinel_master]
+);
+
 /// Client options derived from a [`RedisConfig`] (the fields upstream tests read
 /// from `rueidis.ClientOption`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ClientOptions {
     pub init_address: Vec<String>,
     pub select_db: i64,
@@ -117,6 +127,11 @@ pub struct ClientOptions {
     pub sentinel: SentinelOptions,
 }
 
+cabby_core::redacted_debug!(ClientOptions,
+    show [select_db, keep_alive, dial_timeout, shuffle_init, tls, sentinel],
+    hide [password, username, init_address]
+);
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TlsOptions {
     pub insecure_skip_verify: bool,
@@ -126,12 +141,14 @@ pub struct TlsOptions {
     pub root_cas: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct SentinelOptions {
     pub master_set: String,
     pub username: String,
     pub password: String,
 }
+
+cabby_core::redacted_debug!(SentinelOptions, show [], hide [password, username, master_set]);
 
 cabby_core::toml_section!(RedisConfig, "redis.RedisConfig" {
     "url" => url,

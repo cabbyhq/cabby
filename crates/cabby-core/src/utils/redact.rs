@@ -1,4 +1,21 @@
-//! Leaving credentials out of error texts.
+//! Leaving credentials out of error texts and debug output.
+
+/// Debug output for settings and keys. Destructure every field so that a
+/// new field requires an explicit decision about whether to display it.
+#[macro_export]
+macro_rules! redacted_debug {
+    ($ty:ident, show [$($show:ident),* $(,)?], hide [$($hide:ident),+ $(,)?]) => {
+        impl ::std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                let Self { $($show,)* $($hide,)+ } = self;
+                f.debug_struct(stringify!($ty))
+                    $(.field(stringify!($show), $show))*
+                    $(.field(stringify!($hide), &if $hide.is_empty() { "" } else { "***" }))+
+                    .finish()
+            }
+        }
+    };
+}
 
 /// A URL that could not be parsed, for an error text: without its user and
 /// password, and without anything else that may be part of them.

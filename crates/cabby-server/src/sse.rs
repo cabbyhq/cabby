@@ -77,12 +77,15 @@ pub const METRICS_CLIENTS_NUM: &str = "sse_clients_num";
 const SSE_ENCODER_ID: &str = "sse";
 const LAST_ID_DELIMITER: &str = "/";
 
-const SIGNED_STREAM_PARAM: &str = "signed_stream";
-const PUBLIC_STREAM_PARAM: &str = "stream";
+pub(crate) const IDENTIFIER_PARAM: &str = "identifier";
+pub(crate) const CHANNEL_PARAM: &str = "channel";
+pub(crate) const RAW_PARAM: &str = "raw";
+pub(crate) const SIGNED_STREAM_PARAM: &str = "signed_stream";
+pub(crate) const PUBLIC_STREAM_PARAM: &str = "stream";
 const SIGNED_STREAM_CHANNEL: &str = "$pubsub";
-const TURBO_STREAMS_PARAM: &str = "turbo_signed_stream_name";
+pub(crate) const TURBO_STREAMS_PARAM: &str = "turbo_signed_stream_name";
 const TURBO_STREAMS_CHANNEL: &str = "Turbo::StreamsChannel";
-const HISTORY_SINCE_PARAM: &str = "history_since";
+pub(crate) const HISTORY_SINCE_PARAM: &str = "history_since";
 
 /// An SSE operation failed (Go `error`), compared by message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -736,10 +739,10 @@ fn identifier_json(pairs: &[(&str, &str)]) -> String {
 /// subscribed through `streams_channel`. The parameter that names the
 /// subscription must be valid UTF-8 once decoded (D-120).
 fn subscribe_command_from_get_request(req: &Request, streams_channel: &str) -> Result<Option<Message>, Error> {
-    let mut identifier = name_param(req, "identifier")?;
+    let mut identifier = name_param(req, IDENTIFIER_PARAM)?;
 
     if identifier.is_empty() {
-        let channel = name_param(req, "channel")?;
+        let channel = name_param(req, CHANNEL_PARAM)?;
         if !channel.is_empty() {
             identifier = identifier_json(&[("channel", &channel)]);
         }
@@ -888,7 +891,7 @@ fn new_sse_session(
     let conn = Arc::new(Connection::with_writer(writer.clone()));
 
     let unwrap_data = req.method() == http::Method::GET;
-    let raw_param = param(req, "raw").to_lowercase();
+    let raw_param = param(req, RAW_PARAM).to_lowercase();
     let raw_data = matches!(raw_param.as_str(), "true" | "1" | "t" | "y");
 
     let comment_pings = raw_data || c.comment_pings;

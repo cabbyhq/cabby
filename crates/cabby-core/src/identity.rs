@@ -199,7 +199,7 @@ impl From<DecodeError> for ConfigError {
 
 /// JWT identification settings (upstream `identity.JWTConfig`, TOML table `[jwt]`).
 /// `Default` is Go's zero value.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct JwtConfig {
     pub secret: String,
     /// URL query parameter carrying the token; the header is `x-<param>`.
@@ -208,6 +208,8 @@ pub struct JwtConfig {
     /// Reject connections without a token.
     pub force: bool,
 }
+
+crate::redacted_debug!(JwtConfig, show [param, algo, force], hide [secret]);
 
 crate::toml_section!(JwtConfig, "identity.JWTConfig" {
     "secret" => secret,

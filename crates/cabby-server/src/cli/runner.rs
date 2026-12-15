@@ -342,13 +342,19 @@ impl Runner {
         // The servers of the ports that endpoints may share accept once every
         // route is mounted: one started early (by the HTTP broadcast
         // endpoint, while the node is built) would answer 404 meanwhile.
-        let others = port_servers(&c, shared_metrics_port(&c))
+        let mut others = port_servers(&c, shared_metrics_port(&c))
             .into_iter()
             // After the main server, the first; port 0 is the main port.
             .skip(1)
             .filter(|&(on, port, _)| on && port != 0)
             .map(|(_, port, _)| server::for_port(&port.to_string()).map_err(|e| CliError(e.0)))
             .collect::<Result<Vec<_>, _>>()?;
+        // A dedicated API and HTTP broadcaster can share a loopback
+        // address even when the main server listens on all interfaces.
+        if api_shares_broadcast(&c) {
+            let (srv, _) = server::for_host_port(api_host(&c), &c.api.port.to_string()).map_err(|e| CliError(e.0))?;
+            others.push(srv);
+        }
         let mut held = HeldServers::new(std::iter::once(ws_server.clone()).chain(others));
         let node = self.start_node(Hosting::Served, &mut held)?;
         let metrics_server = self.mount_metrics()?;
@@ -959,16 +965,16 @@ impl Runner {
                 .map_err(|e| decorate(e, "failed to initialize API server"))?,
         );
         let port = c.api.port.to_string();
-        let on_main = api_on_main_server(c);
-        let srv = if on_main {
+        let shared = api_on_main_server(c) || api_shares_broadcast(c);
+        let srv = if shared {
             server::for_port(&port)
         } else {
-            ServerDefaults::from(&c.server).new_server(&c.api.host, &port)
+            ServerDefaults::from(&c.server).new_server(api_host(c), &port)
         }
         .map_err(|e| decorate(format!("failed to initialize API server: {e}"), "failed to start API server"))?;
         api.start().map_err(|e| decorate(e, "failed to start API server"))?;
         srv.setup_handler(&format!("{}/*", c.api.path), server::api_handler(api.clone(), c.api.max_body_size));
-        if !on_main {
+        if !shared {
             held.extra.push(srv.clone());
         }
         self.log_startup_warnings(Stage::Api);
@@ -1253,7 +1259,7 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
         (cli(&["--embed_nats", "--enats_addr=nats://0.0.0.0:4242"]), none, "takes clients without credentials"),
         (cli(&["--enable_ws_compression"]), none, "WebSocket compression is not supported"),
         (cli(&["--broadcast_adapter=http"]), none, "Accept broadcast requests at http://127.0.0.1:8090/_broadcast (no"),
-        (cli(&["--api_port=8091"]), none, "Handle API requests at http://localhost:8091/api (no authorization)"),
+        (cli(&["--api_port=8091"]), none, "Handle API requests at http://127.0.0.1:8091/api (no authorization)"),
     ]
 }
 
@@ -1464,7 +1470,7 @@ presence; set --api_secret or --secret to require authorization";
 /// `Runner::start_api_server` mounts it), whether it requires authorization
 /// (its own secret, or one derived from `--secret`) and whether CORS is on.
 fn api_record(c: &Config) -> (Level, String) {
-    let host = if api_on_main_server(c) { &c.server.host } else { &c.api.host };
+    let host = api_host(c);
     let port = if c.api.port == 0 { c.server.port.to_string() } else { c.api.port.to_string() };
     let url = format!("{}{}", server::address(c.server.ssl.available(), host, &port), c.api.path);
     let authorized = c.api.is_secured() || !c.secret.is_empty();
@@ -1542,9 +1548,30 @@ fn api_enabled(c: &Config) -> bool {
     c.public_mode || c.api.port != 0 || !c.api.secret.is_empty() || !c.secret.is_empty()
 }
 
-/// Whether the API uses the server for its port, not one on a host of its own.
+/// Resolve the listener after presets, for both startup and doctor.
+fn api_host(c: &Config) -> &str {
+    if !c.api.host.is_empty() {
+        &c.api.host
+    } else if c.api.port != 0 && i64::from(c.api.port) != c.server.port && !c.api.is_secured() && c.secret.is_empty() {
+        crate::broadcast::LOOPBACK_HOST
+    } else {
+        &c.server.host
+    }
+}
+
+/// Whether the API uses the port server on the main host.
 fn api_on_main_server(c: &Config) -> bool {
-    c.api.host.is_empty() || c.api.host == c.server.host
+    api_host(c) == c.server.host
+}
+
+/// Reuse the broadcaster's listener only if both endpoints chose the same
+/// address independently. Never put a loopback API on a wildcard listener.
+fn api_shares_broadcast(c: &Config) -> bool {
+    !api_on_main_server(c)
+        && c.broadcasts("http")
+        && c.api.port != 0
+        && i64::from(c.api.port) == c.http_broadcast.port
+        && matches!(http_broadcast_listener(c, shared_metrics_port(c)), BroadcastListener::Own(host) if host == api_host(c))
 }
 
 /// Where the HTTP broadcast endpoint listens (D-211).
@@ -1901,6 +1928,27 @@ mod tests {
         c
     }
 
+    #[test]
+    fn dedicated_api_defaults_to_loopback_without_a_secret() {
+        let config = |args: &[&str]| {
+            cli_config(&[&["cabby", "--host=0.0.0.0", "--port=8080", "--api_port=8090"], args].concat())
+        };
+        let open = config(&[]);
+        assert_eq!(api_host(&open), "127.0.0.1");
+        assert!(api_record(&open).1.contains("http://127.0.0.1:8090/api"));
+        assert!(api_shares_broadcast(&open));
+        assert!(!api_shares_broadcast(&config(&["--http_broadcast_host=0.0.0.0"])));
+        for arg in ["--api_port=0", "--api_port=8080", "--api_secret=s", "--secret=s", "--api_host=0.0.0.0"] {
+            assert_eq!(api_host(&config(&[arg])), "0.0.0.0", "{arg}");
+        }
+        for secret in ["--secret=s", "--secret="] {
+            assert_eq!(api_host(&config(&[secret, "--api_host=10.0.0.5"])), "10.0.0.5");
+        }
+        let mut based = open;
+        based.api.secret_base = "base".into();
+        assert_eq!(api_host(&based), "0.0.0.0");
+    }
+
     /// Pins D-211: the HTTP broadcast endpoint listens on 127.0.0.1 without a
     /// secret and on `--host` with one, or on `--http_broadcast_host`; on a
     /// port another endpoint is configured on it takes `--host`, and an
@@ -1932,7 +1980,7 @@ mod tests {
         for (args, endpoint) in [
             (&["--secret=s", "--http_broadcast_host=127.0.0.1"][..], "the main server"),
             (&["--http_broadcast_port=8080", "--http_broadcast_host=127.0.0.1"][..], "the main server"),
-            (&["--api_port=8090", "--http_broadcast_host=127.0.0.1"][..], "the API"),
+            (&["--api_port=8090", "--api_secret=s", "--http_broadcast_host=127.0.0.1"][..], "the API"),
             (&[&pusher[..], &ignored].concat()[..], "the Pusher API"),
             (&[&metrics[..], &ignored].concat()[..], "the metrics endpoint"),
         ] {
@@ -1949,7 +1997,9 @@ mod tests {
             panic!("shared, with a warning, for an empty --host")
         };
         assert!(warning.ends_with(" listens on --host (all interfaces)"), "{warning}");
-        for args in [&["--api_port=8090"][..], &pusher[..], &metrics[..], &["--http_broadcast_port=8080"][..]] {
+        for args in
+            [&["--api_port=8090", "--api_secret=s"][..], &pusher[..], &metrics[..], &["--http_broadcast_port=8080"][..]]
+        {
             assert_eq!(shared(), listener(args), "{args:?}");
         }
         assert_eq!(shared(), listener(&["--secret=s", "--http_broadcast_host=0.0.0.0"]));
@@ -2363,7 +2413,7 @@ mod tests {
         let get = |path, status| Probe { request: path, headers: "", body: "", status };
         // The arguments for the main port and another one, whether the
         // requests go to the main port, and the requests.
-        let cases: [Case; 4] = [
+        let cases: [Case; 5] = [
             (
                 |main, _| {
                     let more = ["--metrics_http=/metrics", "--sse", "--ds"].map(String::from);
@@ -2385,6 +2435,17 @@ mod tests {
                 },
                 false,
                 vec![get("GET /metrics", 200)],
+            ),
+            (
+                |_, other| {
+                    vec![
+                        "--host=localhost".into(),
+                        format!("--http_broadcast_port={other}"),
+                        format!("--api_port={other}"),
+                    ]
+                },
+                false,
+                vec![get("GET /api/publish", 422), get("GET /_broadcast", 422)],
             ),
             (
                 |_, other| vec![format!("--http_broadcast_port={other}"), format!("--api_port={other}")],

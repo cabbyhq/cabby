@@ -27,7 +27,7 @@ pub struct ApiError {
 }
 
 /// API server settings (upstream `api.Config`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Config {
     /// Host to bind (only used when the port differs from the main server).
     pub host: String,
@@ -45,6 +45,11 @@ pub struct Config {
     /// Maximum request body size in bytes (0: unlimited).
     pub max_body_size: i64,
 }
+
+cabby_core::redacted_debug!(Config,
+    show [host, port, path, add_cors_headers, cors_hosts, max_body_size],
+    hide [secret, secret_base]
+);
 
 /// Upstream `apiKeyPhrase`: the message signed with the application secret to
 /// derive the API token.
@@ -140,10 +145,12 @@ pub struct HttpResponse {
 }
 
 /// Bearer-token authentication for API requests (upstream `api.Authenticator`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Authenticator {
     secret: String,
 }
+
+cabby_core::redacted_debug!(Authenticator, show [], hide [secret]);
 
 impl Authenticator {
     /// Upstream `NewAuthenticator(secret)`.
@@ -151,7 +158,8 @@ impl Authenticator {
         Ok(Self { secret: secret.to_owned() })
     }
 
-    pub fn secret(&self) -> String {
+    #[cfg(test)]
+    pub(crate) fn secret(&self) -> String {
         self.secret.clone()
     }
 

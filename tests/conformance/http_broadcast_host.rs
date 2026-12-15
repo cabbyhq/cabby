@@ -86,11 +86,12 @@ fn deviation_d211_the_main_port_keeps_the_main_host() {
 }
 
 /// Pins D-211 on a port another endpoint has: without a secret, a broadcast
-/// endpoint on the port of the API, the Pusher API or the metrics endpoint
+/// endpoint on the port of a secured API, the Pusher API or the metrics endpoint
 /// shares that endpoint's server on `--host`, also with every interface
 /// (`--host=""`, D-197), and is not confined to `127.0.0.1`. It does not say
 /// that it accepts requests from this host only, which
-/// `--http_broadcast_host` could not change there.
+/// `--http_broadcast_host` could not change there. An API without a secret
+/// shares the loopback listener with the broadcast endpoint.
 /// regression-for: broadcast/http_test.go#TestHttpHandler
 #[test]
 fn deviation_d211_a_shared_port_keeps_the_host_of_its_server() {
@@ -100,10 +101,11 @@ fn deviation_d211_a_shared_port_keeps_the_host_of_its_server() {
     // runs: a loopback address cannot stand in for it, as the empty host is
     // what this case covers.
     for host in ["", "127.0.0.1"] {
-        for (endpoint, flags) in [
-            ("Handle API requests", "--api_port={port}"),
-            ("Handle Pusher API requests", pusher),
-            ("Serve metrics", "--metrics_port={port} --metrics_http=/metrics"),
+        for (endpoint, flags, expected_host) in [
+            ("Handle API requests", "--api_port={port}", "127.0.0.1"),
+            ("Handle API requests", "--api_port={port} --api_secret=s", host),
+            ("Handle Pusher API requests", pusher, host),
+            ("Serve metrics", "--metrics_port={port} --metrics_http=/metrics", host),
         ] {
             let options = SutOptions { host: "", separate_broadcast_port: false, ..SutOptions::default() };
             let host_flag = format!("--host={host}");
@@ -113,9 +115,9 @@ fn deviation_d211_a_shared_port_keeps_the_host_of_its_server() {
             })
             .unwrap_or_else(|e| panic!("{e:#}"));
             let out = started_output(&sut);
-            assert_announced(&out, "Accept broadcast requests", host, port);
+            assert_announced(&out, "Accept broadcast requests", expected_host, port);
             if endpoint != "Serve metrics" {
-                assert_announced(&out, endpoint, host, port);
+                assert_announced(&out, endpoint, expected_host, port);
             }
             assert!(!out.contains("accepts requests from this host only"), "{host:?} {endpoint}:\n{out}");
         }

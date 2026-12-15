@@ -155,7 +155,7 @@ impl SqliteConfig {
 }
 
 /// Upstream `config.Config`.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default)]
 pub struct Config {
     /// `node_id`: the application instance ID (generated at start unless set).
     pub id: String,
@@ -215,6 +215,18 @@ pub struct Config {
     /// configuration file.
     pub startup_notes: Vec<StartupNote>,
 }
+
+cabby_core::redacted_debug!(
+    Config,
+    show [
+        id, user_provided_id, skip_auth, public_mode, broadcast_adapters, pubsub_adapter, user_presets,
+        log, server, app, ws, rpc, broker, sqlite, redis_broker, postgres, redis,
+        legacy_redis_broadcast, redis_broadcast, nats_broadcast, http_broadcast, redis_pubsub,
+        nats_pubsub, nats, disconnector_disabled, disconnect_queue, metrics, jwt, embedded_nats, sse,
+        streams, pusher, ds, api, config_file_path, unknown_config_keys, startup_notes
+    ],
+    hide [secret, broadcast_key]
+);
 
 /// A start-up message recorded while parsing (see [`Config::startup_notes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +359,12 @@ impl Config {
         let prev_id = self.id.clone();
         let unknown = toml_config::decode(self, contents)
             .map_err(|e| ConfigError(format!("failed to parse TOML configuration, cause: {e}")))?;
+
+        // Implicit tables (including [apps.x]) leave the dotted path of
+        // the first declared child in the decoder's unknown keys.
+        if unknown.iter().any(|path| path.split('.').next().is_some_and(|key| key.eq_ignore_ascii_case("apps"))) {
+            return Err(ConfigError(r#"top-level key "apps" is reserved for future multi-app configuration"#.into()));
+        }
 
         if self.id != prev_id {
             self.user_provided_id = true;

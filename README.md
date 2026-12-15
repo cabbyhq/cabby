@@ -90,6 +90,8 @@ and [building from source](docs/development.md#build-from-source).
 - **Security and operations:** JWT, signed streams, presence, [Prometheus metrics](docs/metrics.md)
   with a [Grafana dashboard and alert rules](docs/monitoring/README.md)
 
+See [Stability at 1.0.0](docs/stability.md) for the interfaces covered by the 1.x compatibility commitment.
+
 Configuration: [`docs/configuration.md`](docs/configuration.md); check one, and the services it
 uses, with [`cabby doctor`](docs/doctor.md). Pusher clients:
 [`docs/pusher.md`](docs/pusher.md). Delivery order and presence:

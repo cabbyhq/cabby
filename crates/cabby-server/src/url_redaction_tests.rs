@@ -683,3 +683,49 @@ fn deviation_d210_postgres_and_rpc_cases_written_out() {
         assert!(!debug.contains("s3cret") && !debug.contains("Rt5v") && !debug.contains("Lw8k"), "{debug}");
     }
 }
+
+#[test]
+fn debug_hides_configured_secrets_and_url_credentials() {
+    use crate::redis::{ClientOptions, SentinelOptions};
+
+    const SECRET: &str = "Qx7mZp9Lw";
+    let mut cfg = crate::config::Config::new();
+    for field in [
+        &mut cfg.secret,
+        &mut cfg.broadcast_key,
+        &mut cfg.jwt.secret,
+        &mut cfg.streams.secret,
+        &mut cfg.streams.turbo_secret,
+        &mut cfg.streams.cable_ready_secret,
+        &mut cfg.pusher.secret,
+        &mut cfg.http_broadcast.secret,
+        &mut cfg.http_broadcast.secret_base,
+        &mut cfg.api.secret,
+        &mut cfg.api.secret_base,
+        &mut cfg.rpc.secret,
+        &mut cfg.rpc.secret_base,
+    ] {
+        *field = SECRET.into();
+    }
+    cfg.redis.url = format!("redis://:{SECRET}@redis:6379");
+    cfg.redis.sentinels = format!("redis://:{SECRET}@sentinel:26379");
+    cfg.nats.servers = format!("nats://:{SECRET}@nats:4222");
+    cfg.postgres.url = format!("postgres://user:{SECRET}@db/cabby");
+    cfg.rpc.host = format!("http://user:{SECRET}@host/rpc");
+
+    let auth = crate::api::Authenticator::new(SECRET).unwrap();
+    assert_eq!(auth.secret(), SECRET);
+    let verifier = crate::pusher::Verifier::new("app", SECRET);
+    let message = cabby_core::utils::MessageVerifier::new(SECRET);
+    let client = ClientOptions {
+        password: SECRET.into(),
+        sentinel: SentinelOptions { password: SECRET.into(), ..Default::default() },
+        ..Default::default()
+    };
+    for value in [&cfg as &dyn std::fmt::Debug, &auth, &verifier, &message, &client, &client.sentinel] {
+        let debug = format!("{value:?}");
+        assert!(debug.contains("***"));
+        assert!(!debug.contains(SECRET));
+        assert!(!debug.contains(&format!("{:?}", SECRET.as_bytes())));
+    }
+}

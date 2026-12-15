@@ -6,6 +6,9 @@ There are no histograms. A ready-made Grafana dashboard and Prometheus alert rul
 
 ## Names and outputs
 
+An `app` label may be added for multi-app deployments. Allow for this label when grouping
+Prometheus series in dashboards and alerts.
+
 | Output | Turned on by | A name looks like |
 |---|---|---|
 | Prometheus | `--metrics_http=/metrics` (`--metrics_port`, `--metrics_host` for a port or server of its own) | `anycable_go_clients_num` |

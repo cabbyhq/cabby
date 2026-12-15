@@ -342,6 +342,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
+ "toml",
  "tonic",
  "tower",
  "tungstenite",

@@ -12,6 +12,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- `--api_host` and `CABBY_API_HOST` select the dedicated API listener address.
+- [Stability at 1.0.0](docs/stability.md) describes compatibility for configuration, wire
+  protocols, Prometheus metric names and storage schemas.
 - `Node::weak_presenter` and `Node::weak_subscriber_handler` helpers for embedders wiring
   brokers and subscribers without keeping an `Arc<Node>` alive past shutdown.
 - SQLite, Postgres and session-cache upgrade and rollback tests covering schemas from `0.3.0`
@@ -25,8 +28,19 @@ Differences from the AnyCable Go server are listed by ID in
 - Releases now require the Rust unit, conformance and NATS broker tests to pass on
   both native Linux amd64 and arm64 runners.
 
+### Changed
+
+- A dedicated API port without a secret now listens on `127.0.0.1` by default. Set
+  `--api_host` to choose another address.
+- `--ws_max_pending_size` now overrides `CABBY_WS_MAX_PENDING_SIZE`, then
+  `ANYCABLE_WS_MAX_PENDING_SIZE`, then the TOML value under `[ws]`.
+- Configuration files using the reserved top-level key `apps` fail to load even without
+  `--strict-config`.
+
 ### Fixed
 
+- Rust debug output masks configuration secrets, signing keys and Redis credentials.
+  The API authenticator keeps its bearer token private. `--print-config` still includes secrets.
 - Shutting down an embedded `Node`, `Runner`, or `HttpServer` now releases internal
   references (session and Pusher executors, drained sessions, touch queue, rate-limited
   disconnect queue, pending revocation writes, and the port server registry) so dropping the

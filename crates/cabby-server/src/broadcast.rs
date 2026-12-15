@@ -18,7 +18,7 @@ use crate::nats::NatsConfig;
 use crate::redis::RedisConfig as RedisClientConfig;
 
 /// Upstream `broadcast.HTTPConfig`. `Default` is Go's zero value.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct HttpConfig {
     pub port: i64,
     /// Address to listen on (empty: [`HttpConfig::listen_host`] picks it).
@@ -35,6 +35,11 @@ pub struct HttpConfig {
     /// Bytes; 0 disables the limit.
     pub max_body_size: i64,
 }
+
+cabby_core::redacted_debug!(HttpConfig,
+    show [port, host, path, add_cors_headers, cors_hosts, max_body_size],
+    hide [secret, secret_base]
+);
 
 /// Where an endpoint without a secret listens unless told otherwise (D-211).
 pub const LOOPBACK_HOST: &str = "127.0.0.1";

@@ -11,6 +11,8 @@ mod doctor;
 mod drain;
 mod flags;
 #[cfg(test)]
+mod freeze_tests;
+#[cfg(test)]
 mod limits_tests;
 #[cfg(test)]
 mod metrics_docs_tests;
