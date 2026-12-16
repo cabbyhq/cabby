@@ -1039,6 +1039,28 @@ mod tests {
             }
         }
         assert_eq!(controller.barrier.capacity(), 8);
+
+        // HTTP 403 and 404 responses in dynamic mode also stay excluded from overload backoff.
+        for response in [
+            &b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..],
+        ] {
+            let addr = crate::http_client::dial_error_tests::serve_forever(response.to_vec()).await;
+            let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+            let http = Controller::new(
+                metrics,
+                Config { host: format!("http://{addr}"), concurrency: 8, dynamic_concurrency: true, ..Config::new() },
+            )
+            .unwrap();
+            http.start().unwrap();
+            for _ in 0..10 {
+                let res = http.authenticate(&Context::default(), "42", &SessionEnv::default()).await;
+                assert!(res.error.is_some());
+                tokio::time::advance(Duration::from_millis(150)).await;
+            }
+            assert_eq!(http.barrier.capacity(), 8);
+            http.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

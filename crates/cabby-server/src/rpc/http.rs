@@ -334,6 +334,8 @@ impl HttpService {
         match res.status {
             200 => {}
             401 => return Err(ClientError::status(Code::Unauthenticated, "http returned 401")),
+            403 if self.dynamic_concurrency => return Err(ClientError::status(Code::PermissionDenied, reason())),
+            404 if self.dynamic_concurrency => return Err(ClientError::status(Code::NotFound, reason())),
             429 if self.dynamic_concurrency => return Err(ClientError::status(Code::ResourceExhausted, reason())),
             400 | 422 => return Err(ClientError::status(Code::InvalidArgument, reason())),
             _ => return Err(ClientError::status(Code::Unknown, reason())),
