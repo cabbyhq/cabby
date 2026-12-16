@@ -82,6 +82,13 @@ API. The HPA owns the replica count when enabled. CPU alone may miss many idle c
 Size memory and CPU for your traffic. Keep `podDisruptionBudget.minAvailable` below the
 replica count (or HPA minimum) to allow voluntary evictions.
 
+## Startup
+
+The startup probe checks `/health` on port 8080 before readiness and liveness checks begin.
+It allows about 90 seconds for startup, including initial Postgres schema preparation.
+Under `startupProbe`, adjust `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds` and
+`failureThreshold`, or set `startupProbe.enabled=false` to disable the probe.
+
 ## Shutdown
 
 The kubelet waits for `shutdown.delay` (at least one second) before sending SIGTERM, giving

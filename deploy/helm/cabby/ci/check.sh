@@ -16,11 +16,12 @@ check() {
 check single
 check redis -f "$chart/ci/redis.yaml"
 check ingress -f "$chart/ci/ingress.yaml"
-check autoscaling --set broker=postgres,autoscaling.enabled=true
+check autoscaling --set broker=postgres,autoscaling.enabled=true,startupProbe.failureThreshold=40
+check no-startup-probe --set startupProbe.enabled=false
 check sqlite --set broker=sqlite,sqlite.existingClaim=cabby-data
 check subchart --set global.environment=test
 
-for invalid in replicaCount=2 broker=sqlite shutdown.drainWindow=20 metrics.serviceMonitor.enabled=true podDisruptionBudget.enabled=true image.tag=latest; do
+for invalid in replicaCount=2 broker=sqlite shutdown.drainWindow=20 startupProbe.periodSeconds=0 metrics.serviceMonitor.enabled=true podDisruptionBudget.enabled=true image.tag=latest; do
   if helm template invalid "$chart" --set "$invalid" >/dev/null 2>&1; then
     echo "Unexpectedly accepted $invalid" >&2
     exit 1

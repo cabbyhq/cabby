@@ -3,7 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "image", "existingSecret", "replicaCount", "broker", "sqlite", "shutdown", "resources",
+    "image", "existingSecret", "replicaCount", "broker", "sqlite", "startupProbe", "shutdown", "resources",
     "ingress", "metrics", "networkPolicy", "podDisruptionBudget", "autoscaling"
   ],
   "definitions": {
@@ -42,6 +42,18 @@
       "type": "object",
       "additionalProperties": false,
       "properties": { "existingClaim": { "type": "string" } }
+    },
+    "startupProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "initialDelaySeconds", "periodSeconds", "timeoutSeconds", "failureThreshold"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "initialDelaySeconds": { "$ref": "#/definitions/seconds" },
+        "periodSeconds": { "$ref": "#/definitions/positive" },
+        "timeoutSeconds": { "$ref": "#/definitions/positive" },
+        "failureThreshold": { "$ref": "#/definitions/positive" }
+      }
     },
     "shutdown": {
       "type": "object",

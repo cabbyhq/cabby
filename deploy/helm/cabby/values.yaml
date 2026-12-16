@@ -10,6 +10,14 @@ broker: memory # memory, sqlite, redis, postgres or nats
 sqlite:
   existingClaim: "" # Required for sqlite, mounted at /var/lib/cabby
 
+# Allow time for initial Postgres schema preparation before liveness checks.
+startupProbe:
+  enabled: true
+  initialDelaySeconds: 2
+  periodSeconds: 3
+  timeoutSeconds: 2
+  failureThreshold: 30
+
 # Seconds from SIGTERM. Kubernetes also waits before sending the signal.
 shutdown:
   delay: 5

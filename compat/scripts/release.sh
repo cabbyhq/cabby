@@ -28,7 +28,8 @@
 #      broadcasts on 8090 and not on 8080 with a secret, the SQLite broker on a named
 #      volume at /var/lib/cabby), then builds the multi-arch image (linux/amd64,
 #      linux/arm64) with the desktop-linux builder.
-# --publish first refuses unless the CHANGELOG section is dated, the tree is clean,
+# --publish first refuses unless the CHANGELOG section is dated, the Helm appVersion
+# matches the workspace version for a final release, the tree is clean,
 # HEAD is origin/main, CI passed there with both native Linux Rust jobs,
 # gh may push to cabbyhq/cabby-releases, and neither the
 # release v<version> nor the image <image>:<version> exists yet. Then it runs the
@@ -124,7 +125,25 @@ if [ "$mode" = promote ]; then
 fi
 
 [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || fail "run this on macOS on Apple silicon"
-command -v ruby >/dev/null || fail "Ruby is needed for the Homebrew formula"
+command -v ruby >/dev/null || fail "Ruby is needed for the Helm chart and Homebrew formula"
+
+step "version and changelog"
+meta="$(compat/scripts/release-meta.sh check "v$version")"
+echo "$meta"
+prerelease="$(sed -n 's/^prerelease=//p' <<<"$meta")"
+dated="$(sed -n 's/^dated=//p' <<<"$meta")"
+# Pre-releases may keep the chart on the previous stable image.
+if [ "$prerelease" = false ]; then
+  chart=deploy/helm/cabby/Chart.yaml
+  app_version="$(ruby -ryaml -e 'print YAML.safe_load(File.read(ARGV[0])).fetch("appVersion")' "$chart" 2>/dev/null)" ||
+    app_version="missing or unreadable"
+  if [ "$app_version" != "$version" ]; then
+    message="$chart appVersion ($app_version) must match the workspace version ($version) for a final release"
+    [ "$mode" = dry-run ] || fail "$message"
+    echo "warning: $message" >&2
+  fi
+fi
+
 command -v mise >/dev/null || fail "mise is needed for the pinned tools"
 docker info >/dev/null 2>&1 || fail "Docker isn't running"
 docker buildx inspect "$BUILDER" >/dev/null 2>&1 || fail "no buildx builder named $BUILDER (Docker Desktop)"
@@ -132,11 +151,6 @@ tar --version 2>/dev/null | grep -q bsdtar || fail "tar must be bsdtar (the macO
 DISTROLESS="$(sed -n 's/^FROM \(gcr\.io\/distroless\/[^ ]*@sha256:[0-9a-f]*\).*/\1/p' Dockerfile)"
 [ -n "$DISTROLESS" ] || fail "no pinned distroless base (FROM gcr.io/distroless/...@sha256:...) in the Dockerfile"
 
-step "version and changelog"
-meta="$(compat/scripts/release-meta.sh check "v$version")"
-echo "$meta"
-prerelease="$(sed -n 's/^prerelease=//p' <<<"$meta")"
-dated="$(sed -n 's/^dated=//p' <<<"$meta")"
 commit="$(git rev-parse HEAD)"
 tilde='~'
 deb_version="${version/-/$tilde}" # Debian sorts ~rc.1 before the final version.

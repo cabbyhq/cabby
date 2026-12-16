@@ -445,6 +445,7 @@ impl Runner {
     }
 
     fn build_node(&mut self, hosting: Hosting) -> Result<Arc<Node>, CliError> {
+        check_http_broadcast_port_conflict(&self.config)?;
         let mut held = HeldServers::default();
         let node = self.start_node(hosting, &mut held)?;
         held.release();
@@ -530,9 +531,8 @@ impl Runner {
             // Whether its step goes with the listeners' steps.
             let mut with_listeners = hosting == Hosting::Embedded;
             if self.config.broadcasts("http") {
-                self.log_startup_warnings(Stage::Broadcasters);
                 match http_broadcast_listener(&self.config, shared_metrics_port(&self.config)) {
-                    BroadcastListener::Shared { .. } => {
+                    BroadcastListener::Shared(_) => {
                         // The other endpoint's server, with its host, before
                         // the broadcast endpoint asks for the port.
                         server::for_port(&self.config.http_broadcast.port.to_string())
@@ -1098,8 +1098,6 @@ pub(crate) enum Stage {
     Presets,
     /// When the server starts, before its components.
     Start,
-    /// When the HTTP broadcast endpoint is set up.
-    Broadcasters,
     /// When the API is mounted.
     Api,
     /// Never: the component that has the record logs it when it starts
@@ -1169,11 +1167,6 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
     if c.ws.enable_compression {
         let attrs = vec![attr("context", "ws")];
         out.push(record(Stage::Component, Level::Warn, crate::ws::COMPRESSION_NOT_SUPPORTED.to_owned(), attrs));
-    }
-    if c.broadcasts("http")
-        && let BroadcastListener::Shared { ignored: Some(warning) } = http_broadcast_listener(c, shared_metrics_port(c))
-    {
-        out.push(record(Stage::Broadcasters, Level::Warn, warning, context()));
     }
     if c.broadcasts("http") {
         let (level, message) = c.http_broadcast.startup_record(&http_broadcast_url(c));
@@ -1249,11 +1242,6 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
             cli(&["--redis_url=rediss://redis:6379?skip_verify=true"]),
             none,
             "certificate is not verified; remove skip_verify from the Redis URL",
-        ),
-        (
-            cli(&["--metrics_port=8090", "--metrics_http=/metrics", "--http_broadcast_host=10.0.0.5"]),
-            none,
-            "--http_broadcast_host is ignored: port 8090 is shared with the metrics endpoint",
         ),
         (cli(&["--rpc_concurrency=0"]), none, "RPC concurrency must be positive"),
         (cli(&["--embed_nats", "--enats_addr=nats://0.0.0.0:4242"]), none, "takes clients without credentials"),
@@ -1481,7 +1469,7 @@ fn api_record(c: &Config) -> (Level, String) {
 fn http_broadcast_url(c: &Config) -> String {
     let b = &c.http_broadcast;
     let host = match http_broadcast_listener(c, shared_metrics_port(c)) {
-        BroadcastListener::Shared { .. } => c.server.host.clone(),
+        BroadcastListener::Shared(_) => c.server.host.clone(),
         BroadcastListener::Own(host) => host,
     };
     format!("{}{}", server::address(c.server.ssl.available(), &host, &b.port.to_string()), b.path)
@@ -1535,12 +1523,14 @@ fn shared_metrics_endpoint(metrics: &Metrics) -> Option<&crate::metrics::HttpEnd
     metrics.http_endpoint().filter(|e| e.dedicated_host.is_none())
 }
 
+fn metrics_endpoint(c: &Config) -> Option<crate::metrics::HttpEndpoint> {
+    crate::metrics::HttpEndpoint::for_config(&crate::metrics::Config::from(&c.metrics), &c.server.host)
+}
+
 /// The port of the Prometheus endpoint `c` serves on the server for its
 /// port ([`shared_metrics_endpoint`] of the metrics made from `c`).
 fn shared_metrics_port(c: &Config) -> Option<i64> {
-    crate::metrics::HttpEndpoint::for_config(&crate::metrics::Config::from(&c.metrics), &c.server.host)
-        .filter(|e| e.dedicated_host.is_none())
-        .map(|e| e.port)
+    metrics_endpoint(c).filter(|e| e.dedicated_host.is_none()).map(|e| e.port)
 }
 
 /// Whether the API server runs (upstream `startAPIServer`).
@@ -1594,8 +1584,7 @@ fn check_api_port_conflict(c: &Config) -> Result<(), CliError> {
             display(&c.server.host)
         )));
     }
-    if let Some(ep) =
-        crate::metrics::HttpEndpoint::for_config(&crate::metrics::Config::from(&c.metrics), &c.server.host)
+    if let Some(ep) = metrics_endpoint(c)
         && ep.port == port
         && let Some(mhost) = ep.dedicated_host.as_deref()
         && mhost != host
@@ -1613,7 +1602,7 @@ fn check_api_port_conflict(c: &Config) -> Result<(), CliError> {
     {
         return Err(CliError(format!(
             "API server on {host}:{port} cannot share port {port} with the HTTP broadcast endpoint on {}:{port}: \
-             set --api_secret, --api_host, or use a different port",
+             set --http_broadcast_host={host} or use a different --http_broadcast_port",
             display(&bhost)
         )));
     }
@@ -1623,10 +1612,8 @@ fn check_api_port_conflict(c: &Config) -> Result<(), CliError> {
 /// Where the HTTP broadcast endpoint listens (D-211).
 #[derive(Debug, PartialEq, Eq)]
 enum BroadcastListener {
-    /// On the server of another endpoint configured on its port, on `--host`
-    /// (empty: every interface, D-197); `ignored`: the warning for an
-    /// `--http_broadcast_host` that differs.
-    Shared { ignored: Option<String> },
+    /// On the named endpoint's server, bound to --host.
+    Shared(&'static str),
     /// On a server of its own, on this host.
     Own(String),
 }
@@ -1700,20 +1687,47 @@ fn port_servers(c: &Config, metrics_port: Option<i64>) -> [(bool, i64, &'static 
 /// `metrics_port`: the port of a metrics endpoint on the server for its port.
 fn http_broadcast_listener(c: &Config, metrics_port: Option<i64>) -> BroadcastListener {
     let b = &c.http_broadcast;
-    let shared = port_servers(c, metrics_port).into_iter().find(|&(on, port, _)| on && port == b.port);
-    match shared {
-        Some((_, port, endpoint)) => {
-            let ignored = (!b.host.is_empty() && b.host != c.server.host).then(|| {
-                let host = if c.server.host.is_empty() { "all interfaces" } else { &c.server.host };
-                format!(
-                    "--http_broadcast_host is ignored: port {port} is shared with {endpoint}, so the HTTP broadcast \
-endpoint listens on --host ({host})"
-                )
-            });
-            BroadcastListener::Shared { ignored }
-        }
+    match port_servers(c, metrics_port).into_iter().find(|&(on, port, _)| on && port == b.port) {
+        Some((_, _, endpoint)) => BroadcastListener::Shared(endpoint),
         None => BroadcastListener::Own(b.listen_host(&c.server.host).to_owned()),
     }
+}
+
+/// The port registry keeps the first listener's host. Check it before
+/// mounting the broadcast route, even when the node is embedded.
+fn check_http_broadcast_port_conflict(c: &Config) -> Result<(), CliError> {
+    if !c.broadcasts("http") {
+        return Ok(());
+    }
+    let b = &c.http_broadcast;
+    let port = b.port;
+    let host = b.listen_host(&c.server.host);
+    let metrics = metrics_endpoint(c);
+    if let Some(ep) = &metrics
+        && ep.port == port
+        && let Some(mhost) = &ep.dedicated_host
+        && mhost != host
+    {
+        return Err(CliError(format!(
+            "HTTP broadcast endpoint on {host}:{port} cannot share port {port} with the dedicated metrics endpoint \
+             on {mhost}:{port}: use a different --http_broadcast_port or --metrics_port"
+        )));
+    }
+    let metrics_port = metrics.filter(|ep| ep.dedicated_host.is_none()).map(|ep| ep.port);
+    let BroadcastListener::Shared(endpoint) = http_broadcast_listener(c, metrics_port) else {
+        return Ok(());
+    };
+    let shared = &c.server.host;
+    let default_loopback = b.host.is_empty() && !b.is_secured();
+    if host == shared || (default_loopback && crate::enats::is_loopback_host(shared)) {
+        return Ok(());
+    }
+    let address = if shared.is_empty() { "all interfaces" } else { shared };
+    let secure = if default_loopback && !c.public_mode { "set --broadcast_key or --secret, " } else { "" };
+    Err(CliError(format!(
+        "HTTP broadcast endpoint on {host}:{port} cannot share port {port} with {endpoint} on {address}:{port}: \
+         {secure}set --http_broadcast_host to match --host or use a different --http_broadcast_port"
+    )))
 }
 
 /// The startup warning about who may connect, with whether it carries
@@ -1861,6 +1875,7 @@ fn unsupported(kind: &str, adapter: &str) -> CliError {
 pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(), CliError> {
     check_pusher_secret(c)?;
     check_api_port_conflict(c)?;
+    check_http_broadcast_port_conflict(c)?;
     drain::validate(c.app.shutdown_delay, c.app.shutdown_drain_window, c.app.shutdown_timeout)?;
     if c.server.ssl.available() {
         server::check_tls(&c.server.ssl).map_err(|e| decorate(e, &ws_server_failed(c)))?;
@@ -2034,68 +2049,96 @@ mod tests {
         }
     }
 
-    /// Pins D-211: the HTTP broadcast endpoint listens on 127.0.0.1 without a
-    /// secret and on `--host` with one, or on `--http_broadcast_host`; on a
-    /// port another endpoint is configured on it takes `--host`, and an
-    /// `--http_broadcast_host` that differs is ignored with a warning.
     #[test]
     fn deviation_d211_where_the_http_broadcast_endpoint_listens() {
-        let listener_with = |args: &[&str], api_host: &str| {
+        let listener = |args: &[&str]| {
             let args = [&["cabby", "--host=0.0.0.0", "--port=8080"][..], args].concat();
-            let mut c = cli_config(&args);
-            c.api.host = api_host.to_owned();
-            let config = crate::metrics::Config::from(&c.metrics);
-            let metrics = Metrics::from_config_with_server_host(&config, &c.server.host).expect("metrics");
-            http_broadcast_listener(&c, shared_metrics_endpoint(&metrics).map(|e| e.port))
+            let c = cli_config(&args);
+            check_before_start(&c, BuiltAdapters::ALL).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            http_broadcast_listener(&c, shared_metrics_port(&c))
         };
-        let listener = |args: &[&str]| listener_with(args, "");
         let own = |host: &str| BroadcastListener::Own(host.to_owned());
-        let shared = || BroadcastListener::Shared { ignored: None };
         assert_eq!(own("127.0.0.1"), listener(&[]));
-        assert_eq!(shared(), listener(&["--secret=s"]));
         assert_eq!(own("0.0.0.0"), listener(&["--broadcast_key=k", "--http_broadcast_port=8091"]));
         for secret in [&[][..], &["--broadcast_key=k", "--http_broadcast_port=8091"][..]] {
             let args = [&["--http_broadcast_host=10.0.0.5"][..], secret].concat();
             assert_eq!(own("10.0.0.5"), listener(&args));
         }
+        assert_eq!(own("127.0.0.1"), listener(&["--api_port=8090"]));
+        assert_eq!(own("127.0.0.1"), listener(&["--metrics_port=8090"]));
+        assert_eq!(
+            own("127.0.0.1"),
+            listener(&["--metrics_port=8090", "--metrics_http=/metrics", "--metrics_host=127.0.0.1"])
+        );
+        assert_eq!(own("127.0.0.1"), listener(&["--pusher_api_port=8090"]));
+        assert_eq!(BroadcastListener::Shared("the main server"), listener(&["--secret=s"]));
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "::1"] {
+            assert_eq!(
+                BroadcastListener::Shared("the main server"),
+                listener(&[&format!("--host={host}"), "--http_broadcast_port=8080"])
+            );
+        }
+    }
 
-        let pusher = ["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s", "--pusher_api_port=8090"];
-        let metrics = ["--metrics_port=8090", "--metrics_http=/metrics"];
-        let ignored = ["--http_broadcast_host=127.0.0.1"];
-        for (args, endpoint) in [
-            (&["--secret=s", "--http_broadcast_host=127.0.0.1"][..], "the main server"),
-            (&["--http_broadcast_port=8080", "--http_broadcast_host=127.0.0.1"][..], "the main server"),
-            (&["--api_port=8090", "--api_secret=s", "--http_broadcast_host=127.0.0.1"][..], "the API"),
-            (&[&pusher[..], &ignored].concat()[..], "the Pusher API"),
-            (&[&metrics[..], &ignored].concat()[..], "the metrics endpoint"),
+    #[test]
+    fn broadcast_requires_compatible_hosts_on_a_shared_port() {
+        let base = ["cabby", "--host=0.0.0.0", "--port=8080", "--http_broadcast_port=8090"];
+        for (flags, endpoint) in [
+            (&["--port=8090"][..], "the main server"),
+            (&["--api_port=8090", "--api_secret=s"], "the API"),
+            (
+                &["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s", "--pusher_api_port=8090"],
+                "the Pusher API",
+            ),
+            (&["--metrics_port=8090", "--metrics_http=/metrics"], "the metrics endpoint"),
         ] {
-            let BroadcastListener::Shared { ignored: Some(warning) } = listener(args) else {
-                panic!("shared, with a warning, for {args:?}")
-            };
-            assert!(warning.starts_with("--http_broadcast_host is ignored: port "), "{warning}");
-            assert!(warning.contains(&format!("is shared with {endpoint}, ")), "{warning}");
-            assert!(warning.ends_with(" listens on --host (0.0.0.0)"), "{warning}");
+            let config = |extra: &[&str]| cli_config(&[&base[..], flags, extra].concat());
+            for extra in [
+                &[][..],
+                &["--http_broadcast_host=127.0.0.1"],
+                &["--secret=s", "--http_broadcast_host=10.0.0.5"],
+                &["--host=localhost", "--http_broadcast_host=127.0.0.1"],
+            ] {
+                let err = check_before_start(&config(extra), BuiltAdapters::ALL).unwrap_err();
+                assert!(err.0.contains(&format!("cannot share port 8090 with {endpoint}")), "{err}");
+                assert!(err.0.contains("--http_broadcast_host") && err.0.contains("--http_broadcast_port"), "{err}");
+                assert_eq!(err.0.contains("--broadcast_key"), extra.is_empty(), "{err}");
+            }
+            for extra in [
+                &["--broadcast_key=k"][..],
+                &["--secret=s"],
+                &["--http_broadcast_host=0.0.0.0"],
+                &["--host=127.0.0.1"],
+                &["--host=localhost"],
+            ] {
+                let c = config(extra);
+                check_before_start(&c, BuiltAdapters::ALL).unwrap_or_else(|e| panic!("{flags:?} {extra:?}: {e}"));
+                assert_eq!(BroadcastListener::Shared(endpoint), http_broadcast_listener(&c, shared_metrics_port(&c)));
+            }
+            for extra in [&["--broadcast_adapter=redisx"][..], &["--http_broadcast_port=8091"]] {
+                check_before_start(&config(extra), BuiltAdapters::ALL).unwrap();
+            }
         }
-        let BroadcastListener::Shared { ignored: Some(warning) } =
-            listener(&["--host=", "--secret=s", "--http_broadcast_host=127.0.0.1"])
-        else {
-            panic!("shared, with a warning, for an empty --host")
-        };
-        assert!(warning.ends_with(" listens on --host (all interfaces)"), "{warning}");
-        for args in
-            [&["--api_port=8090", "--api_secret=s"][..], &pusher[..], &metrics[..], &["--http_broadcast_port=8080"][..]]
-        {
-            assert_eq!(shared(), listener(args), "{args:?}");
-        }
-        assert_eq!(shared(), listener(&["--secret=s", "--http_broadcast_host=0.0.0.0"]));
+    }
 
-        // An API or metrics endpoint on a host of its own runs its own server:
-        // the port is not shared, and without a secret the endpoint stays on
-        // the loopback address.
-        assert_eq!(own("127.0.0.1"), listener_with(&["--api_port=8090"], "127.0.0.1"));
-        assert_eq!(shared(), listener_with(&["--api_port=8090"], "0.0.0.0"));
-        let dedicated = [&metrics[..], &["--metrics_host=127.0.0.1"]].concat();
-        assert_eq!(own("127.0.0.1"), listener(&dedicated));
+    #[test]
+    fn broadcast_rejects_other_non_loopback_hosts() {
+        let c = cli_config(&[
+            "cabby",
+            "--host=localhost",
+            "--metrics_port=8090",
+            "--metrics_http=/metrics",
+            "--metrics_host=0.0.0.0",
+        ]);
+        let err = check_before_start(&c, BuiltAdapters::ALL).unwrap_err();
+        assert!(err.0.contains("dedicated metrics endpoint on 0.0.0.0:8090"), "{err}");
+
+        for host in ["", "::", "10.0.0.5", "example.org"] {
+            let c = cli_config(&["cabby", &format!("--host={host}"), "--port=8090"]);
+            let err = check_before_start(&c, BuiltAdapters::ALL).unwrap_err();
+            let address = if host.is_empty() { "all interfaces" } else { host };
+            assert!(err.0.contains(&format!("the main server on {address}:8090")), "{err}");
+        }
     }
 
     /// Pins D-066: Pusher without a secret stops the server at startup, before

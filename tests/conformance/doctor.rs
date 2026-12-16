@@ -289,7 +289,7 @@ fn a_service_that_never_answers_fails_at_its_limit() {
 type TwoListeners = fn([u16; 2]) -> Vec<String>;
 
 /// regression-for: cli/cli_test.go#TestCliConfig
-/// note: For configurations with many startup warnings (an HTTP broadcast endpoint and an API without authorization, a non-positive RPC concurrency, WebSocket compression, with Pusher enabled too, Redis settings with HTTP-only broadcasts, the public mode, an --http_broadcast_host ignored on a port shared with the metrics endpoint, Turbo Streams with the application secret, an allowed_origins entry that never matches), the warn lines the server logs until it listens are the warn lines doctor prints for the same flags, one for one.
+/// note: For configurations with many startup warnings (an HTTP broadcast endpoint and an API without authorization, a non-positive RPC concurrency, WebSocket compression, with Pusher enabled too, Redis settings with HTTP-only broadcasts, the public mode, HTTP broadcasts sharing the metrics port, Turbo Streams with the application secret, an allowed_origins entry that never matches), the warn lines the server logs until it listens are the warn lines doctor prints for the same flags, one for one.
 /// note: not_observable on Go: AnyCable has no doctor command.
 #[test]
 fn doctor_prints_the_warnings_the_server_logs() {
@@ -329,7 +329,6 @@ fn doctor_prints_the_warnings_the_server_logs() {
             vec![
                 "--rpc_impl=none",
                 "--broadcast_adapter=http",
-                "--http_broadcast_host=10.0.0.5",
                 "--secret=s3cr3t",
                 "--turbo_streams",
                 "--allowed_origins=FTP://files.example.com",

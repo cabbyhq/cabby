@@ -88,6 +88,13 @@ spec:
             preStop:
               sleep:
                 seconds: {{ $preStop }}
+          {{- if .Values.startupProbe.enabled }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            {{- omit .Values.startupProbe "enabled" | toYaml | nindent 12 }}
+          {{- end }}
           readinessProbe:
             httpGet:
               path: /health

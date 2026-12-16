@@ -8,6 +8,17 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- Startup and `cabby doctor` reject conflicting HTTP broadcast listener hosts, preventing
+  accidental exposure of unsecured broadcasts on shared ports.
+- The Helm chart allows about 90 seconds for startup by default, including Postgres
+  schema preparation. Configure or disable the probe under `startupProbe`.
+- Final releases require the Helm chart's `appVersion` to match the workspace version.
+  Dry runs warn on a mismatch.
+
 ## [0.9.0] - 2026-12-15
 
 Cabby 0.9.0 is the pre-1.0 freeze candidate. It pins external configuration, wire, metric and

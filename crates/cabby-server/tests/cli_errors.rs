@@ -129,3 +129,67 @@ fn deviation_d222_settings_the_server_refuses_stop_it_before_the_start_up_lines(
         assert!(out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 }
+
+fn broadcast_config(doctor: bool, args: &[&str]) -> (Option<i32>, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+    if doctor {
+        cmd.arg("doctor");
+    } else {
+        // A later check prevents a regression from starting a public server.
+        cmd.arg("--disconnect_rate=0");
+    }
+    let out = cmd
+        .env_clear()
+        .args([
+            "--ignore-config-path",
+            "--rpc_impl=none",
+            "--pubsub=none",
+            "--broadcast_adapter=http",
+            "--host=0.0.0.0",
+        ])
+        .args(args)
+        .output()
+        .expect("running cabby");
+    assert!(out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn server_and_doctor_refuse_conflicting_broadcast_hosts() {
+    for (args, endpoint) in [
+        (&["--metrics_http=/metrics", "--metrics_port=8090"][..], "the metrics endpoint"),
+        (&["--api_port=8090", "--api_secret=s"], "the API"),
+        (&["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s", "--pusher_api_port=8090"], "the Pusher API"),
+        (&["--port=8090"], "the main server"),
+        (&["--port=8090", "--secret=s", "--http_broadcast_host=127.0.0.1"], "the main server"),
+    ] {
+        for doctor in [false, true] {
+            let (code, out) = broadcast_config(doctor, args);
+            assert_eq!(code, Some(1), "{args:?}: {out}");
+            let prefix = if doctor { "fail  config: flags and environment: " } else { "" };
+            assert!(out.starts_with(&format!(
+                "{prefix}HTTP broadcast endpoint on 127.0.0.1:8090 cannot share port 8090 with {endpoint} on 0.0.0.0:8090"
+            )), "{args:?}: {out}");
+            assert!(out.contains("--http_broadcast_host") && out.contains("--http_broadcast_port"), "{out}");
+            if !doctor {
+                assert_eq!(out.lines().count(), 1, "{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn doctor_accepts_compatible_broadcast_hosts() {
+    for args in [
+        &["--secret=s"][..],
+        &["--host=localhost", "--http_broadcast_port=8080"],
+        &["--host=127.0.0.1", "--port=8090"],
+        &["--metrics_http=/metrics", "--metrics_port=8090", "--http_broadcast_host=0.0.0.0"],
+        &["--metrics_http=/metrics", "--metrics_port=8090", "--http_broadcast_port=8091"],
+        &["--api_port=8090"],
+    ] {
+        let (code, out) = broadcast_config(true, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        assert!(out.starts_with("ok    config:"), "{out}");
+    }
+}

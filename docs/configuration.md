@@ -217,18 +217,22 @@ another endpoint listening on a different host (such as `--metrics_port`, `--pus
 or a secured `--http_broadcast_port` on `--host=0.0.0.0`), Cabby refuses to start until you
 set `--api_secret`, `--api_host`, or use a different port.
 
-The HTTP broadcast endpoint listens on `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host`
-under `[http_broadcast]`). Empty, the default, it listens on `--host` when a secret is set and on
-`127.0.0.1` only when none is, so without a secret only processes on the same host can broadcast
-(deviation D-211). `127.0.0.1` is IPv4 only: use `127.0.0.1` in the broadcast URL your application
-posts to, rather than a `localhost` that may resolve to `::1`, or set `--http_broadcast_host=::1`.
-On a port another endpoint is configured on (the main port, the default with a secret,
-`--pusher_api_port`, `--metrics_port` without `--metrics_host`, or `--api_port` when the API
-listens on `--host`) the endpoint shares that endpoint's server and listens on `--host`; an
-`--http_broadcast_host` that differs is then ignored, with a warning. To take broadcasts without a
-secret from other hosts, as from another container, set `--http_broadcast_host=0.0.0.0` and make
-sure only your application can reach the port. The host is picked at startup, after presets, so
-`--print-config` writes `host` only when it is set.
+Set `--http_broadcast_host` (`CABBY_HTTP_BROADCAST_HOST`, `host` under `[http_broadcast]`) to
+choose the HTTP broadcast address. By default, a secured endpoint listens on `--host` and
+shares the main port. Without a secret, it defaults to `127.0.0.1:8090` (deviation D-211).
+For this IPv4 address, use `127.0.0.1` in the URL your application posts to. If your
+application uses IPv6 loopback, set `--http_broadcast_host=::1`.
+
+When HTTP broadcasts share a listener with the main server, API, Pusher API or metrics
+endpoint, an explicit `--http_broadcast_host` must match that listener's host. Without a
+secret or an explicit host, broadcasts can share only a loopback listener, including
+`localhost`. Startup and `cabby doctor` reject a conflict before any listener starts.
+
+For example, with `--host=0.0.0.0 --metrics_http=/metrics --metrics_port=8090`, choose
+a separate `--http_broadcast_port` or secure broadcasts with `--broadcast_key` or `--secret`.
+To accept unsecured broadcasts on that listener, explicitly set
+`--http_broadcast_host=0.0.0.0` and restrict access to your application. Cabby selects the
+host after applying presets, so `--print-config` writes `host` only when it is set.
 
 ## Allowed origins
 
