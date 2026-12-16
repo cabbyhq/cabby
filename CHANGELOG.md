@@ -16,6 +16,9 @@ Differences from the AnyCable Go server are listed by ID in
   `--rpc_dynamic_concurrency` to adjust the call limit as load, latency and error rates
   change. Set the range with `--rpc_min_concurrency` and `--rpc_max_concurrency` and monitor
   the current limit with `rpc_capacity_num`. The default limit stays fixed at 28.
+- Action Cable WebSocket clients can negotiate [MessagePack or Protobuf](docs/configuration.md#action-cable-websocket-formats)
+  in both the base and extended protocols. The extended formats support signed session
+  restore and stream history. JSON retains first preference.
 
 ## [0.9.0] - 2026-12-16
 

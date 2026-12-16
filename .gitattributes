@@ -11,3 +11,7 @@ compat/reference-adapters/bridge/go.sum merge=union
 crates/cabby-mruby-sys/mruby/** linguist-vendored
 crates/cabby-mruby-sys/mruby-env/** linguist-vendored
 crates/cabby-mruby-sys/generated/** linguist-generated
+
+# Preserve binary protocol seeds byte for byte, including CRLF inside fields.
+fuzz/corpus/fuzz_msgpack_decode/* binary
+fuzz/corpus/fuzz_protobuf_decode/* binary

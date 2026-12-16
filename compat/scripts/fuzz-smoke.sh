@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-all_targets=(fuzz_gourl fuzz_gojson_deep fuzz_gorilla_frames fuzz_jwt fuzz_message_verifier fuzz_pusher fuzz_sse_ds)
+all_targets=(fuzz_gourl fuzz_gojson_deep fuzz_gorilla_frames fuzz_jwt fuzz_message_verifier fuzz_msgpack_decode fuzz_protobuf_decode fuzz_pusher fuzz_sse_ds)
 
 # The longest input each target reads (TARGETS in crates/cabby-fuzz-harness).
 max_len() {
@@ -21,6 +21,7 @@ max_len() {
     fuzz_gorilla_frames) echo 131072 ;;
     fuzz_jwt) echo 140000 ;;
     fuzz_message_verifier) echo 65536 ;;
+    fuzz_msgpack_decode|fuzz_protobuf_decode) echo 65536 ;;
     fuzz_pusher) echo 131072 ;;
     fuzz_sse_ds) echo 65536 ;;
     *) return 1 ;;

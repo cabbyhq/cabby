@@ -18,6 +18,8 @@ This directory is a Cargo workspace of its own, excluded from the main one:
 | `fuzz_gorilla_frames` | 131072 | WebSocket client frames after the handshake, read whole, one byte at a time and in chunks |
 | `fuzz_jwt` | 140000 | HMAC JWT verification and the JWT identifier |
 | `fuzz_message_verifier` | 65536 | The Rails-compatible signed message verifier |
+| `fuzz_msgpack_decode` | 65536 | MessagePack command maps and value round trips |
+| `fuzz_protobuf_decode` | 65536 | Action Cable Protobuf commands and both reply layouts with embedded MessagePack |
 | `fuzz_pusher` | 131072 | Pusher protocol messages, presence data, signatures and the REST API |
 | `fuzz_sse_ds` | 65536 | SSE subscribe requests and output, and Durable Streams parameters, offsets, cursors and frames |
 

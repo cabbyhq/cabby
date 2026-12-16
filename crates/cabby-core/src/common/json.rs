@@ -398,6 +398,15 @@ pub(super) fn decode_message(raw: &[u8]) -> Result<Message, DecodeError> {
     Ok(msg)
 }
 
+impl Message {
+    /// Apply the same field and number rules to a decoded binary command.
+    pub(crate) fn from_value(value: Value) -> Result<Self, DecodeError> {
+        let mut msg = Self::default();
+        InPlace(&mut msg).deserialize(value).map_err(decode_error)?;
+        Ok(msg)
+    }
+}
+
 // --- Decoding: replies (transmissions) ----------------------------------------------------
 
 impl GoStruct for Reply {

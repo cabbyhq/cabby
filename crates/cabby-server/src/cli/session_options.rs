@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use cabby_core::encoders::{Encoder, MsgpackEncoder, ProtobufEncoder, ProtobufExtEncoder};
 use cabby_core::logger::{Attr, Level, LogValue};
 
 use crate::config::Config;
@@ -22,14 +23,29 @@ pub const ACTION_CABLE_V1_JSON: &str = "actioncable-v1-json";
 /// Upstream `common.ActionCableV1ExtJSON`.
 pub const ACTION_CABLE_V1_EXT_JSON: &str = "actioncable-v1-ext-json";
 
-/// Upstream `common.ActionCableProtocols()`.
+pub const ACTION_CABLE_V1_MSGPACK: &str = "actioncable-v1-msgpack";
+pub const ACTION_CABLE_V1_EXT_MSGPACK: &str = "actioncable-v1-ext-msgpack";
+pub const ACTION_CABLE_V1_PROTOBUF: &str = "actioncable-v1-protobuf";
+pub const ACTION_CABLE_V1_EXT_PROTOBUF: &str = "actioncable-v1-ext-protobuf";
+
+/// WebSocket subprotocols in server preference order.
 pub fn action_cable_protocols() -> Vec<String> {
-    vec![ACTION_CABLE_V1_JSON.to_owned(), ACTION_CABLE_V1_EXT_JSON.to_owned()]
+    [
+        ACTION_CABLE_V1_JSON,
+        ACTION_CABLE_V1_EXT_JSON,
+        ACTION_CABLE_V1_MSGPACK,
+        ACTION_CABLE_V1_EXT_MSGPACK,
+        ACTION_CABLE_V1_PROTOBUF,
+        ACTION_CABLE_V1_EXT_PROTOBUF,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Upstream `common.IsExtendedActionCableProtocol`.
 pub fn is_extended_action_cable_protocol(protocol: &str) -> bool {
-    protocol == ACTION_CABLE_V1_EXT_JSON
+    matches!(protocol, ACTION_CABLE_V1_EXT_JSON | ACTION_CABLE_V1_EXT_MSGPACK | ACTION_CABLE_V1_EXT_PROTOBUF)
 }
 
 /// Seconds as a duration; 0 or less is none.
@@ -62,6 +78,15 @@ impl SessionSettings {
     /// Upstream `sessionOptionsFromProtocol`.
     fn protocol_options(&self, protocol: &str) -> Vec<SessionOption> {
         let mut opts = Vec::new();
+        let encoder: Option<Arc<dyn Encoder + Send + Sync>> = match protocol {
+            ACTION_CABLE_V1_MSGPACK | ACTION_CABLE_V1_EXT_MSGPACK => Some(Arc::new(MsgpackEncoder)),
+            ACTION_CABLE_V1_PROTOBUF => Some(Arc::new(ProtobufEncoder)),
+            ACTION_CABLE_V1_EXT_PROTOBUF => Some(Arc::new(ProtobufExtEncoder)),
+            _ => None,
+        };
+        if let Some(encoder) = encoder {
+            opts.push(SessionOption::Encoder(encoder));
+        }
         if is_extended_action_cable_protocol(protocol) {
             // Session cache and presence keepalive intervals, slightly less than
             // the corresponding TTLs.
@@ -167,6 +192,9 @@ pub(super) fn default_websocket_handler(node: Arc<Node>, c: &Config) -> ws::Webs
     });
     ws::websocket_handler(action_cable_protocols(), Some(Arc::new(headers_extractor(c))), &c.ws, metrics, handler)
 }
+
+#[cfg(test)]
+mod binary_tests;
 
 #[cfg(test)]
 mod tests {

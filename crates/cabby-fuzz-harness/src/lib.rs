@@ -11,6 +11,10 @@
 //! modes read the mode from the first byte (an ASCII digit selects its
 //! value). `fuzz/README.md` describes each target's input.
 
+use cabby_core::encoders::{
+    Encoder, MsgpackEncoder, ProtobufEncoder, ProtobufExtEncoder, decode_protobuf_reply, msgpack,
+};
+
 mod gojson_deep;
 mod gorilla_frames;
 mod gourl;
@@ -62,6 +66,26 @@ pub fn run_sse_ds(data: &[u8]) {
     sse_ds::run(data);
 }
 
+/// A raw MessagePack value and the command envelope built from it.
+pub fn run_msgpack_decode(data: &[u8]) {
+    if let Ok(value) = msgpack::decode(data) {
+        let canonical = msgpack::encode(&value).expect("decoded value fits MessagePack");
+        assert_eq!(msgpack::decode(&canonical).unwrap(), value);
+        let _ = MsgpackEncoder.decode(data);
+    } else {
+        assert!(MsgpackEncoder.decode(data).is_err());
+    }
+}
+
+/// A raw Protobuf command, also read as both reply layouts to exercise
+/// embedded MessagePack bodies that only the receiving client reads.
+pub fn run_protobuf_decode(data: &[u8]) {
+    assert_eq!(ProtobufEncoder.decode(data), ProtobufExtEncoder.decode(data));
+    for extended in [false, true] {
+        let _ = decode_protobuf_reply(data, extended);
+    }
+}
+
 /// A target: its name (`fuzz/fuzz_targets/<name>.rs`, `fuzz/corpus/<name>/`),
 /// its `run_*` function and its `-max_len`.
 pub type Target = (&'static str, fn(&[u8]), usize);
@@ -73,6 +97,8 @@ pub const TARGETS: &[Target] = &[
     ("fuzz_gorilla_frames", run_gorilla_frames, 131_072),
     ("fuzz_jwt", run_jwt, 140_000),
     ("fuzz_message_verifier", run_message_verifier, 65536),
+    ("fuzz_msgpack_decode", run_msgpack_decode, 65536),
+    ("fuzz_protobuf_decode", run_protobuf_decode, 65536),
     ("fuzz_pusher", run_pusher, 131_072),
     ("fuzz_sse_ds", run_sse_ds, 65536),
 ];

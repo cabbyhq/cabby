@@ -332,6 +332,37 @@ WRN allowed_origins entry "https://app.example.com/path" never matches and is ig
 The other reasons are a scheme other than `http` or `https`, an empty host, whitespace inside the
 entry, and a host or port that no origin has. `cabby --print-config` prints the setting as written.
 
+## Action Cable WebSocket formats
+
+Select the format with `Sec-WebSocket-Protocol` when opening the socket. Cabby uses the
+first protocol in the table that the client offers, regardless of the order in the request.
+JSON remains the default. To request binary frames, offer the desired binary protocol on its own.
+
+| Protocol in server preference order | WebSocket frames | JavaScript encoder |
+|---|---|---|
+| `actioncable-v1-json` | Text | Default JSON |
+| `actioncable-v1-ext-json` | Text | Default JSON |
+| `actioncable-v1-msgpack` | Binary | `MsgpackEncoder` from `@anycable/msgpack-encoder` |
+| `actioncable-v1-ext-msgpack` | Binary | `MsgpackEncoder` from `@anycable/msgpack-encoder` |
+| `actioncable-v1-protobuf` | Binary | `ProtobufEncoder` from `@anycable/protobuf-encoder` |
+| `actioncable-v1-ext-protobuf` | Binary | `ProtobufEncoderV2` from `@anycable/protobuf-encoder` |
+
+MessagePack uses the same command and reply fields as JSON, with string map keys.
+Cabby accepts up to 128 nested containers and 262,144 decoded values per MessagePack
+input. Binary strings become arrays of byte values, with each byte counting toward the
+limit. Extension types and non-finite numbers are unsupported.
+
+Both Protobuf variants take `action_cable.Message` commands. The base protocol returns
+`action_cable.Message` and the extended protocol returns `action_cable.Reply`. The
+`message` bytes contain a MessagePack value, including the timestamp on a ping.
+Send an action's `data` as a JSON string. For presence commands, use JSON or MessagePack.
+The Protobuf schema has no presence fields or command codes.
+
+The `-ext-` protocols support [session restore](#session-restore) and stream positions
+with a broker that keeps history. After a restore, request missed messages with a
+`history` command for each restored subscription, using the last received stream
+epoch and offset.
+
 ## Session ids
 
 The server generates a session id of 21 ASCII letters and digits for each WebSocket, SSE or
@@ -361,7 +392,7 @@ off.
 
 ## Session restore
 
-With the extended protocol (`actioncable-v1-ext-json`) and a broker that keeps sessions, the
+With any [extended protocol](#action-cable-websocket-formats) and a broker that keeps sessions, the
 welcome carries a signed `sid` of the form `<session-id>--<restore-token>`. Keep the whole value
 private and send it back on reconnect. Prefer a restore header when possible, since proxies can
 log query strings. Application RPCs and socket exclusions use the bare session id; Cabby strips a

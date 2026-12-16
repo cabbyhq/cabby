@@ -87,3 +87,13 @@ fn fuzz_pusher() {
 fn fuzz_sse_ds() {
     replay_target("fuzz_sse_ds");
 }
+
+#[test]
+fn fuzz_msgpack_decode() {
+    replay_target("fuzz_msgpack_decode");
+}
+
+#[test]
+fn fuzz_protobuf_decode() {
+    replay_target("fuzz_protobuf_decode");
+}

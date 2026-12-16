@@ -3,6 +3,15 @@
 //! The frame types live here (upstream `ws.FrameType` / `ws.SentFrame`) so that
 //! encoders stay in `cabby-core`; `cabby_server::ws` re-exports them.
 
+pub mod msgpack;
+mod protobuf;
+
+pub use msgpack::MsgpackEncoder;
+#[cfg(any(feature = "test-support", feature = "fuzzing"))]
+#[doc(hidden)]
+pub use protobuf::decode_protobuf_reply;
+pub use protobuf::{ProtobufEncoder, ProtobufExtEncoder};
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,6 +48,11 @@ impl SentFrame {
     /// A text frame with the given payload.
     pub fn text(payload: impl Into<Bytes>) -> Self {
         SentFrame { frame_type: FrameType::Text, payload: payload.into(), ..SentFrame::default() }
+    }
+
+    /// A binary WebSocket frame.
+    pub fn binary(payload: impl Into<Bytes>) -> Self {
+        Self { frame_type: FrameType::Binary, payload: payload.into(), ..Self::default() }
     }
 
     /// A close frame with the given WebSocket status code and reason.

@@ -10,4 +10,4 @@ SSE query raw
 SSE query signed_stream
 SSE query stream
 SSE query turbo_signed_stream_name
-WebSocket (server preference) actioncable-v1-json actioncable-v1-ext-json
+WebSocket (server preference) actioncable-v1-json actioncable-v1-ext-json actioncable-v1-msgpack actioncable-v1-ext-msgpack actioncable-v1-protobuf actioncable-v1-ext-protobuf

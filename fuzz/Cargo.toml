@@ -74,3 +74,17 @@ path = "fuzz_targets/fuzz_sse_ds.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_msgpack_decode"
+path = "fuzz_targets/fuzz_msgpack_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_protobuf_decode"
+path = "fuzz_targets/fuzz_protobuf_decode.rs"
+test = false
+doc = false
+bench = false
