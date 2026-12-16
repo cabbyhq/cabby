@@ -915,7 +915,8 @@ mod tests {
         /// and `[streams]` `no_whisper` (D-231) settings (commented out), under
         /// Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
-        /// reconnect attempts (`-1`, D-151).
+        /// reconnect attempts (`-1`, D-151). The `[rpc]` section
+        /// includes the dynamic concurrency settings.
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
@@ -932,7 +933,8 @@ mod tests {
         /// `public_channel_prefix` and `[http_broadcast]` `host` (D-211)
         /// and `[streams]` `no_whisper` (D-231) settings (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
-        /// limit on NATS reconnect attempts (`-1`, D-151).
+        /// limit on NATS reconnect attempts (`-1`, D-151). The `[rpc]` section
+        /// includes the dynamic concurrency settings.
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();

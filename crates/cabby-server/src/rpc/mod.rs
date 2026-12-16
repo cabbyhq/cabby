@@ -1,7 +1,7 @@
 //! RPC controller (upstream package `rpc`): calls the application's AnyCable RPC
 //! service over gRPC or HTTP to authenticate connections and run channel commands.
 //!
-//! Every call takes a slot from a fair semaphore ([`FixedSizeBarrier`]), waiting
+//! Every call takes a slot from a fair [`Barrier`], waiting
 //! at most the wait timeout; it then runs within the command timeout, retrying
 //! `RESOURCE_EXHAUSTED` / `UNAVAILABLE` with exponential backoff, each attempt
 //! bounded by the request timeout. Deadlines and session cancellation are
@@ -29,7 +29,7 @@ pub mod grpc;
 pub mod http;
 mod inprocess;
 
-pub use barrier::{Barrier, FixedSizeBarrier};
+pub use barrier::{Barrier, DynamicBarrier, FixedSizeBarrier};
 pub use config::{Config, DEFAULT_RPC_CONCURRENCY, DEFAULT_RPC_HOST, DialFun, Dialed, Dialer};
 pub use inprocess::new_inprocess_service_dialer;
 pub use tonic::Code;
@@ -290,7 +290,7 @@ enum CallError {
 
 /// A taken barrier slot, released on drop (also when the session's call future
 /// is dropped mid-flight).
-struct Slot<'a>(&'a FixedSizeBarrier);
+struct Slot<'a>(&'a dyn Barrier);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
@@ -325,7 +325,7 @@ fn log(level: Level, msg: &str, attrs: &[Attr]) {
 pub struct Controller {
     config: Config,
     metrics: Arc<dyn Instrumenter>,
-    barrier: FixedSizeBarrier,
+    barrier: Arc<dyn Barrier>,
     dialed: OnceLock<Dialed>,
     /// Timeout of a single request (zero: none).
     request_timeout: Duration,
@@ -390,13 +390,16 @@ impl Controller {
         metrics.register_counter(RPC_WAIT_TIMEOUTS, "The total number of RPC calls that timed out waiting in a queue");
         metrics.register_gauge(RPC_PENDING, "The number of pending RPC calls");
 
-        let mut capacity = config.concurrency;
-        if capacity <= 0 {
-            capacity = DEFAULT_RPC_CONCURRENCY;
+        let capacity = config.effective_concurrency();
+        if config.concurrency <= 0 {
             // Upstream logs through the runner's logger here, without `context=rpc`.
             crate::metrics::log(Level::Warn, CONCURRENCY_REVERTED, &[]);
         }
-        let barrier = FixedSizeBarrier::new(capacity)?;
+        let barrier: Arc<dyn Barrier> = if config.dynamic_concurrency {
+            Arc::new(DynamicBarrier::new(capacity, config.min_concurrency, config.max_concurrency)?)
+        } else {
+            Arc::new(FixedSizeBarrier::new(capacity)?)
+        };
 
         if barrier.has_dynamic_capacity() {
             metrics.register_gauge(RPC_CAPACITY, "The max number of concurrent RPC calls allowed");
@@ -480,18 +483,22 @@ impl Controller {
         Ok(())
     }
 
-    /// Refreshes the connection gauge every 10s (needs a Tokio runtime; started
+    /// Refreshes the connection and capacity gauges every 10s (needs a Tokio runtime; started
     /// only when one is current).
     fn spawn_metrics_refresher(&self, helper: Arc<dyn ClientHelper>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let (metrics, stop) = (Arc::clone(&self.metrics), self.stop.clone());
+        let barrier = Arc::clone(&self.barrier);
         handle.spawn(async move {
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
                     () = tokio::time::sleep(REFRESH_METRICS_INTERVAL) => {
+                        if barrier.has_dynamic_capacity() {
+                            metrics.gauge_set(RPC_CAPACITY, barrier.capacity() as u64);
+                        }
                         if helper.supports_active_conns() {
                             metrics.gauge_set(GRPC_ACTIVE_CONNS, helper.active_conns() as u64);
                         }
@@ -540,14 +547,14 @@ impl Controller {
         let result = {
             let _pending = Pending::new(self.metrics.as_ref());
             if self.wait_timeout.is_zero() {
-                self.barrier.wait(ctx).await
+                self.barrier.acquire(ctx).await
             } else {
-                self.barrier.wait(&ctx.with_timeout(self.wait_timeout)).await
+                self.barrier.acquire(&ctx.with_timeout(self.wait_timeout)).await
             }
         };
 
         match result {
-            Ok(()) if ctx.err().is_none() => Ok(Some(Slot(&self.barrier))),
+            Ok(()) if ctx.err().is_none() => Ok(Some(Slot(self.barrier.as_ref()))),
             Ok(()) => {
                 // Both the slot and the session's end were ready.
                 self.barrier.release();
@@ -601,7 +608,14 @@ impl Controller {
             helper.ready().map_err(CallError::Failed)?;
 
             let request_ctx = self.request_context(ctx, sid);
-            let err = match request_ctx.bound(op(client.as_ref(), &request_ctx)).await {
+            let started = Instant::now();
+            let result = request_ctx.bound(op(client.as_ref(), &request_ctx)).await;
+            let elapsed = started.elapsed();
+            if matches!(&result, Err(ClientError::Status(s)) if s.code == Code::ResourceExhausted) {
+                self.barrier.exhausted();
+            }
+            self.barrier.observe(elapsed, result.is_ok());
+            let err = match result {
                 Ok(res) => return Ok(res),
                 Err(e) => e,
             };
@@ -641,7 +655,6 @@ impl Controller {
                     attempt = 0;
                     was_exhausted = true;
                 }
-                self.barrier.exhausted();
                 RETRY_EXHAUSTED_INTERVAL_MS
             } else {
                 if was_exhausted {
@@ -775,13 +788,13 @@ impl Controller {
     ) -> Result<(), RpcError> {
         let acquired = {
             let _pending = Pending::new(self.metrics.as_ref());
-            self.barrier.wait(ctx).await
+            self.barrier.acquire(ctx).await
         };
         if acquired.is_err() {
             self.metrics.counter_increment(RPC_CANCELED);
             return Ok(());
         }
-        let _slot = Slot(&self.barrier);
+        let _slot = Slot(self.barrier.as_ref());
         // A released slot and cancellation can become ready together.
         if ctx.err().is_some() {
             self.metrics.counter_increment(RPC_CANCELED);
@@ -888,8 +901,11 @@ mod tests {
     }
 
     fn controller(cancel_session: bool) -> (Controller, Arc<Metrics>) {
+        controller_with_config(cancel_session, Config::new())
+    }
+
+    fn controller_with_config(cancel_session: bool, mut config: Config) -> (Controller, Arc<Metrics>) {
         let metrics = Arc::new(Metrics::new(Vec::new(), 0));
-        let mut config = Config::new();
         config.dial_fun = Some(DialFun(Arc::new(move |_| {
             let client = Arc::new(CancelConnect { cancel_session });
             Ok((client.clone(), client))
@@ -897,6 +913,74 @@ mod tests {
         let controller = Controller::new(metrics.clone(), config).unwrap();
         controller.start().unwrap();
         (controller, metrics)
+    }
+
+    #[tokio::test]
+    async fn http_rate_limiting_backs_off_and_refreshes_only_dynamic_capacity() {
+        let addr = crate::http_client::dial_error_tests::serve_forever(
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )
+        .await;
+        let ctx = Context::default();
+        let env = SessionEnv::default();
+        let config = Config { host: format!("http://{addr}"), ..Config::new() };
+        let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+        let fixed = Controller::new(metrics.clone(), config.clone()).unwrap();
+        fixed.start().unwrap();
+        let res = fixed.authenticate(&ctx, "42", &env).await;
+        assert!(matches!(res.error, Some(RpcError::Status(RpcStatus { code: Code::Unknown, .. }))));
+        assert_eq!(metrics.counter(RPC_RETRIES).unwrap().value(), 0);
+        assert!(metrics.gauge(RPC_CAPACITY).is_none());
+        fixed.shutdown().await.unwrap();
+
+        let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+        let dynamic = Controller::new(metrics.clone(), Config { dynamic_concurrency: true, ..config }).unwrap();
+        dynamic.start().unwrap();
+        let gauge = metrics.gauge(RPC_CAPACITY).unwrap();
+        assert_eq!(gauge.value(), 28);
+        let retries = metrics.counter(RPC_RETRIES).unwrap();
+        // Cancel during backoff so one real response exercises the whole retry path.
+        let cancel = async {
+            while retries.value() == 0 {
+                tokio::task::yield_now().await;
+            }
+            ctx.cancel.cancel();
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(dynamic.authenticate(&ctx, "42", &env), cancel)
+        })
+        .await
+        .unwrap();
+        assert!(res.error.unwrap().to_string().contains("ResourceExhausted"));
+        assert_eq!(dynamic.barrier.busy_count(), 0);
+        assert_eq!(dynamic.barrier.capacity(), 21);
+        tokio::time::pause();
+        tokio::time::advance(REFRESH_METRICS_INTERVAL + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(gauge.value(), 21);
+        dynamic.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_sampling_counts_each_attempt_of_successful_commands() {
+        let config = Config { dynamic_concurrency: true, concurrency: 8, ..Config::new() };
+        let (controller, _) = controller_with_config(false, config);
+        let ctx = Context::default();
+        for _ in 0..4 {
+            let _slot = controller.acquire(&ctx).await.unwrap().unwrap();
+            let mut first = true;
+            let res = controller
+                .retry(&ctx, "42", |_, _| {
+                    let fail = std::mem::take(&mut first);
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if fail { Err(ClientError::status(Code::Unavailable, "retry")) } else { Ok(()) }
+                    })
+                })
+                .await;
+            assert!(res.is_ok());
+        }
+        assert_eq!(controller.barrier.capacity(), 7);
     }
 
     #[tokio::test]

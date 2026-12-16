@@ -42,7 +42,8 @@ pub(super) fn prometheus() -> String {
     let m: Arc<dyn Instrumenter> = registry.clone();
     let node = Node::new(node::Config::new(), vec![NodeOption::Instrumenter(m.clone())]);
 
-    let rpc = crate::rpc::Config { implementation: "grpc".into(), ..crate::rpc::Config::new() };
+    let rpc =
+        crate::rpc::Config { implementation: "grpc".into(), dynamic_concurrency: true, ..crate::rpc::Config::new() };
     crate::rpc::Controller::new(m.clone(), rpc).expect("an RPC controller");
     let _ =
         crate::sse::handler(node.clone(), Some(m.clone()), CancellationToken::new(), None, &crate::sse::Config::new());
@@ -259,9 +260,8 @@ fn every_file_that_registers_metrics_is_covered() {
         .collect();
     let found: BTreeSet<&str> = registering.keys().map(String::as_str).collect();
     assert_eq!(BTreeSet::from(REGISTERING_FILES), found);
-    // One registration per exported metric, and `rpc_capacity_num`, which is
-    // never registered while `has_dynamic_capacity()` is false.
-    assert_eq!(exported().len() + 1, registering.values().sum::<usize>(), "{registering:?}");
+    // One registration per exported metric.
+    assert_eq!(exported().len(), registering.values().sum::<usize>(), "{registering:?}");
 }
 
 #[test]

@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -1260,6 +1260,24 @@ fn rpc_flags(c: &Config) -> Vec<Flag> {
                 "Max number of concurrent RPC request; should be slightly less than the RPC server concurrency",
                 |s, v| s.c.rpc.concurrency = v,
             ),
+            cabby_only(bool_flag(
+                "rpc_dynamic_concurrency",
+                r.dynamic_concurrency,
+                "Adapt the RPC limit to load, latency and errors, starting at --rpc_concurrency",
+                |s, v| s.c.rpc.dynamic_concurrency = v,
+            )),
+            cabby_only(int_flag(
+                "rpc_min_concurrency",
+                r.min_concurrency,
+                "Minimum concurrent RPC calls in dynamic mode",
+                |s, v| s.c.rpc.min_concurrency = v,
+            )),
+            cabby_only(int_flag(
+                "rpc_max_concurrency",
+                r.max_concurrency,
+                "Maximum concurrent RPC calls in dynamic mode (0 selects the larger of 100 and twice the initial limit)",
+                |s, v| s.c.rpc.max_concurrency = v,
+            )),
             hidden(bool_flag("rpc_enable_tls", false, "Enable client-side TLS with the RPC server", |s, v| {
                 s.c.rpc.enable_tls = v
             })),
@@ -1766,6 +1784,32 @@ mod tests {
         full.extend_from_slice(args);
         let res = new_config_from_cli_to(&full, &env, vec![], &mut out);
         (res, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn dynamic_rpc_flags_and_cabby_variables_round_trip() {
+        let settings = |c: Config| (c.rpc.dynamic_concurrency, c.rpc.min_concurrency, c.rpc.max_concurrency);
+        let ignored = [
+            ("ANYCABLE_RPC_DYNAMIC_CONCURRENCY", "true"),
+            ("ANYCABLE_RPC_MIN_CONCURRENCY", "4"),
+            ("ANYCABLE_RPC_MAX_CONCURRENCY", "64"),
+        ];
+        assert_eq!(settings(run(&[], &ignored).0.unwrap().0), (false, 2, 0));
+
+        let env = [
+            ("CABBY_RPC_DYNAMIC_CONCURRENCY", "true"),
+            ("CABBY_RPC_MIN_CONCURRENCY", "4"),
+            ("CABBY_RPC_MAX_CONCURRENCY", "64"),
+        ];
+        assert_eq!(settings(run(&[], &env).0.unwrap().0), (true, 4, 64));
+        let flags =
+            ["--print-config", "--rpc_dynamic_concurrency", "--rpc_min_concurrency=3", "--rpc_max_concurrency=50"];
+        let (result, printed) = run(&flags, &[]);
+        assert!(result.unwrap().1);
+        let file = config_file("printed-dynamic-rpc", &printed);
+        let config = run_file(&file, &["--strict-config"], &[]).unwrap().0;
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(settings(config), (true, 3, 50));
     }
 
     #[test]
@@ -3068,6 +3112,9 @@ mod tests {
             "CABBY_REDIS_PUBSUB_CHANNEL_PREFIX",
             "CABBY_REDIS_SENTINEL_TLS",
             "CABBY_HTTP_BROADCAST_HOST",
+            "CABBY_RPC_DYNAMIC_CONCURRENCY",
+            "CABBY_RPC_MIN_CONCURRENCY",
+            "CABBY_RPC_MAX_CONCURRENCY",
             "CABBY_METRICS_NAMESPACE",
             "CABBY_MAX_SUBSCRIPTIONS_PER_SESSION",
             "CABBY_CLIENT_COMMAND_RATE",

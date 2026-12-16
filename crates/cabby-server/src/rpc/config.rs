@@ -49,8 +49,12 @@ pub struct Config {
     pub proxy_headers: Vec<String>,
     /// Cookies to keep in the proxied Cookie header (empty: all).
     pub proxy_cookies: Vec<String>,
-    /// Max number of simultaneous requests.
+    /// Fixed limit or initial number of simultaneous requests.
     pub concurrency: i64,
+    pub dynamic_concurrency: bool,
+    pub min_concurrency: i64,
+    /// Zero selects the automatic upper bound.
+    pub max_concurrency: i64,
     pub enable_tls: bool,
     pub tls_verify: bool,
     /// CA root certificate path or PEM contents.
@@ -84,6 +88,9 @@ impl fmt::Debug for Config {
             proxy_headers,
             proxy_cookies,
             concurrency,
+            dynamic_concurrency,
+            min_concurrency,
+            max_concurrency,
             enable_tls,
             tls_verify,
             tls_root_ca,
@@ -104,6 +111,9 @@ impl fmt::Debug for Config {
             .field("proxy_headers", proxy_headers)
             .field("proxy_cookies", proxy_cookies)
             .field("concurrency", concurrency)
+            .field("dynamic_concurrency", dynamic_concurrency)
+            .field("min_concurrency", min_concurrency)
+            .field("max_concurrency", max_concurrency)
             .field("enable_tls", enable_tls)
             .field("tls_verify", tls_verify)
             .field("tls_root_ca", tls_root_ca)
@@ -128,6 +138,9 @@ cabby_core::toml_section!(Config, "rpc.Config" {
     "proxy_headers" => proxy_headers,
     "proxy_cookies" => proxy_cookies,
     "concurrency" => concurrency,
+    "dynamic_concurrency" => dynamic_concurrency,
+    "min_concurrency" => min_concurrency,
+    "max_concurrency" => max_concurrency,
     "enable_tls" => enable_tls,
     "tls_verify" => tls_verify,
     "tls_root_ca_path" => tls_root_ca,
@@ -150,6 +163,9 @@ impl Config {
             proxy_headers: vec!["cookie".to_owned()],
             proxy_cookies: Vec::new(),
             concurrency: DEFAULT_RPC_CONCURRENCY,
+            dynamic_concurrency: false,
+            min_concurrency: 2,
+            max_concurrency: 0,
             enable_tls: false,
             tls_verify: true,
             tls_root_ca: String::new(),
@@ -165,6 +181,21 @@ impl Config {
             http_request_timeout: 0,
             secret_base: String::new(),
         }
+    }
+
+    pub(super) fn effective_concurrency(&self) -> i64 {
+        if self.concurrency > 0 { self.concurrency } else { DEFAULT_RPC_CONCURRENCY }
+    }
+
+    pub(crate) fn check_concurrency(&self) -> Result<(), String> {
+        if self.dynamic_concurrency {
+            super::DynamicBarrier::check_bounds(
+                self.effective_concurrency(),
+                self.min_concurrency,
+                self.max_concurrency,
+            )?;
+        }
+        Ok(())
     }
 
     /// The implementation, explicit or derived from the host scheme (upstream `Impl`).
@@ -252,6 +283,11 @@ impl Config {
         }
         out.push_str("# RPC concurrency (max number of concurrent RPC requests)\n");
         out.push_str(&format!("concurrency = {}\n", self.concurrency));
+        out.push_str("# Adapt the RPC limit to load, latency and errors, starting at concurrency\n");
+        out.push_str(&format!("dynamic_concurrency = {}\n", self.dynamic_concurrency));
+        out.push_str(&format!("min_concurrency = {}\n", self.min_concurrency));
+        out.push_str("# Zero selects the larger of 100 and twice the initial concurrency\n");
+        out.push_str(&format!("max_concurrency = {}\n", self.max_concurrency));
         out.push_str("# Enable client-side TLS on RPC connections\n");
         out.push_str(if self.enable_tls { "enable_tls = true\n" } else { "# enable_tls = true\n" });
         out.push_str("# Enable TLS Verify for RPC connections\n");

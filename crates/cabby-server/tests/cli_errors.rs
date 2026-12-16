@@ -193,3 +193,36 @@ fn doctor_accepts_compatible_broadcast_hosts() {
         assert!(out.starts_with("ok    config:"), "{out}");
     }
 }
+
+#[test]
+fn server_and_doctor_refuse_invalid_dynamic_rpc_bounds() {
+    for (flags, expected) in [
+        (&["--rpc_min_concurrency=0"][..], "--rpc_min_concurrency must be at least 1"),
+        (
+            &["--rpc_min_concurrency=4", "--rpc_max_concurrency=3"],
+            "--rpc_max_concurrency (3) must be at least --rpc_min_concurrency (4)",
+        ),
+        (
+            &["--rpc_concurrency=0", "--rpc_max_concurrency=27"],
+            "--rpc_concurrency (28) must be within the dynamic range 2..=27",
+        ),
+    ] {
+        for doctor in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+            if doctor {
+                cmd.arg("doctor");
+            }
+            // A later check prevents a regression from starting a server.
+            let out = cmd
+                .env_clear()
+                .args(["--ignore-config-path", "--rpc_dynamic_concurrency", "--disconnect_rate=0"])
+                .args(flags)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let prefix = if doctor { "fail  config: flags and environment: " } else { "" };
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(stdout.starts_with(&format!("{prefix}{expected}")), "{out:?}");
+        }
+    }
+}

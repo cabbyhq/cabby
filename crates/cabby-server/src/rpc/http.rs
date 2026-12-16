@@ -6,7 +6,8 @@
 //! omitted, enums as integers), `Authorization: Bearer <secret>` when configured,
 //! and every metadata pair as an `X-Anycable-Meta-<key>` header and as an
 //! `X-Cabby-Meta-<key>` one (D-132). Response statuses map to gRPC codes: 401
-//! Unauthenticated, 400/422 InvalidArgument, other non-200 Unknown; transport
+//! Unauthenticated, 400/422 InvalidArgument, 429 ResourceExhausted in dynamic mode,
+//! other non-200 Unknown. Transport
 //! errors are DeadlineExceeded when the context is done, Unauthenticated for
 //! TLS failures, Unavailable otherwise. A response
 //! body over `rpc.max_recv_size` (16 MiB by default) is Unknown, not retried,
@@ -201,6 +202,7 @@ pub struct HttpService {
     client: HttpClient,
     secret: Option<HeaderValue>,
     breaker: Mutex<Breaker>,
+    dynamic_concurrency: bool,
 }
 
 impl std::fmt::Debug for HttpService {
@@ -242,7 +244,12 @@ impl HttpService {
         if let Some(limit) = max_recv {
             client = client.with_max_response_bytes(limit);
         }
-        Ok(Self { client, secret, breaker: Mutex::new(Breaker::new()) })
+        Ok(Self {
+            client,
+            secret,
+            breaker: Mutex::new(Breaker::new()),
+            dynamic_concurrency: config.dynamic_concurrency,
+        })
     }
 
     /// Sends `HEAD` to the RPC URL on a connection opened as a call opens
@@ -321,6 +328,7 @@ impl HttpService {
         match res.status {
             200 => {}
             401 => return Err(ClientError::status(Code::Unauthenticated, "http returned 401")),
+            429 if self.dynamic_concurrency => return Err(ClientError::status(Code::ResourceExhausted, reason())),
             400 | 422 => return Err(ClientError::status(Code::InvalidArgument, reason())),
             _ => return Err(ClientError::status(Code::Unknown, reason())),
         }

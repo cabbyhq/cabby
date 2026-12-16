@@ -80,8 +80,9 @@ and the log line name each reason `disconnects_total.<reason>`, with or without 
 | `rpc_timeout_total` | counter | attempts | Attempts that ran out of time (`DeadlineExceeded`) |
 | `rpc_retries_total` | counter | attempts | Attempts retried (application unavailable or out of capacity) |
 | `rpc_canceled_total` | counter | calls | Calls canceled, for example because the client left |
-| `rpc_wait_timeout_total` | counter | calls | Calls that timed out waiting for an `--rpc_concurrency` slot |
-| `rpc_pending_num` | gauge | calls | Calls waiting for an `--rpc_concurrency` slot |
+| `rpc_wait_timeout_total` | counter | calls | Calls that timed out waiting for an RPC slot |
+| `rpc_pending_num` | gauge | calls | Calls waiting for an RPC slot |
+| `rpc_capacity_num` | gauge | calls | Current concurrency limit, refreshed every 10 seconds when [dynamic RPC concurrency](configuration.md#rpc-concurrency) is enabled. Omitted in fixed mode |
 | `grpc_active_conn_num` | gauge | connections | HTTP/2 connections to the application (gRPC only) |
 
 When a session closes during the first RPC attempt, an error from that attempt increments

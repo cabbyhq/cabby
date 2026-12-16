@@ -1891,6 +1891,7 @@ fn unsupported(kind: &str, adapter: &str) -> CliError {
 /// stop with later: settings that contradict each other and adapters it
 /// cannot build. `cabby doctor` runs the same checks.
 pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(), CliError> {
+    c.rpc.check_concurrency().map_err(CliError)?;
     check_pusher_secret(c)?;
     check_api_port_conflict(c)?;
     check_http_broadcast_port_conflict(c)?;
@@ -2006,6 +2007,35 @@ mod tests {
     fn cli_config(args: &[&str]) -> Config {
         let (c, _) = super::super::options::new_config_from_cli(args, &EnvMap::new(), Vec::new()).expect("valid flags");
         c
+    }
+
+    #[test]
+    fn dynamic_rpc_bounds_use_the_effective_initial_limit() {
+        let config = |args: &[&str]| cli_config(&[&["cabby", "--ignore-config-path"][..], args].concat());
+        for args in [
+            &["--rpc_min_concurrency=0", "--rpc_max_concurrency=-1"][..],
+            &[
+                "--rpc_dynamic_concurrency",
+                "--rpc_concurrency=0",
+                "--rpc_min_concurrency=28",
+                "--rpc_max_concurrency=28",
+            ],
+            &["--rpc_dynamic_concurrency", "--rpc_concurrency=101"],
+        ] {
+            check_before_start(&config(args), BuiltAdapters::ALL).unwrap();
+        }
+        for arg in [
+            "--rpc_min_concurrency=0",
+            "--rpc_max_concurrency=-1",
+            "--rpc_min_concurrency=29",
+            "--rpc_max_concurrency=27",
+            "--rpc_max_concurrency=9223372036854775807",
+            "--rpc_concurrency=9223372036854775807",
+        ] {
+            let config = config(&["--rpc_dynamic_concurrency", arg]);
+            let err = check_before_start(&config, BuiltAdapters::ALL).unwrap_err();
+            assert!(err.0.contains("--rpc_"), "{arg}: {err}");
+        }
     }
 
     #[test]

@@ -135,11 +135,14 @@
 --request_id_as_session_id Bool(false) no-form=none
 --rpc_command_timeout Int(3000) hidden
 --rpc_concurrency Int(28)
+--rpc_dynamic_concurrency Bool(false) no-form=none
 --rpc_enable_tls Bool(false) hidden no-form=none
 --rpc_host Str("localhost:50051")
 --rpc_impl Str("") hidden
 --rpc_max_call_recv_size Int(0) hidden
 --rpc_max_call_send_size Int(0) hidden
+--rpc_max_concurrency Int(0)
+--rpc_min_concurrency Int(2)
 --rpc_request_timeout Int(0)
 --rpc_tls_root_ca Str("") hidden
 --rpc_tls_verify Bool(true) hidden no-form=none

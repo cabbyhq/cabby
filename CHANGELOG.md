@@ -8,6 +8,15 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- Enable [adaptive RPC concurrency](docs/configuration.md#rpc-concurrency) with
+  `--rpc_dynamic_concurrency` to adjust the call limit as load, latency and error rates
+  change. Set the range with `--rpc_min_concurrency` and `--rpc_max_concurrency` and monitor
+  the current limit with `rpc_capacity_num`. The default limit stays fixed at 28.
+
 ## [0.9.0] - 2026-12-16
 
 Cabby 0.9.0 is the pre-1.0 freeze candidate. It pins external configuration, wire, metric and

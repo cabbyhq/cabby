@@ -238,6 +238,7 @@ fn config_from_go(g: GoConfig) -> Config {
         wait_timeout: g.wait_timeout,
         http_request_timeout: g.http_request_timeout,
         secret_base: g.secret_base,
+        ..Config::default()
     }
 }
 

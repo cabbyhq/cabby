@@ -95,6 +95,9 @@ means `false`.
 | `--ws_max_pending_size` | `CABBY_WS_MAX_PENDING_SIZE`, `ANYCABLE_WS_MAX_PENDING_SIZE` |
 | `--http_broadcast_host` | `CABBY_HTTP_BROADCAST_HOST` only |
 | `--metrics_namespace` | `CABBY_METRICS_NAMESPACE` only |
+| `--rpc_dynamic_concurrency` | `CABBY_RPC_DYNAMIC_CONCURRENCY` only |
+| `--rpc_min_concurrency` | `CABBY_RPC_MIN_CONCURRENCY` only |
+| `--rpc_max_concurrency` | `CABBY_RPC_MAX_CONCURRENCY` only |
 | `--request_id_as_session_id` | `CABBY_REQUEST_ID_AS_SESSION_ID` only |
 | `--idle_timeout` | `CABBY_IDLE_TIMEOUT` only |
 | `--stream_stall_timeout` | `CABBY_STREAM_STALL_TIMEOUT` only |
@@ -695,6 +698,38 @@ AnyCable does not verify Redis certificates unless `--redis_tls_verify` is set; 
 them unless it is set to `false` (deviation D-138). `cabby --print-config` writes
 `tls_verify = true` or `tls_verify = false`.
 
+## RPC concurrency
+
+By default, each Cabby process allows up to `--rpc_concurrency` simultaneous calls (28).
+Enable `--rpc_dynamic_concurrency` to use that value as the starting limit and let Cabby
+adjust it as the application responds. For example, to start at 28 and cap growth at 48,
+set the following in `cabby.toml`.
+
+```toml
+[rpc]
+concurrency = 28
+dynamic_concurrency = true
+min_concurrency = 2
+max_concurrency = 48
+```
+
+| Flag | Key under `[rpc]` | Default | Meaning |
+|---|---|---|---|
+| `--rpc_dynamic_concurrency` | `dynamic_concurrency` | `false` | Adapt the concurrency limit for gRPC and HTTP RPC |
+| `--rpc_min_concurrency` | `min_concurrency` | `2` | Lowest allowed limit, at least 1 |
+| `--rpc_max_concurrency` | `max_concurrency` | `0` | Highest allowed limit. Zero selects the larger of 100 and twice the starting limit |
+
+In dynamic mode, startup and `cabby doctor` check that the starting limit falls between the
+minimum and maximum, inclusive. A nonpositive `--rpc_concurrency` still falls back to 28.
+
+Cabby increases the limit when successful calls use at least three quarters of the available
+slots and latency stays close to its recent minimum. It reduces the limit when calls slow
+down under load or fail frequently. gRPC `ResourceExhausted` and HTTP `429 Too Many Requests`
+trigger a faster reduction, at most once per second. In dynamic mode, HTTP 429 follows
+the same retry schedule as `ResourceExhausted`. Calls already running keep their slots.
+Waiting calls enter in order as slots become available. See [RPC metrics](metrics.md#rpc)
+for the current limit and queue size.
+
 ## RPC over TLS
 
 An `https://` `--rpc_host` (HTTP RPC) always uses TLS, and follows `--rpc_tls_verify` and
@@ -912,7 +947,7 @@ signal stops the wait immediately. Either cutoff can leave writes or deliveries 
 | From | Until | What happens |
 |---|---|---|
 | the signal | `--shutdown_delay` | New connections are still accepted. The health endpoint answers `503 Service Unavailable` (`Shutting down`), so a load balancer stops sending clients |
-| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: WebSocket and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics). A session closes on schedule; it is then detached from the server, with its Disconnect call, on at most `--shutdown_pool_size` (16 by default) sessions at a time, so a slow application delays the calls, not the closing. From the start of the window every Disconnect call is made at once rather than through the rate-limited disconnect queue, including those of clients that close on their own, which `--rpc_concurrency` bounds |
+| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: WebSocket and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics). A session closes on schedule; it is then detached from the server, with its Disconnect call, on at most `--shutdown_pool_size` (16 by default) sessions at a time, so a slow application delays the calls, not the closing. From the start of the window every Disconnect call is made at once rather than through the rate-limited disconnect queue, including those of clients that close on their own, which the [RPC concurrency limit](#rpc-concurrency) bounds |
 | the end of the drain: the end of the window, or sooner once every session it closes has closed and been detached | `--shutdown_timeout` | Long-running responses still open end, sessions still open are closed, and the Disconnect calls finish: the queued ones and the ones already in progress. They get the time left, at least `shutdown_timeout - shutdown_delay - shutdown_drain_window`; once it is over, sessions still open get no `server_restart` and no Disconnect call, and their connections end with the server |
 
 `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under `[app]`)

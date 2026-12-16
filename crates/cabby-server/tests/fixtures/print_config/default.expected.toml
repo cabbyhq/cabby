@@ -70,6 +70,11 @@ proxy_headers = ["cookie"]
 # proxy_cookies = ["_session_id"]
 # RPC concurrency (max number of concurrent RPC requests)
 concurrency = 28
+# Adapt the RPC limit to load, latency and errors, starting at concurrency
+dynamic_concurrency = false
+min_concurrency = 2
+# Zero selects the larger of 100 and twice the initial concurrency
+max_concurrency = 0
 # Enable client-side TLS on RPC connections
 # enable_tls = true
 # Enable TLS Verify for RPC connections

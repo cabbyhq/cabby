@@ -144,11 +144,14 @@ redis_stream_broadcast.stream_read_block_milliseconds integer
 rpc table
 rpc.command_timeout integer
 rpc.concurrency integer
+rpc.dynamic_concurrency boolean
 rpc.enable_tls boolean
 rpc.host string
 rpc.implementation string
+rpc.max_concurrency integer
 rpc.max_recv_size integer
 rpc.max_send_size integer
+rpc.min_concurrency integer
 rpc.proxy_cookies array
 rpc.proxy_headers array
 rpc.request_timeout integer
