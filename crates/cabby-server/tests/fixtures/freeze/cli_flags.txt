@@ -91,6 +91,11 @@
 --path Str("/cable")
 --ping_interval Int(3)
 --ping_timestamp_precision Str("s") hidden
+--poll Bool(false) no-form=none
+--poll_interval Int(5)
+--poll_max_body_size Int(1048576)
+--poll_path Str("/lp")
+--poll_session_ttl Int(15)
 --pong_timeout Int(0)
 --port Int(8080)
 --postgres_auto_migrate Bool(true) no-form=none

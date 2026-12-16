@@ -74,8 +74,8 @@ set: for example `cluster_name` without `cluster_addr`, and the `statsd.*` setti
 
 ## Environment variables
 
-Every flag `--<name>` reads `CABBY_<NAME>`, then `ANYCABLE_<NAME>` (the name upper-cased, `-`
-becoming `_`). `--port` also reads `PORT`, and `--redis_url` also reads `REDIS_URL`, after both
+Unless marked Cabby-only, each flag `--<name>` reads `CABBY_<NAME>`, then `ANYCABLE_<NAME>`
+(the name upper-cased, `-` becoming `_`). `--port` also reads `PORT`, and `--redis_url` also reads `REDIS_URL`, after both
 prefixed names. The first variable that is set wins, and a flag on the command line beats all of
 them. An empty value counts as set and hides the names after it: `CABBY_SECRET=` means an empty
 secret whatever `ANYCABLE_SECRET` says, an empty number keeps the default, and an empty boolean
@@ -141,6 +141,7 @@ in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_su
 [Per-connection limits](#per-connection-limits)), and for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
 [Pusher public channels](#pusher-public-channels)).
+The [HTTP long polling](#http-long-polling) settings also use only their `CABBY_*` names.
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -276,7 +277,7 @@ sentence names them, for example with `--sse --ds`:
 WRN allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, with the user's cookies, and read SSE and Durable Streams responses, without them. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your application's origins to silence this warning context=config
 ```
 
-The list may name SSE (with `--sse`), Durable Streams (with `--ds`), and with
+The list may name HTTP long polling (with `--poll`), SSE (with `--sse`), Durable Streams (with `--ds`), and with
 `--http_broadcast_cors` HTTP broadcast (when the `http` broadcast adapter is in use) and the
 Pusher REST API (when Pusher is configured).
 
@@ -364,10 +365,48 @@ with a broker that keeps history. After a restore, request missed messages with 
 `history` command for each restored subscription, using the last received stream
 epoch and offset.
 
+## HTTP long polling
+
+Enable `--poll` to let Action Cable clients such as `@anycable/long-polling` send commands and
+receive replies over HTTP when a WebSocket upgrade is unavailable. Cabby serves this endpoint
+on the main listener. It is disabled by default. All five settings are Cabby-only (D-245).
+
+| Flag | Environment variable | Key in `[poll]` | Default | Meaning |
+|---|---|---|---|---|
+| `--poll` | `CABBY_POLL` | `enabled` | `false` | Mount the endpoint |
+| `--poll_path` | `CABBY_POLL_PATH` | `path` | `"/lp"` | Path starting with `/` |
+| `--poll_interval` | `CABBY_POLL_INTERVAL` | `interval` | `5` | Maximum wait in seconds for a reply, at least 1 |
+| `--poll_session_ttl` | `CABBY_POLL_SESSION_TTL` | `session_ttl` | `15` | Idle seconds between requests before disconnect, at least 1 |
+| `--poll_max_body_size` | `CABBY_POLL_MAX_BODY_SIZE` | `max_body_size` | `1048576` | Bytes per POST. Set to 0 for unlimited. Negative values are invalid |
+
+Send a `POST /lp` without a poll ID to authenticate. The response carries the welcome and
+the same random 256-bit token in `X-Anycable-Poll-ID` and `X-Cabby-Poll-ID`. Send either
+header on each subsequent POST. Treat the token as a bearer credential. Use HTTPS and keep
+it out of proxy logs. A signed `?sid=` can restore a cached session on a new opening POST.
+Each opening gets a fresh poll ID. An unknown or expired ID returns `401`.
+
+Each POST can carry one JSON command per line. Responses contain newline-delimited JSON
+frames in order. An empty `200` means the wait ended without frames. A new request replaces
+the waiting request, so a client can abort a poll to send commands. An active poll stays
+alive even when the interval exceeds the session TTL. The idle timer starts again when
+the poll finishes or is aborted. WebSocket ping and pong timers are disabled.
+
+**Use sticky sessions** in a cluster. Route the opening request and all later polls to
+the same node, even with a shared broker. Set the proxy read timeout above the poll interval.
+`--max-conn` limits open sockets on the listener. A POST over `--poll_max_body_size` gets `413`.
+`--max_message_size` applies per command line and `--ws_max_pending_size` bounds queued
+replies between polls (0 disables that limit). Exceeding those limits disconnects the
+session with `invalid_frame` or `too_slow`, respectively.
+
+`--allowed_origins` applies to POST and OPTIONS. Disallowed origins get `403`. A successful
+preflight returns `204` and allows both poll ID headers, `X-JID`, `Authorization` and the
+standard request headers. CORS exposes both poll ID headers. To send cookies across origins,
+list the page's origin explicitly. Wildcard access never grants credentials.
+
 ## Session ids
 
-The server generates a session id of 21 ASCII letters and digits for each WebSocket, SSE or
-Durable Streams session. Pusher connections get a socket id in Pusher's format (`<digits>.<digits>`). A
+The server generates a session id of 21 ASCII letters and digits for each WebSocket, HTTP
+long polling, SSE or Durable Streams session. Pusher connections get a socket id in Pusher's format (`<digits>.<digits>`). A
 session id is chosen by the server and belongs to one connection. The application gets it in its
 RPC calls (`sid`), and the client in the welcome message when the application or the protocol
 sends it there.
@@ -863,9 +902,9 @@ by it. It is a Cabby-only setting, with no `ANYCABLE_*` name.
 
 ### Per-connection limits
 
-Three Cabby-only limits apply to each client connection over Action Cable (WebSocket), Pusher and
-SSE; an SSE request has its own connection, so the limits bound each request. Durable Streams
-reads, one subscription a request, are not limited. All are off by default (`0`); each reads only
+Three Cabby-only limits apply to each client connection over Action Cable (WebSocket or HTTP
+long polling), Pusher and SSE. Polls with the same ID share the limits. Each SSE request has
+its own connection. Durable Streams reads, one subscription a request, are not limited. All are off by default (`0`); each reads only
 its `CABBY_*` variable, and takes a key under `[app]` in a configuration file (deviation D-200).
 
 | Flag | Variable | Limits |
@@ -917,7 +956,7 @@ a rate over 1000000000 a second, or a burst without its rate.
 
 ### Clients that read slowly or stop reading (SSE, Durable Streams)
 
-The session write queue limit applies to WebSocket, SSE and Durable Streams sessions.
+The session write queue limit applies to WebSocket, HTTP long polling, SSE and Durable Streams sessions.
 `--ws_max_pending_size` overrides `CABBY_WS_MAX_PENDING_SIZE`, which overrides
 `ANYCABLE_WS_MAX_PENDING_SIZE`. Either variable overrides `max_pending_size` under
 `[ws]`. Values are bytes, with a default of 1 MiB and `0` for unlimited.
@@ -985,7 +1024,7 @@ signal stops the wait immediately. Either cutoff can leave writes or deliveries 
 | From | Until | What happens |
 |---|---|---|
 | the signal | `--shutdown_delay` | New connections are still accepted. The health endpoint answers `503 Service Unavailable` (`Shutting down`), so a load balancer stops sending clients |
-| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: WebSocket and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics). A session closes on schedule; it is then detached from the server, with its Disconnect call, on at most `--shutdown_pool_size` (16 by default) sessions at a time, so a slow application delays the calls, not the closing. From the start of the window every Disconnect call is made at once rather than through the rate-limited disconnect queue, including those of clients that close on their own, which the [RPC concurrency limit](#rpc-concurrency) bounds |
+| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: WebSocket clients, waiting polls and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics). A session closes on schedule; it is then detached from the server, with its Disconnect call, on at most `--shutdown_pool_size` (16 by default) sessions at a time, so a slow application delays the calls, not the closing. From the start of the window every Disconnect call is made at once rather than through the rate-limited disconnect queue, including those of clients that close on their own, which the [RPC concurrency limit](#rpc-concurrency) bounds |
 | the end of the drain: the end of the window, or sooner once every session it closes has closed and been detached | `--shutdown_timeout` | Long-running responses still open end, sessions still open are closed, and the Disconnect calls finish: the queued ones and the ones already in progress. They get the time left, at least `shutdown_timeout - shutdown_delay - shutdown_drain_window`; once it is over, sessions still open get no `server_restart` and no Disconnect call, and their connections end with the server |
 
 `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under `[app]`)
@@ -1035,9 +1074,10 @@ Each name AnyCable uses on the wire has a Cabby name next to it. The AnyCable na
 
 | AnyCable name | Cabby name | Where |
 |---|---|---|
-| `X-AnyCable-Restore-Sid` | `X-Cabby-Restore-Sid` | request header of the WebSocket upgrade: the session to restore (D-129) |
+| `X-AnyCable-Restore-Sid` | `X-Cabby-Restore-Sid` | session to restore on a WebSocket upgrade or opening poll (D-129) |
+| `X-Anycable-Poll-ID` | `X-Cabby-Poll-ID` | opening response and subsequent poll requests (D-245) |
 | `anycable-token.<jwt>` | `cabby-token.<jwt>` | a `Sec-WebSocket-Protocol` entry carrying the JWT (D-130) |
-| `x-anycable-version` (`1.6.23`) | `x-cabby-version` (Cabby's version) | response header of the WebSocket upgrade, SSE and Durable Streams; both are sent (D-131) |
+| `x-anycable-version` (`1.6.23`) | `x-cabby-version` (Cabby's version) | response header of the WebSocket upgrade, HTTP long polling, SSE and Durable Streams; both are sent (D-131) |
 | `x-anycable-meta-<key>` | `x-cabby-meta-<key>` | HTTP RPC request headers (`sid`, `protov`); both are sent (D-132) |
 
 When a request has both, the Cabby name wins, unless its value (or token) is empty. gRPC RPC
@@ -1059,8 +1099,8 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 
 | Metric | Counts | Moves when |
 |---|---|---|
-| `history_requests_total` | Client requests for stream history | A WebSocket or SSE subscription asks for history (`history` in the `subscribe` command; SSE's `history_since` or `Last-Event-ID`), a client sends the `history` command, or a Durable Streams read starts from an offset other than `now` (catch-up, long-poll or SSE) |
-| `rejected_history_requests_total` | History requests that could not be served | The client gets `reject_history` (WebSocket, SSE) or `410 Gone` (Durable Streams): an unknown epoch, an offset no longer kept, a broker error |
+| `history_requests_total` | Client requests for stream history | A WebSocket, HTTP polling or SSE subscription asks for history (`history` in the `subscribe` command; SSE's `history_since` or `Last-Event-ID`), a client sends the `history` command, or a Durable Streams read starts from an offset other than `now` (catch-up, long-poll or SSE) |
+| `rejected_history_requests_total` | History requests that could not be served | The client gets `reject_history` (WebSocket, HTTP long polling, SSE) or `410 Gone` (Durable Streams): an unknown epoch, an offset no longer kept, a broker error |
 | `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
 | `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), has an invalid restore token, exceeds the subscription cap, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
@@ -1079,14 +1119,14 @@ reason the server had; one the client closes, or that is lost, does not count.
 
 | `reason` | The server refuses or closes the connection when |
 |---|---|
-| `origin` | the WebSocket handshake (Action Cable or Pusher), the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
+| `origin` | the WebSocket handshake (Action Cable or Pusher), the HTTP poll, the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
 | `max_conn` | the server refuses a WebSocket connection because it is at capacity. No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
 | `no_pong` | the client stops answering pings. Each native pong clears an outstanding pong deadline until the next ping (`--pong_timeout`) |
-| `invalid_frame` | the client sends a frame the WebSocket protocol does not allow: a protocol error, a message over `--max_message_size`, text that is not UTF-8 |
+| `invalid_frame` | a poll command exceeds `--max_message_size` or the client sends an invalid WebSocket frame (protocol error, oversized message or invalid UTF-8) |
 | `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
-| `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
+| `server_restart` | the server shuts down: WebSocket clients, waiting polls and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
 | `remote` | a remote disconnect names the session's identifiers |
 | `session_moved` | a previous connection's session was restored on another connection |
 

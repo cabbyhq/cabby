@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -93,6 +93,7 @@ const EMBEDDED_NATS: &str = "EMBEDDED NATS:";
 const MISC: &str = "MISC:";
 const BROKER: &str = "BROKER:";
 const SSE: &str = "SERVER-SENT EVENTS:";
+const POLL: &str = "HTTP LONG POLLING:";
 const PUSHER: &str = "PUSHER:";
 const DS: &str = "DURABLE STREAMS:";
 const API: &str = "API:";
@@ -776,6 +777,7 @@ pub(super) fn definitions(c: &Config) -> Vec<Flag> {
     flags.extend(statsd_flags(c));
     flags.extend(embedded_nats_flags(c));
     flags.extend(sse_flags(c));
+    flags.extend(poll_flags(c));
     flags.extend(pusher_flags());
     flags.extend(ds_flags(c));
     flags.extend(api_flags(c));
@@ -1713,6 +1715,32 @@ fn sse_flags(c: &Config) -> Vec<Flag> {
     )
 }
 
+fn poll_flags(c: &Config) -> Vec<Flag> {
+    let p = &c.poll;
+    with_defaults(
+        POLL,
+        vec![
+            cabby_only(bool_flag("poll", p.enabled, "Enable HTTP long polling", |s, v| s.c.poll.enabled = v)),
+            cabby_only(str_flag("poll_path", &p.path, "HTTP long-polling endpoint path", |s, v| s.c.poll.path = v)),
+            cabby_only(int_flag("poll_interval", p.interval, "Maximum wait per poll (seconds)", |s, v| {
+                s.c.poll.interval = v
+            })),
+            cabby_only(int_flag(
+                "poll_session_ttl",
+                p.session_ttl,
+                "Idle time between polls before disconnect (seconds)",
+                |s, v| s.c.poll.session_ttl = v,
+            )),
+            cabby_only(int_flag(
+                "poll_max_body_size",
+                p.max_body_size,
+                "Maximum poll body size (bytes, 0 for unlimited)",
+                |s, v| s.c.poll.max_body_size = v,
+            )),
+        ],
+    )
+}
+
 fn ds_flags(c: &Config) -> Vec<Flag> {
     let d = &c.ds;
     with_defaults(
@@ -1784,6 +1812,42 @@ mod tests {
         full.extend_from_slice(args);
         let res = new_config_from_cli_to(&full, &env, vec![], &mut out);
         (res, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn deviation_d245_poll_flags_and_cabby_variables_round_trip() {
+        let ignored = [
+            ("ANYCABLE_POLL", "true"),
+            ("ANYCABLE_POLL_PATH", "/test"),
+            ("ANYCABLE_POLL_INTERVAL", "2"),
+            ("ANYCABLE_POLL_SESSION_TTL", "3"),
+            ("ANYCABLE_POLL_MAX_BODY_SIZE", "0"),
+        ];
+        assert_eq!(run(&[], &ignored).0.unwrap().0.poll, crate::poll::Config::default());
+        let env = [
+            ("CABBY_POLL", "true"),
+            ("CABBY_POLL_PATH", "/test"),
+            ("CABBY_POLL_INTERVAL", "2"),
+            ("CABBY_POLL_SESSION_TTL", "3"),
+            ("CABBY_POLL_MAX_BODY_SIZE", "0"),
+        ];
+        let expected =
+            crate::poll::Config { enabled: true, path: "/test".into(), interval: 2, session_ttl: 3, max_body_size: 0 };
+        assert_eq!(run(&[], &env).0.unwrap().0.poll, expected);
+        let flags = [
+            "--print-config",
+            "--poll",
+            "--poll_path=/test",
+            "--poll_interval=2",
+            "--poll_session_ttl=3",
+            "--poll_max_body_size=0",
+        ];
+        let (result, printed) = run(&flags, &[]);
+        assert!(result.unwrap().1);
+        let file = config_file("printed-poll", &printed);
+        let config = run_file(&file, &["--strict-config"], &[]).unwrap().0;
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(config.poll, expected);
     }
 
     #[test]
@@ -3122,6 +3186,11 @@ mod tests {
             "CABBY_WHISPER_RATE",
             "CABBY_WHISPER_BURST",
             "CABBY_WHISPER_COMPAT_0_5",
+            "CABBY_POLL",
+            "CABBY_POLL_PATH",
+            "CABBY_POLL_INTERVAL",
+            "CABBY_POLL_SESSION_TTL",
+            "CABBY_POLL_MAX_BODY_SIZE",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
             "CABBY_API_HOST",
         ])

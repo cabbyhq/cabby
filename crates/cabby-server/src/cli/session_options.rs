@@ -60,7 +60,7 @@ pub(super) fn secs(v: i64) -> Duration {
 /// The settings session options are derived from (a copy, so the handler does
 /// not hold the whole configuration).
 #[derive(Debug, Clone)]
-pub(super) struct SessionSettings {
+pub(crate) struct SessionSettings {
     ws: ws::Config,
     sessions_ttl: i64,
     presence_ttl: i64,
@@ -69,7 +69,7 @@ pub(super) struct SessionSettings {
 }
 
 impl SessionSettings {
-    pub(super) fn new(c: &Config) -> Self {
+    pub(crate) fn new(c: &Config) -> Self {
         Self {
             ws: c.ws.clone(),
             sessions_ttl: c.broker.sessions_ttl,
@@ -105,6 +105,17 @@ impl SessionSettings {
         if self.enable_native_ping && self.pong_timeout > 0 {
             opts.push(SessionOption::PongTimeout(secs(self.pong_timeout)));
         }
+        opts
+    }
+
+    /// Extended JSON sessions with liveness controlled by the poll lease.
+    pub(crate) fn poll_options(&self, info: &RequestInfo) -> Vec<SessionOption> {
+        let mut opts = Vec::from(self.ws.session_options());
+        opts.extend(self.protocol_options(ACTION_CABLE_V1_EXT_JSON));
+        opts.extend(Self::params_options(info));
+        opts.extend(info.request_id_option());
+        opts.push(SessionOption::PingInterval(Duration::ZERO));
+        opts.push(SessionOption::PongTimeout(Duration::ZERO));
         opts
     }
 
@@ -149,7 +160,7 @@ pub fn session_options_from_params(info: &RequestInfo) -> Vec<SessionOption> {
 /// The headers extractor of the client endpoints (upstream
 /// `DefaultHeadersExtractor{Headers: RPC.ProxyHeaders, Cookies: RPC.ProxyCookies}`
 /// plus the JWT header).
-pub(super) fn headers_extractor(c: &Config) -> DefaultHeadersExtractor {
+pub(crate) fn headers_extractor(c: &Config) -> DefaultHeadersExtractor {
     DefaultHeadersExtractor {
         auth_header: if c.jwt.enabled() { c.jwt.header_key() } else { String::new() },
         headers: c.rpc.proxy_headers.clone(),

@@ -384,6 +384,11 @@ impl Runner {
             );
         }
 
+        if c.poll.enabled {
+            log_info(&format!("Handle HTTP long polling at {}{}", ws_server.address(), c.poll.path));
+            ws_server.setup_handler(&c.poll.path, crate::poll::handler(node.clone(), ws_server.shutdown_token(), &c));
+        }
+
         if c.ds.enabled {
             let ds_path = format!("{}/*", c.ds.path);
             log_info(&format!("Handle Durable Streams requests at {}{ds_path}", ws_server.address()));
@@ -1516,12 +1521,13 @@ application's origins to silence this warning"
 }
 
 /// The HTTP endpoints served with CORS headers for the origins of
-/// `allowed_origins`: SSE and Durable Streams when enabled, the HTTP
+/// `allowed_origins`: SSE, polling and Durable Streams when enabled, the HTTP
 /// broadcast endpoint and the Pusher REST API with `--http_broadcast_cors`.
 /// The API takes its CORS hosts from its own setting.
 fn cors_endpoints(c: &Config) -> Vec<&'static str> {
     [
         (c.sse.enabled, "SSE"),
+        (c.poll.enabled, "HTTP long polling"),
         (c.ds.enabled, "Durable Streams"),
         (c.http_broadcast.add_cors_headers && c.broadcasts("http"), "HTTP broadcast"),
         (c.pusher.add_cors_headers && c.pusher.enabled(), "Pusher REST API"),
@@ -1892,6 +1898,7 @@ fn unsupported(kind: &str, adapter: &str) -> CliError {
 /// cannot build. `cabby doctor` runs the same checks.
 pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(), CliError> {
     c.rpc.check_concurrency().map_err(CliError)?;
+    c.poll.validate().map_err(CliError)?;
     check_pusher_secret(c)?;
     check_api_port_conflict(c)?;
     check_http_broadcast_port_conflict(c)?;
@@ -2459,6 +2466,7 @@ mod tests {
             "--public",
             "--public_streams",
             "--sse",
+            "--poll",
             "--ds",
             "--pusher_app_id=a",
             "--pusher_app_key=k",
@@ -2532,6 +2540,9 @@ mod tests {
         assert_eq!(200, support::read_response(&mut events).status);
         publish(port.get());
         assert_eq!(200, support::get(addr, "/ds/s?offset=-1").status);
+        let poll = support::request(addr, "POST /lp HTTP/1.1\r\nHost: localhost", b"");
+        assert_eq!(200, poll.status);
+        assert!(poll.header("x-cabby-poll-id").is_some());
         let node = runner.node().unwrap();
         let weak = Arc::downgrade(&node);
         let sessions = node.hub().sessions();

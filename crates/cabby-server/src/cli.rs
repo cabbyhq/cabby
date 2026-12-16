@@ -21,7 +21,7 @@ mod metrics_docs_tests;
 pub(crate) use flags::{atoi as go_atoi, parse_bool as go_parse_bool, parse_int as parse_go_int};
 mod options;
 mod runner;
-mod session_options;
+pub(crate) mod session_options;
 mod signals;
 mod sqlite;
 

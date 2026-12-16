@@ -15,7 +15,8 @@ The policy covers these interfaces.
   and TOML configuration keys.
 - **Wire protocols** include Action Cable v1 (`actioncable-v1-json`, `actioncable-v1-ext-json`,
   `actioncable-v1-msgpack`, `actioncable-v1-ext-msgpack`, `actioncable-v1-protobuf` and
-  `actioncable-v1-ext-protobuf`), Pusher v7, SSE and Durable Streams.
+  `actioncable-v1-ext-protobuf`), [HTTP long polling](configuration.md#http-long-polling),
+  Pusher v7, SSE and Durable Streams.
 - **Prometheus metric names** are stable within a major release. Cabby may add an
   `app` label for multi-app deployments.
 - **PostgreSQL and SQLite storage schemas** evolve through additive changes while

@@ -2,6 +2,7 @@ Durable Streams query cursor
 Durable Streams query live
 Durable Streams query offset
 Durable Streams query signed
+HTTP long-polling POST /lp NDJSON X-Anycable-Poll-ID, X-Cabby-Poll-ID
 Pusher protocol 7
 SSE query channel
 SSE query history_since

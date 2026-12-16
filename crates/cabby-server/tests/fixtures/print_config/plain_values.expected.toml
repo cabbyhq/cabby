@@ -201,6 +201,17 @@ path = "/sse"
 # Defaults to the global ping_interval (if changed) or 15
 # ping_interval = 15
 
+# HTTP long polling
+[poll]
+enabled = false
+path = "/poll"
+# Maximum wait per request (seconds)
+interval = 5
+# Idle timeout between requests (seconds)
+session_ttl = 15
+# Maximum request size in bytes (0 disables the limit)
+max_body_size = 1048576
+
 # Pusher compatibility configuration
 [pusher]
 # Pusher application ID

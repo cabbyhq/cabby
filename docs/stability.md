@@ -14,8 +14,9 @@ Cabby may add compatible options and features.
   and defaults.
 - **Wire protocols.** Cabby supports Action Cable v1 (`actioncable-v1-json`,
   `actioncable-v1-ext-json`, `actioncable-v1-msgpack`, `actioncable-v1-ext-msgpack`,
-  `actioncable-v1-protobuf` and `actioncable-v1-ext-protobuf`), Pusher v7, Server-Sent Events
-  (SSE) and Durable Streams. Existing clients can keep using their subprotocols and query
+  `actioncable-v1-protobuf` and `actioncable-v1-ext-protobuf`),
+  [HTTP long polling](configuration.md#http-long-polling) (`POST /lp`), Pusher v7, Server-Sent
+  Events (SSE) and Durable Streams. Existing clients can keep using their subprotocols and query
   parameters.
 - **Prometheus.** [Metric names](metrics.md) remain stable. An `app` label may be added
   for multi-app deployments. Group by the labels your queries need.

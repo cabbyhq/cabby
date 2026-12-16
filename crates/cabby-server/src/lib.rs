@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod mrb;
 pub mod nats;
 pub mod node;
+pub mod poll;
 pub mod postgres;
 pub mod pubsub;
 pub mod pusher;

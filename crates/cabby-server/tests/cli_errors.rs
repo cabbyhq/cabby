@@ -227,3 +227,30 @@ fn server_and_doctor_refuse_invalid_dynamic_rpc_bounds() {
         }
     }
 }
+
+#[test]
+fn server_and_doctor_refuse_invalid_poll_settings_only_when_enabled() {
+    for flag in
+        ["--poll_path=", "--poll_path=relative", "--poll_interval=0", "--poll_session_ttl=0", "--poll_max_body_size=-1"]
+    {
+        for doctor in [false, true] {
+            for enabled in [true, false] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+                if doctor {
+                    cmd.arg("doctor");
+                }
+                // Fail later even with polling off, so no listener can start.
+                let out = cmd
+                    .env_clear()
+                    .args(["--ignore-config-path", "--disconnect_rate=0", flag])
+                    .arg(format!("--poll={enabled}"))
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let expected = if enabled { flag.split_once('=').unwrap().0 } else { "disconnect rate" };
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(stdout.contains(expected), "{flag} {enabled} {out:?}");
+            }
+        }
+    }
+}

@@ -97,6 +97,12 @@ nats_pubsub table
 nats_pubsub.channel string
 noauth boolean
 node_id string
+poll table
+poll.enabled boolean
+poll.interval integer
+poll.max_body_size integer
+poll.path string
+poll.session_ttl integer
 postgres table
 postgres.auto_migrate boolean
 postgres.channel string

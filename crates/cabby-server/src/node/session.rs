@@ -1794,7 +1794,7 @@ impl Session {
     /// deliveries are not held meanwhile.
     #[cold]
     #[inline(never)]
-    fn disconnect_slow_client(&self, max_pending: u64) {
+    pub(crate) fn disconnect_slow_client(&self, max_pending: u64) {
         self.max_pending_size.store(0, Ordering::Release);
         log_debug!(self.logger(), "slow client detected, disconnecting", "max" => max_pending);
         self.metrics().counter_increment(METRICS_DISCONNECTED_SLOW_CLIENTS);

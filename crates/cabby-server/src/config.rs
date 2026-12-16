@@ -23,6 +23,9 @@ pub use crate::redis::RedisConfig;
 /// `[sse]` (upstream `sse.Config`).
 pub use crate::sse::Config as SseConfig;
 
+/// HTTP long polling.
+pub use crate::poll::Config as PollConfig;
+
 /// `[ds]` (upstream `ds.Config`).
 pub use crate::ds::Config as DsConfig;
 
@@ -203,6 +206,7 @@ pub struct Config {
     pub jwt: cabby_core::identity::JwtConfig,
     pub embedded_nats: EmbeddedNatsConfig,
     pub sse: SseConfig,
+    pub poll: PollConfig,
     pub streams: cabby_core::streams::Config,
     pub pusher: crate::pusher::Config,
     pub ds: DsConfig,
@@ -222,7 +226,7 @@ cabby_core::redacted_debug!(
         id, user_provided_id, skip_auth, public_mode, broadcast_adapters, pubsub_adapter, user_presets,
         log, server, app, ws, rpc, broker, sqlite, redis_broker, postgres, redis,
         legacy_redis_broadcast, redis_broadcast, nats_broadcast, http_broadcast, redis_pubsub,
-        nats_pubsub, nats, disconnector_disabled, disconnect_queue, metrics, jwt, embedded_nats, sse,
+        nats_pubsub, nats, disconnector_disabled, disconnect_queue, metrics, jwt, embedded_nats, sse, poll,
         streams, pusher, ds, api, config_file_path, unknown_config_keys, startup_notes
     ],
     hide [secret, broadcast_key]
@@ -279,6 +283,7 @@ cabby_core::toml_section!(Config, "config.Config" {
     "jwt" => jwt,
     "embedded_nats" => embedded_nats,
     "sse" => sse,
+    "poll" => poll,
     "streams" => streams,
     "pusher" => pusher,
     "ds" => ds,
@@ -331,6 +336,7 @@ impl Config {
             jwt: cabby_core::identity::JwtConfig::new(""),
             embedded_nats: EmbeddedNatsConfig::new(),
             sse: SseConfig::new(),
+            poll: PollConfig::default(),
             streams: cabby_core::streams::Config::new(),
             pusher: crate::pusher::Config::new(),
             ds: DsConfig::new(),
@@ -430,7 +436,7 @@ impl Config {
             _ => out.push_str("# presets = [\"broker\"]\n\n"),
         }
 
-        let sections: [(&str, String); 16] = [
+        let sections = [
             ("# Server configuration\n[server]\n", self.server.to_toml()),
             ("# Logging configuration\n[logging]\n", self.log.to_toml()),
             ("# RPC configuration\n[rpc]\n", self.rpc.to_toml()),
@@ -445,6 +451,7 @@ impl Config {
             ("# Pub/sub (signed) streams configuration\n[streams]\n", self.streams.to_toml()),
             ("# WebSockets configuration\n[ws]\n", self.ws.to_toml()),
             ("# SSE configuration\n[sse]\n", self.sse.to_toml()),
+            ("# HTTP long polling\n[poll]\n", self.poll.to_toml()),
             ("# Pusher compatibility configuration\n[pusher]\n", self.pusher.to_toml()),
             ("# Durable Streams configuration\n[ds]\n", self.ds.to_toml()),
             ("# API configuration\n[api]\n", self.api.to_toml()),
@@ -916,7 +923,8 @@ mod tests {
         /// Cabby's header
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
         /// reconnect attempts (`-1`, D-151). The `[rpc]` section
-        /// includes the dynamic concurrency settings.
+        /// includes the dynamic concurrency settings. The `[poll]` section
+        /// configures HTTP long polling (D-245).
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
@@ -934,7 +942,8 @@ mod tests {
         /// and `[streams]` `no_whisper` (D-231) settings (commented out), under
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
         /// limit on NATS reconnect attempts (`-1`, D-151). The `[rpc]` section
-        /// includes the dynamic concurrency settings.
+        /// includes the dynamic concurrency settings. The `[poll]` section
+        /// configures HTTP long polling (D-245).
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();
@@ -1273,6 +1282,7 @@ mod tests {
                 ("jwt", cabby_core::identity::JwtConfig::FIELDS),
                 ("embedded_nats", EmbeddedNatsConfig::FIELDS),
                 ("sse", SseConfig::FIELDS),
+                ("poll", PollConfig::FIELDS),
                 ("streams", cabby_core::streams::Config::FIELDS),
                 ("pusher", crate::pusher::Config::FIELDS),
                 ("ds", DsConfig::FIELDS),

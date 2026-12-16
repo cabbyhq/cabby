@@ -12,6 +12,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- Enable [HTTP long polling](docs/configuration.md#http-long-polling) with `--poll` for
+  Action Cable clients that cannot open a WebSocket. The optional `POST /lp` endpoint
+  accepts commands and returns newline-delimited JSON replies.
 - Enable [adaptive RPC concurrency](docs/configuration.md#rpc-concurrency) with
   `--rpc_dynamic_concurrency` to adjust the call limit as load, latency and error rates
   change. Set the range with `--rpc_min_concurrency` and `--rpc_max_concurrency` and monitor
