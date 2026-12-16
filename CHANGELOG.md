@@ -8,60 +8,14 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
-
-### Added
-
-- Startup and `cabby doctor` warn when embedded NATS cluster or gateway listeners accept
-  anonymous connections on non-loopback addresses. They also warn when Pusher public channels
-  share names with RPC or signed streams without `--pusher_public_channel_prefix`.
-- The Helm chart includes a configurable `startupProbe` allowing about 90 seconds for startup
-  by default, including Postgres schema preparation.
-
-### Changed
-
-- Embedded NATS routes and gateways use URL credentials or separate passwords derived from
-  `--secret` or client credentials. Clusters whose nodes used different `--enats_addr` tokens
-  without `--secret` will no longer connect to each other unless they share `--secret` or
-  configure matching credentials on `--enats_cluster` / `--enats_cluster_routes`.
-- The Fly preset derives client credentials from `--secret` when `--enats_addr` has none.
-  External NATS clients publishing to the embedded server on Fly with `--secret` set now need
-  credentials (set an explicit token in `--enats_addr` or broadcast over HTTP;
-  [details](docs/enats.md#peer-credentials)).
-- With Redis Sentinel, `rediss://` and `valkeys://` in `--redis_url` now enable TLS to the
-  discovered data nodes (deployments whose data nodes do not accept TLS should use `redis://`).
-  `--redis_sentinel_tls` still controls the Sentinel connections.
-- Startup and `cabby doctor` now refuse to share a port between the HTTP broadcast endpoint
-  and a listener on another host (or a dedicated `--metrics_host` listener on the same port).
-  Set `--http_broadcast_host` to match the shared host, set `--broadcast_key`/`--secret`, or
-  use a separate `--http_broadcast_port`.
-- Final releases require the Helm chart's `appVersion` to match the workspace version.
-  Dry runs warn on a mismatch.
-- CI runs the PostgreSQL upgrade and rollback tests against a live database on both
-  Linux architectures and fails if the database URL is missing.
-
-### Fixed
-
-- After an unclean shutdown, SQLite discards cached sessions so a consumed restore token
-  cannot be reused. Clean restarts still preserve unexpired sessions.
-- A reconnect authenticates afresh if the cached subscriptions exceed the current
-  `--max_subscriptions_per_session`.
-- The server stops waiting for shutdown steps at `--shutdown_timeout` or on a second
-  termination signal, even when an adapter stalls.
-- NATS now limits each incoming and outgoing queue to 64 MiB. Pub/sub catch-up shares
-  a 64 MiB limit across the streams of each subscriber.
-- Session restore honors the original JWT `exp` across reconnects. At expiry the connection
-  authenticates afresh. Existing cache entries without an expiration still restore.
-- Each native pong clears the outstanding pong deadline until the next ping, and command
-  processing resets an armed deadline to one timeout from receipt instead of accumulating
-  extra time.
-
-## [0.9.0] - 2026-12-15
+## [0.9.0] - 2026-12-16
 
 Cabby 0.9.0 is the pre-1.0 freeze candidate. It pins external configuration, wire, metric and
 storage contracts, adds wire-parser fuzzing with stable CI corpus replay, adds SQLite and
 Postgres upgrade/rollback suites from 0.3.0 onward, cleans up embedded shutdown reference
-cycles, enables native Linux arm64 CI, and publishes security and stability policies.
+cycles, enables native Linux arm64 CI, hardens session restores, embedded NATS peer
+authentication, Redis Sentinel TLS, HTTP broadcast port isolation, and shutdown/queue bounds,
+and publishes security and stability policies.
 
 ### Added
 
@@ -80,17 +34,40 @@ cycles, enables native Linux arm64 CI, and publishes security and stability poli
   SSE and Durable Streams ([`fuzz/README.md`](fuzz/README.md)). CI replays the committed
   seed and regression inputs on every change, and a weekly workflow runs each target for a
   bounded time (`compat/scripts/fuzz-smoke.sh`).
+- Startup and `cabby doctor` warn when embedded NATS cluster or gateway listeners accept
+  anonymous connections on non-loopback addresses. They also warn when Pusher public channels
+  share names with RPC or signed streams without `--pusher_public_channel_prefix`.
+- The Helm chart includes a configurable `startupProbe` allowing about 90 seconds for startup
+  by default, including Postgres schema preparation.
 
 ### Changed
 
 - A dedicated API port without a secret now listens on `127.0.0.1` by default. Set
   `--api_host` to choose another address.
+- Startup and `cabby doctor` now refuse to share a port between the HTTP broadcast endpoint
+  and a listener on another host (or a dedicated `--metrics_host` listener on the same port).
+  Set `--http_broadcast_host` to match the shared host, set `--broadcast_key`/`--secret`, or
+  use a separate `--http_broadcast_port`.
 - `--ws_max_pending_size` now overrides `CABBY_WS_MAX_PENDING_SIZE`, then
   `ANYCABLE_WS_MAX_PENDING_SIZE`, then the TOML value under `[ws]`.
 - Configuration files using the reserved top-level key `apps` fail to load even without
   `--strict-config`.
+- Embedded NATS routes and gateways use URL credentials or separate passwords derived from
+  `--secret` or client credentials. Clusters whose nodes used different `--enats_addr` tokens
+  without `--secret` will no longer connect to each other unless they share `--secret` or
+  configure matching credentials on `--enats_cluster` / `--enats_cluster_routes`.
+- The Fly preset derives client credentials from `--secret` when `--enats_addr` has none.
+  External NATS clients publishing to the embedded server on Fly with `--secret` set now need
+  credentials (set an explicit token in `--enats_addr` or broadcast over HTTP;
+  [details](docs/enats.md#peer-credentials)).
+- With Redis Sentinel, `rediss://` and `valkeys://` in `--redis_url` now enable TLS to the
+  discovered data nodes (deployments whose data nodes do not accept TLS should use `redis://`).
+  `--redis_sentinel_tls` still controls the Sentinel connections.
 - Releases now require the Rust unit, conformance and NATS broker tests to pass on
-  both native Linux amd64 and arm64 runners.
+  both native Linux amd64 and arm64 runners. CI runs the PostgreSQL upgrade and rollback tests
+  against a live database on both Linux architectures and fails if the database URL is missing.
+- Final releases require the Helm chart's `appVersion` to match the workspace version.
+  Dry runs warn on a mismatch.
 
 ### Fixed
 
@@ -102,6 +79,19 @@ cycles, enables native Linux arm64 CI, and publishes security and stability poli
   caller's handles frees `Arc<Node>`.
 - A `DisconnectQueue` shutdown that reaches its timeout now cancels an in-flight Disconnect
   RPC call and any slot wait instead of leaving the call running (D-230).
+- The server stops waiting for shutdown steps at `--shutdown_timeout` or on a second
+  termination signal, even when an adapter stalls.
+- After an unclean shutdown, SQLite discards cached sessions so a consumed restore token
+  cannot be reused. Clean restarts still preserve unexpired sessions.
+- A reconnect authenticates afresh if the cached subscriptions exceed the current
+  `--max_subscriptions_per_session`.
+- Session restore honors the original JWT `exp` across reconnects. At expiry the connection
+  authenticates afresh. Existing cache entries without an expiration still restore.
+- Each native pong clears the outstanding pong deadline until the next ping, and command
+  processing resets an armed deadline to one timeout from receipt instead of accumulating
+  extra time.
+- NATS now limits each incoming and outgoing queue to 64 MiB. Pub/sub catch-up shares
+  a 64 MiB limit across the streams of each subscriber.
 - Postgres schema preparation now validates `schema_version` before running DDL or table checks
   and rejects non-numeric or non-positive values instead of ignoring or overwriting them.
 - `allowed_origins` no longer allows an `Origin` with a control character (such as CR, LF

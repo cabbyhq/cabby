@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "cabby-core"
-version = "0.9.0-rc.1"
+version = "0.9.0-rc.2"
 dependencies = [
  "async-nats",
  "base64",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "cabby-fuzz-harness"
-version = "0.9.0-rc.1"
+version = "0.9.0-rc.2"
 dependencies = [
  "base64",
  "cabby-core",
@@ -241,14 +241,14 @@ dependencies = [
 
 [[package]]
 name = "cabby-mruby-sys"
-version = "0.9.0-rc.1"
+version = "0.9.0-rc.2"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "cabby-server"
-version = "0.9.0-rc.1"
+version = "0.9.0-rc.2"
 dependencies = [
  "arc-swap",
  "async-nats",
