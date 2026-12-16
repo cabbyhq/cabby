@@ -8,7 +8,15 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-16
+
+Cabby 0.9.0 is the pre-1.0 freeze release. It adds opt-in adaptive RPC concurrency, MessagePack
+and Protobuf WebSocket wire formats, and bidirectional HTTP long polling; pins external
+configuration, wire, metric and storage contracts; adds wire-parser fuzzing with stable CI corpus
+replay; adds SQLite and Postgres upgrade/rollback suites from 0.3.0 onward; cleans up embedded
+shutdown reference cycles; enables native Linux arm64 CI; hardens session restores, embedded NATS
+peer authentication, Redis Sentinel TLS, HTTP broadcast port isolation, and shutdown/queue bounds;
+and publishes security and stability policies.
 
 ### Added
 
@@ -22,18 +30,6 @@ Differences from the AnyCable Go server are listed by ID in
 - Action Cable WebSocket clients can negotiate [MessagePack or Protobuf](docs/configuration.md#action-cable-websocket-formats)
   in both the base and extended protocols. The extended formats support signed session
   restore and stream history. JSON retains first preference.
-
-## [0.9.0] - 2026-12-16
-
-Cabby 0.9.0 is the pre-1.0 freeze candidate. It pins external configuration, wire, metric and
-storage contracts, adds wire-parser fuzzing with stable CI corpus replay, adds SQLite and
-Postgres upgrade/rollback suites from 0.3.0 onward, cleans up embedded shutdown reference
-cycles, enables native Linux arm64 CI, hardens session restores, embedded NATS peer
-authentication, Redis Sentinel TLS, HTTP broadcast port isolation, and shutdown/queue bounds,
-and publishes security and stability policies.
-
-### Added
-
 - `--api_host` and `CABBY_API_HOST` select the dedicated API listener address.
 - [Stability at 1.0.0](docs/stability.md) describes compatibility for configuration, wire
   protocols, Prometheus metric names and storage schemas.
