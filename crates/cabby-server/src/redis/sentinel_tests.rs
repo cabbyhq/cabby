@@ -39,9 +39,8 @@ fn modes(c: &RedisConfig) -> (Option<bool>, Option<bool>) {
     }
 }
 
-/// Pins D-115: the Sentinels' scheme decides TLS for the master only, as in
-/// AnyCable; `sentinel_tls` turns it on for the Sentinel nodes, with the same
-/// verification setting.
+/// Pins D-115. The master or first Sentinel URL can enable TLS for data
+/// nodes. Only `sentinel_tls` enables TLS for the Sentinel nodes.
 #[test]
 fn deviation_d115_tls_mode_of_each_connection() {
     const PLAIN: Option<bool> = None;
@@ -75,10 +74,19 @@ fn deviation_d115_tls_mode_of_each_connection() {
         assert_eq!(expected.0, options.tls.as_ref().map(|t| t.insecure_skip_verify), "{sentinels}");
     }
 
-    // The scheme of the master URL is not read for TLS, as upstream.
-    let mut c = config("rediss://mymaster", "redis://s1:26379");
-    c.sentinel_tls = true;
-    assert_eq!((None, Some(true)), modes(&c));
+    for scheme in ["rediss", "valkeys"] {
+        let mut c = config(&format!("{scheme}://mymaster"), "redis://s1:26379");
+        assert_eq!((INSECURE, PLAIN), modes(&c));
+        c.tls_verify = true;
+        assert_eq!((VERIFIED, PLAIN), modes(&c));
+        assert!(!c.to_client_options().unwrap().tls.unwrap().insecure_skip_verify);
+        c.sentinel_tls = true;
+        assert_eq!((VERIFIED, VERIFIED), modes(&c));
+        c.sentinel_tls = false;
+        c.url.push_str("?skip_verify=true");
+        assert_eq!((INSECURE, PLAIN), modes(&c));
+    }
+    assert!(config("rediss://mymaster/invalid", "redis://s1:26379").connect_spec().is_err());
 
     // The implicit form (`master_set` in the Sentinel's URL): the same rule.
     for (url, sentinel_tls, expected) in [
@@ -154,6 +162,8 @@ fn deviation_d115_tls_checks_follow_the_connections() {
     for (url, sentinels, sentinel_tls, skipped, master_only) in [
         ("redis://mymaster", "redis://s1:26379", false, false, false),
         ("redis://mymaster", "redis://s1:26379", true, true, false),
+        ("rediss://mymaster", "redis://s1:26379", false, true, true),
+        ("valkeys://mymaster", "redis://s1:26379", true, true, false),
         ("redis://mymaster", "rediss://s1:26379", false, true, true),
         ("redis://mymaster", "rediss://s1:26379", true, true, false),
         ("redis://mymaster", "s1:26379,rediss://s2:26379", false, false, false),
@@ -611,15 +621,21 @@ fn deviation_d138_client_certificate_to_the_master_with_verification_off() {
     let mtls_master = Terminator::start(Fake::start(None).addr, Some(&client_ca));
     let sentinel = Fake::start(Some(mtls_master.addr));
 
-    let mut c = sentinel_config("rediss", sentinel.addr, false);
-    assert!(ping(&c).is_err(), "a client certificate is required");
-    c.tls_client_cert_path = format!("{CLIENT_FIXTURES}/client.crt");
-    c.tls_client_key_path = format!("{CLIENT_FIXTURES}/client.key");
-    assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification off");
+    for mut c in [
+        sentinel_config("rediss", sentinel.addr, false),
+        config(&format!("rediss://{MASTER_SET}"), &format!("redis://{}", sentinel.addr)),
+        config(&format!("valkeys://{MASTER_SET}"), &format!("redis://{}", sentinel.addr)),
+    ] {
+        assert!(ping(&c).is_err(), "a client certificate is required");
+        c.tls_client_cert_path = format!("{CLIENT_FIXTURES}/client.crt");
+        c.tls_client_key_path = format!("{CLIENT_FIXTURES}/client.key");
+        assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification off");
 
-    c.tls_verify = true;
-    c.tls_ca_cert_path = format!("{SERVER_FIXTURES}/server.crt");
-    assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification on");
+        c.tls_verify = true;
+        assert!(ping(&c).is_err(), "the master certificate needs its CA");
+        c.tls_ca_cert_path = format!("{SERVER_FIXTURES}/server.crt");
+        assert_eq!(Ok("PONG".to_owned()), ping(&c), "verification on");
+    }
 }
 
 /// Opens a commands connection for `c` with `response_timeout`: `None` while

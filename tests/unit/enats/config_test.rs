@@ -19,6 +19,7 @@ fn test_config_to_toml() {
         trace: true,
         name: "test-service".into(),
         service_addr: "localhost:4222".into(),
+        secret_base: String::new(),
         cluster_addr: "localhost:6222".into(),
         cluster_name: "test-cluster".into(),
         gateway_addr: "localhost:7222".into(),

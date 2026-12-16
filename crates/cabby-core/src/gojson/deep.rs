@@ -225,20 +225,20 @@ pub fn deserializer(raw: &[u8]) -> Result<serde_json::Deserializer<serde_json::d
     Ok(de)
 }
 
+/// Tests using the process-wide limiter share this lock so one test can
+/// hold every permit and check that all permits were released.
+#[cfg(test)]
+pub(super) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn nested(depth: usize) -> String {
         format!("{}{}", "[".repeat(depth), "]".repeat(depth))
-    }
-
-    /// Taken by every test that uses the process-wide limiter, so that
-    /// `deviation_d056_process_wide_deep_threads_are_capped` can hold all of
-    /// its permits without making another test's call `Busy`.
-    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[test]

@@ -127,6 +127,7 @@ enum Unrestored {
     FetchFailed(String),
     Undecodable,
     InvalidToken,
+    Expired,
     Unrecoverable,
     TooManySubscriptions,
     /// Its identifiers were disconnected remotely since (D-084).
@@ -151,6 +152,7 @@ impl Unrestored {
             }
             Unrestored::Undecodable => log_error!(s.logger(), "failed to decode session cache", "old_sid" => prev_sid),
             Unrestored::InvalidToken => log_debug!(s.logger(), "session restore token mismatch", "old_sid" => prev_sid),
+            Unrestored::Expired => log_debug!(s.logger(), "session not restored: JWT expired", "old_sid" => prev_sid),
             Unrestored::Unrecoverable => {
                 log_error!(s.logger(), failed, "old_sid" => prev_sid, "error" => NOT_RECOVERABLE);
             }
@@ -1355,7 +1357,7 @@ impl Node {
         // reads that state, so one of them sees the other.
         let revoked = authenticated
             .then(|| {
-                self.authenticated_since(s, &res.identifier, started);
+                self.authenticated_since(s, &res.identifier, started, res.expires_at);
                 self.revocations.revoked_since(&res.identifier, revocations_seen, self.clock.now())
             })
             .flatten();
@@ -1381,16 +1383,16 @@ impl Node {
     /// Marks the session authenticated and registers it with the hub unless it
     /// is already closed (upstream `Authenticated`).
     pub fn authenticated(&self, s: &Arc<Session>, identifiers: &str) {
-        self.authenticated_since(s, identifiers, self.clock.unix_micros());
+        self.authenticated_since(s, identifiers, self.clock.unix_micros(), None);
     }
 
-    fn authenticated_since(&self, s: &Arc<Session>, identifiers: &str, at: i64) {
+    fn authenticated_since(&self, s: &Arc<Session>, identifiers: &str, at: i64, expires_at: Option<i64>) {
         let _reg = s.registration();
         if s.is_closed() {
             return;
         }
         s.set_identifiers(identifiers);
-        s.mark_authenticated(Some(at));
+        s.mark_authenticated(Some(at), expires_at);
         if !s.is_inactive() {
             self.hub.add_session(s.clone());
         }
@@ -1431,6 +1433,9 @@ impl Node {
     fn restorable(&self, entry: CacheEntryIn, token: &str) -> Result<CacheEntryIn, Unrestored> {
         if !entry.verify_restore_token(token) {
             return Err(Unrestored::InvalidToken);
+        }
+        if entry.expires_at.is_some_and(|exp| self.clock.unix_micros().div_euclid(1_000_000) >= exp) {
+            return Err(Unrestored::Expired);
         }
         if entry.unrecoverable {
             return Err(Unrestored::Unrecoverable);
@@ -1552,11 +1557,11 @@ impl Node {
                     Unrestored::Revoked.log(s, prev_sid);
                     return false;
                 }
-                let authenticated_at = entry.authenticated_at;
+                let (authenticated_at, expires_at) = (entry.authenticated_at, entry.expires_at);
                 s.apply_cache_entry(entry);
                 log_debug!(s.logger(), "session restored", "old_sid" => prev_sid);
                 s.set_connected(true);
-                s.mark_authenticated(authenticated_at);
+                s.mark_authenticated(authenticated_at, expires_at);
 
                 // Resubscribe to streams
                 for (identifier, streams) in s.subscriptions().to_map() {

@@ -1144,6 +1144,9 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
     out.extend(redis_channel_prefix_warning(c).map(|w| warn(w.to_owned())));
     out.extend(stream_stall_timeout_warnings(c).into_iter().map(warn));
     out.extend(c.streams.shared_key_warning().map(warn));
+    if let Some(message) = c.pusher.public_channel_warning(c.rpc.implementation != "none", &c.streams) {
+        out.push(warn(message.to_owned()));
+    }
     if c.streams.public && !c.streams.pubsub_channel.is_empty() && !c.streams.no_whisper {
         out.push(warn("Public streams allow clients to whisper to all subscriptions that take whispers on the stream. Set --no_streams_whisper to turn this off".to_owned()));
     }
@@ -1159,10 +1162,10 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
         // Without `context`, as upstream logs it.
         out.push(record(Stage::Component, Level::Warn, crate::rpc::CONCURRENCY_REVERTED.to_owned(), Vec::new()));
     }
-    if c.embedded_nats.enabled && c.embedded_nats.takes_anonymous_clients_from_other_hosts() {
-        let attrs = vec![attr("context", "enats")];
-        let message = crate::enats::ANONYMOUS_CLIENTS_FROM_OTHER_HOSTS.to_owned();
-        out.push(record(Stage::Component, Level::Warn, message, attrs));
+    if c.embedded_nats.enabled {
+        for warning in c.embedded_nats.anonymous_warnings() {
+            out.push(record(Stage::Component, Level::Warn, warning.to_owned(), vec![attr("context", "enats")]));
+        }
     }
     if c.ws.enable_compression {
         let attrs = vec![attr("context", "ws")];
@@ -1234,6 +1237,11 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
         (cli(&["--stream_stall_timeout=-1"]), none, "stream_stall_timeout is -1"),
         (cli(&["--secret=s3cr3t", "--turbo_streams"]), none, "Turbo Streams"),
         (cli(&["--public_streams"]), none, "Public streams allow clients to whisper"),
+        (
+            cli(&["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s"]),
+            none,
+            "--pusher_public_channel_prefix",
+        ),
         (cli(&["--max_subscriptions_per_session=-1"]), none, "max_subscriptions_per_session is -1"),
         (cli(&["--public"]), none, "Server is running in the public mode"),
         (Config::new(), none, "allowed_origins allows every origin"),
@@ -1245,6 +1253,16 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
         ),
         (cli(&["--rpc_concurrency=0"]), none, "RPC concurrency must be positive"),
         (cli(&["--embed_nats", "--enats_addr=nats://0.0.0.0:4242"]), none, "takes clients without credentials"),
+        (
+            cli(&["--embed_nats", "--enats_cluster=nats://0.0.0.0:5222"]),
+            none,
+            "cluster accepts connections without credentials",
+        ),
+        (
+            cli(&["--embed_nats", "--enats_gateway=nats://0.0.0.0:7222"]),
+            none,
+            "gateway accepts connections without credentials",
+        ),
         (cli(&["--enable_ws_compression"]), none, "WebSocket compression is not supported"),
         (cli(&["--broadcast_adapter=http"]), none, "Accept broadcast requests at http://127.0.0.1:8090/_broadcast (no"),
         (cli(&["--api_port=8091"]), none, "Handle API requests at http://127.0.0.1:8091/api (no authorization)"),
@@ -1278,7 +1296,7 @@ fn redis_tls_warnings(c: &Config) -> Vec<String> {
     };
     for (used, redis, what, section) in adapters {
         if let Some(r) = redis.as_ref().filter(own).filter(|r| used && r.tls_verification_skipped()) {
-            let key = if r.sentinels.is_empty() { "url" } else { "sentinels" };
+            let key = if r.tls_from_redis_url() { "url" } else { "sentinels" };
             let fix = verification_fix(r, "set tls_verify = true", key);
             warnings.push(format!(
                 "Redis server TLS certificate is not verified for {what}; {fix} in [{section}] to enable verification"
@@ -1305,7 +1323,7 @@ fn verification_fix(r: &crate::redis::RedisConfig, enable: &str, url: &str) -> S
 fn redis_tls_warning(c: &Config) -> Option<String> {
     let r = &c.redis;
     if r.tls_verification_skipped() {
-        let url = if r.sentinels.is_empty() { "the Redis URL" } else { "the first of --redis_sentinels" };
+        let url = if r.tls_from_redis_url() { "the Redis URL" } else { "the first of --redis_sentinels" };
         let fix = verification_fix(r, "set --redis_tls_verify=true", url);
         Some(format!("Redis server TLS certificate is not verified; {fix} to enable verification"))
     } else if !r.tls_request_unused() {
@@ -1319,15 +1337,15 @@ fn redis_tls_warning(c: &Config) -> Option<String> {
     }
 }
 
-/// An info record when the master is reached over TLS (the Sentinels' scheme
-/// asks for it) and the Sentinel nodes are not, because `--redis_sentinel_tls`
+/// An info record when the master is reached over TLS and the Sentinel
+/// nodes are not, because `--redis_sentinel_tls`
 /// is off (D-115). Cabby 0.4.2 and earlier used TLS for both; AnyCable, for the
 /// master only. That is a valid configuration, so the record is not a warning.
 fn redis_sentinel_tls_note(c: &Config) -> Option<(Level, &'static str)> {
     if !c.redis.sentinel_tls_off_for_tls_master() {
         return None;
     }
-    let note = if c.redis.sentinels.is_empty() {
+    let note = if c.redis.tls_from_redis_url() {
         "Redis Sentinel connections do not use TLS; rediss:// in --redis_url applies to the master only (set --redis_sentinel_tls=true to use TLS with the Sentinel nodes)"
     } else {
         "Redis Sentinel connections do not use TLS; rediss:// in --redis_sentinels applies to the master only (set --redis_sentinel_tls=true to use TLS with the Sentinel nodes)"
@@ -3336,6 +3354,48 @@ authorization"
         assert!(api_record(&main_port).1.starts_with("Handle API requests at http://0.0.0.0:9000/api "));
     }
 
+    #[test]
+    fn embedded_nats_credentials_reach_the_server_and_fly_adapters() {
+        let mut c = cli_config(&["cabby", "--embed_nats", "--enats_cluster=nats://0.0.0.0:5222", "--secret=appSecret"]);
+        let prepared = apply_presets(&mut c, &EnvMap::new()).unwrap();
+        assert!(!startup_warnings(&c, &prepared).iter().any(|w| w.message.contains("--enats_cluster")));
+        let text = crate::enats::Service::new(&c.embedded_nats).server_config().unwrap();
+        assert!(text.contains("  authorization: {"));
+        assert!(!text.contains("appSecret"));
+
+        let mut fly = cli_config(&["cabby", "--presets=fly", "--secret=appSecret"]);
+        let env = EnvMap::from([("FLY_REGION".into(), "iad".into()), ("FLY_APP_NAME".into(), "demo".into())]);
+        apply_presets(&mut fly, &env).unwrap();
+        assert!(fly.nats.servers.contains('@'));
+        assert_eq!(fly.nats.servers, fly.embedded_nats.service_addr);
+        assert_eq!(Some(&fly.nats), fly.nats_pubsub.nats.as_ref());
+        assert_eq!(Some(&fly.nats), fly.nats_broadcast.nats.as_ref());
+    }
+
+    #[test]
+    fn pusher_public_channel_warning_requires_rpc_or_signed_streams() {
+        let warns = |c: &Config| {
+            startup_warnings(c, &Preparation::default()).iter().any(|w| {
+                w.stage == Stage::Start
+                    && w.level == Level::Warn
+                    && w.message.contains("--pusher_public_channel_prefix")
+            })
+        };
+        let config = |args: &[&str]| {
+            cli_config(&[&["cabby", "--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s"], args].concat())
+        };
+        assert!(!warns(&Config::new()));
+        assert!(warns(&config(&[])));
+        assert!(warns(&config(&["--public_streams"])), "RPC still handles other channels");
+        assert!(!warns(&config(&["--pusher_public_channel_prefix=public-"])));
+        for flag in ["--public_streams", "--public"] {
+            assert!(!warns(&config(&["--norpc", flag])));
+        }
+        assert!(warns(&config(&["--norpc", "--secret=s"])));
+        assert!(!warns(&config(&["--norpc", "--secret=s", "--no_pubsub_channel"])));
+        assert!(warns(&config(&["--norpc", "--turbo_streams", "--turbo_streams_secret=s"])));
+    }
+
     /// Pins D-081: TLS without verification (turned off, D-138), and TLS asked
     /// for but not used, are reported.
     #[test]
@@ -3350,7 +3410,7 @@ authorization"
         assert_eq!("", warning("redis://redis", ""));
         assert!(warning("valkeys://redis", "").contains("set --redis_tls_verify=true"));
         assert!(warning("REDISS://redis", "").contains("set --redis_tls_verify=true"));
-        assert!(warning("rediss://master", "redis://sentinel").contains("first of --redis_sentinels"));
+        assert!(warning("rediss://master", "redis://sentinel").contains("set --redis_tls_verify=true"));
         assert!(warning("redis://a,rediss://b", "").contains("first URL of --redis_url"));
     }
 
@@ -3458,6 +3518,7 @@ authorization"
 
         for (section, key) in [
             ("url = \"rediss://other:6380?skip_verify=true\"", "url"),
+            ("url = \"rediss://mymaster?skip_verify=true\"\nsentinels = \"redis://s1:26379\"", "url"),
             ("url = \"redis://mymaster\"\nsentinels = \"rediss://s1:26379?skip_verify=true\"", "sentinels"),
         ] {
             let mut c = Config::new();
@@ -3510,7 +3571,8 @@ authorization"
             assert_eq!(None, note("rediss://s1:26379?master_set=mymaster", "", true, verify));
             assert_eq!(None, note("redis://mymaster", "redis://s1:26379", false, verify));
             assert_eq!(None, note("redis://mymaster", "redis://s1:26379", true, verify));
-            assert_eq!(None, note("rediss://mymaster", "redis://s1:26379", false, verify));
+            assert_eq!(Some((Level::Info, implicit)), note("rediss://mymaster", "redis://s1:26379", false, verify));
+            assert_eq!(None, note("valkeys://mymaster", "redis://s1:26379", true, verify));
             assert_eq!(None, note("rediss://redis:6379", "", false, verify));
         }
     }

@@ -89,8 +89,8 @@ pub struct RedisConfig {
     pub tls_client_cert_path: String,
     pub tls_client_key_path: String,
     /// Use TLS for the connections to the Sentinel nodes too, with the
-    /// `tls_*` settings (Cabby only, D-115). The Sentinels' URL scheme
-    /// decides TLS for the master only, as upstream.
+    /// `tls_*` settings (Cabby only, D-115). A TLS scheme on the master or first
+    /// Sentinel URL enables TLS for data nodes only.
     pub sentinel_tls: bool,
     pub max_reconnect_attempts: i64,
     pub disable_cache: bool,
@@ -224,8 +224,13 @@ impl RedisConfig {
         }
     }
 
-    /// Whether some URL asks for TLS but connections to Redis do not use it: the
-    /// first URL decides for all, and with sentinels, the first sentinel's.
+    /// Which URL supplies TLS settings for the data nodes (D-115, D-223).
+    pub(crate) fn tls_from_redis_url(&self) -> bool {
+        self.sentinels.is_empty()
+            || url::parse(&self.url).is_ok_and(|u| matches!(u.scheme.as_str(), "rediss" | "valkeys"))
+    }
+
+    /// Whether some URL asks for TLS but connections to Redis do not use it.
     pub fn tls_request_unused(&self) -> bool {
         self.tls_requested() && self.tls_used() == Some(false)
     }
@@ -318,9 +323,7 @@ impl RedisConfig {
         options.keep_alive = Duration::from_secs(self.keepalive_ping_interval.max(0) as u64);
         options.shuffle_init = self.is_cluster();
 
-        // TLS to Redis (the master, with sentinels) follows the first URL's
-        // scheme, as upstream; TLS to the Sentinel nodes is Cabby's
-        // `sentinel_tls` (D-115: upstream's Sentinel connections are plain).
+        // Only sentinel_tls enables TLS to Sentinel nodes (D-115).
         let sentinel = self.is_sentinel();
         let sentinel_tls = sentinel && self.sentinel_tls;
         let tls_spec =
@@ -415,7 +418,7 @@ impl RedisConfig {
     fn parse_sentinels(&self) -> Result<(ClientOptions, url::ParsedRedisUrl), RedisError> {
         let sentinel_master = url::parse(&self.url).map_err(RedisError)?;
 
-        let (mut options, parsed) = parse_redis_url(&self.sentinels)?;
+        let (mut options, mut parsed) = parse_redis_url(&self.sentinels)?;
 
         options.sentinel.master_set = sentinel_master.host;
         // A master name without a scheme (`mymaster`, `mymaster:6380`) has no
@@ -438,13 +441,22 @@ impl RedisConfig {
         options.sentinel.username = std::mem::take(&mut options.username);
         options.sentinel.password = std::mem::take(&mut options.password);
 
-        // Restore data-node creds from main URL
-        if let Ok((master_opts, _)) = parse_redis_url(&self.url) {
-            options.username = master_opts.username;
-            options.password = master_opts.password;
-            if redis_url_has_db(&self.url) {
-                options.select_db = master_opts.select_db;
-            }
+        // An explicit TLS master URL takes precedence. Keep the first
+        // Sentinel URL's TLS settings for deployments using that form.
+        let (master, master_url) = match parse_redis_url(&self.url) {
+            Ok(master) => master,
+            Err(e) if self.tls_from_redis_url() => return Err(e),
+            // Keep accepting names that are not data-node URLs (D-116).
+            Err(_) => return Ok((options, parsed)),
+        };
+        if master.tls.is_some() {
+            options.tls = master.tls;
+            parsed.skip_verify = master_url.skip_verify;
+        }
+        options.username = master.username;
+        options.password = master.password;
+        if redis_url_has_db(&self.url) {
+            options.select_db = master.select_db;
         }
 
         Ok((options, parsed))
@@ -659,6 +671,7 @@ mod tls_warning_tests {
                 ("valkeys://h", ""),
                 ("rediss://a:7000,rediss://b:7001", ""),
                 ("redis://mymaster", "rediss://s1:26379"),
+                ("rediss://mymaster", "redis://s1:26379"),
                 ("rediss://s1:26379?master_set=mymaster", ""),
             ] {
                 let mut c = RedisConfig { url: url.to_owned(), sentinels: sentinels.to_owned(), ..base.clone() };
@@ -695,8 +708,8 @@ mod tls_warning_tests {
             ("redis://master", "rediss://s", true, false),
             ("redis://master", "VALKEYS://s", true, false),
             ("rediss://master", "rediss://s", true, false),
-            ("rediss://master", "s:26379", false, true),
-            ("Valkeys://master", "redis://s", false, true),
+            ("rediss://master", "s:26379", true, false),
+            ("Valkeys://master", "redis://s", true, false),
             ("redis://master", "s:26379,rediss://t", false, true),
             ("redis://u:p@h/1?x=rediss://", "", false, false),
         ] {

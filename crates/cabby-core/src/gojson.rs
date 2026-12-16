@@ -336,6 +336,7 @@ mod tests {
         let too_deep = doc(MAX_NESTING_DEPTH);
         assert_eq!(Ok(["a".to_owned()]), d(&ok_doc));
         assert_eq!(Err("invalid character '[' exceeded max depth".to_owned()), d(&too_deep));
+        let _exclusive = deep::exclusive();
         let (deep_ok, deep_err) = deep::with_deep_nesting(|| (d(&ok_doc), d(&too_deep))).unwrap();
         assert_eq!(Ok(["a".to_owned()]), deep_ok);
         assert_eq!(Err("invalid character '[' exceeded max depth".to_owned()), deep_err);

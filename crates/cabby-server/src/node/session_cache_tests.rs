@@ -781,6 +781,63 @@ fn deviation_d083_rejected_sessions_left_open_are_not_cached() {
     assert_eq!(2, rig.app.authentications());
 }
 
+fn jwt_rig() -> Rig {
+    use cabby_core::identity::{IdentifiableController, JwtConfig, JwtIdentifier};
+    let rig = rig();
+    let config = JwtConfig { param: "user".into(), ..JwtConfig::new("s") };
+    rig.node
+        .set_controller(Arc::new(IdentifiableController::new(rig.app.clone(), Arc::new(JwtIdentifier::new(&config)))));
+    rig
+}
+
+fn jwt(claims: &str) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use hmac::{Hmac, KeyInit, Mac};
+    let input = format!("{}.{}", b64.encode(r#"{"alg":"HS256"}"#), b64.encode(claims));
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"s").unwrap();
+    mac.update(input.as_bytes());
+    format!("{input}.{}", b64.encode(mac.finalize().into_bytes()))
+}
+
+#[test]
+fn jwt_expiration_survives_restore_and_refuses_the_next_attempt_at_exp() {
+    let rig = jwt_rig();
+    let exp = 4_102_444_800;
+    rig.clock.advance(Duration::from_secs((exp - UNIX_START_MICROS / 1_000_000 - 1) as u64));
+    let token = jwt(&format!(r#"{{"ext":"alice","exp":{exp}}}"#));
+    let (first, _) = rig.connect("first", Some(&token), None);
+    rig.subscribe(&first, "chat");
+    rig.clock.advance(Duration::from_micros(999_999));
+    let (second, welcome) = rig.connect("second", None, Some("first"));
+    assert!(is_restored(&welcome));
+    assert_eq!("alice", second.session.get_identifiers());
+    let old = rig.broker.memory.restore_session("second").unwrap().unwrap();
+    assert_eq!(Some(exp), session::decode_cache_entry(&old).unwrap().expires_at);
+    let writes = rig.broker.writes_for("second");
+    rig.clock.advance(Duration::from_micros(1));
+    let fresh = jwt(r#"{"ext":"bob"}"#);
+    let (third, welcome) = rig.connect("third", Some(&fresh), Some("second"));
+    assert!(!is_restored(&welcome));
+    assert_eq!("bob", third.session.get_identifiers());
+    assert!(third.session.subscriptions().channels().is_empty());
+    assert_eq!(Some(old), rig.broker.memory.restore_session("second").unwrap());
+    assert_eq!(writes, rig.broker.writes_for("second"));
+    rig.clock.advance(Duration::from_secs(1));
+    assert!(!is_restored(&rig.connect("late", Some(&fresh), Some("second")).1));
+}
+
+#[test]
+fn jwt_without_exp_and_rpc_sessions_restore_without_an_expiration() {
+    for (rig, user) in [(jwt_rig(), jwt(r#"{"ext":"alice"}"#)), (rig(), "alice".to_owned())] {
+        let (first, _) = rig.connect("first", Some(&user), None);
+        let cached = rig.broker.memory.restore_session("first").unwrap().unwrap();
+        assert!(serde_json::from_slice::<Value>(&cached).unwrap().get("expires_at").is_none());
+        let (second, welcome) = rig.connect("second", None, Some("first"));
+        assert!(is_restored(&welcome));
+        assert_eq!(first.session.get_identifiers(), second.session.get_identifiers());
+    }
+}
+
 // Fixed payloads from the tagged CacheEntryOut layouts, independent of the current encoder.
 const ENTRY_080: &[u8] = br#"{"ids":"alice","subs":{"chat":["room"]},"cstate":{},"istate":{},"disc":true,"authenticated_at":1800000000000000,"tok":"AAAQEAYEAUDAOCAJBIFQYDIOB4"}"#;
 const SIGNED_080: &str = "old--AAAQEAYEAUDAOCAJBIFQYDIOB4";

@@ -106,7 +106,7 @@ fn queued_touches_are_discarded_while_the_broker_is_busy() {
     let broker = RecordingBroker::new();
     f.node.set_broker(broker.clone());
     let first = f.client("first", vec![]);
-    first.mark_authenticated(Some(1));
+    first.mark_authenticated(Some(1), None);
     first.set_resume_interval(WAIT);
     broker.stall();
     f.node.queue_session_touch(&first);

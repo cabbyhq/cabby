@@ -164,6 +164,7 @@ pub(crate) fn connect_result_to_go(r: &ConnectResult) -> Value {
 
 pub(crate) fn connect_result_from_go(v: &Value) -> ConnectResult {
     ConnectResult {
+        expires_at: None,
         identifier: str_field(v, "Identifier"),
         transmissions: strings(&v["Transmissions"]),
         broadcasts: messages_from_go(&v["Broadcasts"]),

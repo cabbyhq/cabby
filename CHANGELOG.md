@@ -12,11 +12,17 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- Startup and `cabby doctor` warn when embedded NATS cluster or gateway listeners accept
+  anonymous connections on non-loopback addresses. They also warn when Pusher public channels
+  share names with RPC or signed streams without `--pusher_public_channel_prefix`.
 - The Helm chart includes a configurable `startupProbe` allowing about 90 seconds for startup
   by default, including Postgres schema preparation.
 
 ### Changed
 
+- Embedded NATS routes and gateways use URL credentials or separate passwords derived from
+  `--secret` or client credentials. The Fly preset also derives client credentials from
+  `--secret`. Use the same settings across nodes when upgrading ([details](docs/enats.md#peer-credentials)).
 - Startup and `cabby doctor` now refuse to share a port between the HTTP broadcast endpoint
   and a listener on another host (or a dedicated `--metrics_host` listener on the same port).
   Set `--http_broadcast_host` to match the shared host, set `--broadcast_key`/`--secret`, or
@@ -36,6 +42,15 @@ Differences from the AnyCable Go server are listed by ID in
   termination signal, even when an adapter stalls.
 - NATS now limits each incoming and outgoing queue to 64 MiB. Pub/sub catch-up shares
   a 64 MiB limit across the streams of each subscriber.
+
+### Fixed
+
+- Session restore honors the original JWT `exp` across reconnects. At expiry the connection
+  authenticates afresh. Existing cache entries without an expiration still restore.
+- With Redis Sentinel, `rediss://` and `valkeys://` in `--redis_url` enable TLS to the discovered
+  data nodes. `--redis_sentinel_tls` still controls the Sentinel connections.
+- Each native pong resets the outstanding deadline to one timeout from receipt. Repeated
+  responses no longer accumulate extra time.
 
 ## [0.9.0] - 2026-12-15
 

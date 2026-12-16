@@ -19,7 +19,7 @@ use cabby_core::logger::{Level, Logger};
 use cabby_core::nats::client::{Credentials, go_url_credentials, url_credentials, with_url_credentials};
 use cabby_core::nats::{SERVER_SCHEMES, servers_without_credentials};
 use cabby_core::toml_config::{string_list, toml_quote};
-use cabby_core::utils::{nanoid, redact_refused_listed_url};
+use cabby_core::utils::{MessageVerifier, nanoid, redact_refused_listed_url};
 use cabby_core::{log_at, log_debug, log_error, log_warn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub struct Config {
     pub trace: bool,
     pub name: String,
     pub service_addr: String,
+    /// Application key supplied by the runner, never printed or read from this section.
+    pub secret_base: String,
     pub cluster_addr: String,
     pub cluster_name: String,
     pub gateway_addr: String,
@@ -66,6 +68,7 @@ impl std::fmt::Debug for Config {
             trace,
             name,
             service_addr,
+            secret_base: _,
             cluster_addr,
             cluster_name,
             gateway_addr,
@@ -164,6 +167,71 @@ fn required_credentials(addr: &str) -> Result<Option<Credentials>, EnatsError> {
     Ok(credentials)
 }
 
+// nats-server accepts only user/password authorization for routes and
+// gateways. Token URLs use a fixed user and carry the token as the password.
+struct PeerAuth {
+    user: String,
+    password: String,
+    userinfo: String,
+}
+
+fn with_userinfo(url: &str, userinfo: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("nats", url));
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    format!("{scheme}://{userinfo}@{host}")
+}
+
+impl PeerAuth {
+    fn token(password: String, encoded: &str) -> Self {
+        Self { user: "cabby".into(), password, userinfo: format!("cabby:{encoded}") }
+    }
+
+    fn parse(url: &str, flag: &str) -> Result<Option<Self>, EnatsError> {
+        let Some((prefix, _)) = url.rsplit_once('@') else { return Ok(None) };
+        let invalid =
+            || EnatsError(format!("invalid embedded NATS credentials in {flag}. Percent-encode special characters"));
+        let encoded = prefix.split_once("://").map_or(prefix, |(_, s)| s);
+        if encoded.contains([',', '@', '/', '?', '#']) {
+            return Err(invalid());
+        }
+        let full = if url.contains("://") { url.to_owned() } else { format!("nats://{url}") };
+        let auth = match go_url_credentials(&full).ok_or_else(invalid)? {
+            Credentials::Token(token) if !token.is_empty() => Self::token(token, encoded),
+            Credentials::UserPassword(user, password) if !user.is_empty() => {
+                Self { user, password, userinfo: encoded.to_owned() }
+            }
+            _ => return Err(invalid()),
+        };
+        if is_bcrypt_hash(&auth.password) {
+            return Err(invalid());
+        }
+        Ok(Some(auth))
+    }
+
+    fn write(&self, out: &mut String) {
+        out.push_str(&format!(
+            "  authorization: {{\n    user: {}\n    password: {}\n  }}\n",
+            quote(&self.user),
+            quote(&self.password)
+        ));
+    }
+}
+
+fn peer_urls<'a>(
+    urls: impl Iterator<Item = &'a str>,
+    flag: &str,
+    default: Option<&PeerAuth>,
+) -> Result<String, EnatsError> {
+    let urls = urls
+        .map(|url| {
+            let url = url.trim();
+            let explicit = PeerAuth::parse(url, flag)?;
+            Ok(explicit.as_ref().or(default).map_or_else(|| url.to_owned(), |auth| with_userinfo(url, &auth.userinfo)))
+        })
+        .collect::<Result<Vec<_>, EnatsError>>()?;
+    Ok(quote_list(urls.iter().map(String::as_str)))
+}
+
 /// Whether nats-server reads `secret` as a bcrypt hash: `$2`, then `a`, `b`,
 /// `x` or `y`, `$`, two digits and `$` (`$2a$10$...`). nats-server 2.15
 /// reads `$2$04$...`, without the letter, as a plain secret.
@@ -211,6 +279,78 @@ impl Config {
     pub(crate) fn takes_anonymous_clients_from_other_hosts(&self) -> bool {
         matches!(required_credentials(&self.service_addr), Ok(None))
             && parse_host_port(&self.service_addr).is_ok_and(|(host, _)| !is_loopback_host(&host))
+    }
+
+    pub(crate) fn fly_client_auth(&mut self) {
+        if !self.secret_base.is_empty() && !self.service_addr.contains('@') {
+            let token = MessageVerifier::new(&self.secret_base).sign(b"cabby/enats/client/v1");
+            self.service_addr = with_userinfo(&self.service_addr, &token);
+        }
+    }
+
+    /// A listener's own credentials take precedence over the first peer
+    /// with credentials. Other explicit peer URLs keep their own settings.
+    fn peer_auth<'a>(
+        &self,
+        addr: &str,
+        flag: &str,
+        peers: impl Iterator<Item = &'a str>,
+        peer_flag: &str,
+        label: &[u8],
+    ) -> Result<Option<PeerAuth>, EnatsError> {
+        if let Some(auth) = PeerAuth::parse(addr, flag)? {
+            return Ok(Some(auth));
+        }
+        for url in peers {
+            if let Some(auth) = PeerAuth::parse(url.trim(), peer_flag)? {
+                return Ok(Some(auth));
+            }
+        }
+        let key = if self.secret_base.is_empty() {
+            match required_credentials(&self.service_addr)? {
+                Some(Credentials::Token(token)) => token,
+                Some(Credentials::UserPassword(user, password)) => format!("{}:{user}:{password}", user.len()),
+                None => return Ok(None),
+            }
+        } else {
+            self.secret_base.clone()
+        };
+        let token = MessageVerifier::new(&key).sign(label);
+        Ok(Some(PeerAuth::token(token.clone(), &token)))
+    }
+
+    fn cluster_auth(&self) -> Result<Option<PeerAuth>, EnatsError> {
+        self.peer_auth(
+            &self.cluster_addr,
+            "--enats_cluster",
+            self.routes.iter().map(String::as_str),
+            "--enats_cluster_routes",
+            b"cabby/enats/cluster/v1",
+        )
+    }
+
+    fn gateway_auth(&self) -> Result<Option<PeerAuth>, EnatsError> {
+        let urls = self.gateways.iter().filter_map(|g| g.split_once(':')).flat_map(|(_, urls)| urls.split(','));
+        self.peer_auth(&self.gateway_addr, "--enats_gateway", urls, "--enats_gateways", b"cabby/enats/gateway/v1")
+    }
+
+    pub(crate) fn anonymous_warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        if self.takes_anonymous_clients_from_other_hosts() {
+            warnings.push(ANONYMOUS_CLIENTS_FROM_OTHER_HOSTS);
+        }
+        let exposed = |addr: &str| {
+            !self.cluster_name.is_empty()
+                && !addr.is_empty()
+                && parse_host_port(addr).is_ok_and(|(host, _)| !is_loopback_host(&host))
+        };
+        if exposed(&self.cluster_addr) && matches!(self.cluster_auth(), Ok(None)) {
+            warnings.push("Embedded NATS cluster accepts connections without credentials on a non-loopback address. Set --enats_cluster credentials or --secret");
+        }
+        if exposed(&self.gateway_addr) && matches!(self.gateway_auth(), Ok(None)) {
+            warnings.push("Embedded NATS gateway accepts connections without credentials on a non-loopback address. Set --enats_gateway credentials or --secret");
+        }
+        warnings
     }
 
     pub fn to_toml(&self) -> String {
@@ -856,8 +996,13 @@ impl Service {
             if let Some((h, p)) = &cluster {
                 out.push_str(&format!("  name: {}\n  host: {}\n  port: {p}\n", quote(&c.cluster_name), quote(h)));
             }
+            let auth = c.cluster_auth()?;
+            if let Some(auth) = &auth {
+                auth.write(&mut out);
+            }
             if !c.routes.is_empty() {
-                out.push_str(&format!("  routes: {}\n", quote_list(c.routes.iter().map(String::as_str))));
+                let routes = peer_urls(c.routes.iter().map(String::as_str), "--enats_cluster_routes", auth.as_ref())?;
+                out.push_str(&format!("  routes: {routes}\n"));
             }
             out.push_str("}\n");
         }
@@ -869,6 +1014,10 @@ impl Service {
                 quote(&c.cluster_name),
                 quote(&h)
             ));
+            let auth = c.gateway_auth()?;
+            if let Some(auth) = &auth {
+                auth.write(&mut out);
+            }
             if !c.gateway_advertise.is_empty() {
                 out.push_str(&format!("  advertise: {}\n", quote(&c.gateway_advertise)));
             }
@@ -884,7 +1033,7 @@ impl Service {
                     out.push_str(&format!(
                         "    {{ name: {}, urls: {} }}\n",
                         quote(gname),
-                        quote_list(urls.split(',').map(str::trim))
+                        peer_urls(urls.split(','), "--enats_gateways", auth.as_ref())?
                     ));
                 }
                 out.push_str("  ]\n");
@@ -983,8 +1132,8 @@ impl Service {
             let _ = std::fs::remove_file(r.dir.join(CONF_FILE));
         }
         self.watch();
-        if self.config.takes_anonymous_clients_from_other_hosts() {
-            log_warn!(self.log, ANONYMOUS_CLIENTS_FROM_OTHER_HOSTS);
+        for warning in self.config.anonymous_warnings() {
+            log_warn!(self.log, warning);
         }
         // Upstream waits for JetStream in the background (`go WaitJetStreamReady`),
         // only logging the outcome.
@@ -1156,6 +1305,13 @@ fn drain_output(stream: impl Read, tail: &Mutex<OutputTail>, echo: Option<&Logge
         }
         let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // A child diagnostic may quote a route or gateway URL, including
+        // its user info. Keep it out of both debug logs and startup errors.
+        let line = if line.contains(&b'@') && line.windows(3).any(|w| w == b"://") {
+            b"[embedded NATS address redacted]".as_slice()
+        } else {
+            line
+        };
         if let Some(log) = echo {
             let text = String::from_utf8_lossy(line);
             let (level, msg) = server_log_record(&text);
@@ -1656,6 +1812,129 @@ mod tests {
         for url in ["nats://[::1]:4222", "nats://127.0.0.1:4222"] {
             assert!(url.parse::<async_nats::ServerAddr>().is_ok(), "{url}");
         }
+    }
+
+    fn peer_config() -> Config {
+        Config {
+            name: "one".into(),
+            cluster_addr: "nats://0.0.0.0:5222".into(),
+            routes: vec!["nats://node:5222".into()],
+            gateway_addr: "nats://[::]:7222".into(),
+            gateways: vec!["east:nats://a:7222,nats://b:7222".into()],
+            ..Config::new()
+        }
+    }
+
+    #[test]
+    fn peer_authorization_uses_listener_credentials_and_preserves_remote_overrides() {
+        let mut c = peer_config();
+        c.cluster_addr = "nats://rt%40secret@0.0.0.0:5222".into();
+        c.routes.push("nats://remote:other@node2:5222".into());
+        c.gateway_addr = "nats://east:gw%3Asecret@[::]:7222".into();
+        c.gateways.push("west:nats://remoteToken@c:7222".into());
+        c.secret_base = "appSecret".into();
+        let service = Service::new(&c);
+        let text = service.server_config().unwrap();
+        let (cluster, gateway) = text.split_once("gateway: {").unwrap();
+        assert!(cluster.contains("authorization: {\n    user: \"cabby\"\n    password: \"rt@secret\""));
+        assert!(cluster.contains("nats://cabby:rt%40secret@node:5222"));
+        assert!(cluster.contains("nats://remote:other@node2:5222"));
+        assert!(gateway.contains("authorization: {\n    user: \"east\"\n    password: \"gw:secret\""));
+        for host in ["a", "b"] {
+            assert!(gateway.contains(&format!("nats://east:gw%3Asecret@{host}:7222")));
+        }
+        assert!(gateway.contains("nats://cabby:remoteToken@c:7222"));
+        assert!(c.anonymous_warnings().is_empty());
+        for log in [format!("{c:?}"), service.description()] {
+            for secret in ["secret", "remote", "other", "appSecret"] {
+                assert!(!log.contains(secret), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn first_peer_with_credentials_can_supply_the_listener_and_other_peers() {
+        let mut c = peer_config();
+        c.routes.push("nats://alice:route@node2:5222".into());
+        c.gateways.push("west:nats://gwToken@c:7222".into());
+        let text = Service::new(&c).server_config().unwrap();
+        assert!(text.contains("user: \"alice\"\n    password: \"route\""));
+        assert!(text.contains("nats://alice:route@node:5222"));
+        assert!(text.contains("user: \"cabby\"\n    password: \"gwToken\""));
+        assert!(text.contains("nats://cabby:gwToken@a:7222"));
+        assert!(c.anonymous_warnings().is_empty());
+    }
+
+    #[test]
+    fn derived_peer_passwords_are_stable_and_distinct() {
+        for (base, client) in [("appSecret", ""), ("", "clientSecret@"), ("", "alice:clientSecret@")] {
+            let mut c = peer_config();
+            c.secret_base = base.into();
+            c.service_addr = format!("nats://{client}127.0.0.1:4222");
+            let cluster = c.cluster_auth().unwrap().unwrap().password;
+            let gateway = c.gateway_auth().unwrap().unwrap().password;
+            assert_ne!(cluster, gateway);
+            assert_eq!(64, cluster.len());
+            assert!(c.anonymous_warnings().is_empty());
+            c.name = "two".into();
+            let text = Service::new(&c).server_config().unwrap();
+            assert!(text.contains(&format!("nats://cabby:{cluster}@node:5222")));
+            assert!(text.contains(&format!("nats://cabby:{gateway}@a:7222")));
+            for password in [cluster, gateway] {
+                assert!(text.contains(&format!("password: \"{password}\"")));
+                assert!(!Service::new(&c).description().contains(&password));
+            }
+            assert!(!text.contains("appSecret"));
+        }
+    }
+
+    #[test]
+    fn only_unauthenticated_external_peer_listeners_warn() {
+        let mut c = peer_config();
+        let warnings = c.anonymous_warnings();
+        assert_eq!(2, warnings.len());
+        assert!(warnings[0].contains("--enats_cluster"));
+        assert!(warnings[1].contains("--enats_gateway"));
+        c.cluster_addr = "nats://[::1]:5222".into();
+        assert_eq!(vec![warnings[1]], c.anonymous_warnings());
+        c.gateway_addr = "nats://localhost:7222".into();
+        assert!(c.anonymous_warnings().is_empty());
+        assert!(!Service::new(&c).server_config().unwrap().contains("authorization"));
+    }
+
+    #[test]
+    fn invalid_peer_credentials_and_child_diagnostics_keep_secrets_out_of_errors() {
+        for bad in ["@host:7222", ":badSecret@host:7222", "badSecret%zz@host:7222", "$2a$10$badSecret@host:7222"] {
+            let mut c = peer_config();
+            c.gateways.push(format!("west:nats://{bad}"));
+            let err = Service::new(&c).server_config().unwrap_err().0;
+            assert!(err.contains("--enats_gateways") && !err.contains("badSecret"), "{err}");
+        }
+        let tail = Mutex::new(OutputTail::default());
+        drain_output(&b"route nats://user:badSecret@host:5222\n"[..], &tail, None);
+        assert!(!lock(&tail).text(OUTPUT_LIMIT).contains("badSecret"));
+    }
+
+    #[test]
+    fn real_server_requires_authentication_on_both_peer_ports() {
+        let Some((bin, _turn)) = real_server() else { return };
+        let [client, cluster, gateway] = [(); 3].map(|()| free_port());
+        let service = Service::new(&Config {
+            service_addr: format!("nats://127.0.0.1:{client}"),
+            cluster_addr: format!("nats://token@127.0.0.1:{cluster}"),
+            gateway_addr: format!("nats://user:pass@127.0.0.1:{gateway}"),
+            ..Config::new()
+        });
+        start_or_retry(&service, &bin).expect("authenticated peer listeners");
+        for port in [cluster, gateway] {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut info = String::new();
+            BufReader::new(stream).read_line(&mut info).unwrap();
+            let info: serde_json::Value = serde_json::from_str(info.strip_prefix("INFO ").unwrap()).unwrap();
+            assert_eq!(true, info["auth_required"]);
+        }
+        service.shutdown().unwrap();
     }
 
     /// IPv6 addresses in the configuration file: hosts without brackets,

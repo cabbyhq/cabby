@@ -47,7 +47,7 @@ official `nats-server`, a Go binary, as a child process (D-026). Cabby does not 
     `name:url1,url2` form).
 
   Address parsing and error texts follow upstream. IPv6 addresses are given in brackets
-  (`nats://[::1]:4222`); the file holds the bare host, and routes and gateway URLs as given.
+  (`nats://[::1]:4222`); the file holds the bare host, and routes and gateway URLs with their [peer credentials](#peer-credentials).
 - **Startup:** `start` spawns `nats-server -c <file>` and waits up to 5 s
   (upstream `serverStartTimeout`) for the server to write its ports file (`ports_file_dir`, the
   run directory, which only a server given this configuration writes in, a wrapper script's
@@ -134,13 +134,31 @@ Credentials in the address are required of every client (D-217):
   - `--print-config` prints them as written, as it prints `--secret`, so that the printed file
     loads back.
 
-Routes (`--enats_cluster`, `--enats_cluster_routes`) and gateways (`--enats_gateway`,
-`--enats_gateways`) connect servers to each other, not clients: the client credentials don't apply
-to them, and a cluster whose servers each have a token in their service address forms as one
-without. The configuration Cabby writes gives the route and gateway ports neither credentials nor
-TLS, so keep them on a private network that only the cluster's servers reach (the Fly preset's
-`.internal` addresses are on the organization's private network), or run a NATS deployment of
-your own with TLS and authentication on its routes and point `--nats_servers` at it.
+## Peer credentials
+
+Use `--enats_cluster` for incoming routes and `--enats_gateway` for incoming gateways.
+Each listener uses its own URL credentials, or the first credentials in its peer list
+(`--enats_cluster_routes` or `--enats_gateways`). Each outgoing URL keeps its explicit
+credentials. URLs without credentials inherit the corresponding listener's credentials.
+
+For example, `--enats_cluster=nats://node:pass@0.0.0.0:5222` and
+`--enats_cluster_routes=nats://peer:5222` use `node:pass` in both directions.
+A gateway list can group several URLs under one name, as in
+`--enats_gateways=east:nats://node:pass@a:7222,nats://b:7222`. Percent-encode special
+characters as for the client address. NATS requires a username and password for both
+types of peer. Cabby translates `token@` to `cabby:token@` on both ends.
+
+Without URL credentials, Cabby derives a password from `--secret` or, if unset, the
+credentials in `--enats_addr`. It uses HMAC-SHA256 with separate labels for routes and
+gateways. The Fly preset also derives a client token from `--secret` when `--enats_addr`
+has no credentials. Cabby's default NATS clients use that token automatically.
+Use matching keys across the cluster and coordinate upgrades or key changes. For
+external clients on Fly, set an explicit client token in `--enats_addr` and give it
+to those clients.
+
+With no source of credentials, the ports still accept anonymous connections. Startup
+and `cabby doctor` warn for each such non-loopback listener. Keep peer ports on a
+private network because embedded NATS does not enable TLS on them.
 
 ## Differences from upstream (disclosure)
 

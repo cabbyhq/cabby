@@ -515,6 +515,9 @@ impl Config {
     /// left embedded NATS off for that reason.
     pub fn load_presets_with(&mut self, env: &EnvMap, nats_server_found: bool) -> Result<bool, ConfigError> {
         let presets = self.presets(env);
+        if !self.secret.is_empty() && (self.embedded_nats.enabled || presets.iter().any(|p| p == "fly")) {
+            self.embedded_nats.secret_base.clone_from(&self.secret);
+        }
 
         if presets.is_empty() {
             return Ok(false);
@@ -547,6 +550,7 @@ impl Config {
         let app_name = env.get("FLY_APP_NAME").ok_or_else(|| ConfigError("FLY_APP_NAME env is missing".to_owned()))?;
         let app_id = env.get("FLY_ALLOC_ID").map(String::as_str).unwrap_or_default();
 
+        let inherited = self.nats.servers == self.embedded_nats.service_addr;
         let redis_enabled = self.redis.url != defaults.redis.url;
 
         // Use the same port for HTTP broadcasts by default
@@ -599,6 +603,14 @@ impl Config {
                     self.nats.servers = self.embedded_nats.service_addr.clone();
                     self.broadcast_adapters = vec!["http".to_owned(), "nats".to_owned()];
                 }
+            }
+        }
+
+        if self.embedded_nats.enabled {
+            let use_embedded = inherited || self.nats.servers == self.embedded_nats.service_addr;
+            self.embedded_nats.fly_client_auth();
+            if use_embedded {
+                self.nats.servers.clone_from(&self.embedded_nats.service_addr);
             }
         }
 
@@ -726,6 +738,49 @@ mod tests {
         let mut enabled = Config::new();
         enabled.embedded_nats.enabled = true;
         check(enabled, false);
+    }
+
+    #[test]
+    fn fly_authenticates_embedded_clients_and_routes_with_separate_keys() {
+        use cabby_core::utils::MessageVerifier;
+        let key = MessageVerifier::new("appSecret");
+        let client = key.sign(b"cabby/enats/client/v1");
+        let cluster = key.sign(b"cabby/enats/cluster/v1");
+        for via_base in [false, true] {
+            let mut c = Config::new();
+            if via_base {
+                c.embedded_nats.secret_base = "appSecret".into();
+            } else {
+                c.secret = "appSecret".into();
+            }
+            c.load_presets(&fly_env()).unwrap();
+            let e = &c.embedded_nats;
+            assert_eq!(format!("nats://{client}@0.0.0.0:4222"), e.service_addr);
+            assert_eq!(e.service_addr, c.nats.servers);
+            assert!(e.anonymous_warnings().is_empty());
+            let text = crate::enats::Service::new(e).server_config().unwrap();
+            assert!(text.contains(&format!("token: \"{client}\"")));
+            assert!(text.contains(&format!("nats://cabby:{cluster}@iad.demo.internal:5222")));
+            assert!(!text.contains("appSecret"));
+            for secret in ["appSecret", &client, &cluster] {
+                assert!(!format!("{c:?}").contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn fly_keeps_explicit_credentials_and_warns_without_a_key() {
+        let mut c = Config::new();
+        c.load_presets(&fly_env()).unwrap();
+        assert_eq!(2, c.embedded_nats.anonymous_warnings().len());
+        let mut c = Config::new();
+        c.secret = "appSecret".into();
+        c.embedded_nats.service_addr = "nats://client@0.0.0.0:4222".into();
+        c.embedded_nats.cluster_addr = "nats://user:pass@0.0.0.0:5222".into();
+        c.load_presets(&fly_env()).unwrap();
+        assert_eq!("nats://client@0.0.0.0:4222", c.nats.servers);
+        let text = crate::enats::Service::new(&c.embedded_nats).server_config().unwrap();
+        assert!(text.contains("nats://user:pass@iad.demo.internal:5222"));
     }
 
     /// Pins D-139: settings that keep the Fly preset from embedding NATS keep

@@ -62,6 +62,7 @@ impl From<GoConfig> for Config {
             trace: g.trace,
             name: g.name,
             service_addr: g.service_addr,
+            secret_base: String::new(),
             cluster_addr: g.cluster_addr,
             cluster_name: g.cluster_name,
             gateway_addr: g.gateway_addr,

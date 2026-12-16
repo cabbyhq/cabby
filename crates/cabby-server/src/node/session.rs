@@ -330,6 +330,8 @@ struct Lifecycle {
     /// unknown, e.g. restored from an entry without the time). Kept in the
     /// cache entry and carried over by restores (D-084).
     authenticated_at: Option<i64>,
+    /// The original JWT expiration in Unix seconds, also after a restore.
+    expires_at: Option<i64>,
     /// A remote disconnect closed the session: its cache entry is marked
     /// unrecoverable and deleted when it disconnects (AnyCable 1.6.23).
     unrecoverable: bool,
@@ -499,6 +501,8 @@ struct CacheEntryOut<'a> {
     /// Cabby only (D-084); Go ignores unknown fields when it restores an entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     authenticated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<i64>,
     tok: &'a str,
 }
 
@@ -512,6 +516,7 @@ pub(super) struct CacheEntryIn {
     disconnectable: bool,
     pub(super) unrecoverable: bool,
     pub(super) authenticated_at: Option<i64>,
+    pub(super) expires_at: Option<i64>,
     tok: String,
 }
 
@@ -558,8 +563,8 @@ impl CacheEntryIn {
 /// unknown fields are ignored. `Disconnectable`, the key of entries written by
 /// AnyCable 1.6.21 and Cabby 0.5.3 and earlier, is read as `disc` (D-125).
 pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeError> {
-    const FIELDS: [&str; 9] =
-        ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable", "tok"];
+    const FIELDS: [&str; 10] =
+        ["ids", "subs", "cstate", "istate", "disc", "authenticated_at", "unrec", "disconnectable", "tok", "expires_at"];
     let value: Value = serde_json::from_slice(cached).map_err(json_error)?;
     let mut entry = CacheEntryIn::default();
     let Value::Object(map) = value else {
@@ -587,6 +592,7 @@ pub(super) fn decode_cache_entry(cached: &[u8]) -> Result<CacheEntryIn, NodeErro
             Some(5) => entry.authenticated_at = serde_json::from_value(v).map_err(json_error)?,
             Some(6) => entry.unrecoverable = serde_json::from_value(v).map_err(json_error)?,
             Some(8) => entry.tok = serde_json::from_value(v).map_err(json_error)?,
+            Some(9) => entry.expires_at = serde_json::from_value(v).map_err(json_error)?,
             _ => {}
         }
     }
@@ -1224,15 +1230,15 @@ impl Session {
         }
     }
 
-    /// Pushes the pong deadline by one timeout (upstream `resetPong`).
+    /// Restart an outstanding pong timeout from receipt of the response.
     pub(super) fn reset_pong(&self) {
         let (pong_timeout, clock) = {
             let s = self.settings();
             (s.pong_timeout, s.clock.clone())
         };
         let mut t = lock(&self.timers);
-        let Some(pong) = t.pong else { return };
-        t.pong = Some(pong.checked_add(pong_timeout).unwrap_or(pong));
+        let Some(pong) = &mut t.pong else { return };
+        *pong = clock.now() + pong_timeout;
         self.arm_pong(&mut t, &clock);
     }
 
@@ -1437,10 +1443,11 @@ impl Session {
         lock(&self.lifecycle).authenticated_at
     }
 
-    pub(super) fn mark_authenticated(&self, at: Option<i64>) {
+    pub(super) fn mark_authenticated(&self, at: Option<i64>, expires_at: Option<i64>) {
         let mut l = lock(&self.lifecycle);
         l.authenticated = true;
         l.authenticated_at = at;
+        l.expires_at = expires_at;
     }
 
     pub fn is_disconnectable(&self) -> bool {
@@ -2448,9 +2455,9 @@ impl cabby_core::hub::HubSession for Session {
 /// `Disconnectable` (upstream `ToCacheEntry`).
 impl Cacheable for Session {
     fn to_cache_entry(&self) -> Result<Vec<u8>, BrokerError> {
-        let (disconnectable, unrecoverable, authenticated_at) = {
+        let (disconnectable, unrecoverable, authenticated_at, expires_at) = {
             let l = lock(&self.lifecycle);
-            (l.disconnect_interest, l.unrecoverable, l.authenticated_at)
+            (l.disconnect_interest, l.unrecoverable, l.authenticated_at, l.expires_at)
         };
         let subs: BTreeMap<String, Vec<String>> = self.subscriptions.to_map().into_iter().collect();
         let env = lock(&self.env);
@@ -2467,6 +2474,7 @@ impl Cacheable for Session {
             disconnectable,
             unrecoverable,
             authenticated_at,
+            expires_at,
             tok: &self.restore_token,
         };
         Ok(cabby_core::gojson::to_vec(&entry))
@@ -2832,11 +2840,11 @@ mod tests {
         );
         s.set_connected(true);
         s.start_timers();
-        let deadline = lock(&s.timers).pong.unwrap();
+        let deadline = clock.now() + pong_timeout;
         for _ in 0..PONGS {
             s.handle_native_pong();
         }
-        assert_eq!(Some(deadline + pong_timeout * PONGS), lock(&s.timers).pong, "each pong adds a timeout");
+        assert_eq!(Some(deadline), lock(&s.timers).pong, "pongs at the same instant share a deadline");
         assert_eq!(1, clock.armed(), "timers armed since the start");
 
         // The ping comes on time all the same, and the next one is armed.
@@ -2863,10 +2871,13 @@ mod tests {
         let ping = lock(&s.timers).ping.unwrap();
         clock.advance(ping - clock.now() + Duration::from_millis(5900));
         assert_eq!(Some(TimerEvent::Pong), lock(&s.timers).earliest().map(|(ev, _)| ev));
-        s.handle_native_pong();
-        clock.advance(Duration::from_millis(6000));
+        for _ in 0..100 {
+            s.handle_native_pong();
+            assert_eq!(Some(clock.now() + Duration::from_secs(6)), lock(&s.timers).pong);
+        }
+        clock.advance(Duration::from_millis(5999));
         assert!(!s.is_closed(), "the old deadline passed");
-        clock.advance(Duration::from_millis(101));
+        clock.advance(Duration::from_millis(1));
         assert!(s.is_closed(), "the new deadline passed");
         assert_eq!(0, clock.pending());
     }
@@ -2927,8 +2938,7 @@ mod tests {
     /// message) and one that stops answering.
     #[test]
     fn pong_timeout_spares_clients_that_answer() {
-        // (Native pongs add timeouts to the deadline, as upstream: with a longer ping interval
-        // they cannot keep up with it.)
+        // A native pong restarts the timeout, so the next ping must arrive within it.
         for (interval, native) in [(3, true), (3, false), (10, false)] {
             let clock = TestClock::new();
             let interval = Duration::from_secs(interval);
@@ -3180,7 +3190,7 @@ mod tests {
         let clock = TestClock::new();
         let (s, _rx) = session(&clock, vec![]);
         s.set_identifiers("user:1");
-        s.mark_authenticated(Some(1_800_000_000_000_000));
+        s.mark_authenticated(Some(1_800_000_000_000_000), None);
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
         let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
         assert_eq!(r#"{"ids":"user:1","subs":{},"cstate":{},"istate":{},"authenticated_at":1800000000000000}"#, entry);
@@ -3387,8 +3397,10 @@ mod tests {
             reader.message(Bytes::from_static(message), Box::new(Signal(released_tx)));
             released.recv_timeout(Duration::from_secs(5)).expect("the message is handled");
 
+            clock.advance(Duration::from_millis(1));
             s.handle_native_pong();
-            assert_eq!(count, lock(&s.timers).pong.expect("a pong deadline") > deadline);
+            let expected = if count { clock.now() + Duration::from_secs(4) } else { deadline };
+            assert_eq!(Some(expected), lock(&s.timers).pong);
         }
     }
 

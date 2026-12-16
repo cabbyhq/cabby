@@ -554,20 +554,24 @@ sync (NTP).
 
 ### Sentinel and TLS
 
-The scheme of the first `--redis_sentinels` URL decides TLS for the master the Sentinels name:
-`rediss://` (or `valkeys://`) means TLS, `redis://` or no scheme means plain. The connections to
-the Sentinel nodes are plain, as in AnyCable. The scheme of `--redis_url` is not read.
+A `rediss://` or `valkeys://` scheme in `--redis_url` enables TLS for the discovered master
+and replicas. A TLS scheme in the first `--redis_sentinels` URL also enables it. When both
+request TLS, `--redis_url` supplies the `skip_verify` setting. The Sentinel connections
+remain plaintext by default. Startup logs which setting enabled TLS for the master when
+the Sentinel connections are plaintext.
 
 For Sentinel nodes that accept TLS only, set `--redis_sentinel_tls` (`CABBY_REDIS_SENTINEL_TLS`,
 `sentinel_tls` in `[redis]`; Cabby only, deviation D-115). The Sentinel connections then use the
 master's `--redis_tls_*` settings: verification, CA and client certificate.
 
-| First Sentinel URL | `--redis_sentinel_tls` | Master | Sentinel nodes |
-|---|---|---|---|
-| `redis://` | off (default) | plain | plain |
-| `redis://` | on | plain | TLS |
-| `rediss://` | off (default) | TLS | plain |
-| `rediss://` | on | TLS | TLS |
+| Master URL | First Sentinel URL | `--redis_sentinel_tls` | Master | Sentinel nodes |
+|---|---|---|---|---|
+| `redis://` | `redis://` | off (default) | plain | plain |
+| `redis://` | `redis://` | on | plain | TLS |
+| `rediss://` | `redis://` | off (default) | TLS | plain |
+| `rediss://` | `redis://` | on | TLS | TLS |
+| Either | `rediss://` | off (default) | TLS | plain |
+| Either | `rediss://` | on | TLS | TLS |
 
 Server certificates are verified by default (deviation D-138; AnyCable checks them only with
 `--redis_tls_verify`): against the system trust store, or the CA of `--redis_tls_ca_cert_path`.

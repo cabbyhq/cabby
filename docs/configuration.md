@@ -30,6 +30,10 @@ pub/sub and broadcasts) off, logs a warning and starts: each Machine then runs a
 alone without the warning, or `--presets=none` to turn the preset off. `--presets=fly` or
 `--embed_nats` without `nats-server` stops the server (deviation D-139).
 
+With `--secret`, the Fly preset derives separate credentials for embedded NATS clients and
+cluster routes. Explicit credentials take precedence. Use the same secret on each Machine.
+See [embedded NATS peer credentials](enats.md#peer-credentials).
+
 ## Checking a configuration
 
 `cabby doctor [flags]` reads the configuration as the server does, checks each service it uses
@@ -372,6 +376,13 @@ SQLite keeps unexpired sessions across clean restarts. After an unclean shutdown
 deletes all cached SQLite sessions before accepting connections. A crash can interrupt a
 queued deletion, so every client authenticates again even if its token was unused.
 
+When Cabby authenticates a JWT with an `exp` claim, every restore keeps the original expiration
+in Unix seconds. At or after that second, a reconnect authenticates afresh and leaves the old
+entry unchanged, even within `--sessions_ttl`. This check applies on reconnect. It does not
+close a live connection. RPC sessions, JWTs without expiration and older entries without
+`expires_at` retain their existing restore behavior. Older servers ignore the field and can
+drop it when rewriting the entry.
+
 Upgrade every node together. Clients with an older, unsigned `sid` authenticate once on their
 first reconnect and can restore with the new welcome from then on.
 
@@ -522,6 +533,10 @@ WRN Turbo Streams signed names are also accepted by $pubsub (the same key verifi
 
 ## Pusher public channels
 
+Startup and `cabby doctor` warn when Pusher is enabled alongside RPC or signed streams with
+an empty `--pusher_public_channel_prefix`. Startup continues. A public-only server with
+`--norpc` and no signing keys needs no prefix warning.
+
 A Pusher public channel (a name without `private-` or `presence-`) is a stream. A client that
 knows the application key can subscribe to any public channel name, without a signature, and
 public channel names share the stream names that Action Cable channels, signed streams and Turbo
@@ -643,6 +658,10 @@ first of `--redis_url` or of `--redis_sentinels`) turns the check off as well, w
 remove skip_verify from the Redis URL to enable verification` (`from the first of --redis_sentinels`
 when that URL decides; `set --redis_tls_verify=true and remove skip_verify from ...` when
 `--redis_tls_verify` is off too; deviation D-223).
+
+With Sentinel, `--redis_url=rediss://mymaster --redis_sentinels=redis://sentinel:26379`
+uses TLS to the master and plaintext to Sentinel. When both URLs request TLS, the master
+URL decides `skip_verify`.
 
 With Sentinel, the master's certificate is accepted when it is valid for the address the
 Sentinel gives for the master, or for the host of the first `--redis_sentinels` address; see
@@ -990,7 +1009,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `max_conn` | the server refuses a WebSocket connection because it is at capacity. No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
-| `no_pong` | the client stops answering pings (the extended Action Cable protocol's `--pong_timeout`) |
+| `no_pong` | the client stops answering pings. Each native pong resets an outstanding deadline to `--pong_timeout` seconds after receipt |
 | `invalid_frame` | the client sends a frame the WebSocket protocol does not allow: a protocol error, a message over `--max_message_size`, text that is not UTF-8 |
 | `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
 | `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |

@@ -109,6 +109,8 @@ impl StreamMessage {
 /// Result of a connect RPC.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ConnectResult {
+    /// JWT expiration in Unix seconds, when supplied by the identifier.
+    pub expires_at: Option<i64>,
     pub identifier: String,
     pub transmissions: Vec<String>,
     pub broadcasts: Vec<StreamMessage>,

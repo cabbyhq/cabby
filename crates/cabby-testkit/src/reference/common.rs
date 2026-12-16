@@ -178,6 +178,7 @@ impl From<&ConnectResult> for GoConnectResult {
 impl From<GoConnectResult> for ConnectResult {
     fn from(g: GoConnectResult) -> Self {
         ConnectResult {
+            expires_at: None,
             identifier: g.identifier,
             transmissions: g.transmissions.unwrap_or_default(),
             broadcasts: g.broadcasts.unwrap_or_default().into_iter().map(Into::into).collect(),

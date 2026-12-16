@@ -328,6 +328,8 @@ impl Identifier for JwtIdentifier {
             Some(Value::String(ids)) => Outcome {
                 result: Some(ConnectResult {
                     identifier: ids.clone(),
+                    // The verifier already checked this NumericDate and treats zero as absent.
+                    expires_at: numeric_date_seconds(&claims, "exp").expect("verified exp"),
                     transmissions: vec![welcome_message(sid)],
                     status: Status::Success,
                     ..Default::default()
@@ -537,6 +539,10 @@ pub(crate) fn verify_hmac_jwt(token: &str, secret: &[u8], now: SystemTime) -> Re
 /// A NumericDate claim in Unix nanoseconds, truncated to whole seconds
 /// (golang-jwt `MapClaims.parseNumericDate`; `0` counts as absent).
 pub(crate) fn numeric_date(claims: &Map<String, Value>, key: &str) -> Result<Option<i128>, ()> {
+    Ok(numeric_date_seconds(claims, key)?.map(|secs| i128::from(secs) * 1_000_000_000))
+}
+
+fn numeric_date_seconds(claims: &Map<String, Value>, key: &str) -> Result<Option<i64>, ()> {
     match claims.get(key) {
         None => Ok(None),
         Some(Value::Number(n)) => {
@@ -544,7 +550,7 @@ pub(crate) fn numeric_date(claims: &Map<String, Value>, key: &str) -> Result<Opt
             if f == 0.0 {
                 return Ok(None);
             }
-            Ok(Some(i128::from(f.floor() as i64) * 1_000_000_000))
+            Ok(Some(f.floor() as i64))
         }
         Some(_) => Err(()),
     }
@@ -877,6 +883,22 @@ mod tests {
         }
         let both = hs256(&format!(r#"{{"ext":"x","exp":{now},"nbf":{}}}"#, now + 60));
         assert_eq!(Err(JwtError::Expired), verify_at(&both, now));
+    }
+
+    #[test]
+    fn identifier_returns_the_verified_expiration_in_whole_seconds() {
+        let identifier = JwtIdentifier::new(&JwtConfig::new("s"));
+        for (claims, expiration) in [
+            (r#"{"ext":"x","exp":4102444800.9}"#, Some(4_102_444_800)),
+            (r#"{"ext":"x","exp":0}"#, None),
+            (r#"{"ext":"x"}"#, None),
+        ] {
+            let headers = std::collections::HashMap::from([("x-jid".to_owned(), hs256(claims))]);
+            let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers), ..Default::default() });
+            let result = outcome.result.unwrap();
+            assert_eq!(Status::Success, result.status);
+            assert_eq!(expiration, result.expires_at);
+        }
     }
 
     /// A valid token without a string `ext` claim is not identified: an error,

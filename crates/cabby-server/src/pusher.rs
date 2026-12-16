@@ -81,6 +81,19 @@ impl Config {
         !self.app_id.is_empty() && !self.app_key.is_empty()
     }
 
+    pub(crate) fn public_channel_warning(
+        &self,
+        rpc: bool,
+        streams: &cabby_core::streams::Config,
+    ) -> Option<&'static str> {
+        let signed = (!streams.pubsub_channel.is_empty() && !streams.secret.is_empty())
+            || (streams.turbo && streams.turbo_key().is_some_and(|key| !key.is_empty()))
+            || (streams.cable_ready && streams.cable_ready_key().is_some_and(|key| !key.is_empty()));
+        (self.enabled() && self.public_channel_prefix.is_empty() && (rpc || signed)).then_some(
+            "Pusher public channels share stream names with Action Cable. Set --pusher_public_channel_prefix to isolate public channels",
+        )
+    }
+
     /// The WebSocket path (upstream `fmt.Sprintf("/app/%s", AppKey)`).
     pub fn websocket_path(&self) -> String {
         format!("/app/{}", self.app_key)
