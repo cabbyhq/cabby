@@ -605,7 +605,7 @@ pub struct Incoming {
 
 impl Dispatcher<Incoming> {
     fn incoming(&self, item: Incoming) {
-        let size = item.subject.capacity() + item.payload.capacity();
+        let size = item.subject.capacity().saturating_add(item.payload.capacity());
         self.send_sized(item, size);
     }
 }

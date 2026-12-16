@@ -172,7 +172,14 @@ impl Store {
                 .parse()
                 .ok(),
             Store::Nats { observer, .. } => observer.revoked_at(identifiers).expect("a read of the bucket"),
-            Store::Cluster { .. } | Store::Postgres(_) | Store::Sqlite(_) => {
+            Store::Sqlite(dir) => ext::open_db(&dir.db())
+                .query_row(
+                    "SELECT revoked_at FROM revocations WHERE identifiers_sha256 = ?1",
+                    [revocation_key(identifiers)],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok(),
+            Store::Cluster { .. } | Store::Postgres(_) => {
                 unimplemented!("not a case of these tests")
             }
         }
@@ -483,12 +490,40 @@ fn deviation_d084_postgres_a_remote_disconnect_is_kept_across_a_restart() {
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
-/// note: Deviation D-084: as `deviation_d084_redis_a_remote_disconnect_is_kept_across_a_restart`, with the SQLite broker on one file (the remote disconnect on disk before the 201, without the write queue).
+/// note: Deviation D-084: with the SQLite broker on one file, a graceful restart (SIGTERM) keeps the cached session on disk and keeps the remote disconnect in `revocations` (written before the 201, without the write queue): the restarted server refuses the restore because of the kept remote disconnect, and restores a session authenticated past it and its 1 s margin; an unclean stop (SIGKILL) discards cached sessions while keeping the remote disconnect.
 /// note: not_observable on Go: AnyCable rejects --broker=sqlite.
 #[test]
 fn deviation_d084_sqlite_a_remote_disconnect_is_kept_across_a_restart() {
     ext::rust_only();
-    assert_kept_across_a_restart(&Store::sqlite("d084-restart"), "d084-restart");
+    let store = Store::sqlite("d084-restart");
+    let ids = identifiers("d084-restart");
+    let fake = app(&ids);
+
+    // Graceful restart: cached session survives on disk, so the kept remote disconnect refuses it.
+    let mut first = start(&store, &fake);
+    let sid = session_gone(&store, &first);
+    assert_eq!(201, remote_disconnect(&first, &ids));
+    ext::stop_gracefully(&mut first);
+
+    let mut second = start(&store, &fake);
+    assert!(store.session(&sid).is_some(), "the session's entry outlasts a clean stop");
+    std::thread::sleep(PAST_THE_MARGIN);
+    let later = session_gone(&store, &second);
+    assert_refused_as_disconnected(&second, &fake, &sid);
+    assert_restored(&second, &later);
+
+    // Unclean stop (SIGKILL): cached sessions are discarded on reopen.
+    let before_kill = session_gone(&store, &second);
+    assert_eq!(201, remote_disconnect(&second, &ids));
+    ext::kill_hard(&mut second);
+
+    let third = start(&store, &fake);
+    assert!(store.session(&before_kill).is_none(), "unclean restart discards cached sessions");
+    assert!(store.kept(&ids).is_some(), "unclean restart keeps the remote disconnect");
+    let connects = fake.call_count(Method::Connect);
+    let welcome = restore(&third, &before_kill);
+    assert_eq!(None, welcome["restored"].as_bool(), "{welcome}");
+    assert_eq!(connects + 1, fake.call_count(Method::Connect), "authenticated again");
 }
 
 /// regression-for: node/node_test.go#TestRestoreSessionAfterRemoteDisconnect
