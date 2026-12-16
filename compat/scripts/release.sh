@@ -133,7 +133,7 @@ echo "$meta"
 prerelease="$(sed -n 's/^prerelease=//p' <<<"$meta")"
 dated="$(sed -n 's/^dated=//p' <<<"$meta")"
 # Pre-releases may keep the chart on the previous stable image.
-if [ "$prerelease" = false ]; then
+if [ "$prerelease" != true ]; then
   chart=deploy/helm/cabby/Chart.yaml
   app_version="$(ruby -ryaml -e 'print YAML.safe_load(File.read(ARGV[0])).fetch("appVersion")' "$chart" 2>/dev/null)" ||
     app_version="missing or unreadable"

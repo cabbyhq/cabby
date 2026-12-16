@@ -1702,14 +1702,14 @@ fn check_http_broadcast_port_conflict(c: &Config) -> Result<(), CliError> {
     let b = &c.http_broadcast;
     let port = b.port;
     let host = b.listen_host(&c.server.host);
+    let bhost = if host.is_empty() { "all interfaces" } else { host };
     let metrics = metrics_endpoint(c);
     if let Some(ep) = &metrics
         && ep.port == port
         && let Some(mhost) = &ep.dedicated_host
-        && mhost != host
     {
         return Err(CliError(format!(
-            "HTTP broadcast endpoint on {host}:{port} cannot share port {port} with the dedicated metrics endpoint \
+            "HTTP broadcast endpoint on {bhost}:{port} cannot share port {port} with the dedicated metrics endpoint \
              on {mhost}:{port}: use a different --http_broadcast_port or --metrics_port"
         )));
     }
@@ -2068,7 +2068,7 @@ mod tests {
         assert_eq!(own("127.0.0.1"), listener(&["--metrics_port=8090"]));
         assert_eq!(
             own("127.0.0.1"),
-            listener(&["--metrics_port=8090", "--metrics_http=/metrics", "--metrics_host=127.0.0.1"])
+            listener(&["--metrics_port=8091", "--metrics_http=/metrics", "--metrics_host=127.0.0.1"])
         );
         assert_eq!(own("127.0.0.1"), listener(&["--pusher_api_port=8090"]));
         assert_eq!(BroadcastListener::Shared("the main server"), listener(&["--secret=s"]));
@@ -2123,15 +2123,29 @@ mod tests {
 
     #[test]
     fn broadcast_rejects_other_non_loopback_hosts() {
+        for mhost in ["0.0.0.0", "127.0.0.1"] {
+            let c = cli_config(&[
+                "cabby",
+                "--host=localhost",
+                "--metrics_port=8090",
+                "--metrics_http=/metrics",
+                &format!("--metrics_host={mhost}"),
+            ]);
+            let err = check_before_start(&c, BuiltAdapters::ALL).unwrap_err();
+            assert!(err.0.contains(&format!("dedicated metrics endpoint on {mhost}:8090")), "{err}");
+        }
+        // Empty --host with a secret formats the broadcast listener address as "all interfaces".
         let c = cli_config(&[
             "cabby",
-            "--host=localhost",
+            "--host=",
+            "--secret=s",
+            "--http_broadcast_port=8090",
             "--metrics_port=8090",
             "--metrics_http=/metrics",
-            "--metrics_host=0.0.0.0",
+            "--metrics_host=127.0.0.1",
         ]);
         let err = check_before_start(&c, BuiltAdapters::ALL).unwrap_err();
-        assert!(err.0.contains("dedicated metrics endpoint on 0.0.0.0:8090"), "{err}");
+        assert!(err.0.contains("HTTP broadcast endpoint on all interfaces:8090"), "{err}");
 
         for host in ["", "::", "10.0.0.5", "example.org"] {
             let c = cli_config(&["cabby", &format!("--host={host}"), "--port=8090"]);

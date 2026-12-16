@@ -10,12 +10,17 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- Startup and `cabby doctor` reject conflicting HTTP broadcast listener hosts, preventing
-  accidental exposure of unsecured broadcasts on shared ports.
-- The Helm chart allows about 90 seconds for startup by default, including Postgres
-  schema preparation. Configure or disable the probe under `startupProbe`.
+- The Helm chart includes a configurable `startupProbe` allowing about 90 seconds for startup
+  by default, including Postgres schema preparation.
+
+### Changed
+
+- Startup and `cabby doctor` now refuse to share a port between the HTTP broadcast endpoint
+  and a listener on another host (or a dedicated `--metrics_host` listener on the same port).
+  Set `--http_broadcast_host` to match the shared host, set `--broadcast_key`/`--secret`, or
+  use a separate `--http_broadcast_port`.
 - Final releases require the Helm chart's `appVersion` to match the workspace version.
   Dry runs warn on a mismatch.
 
