@@ -43,9 +43,29 @@ for the database. Purging the package removes the configuration and leaves the d
 
 ### Docker
 
+For production, run Cabby on your app's Docker network with a shared secret, allowed origins, a
+private broadcast port, and the SQLite broker:
+
 ```sh
-docker run --rm -p 8080:8080 -p 8090:8090 ghcr.io/cabbyhq/cabby:@VERSION@ --norpc --public \
-  --http_broadcast_host=0.0.0.0
+docker run -d --name cabby --restart unless-stopped --network app \
+  -p 127.0.0.1:8080:8080 \
+  -e CABBY_SECRET="${CABBY_SECRET:?set CABBY_SECRET}" \
+  -e CABBY_RPC_HOST=https://app.example.com/_cabby \
+  -e CABBY_ALLOWED_ORIGINS=https://app.example.com \
+  -e CABBY_HTTP_BROADCAST_PORT=8090 \
+  -v cabby_data:/var/lib/cabby \
+  ghcr.io/cabbyhq/cabby:@VERSION@ \
+  --broker=sqlite --sqlite_path=/var/lib/cabby/cabby.db
+```
+
+Port 8080 is published on `127.0.0.1` only for a TLS reverse proxy on the same host, and port 8090
+stays private on the `app` network.
+
+For a quick local experiment without an app, publish both ports on `127.0.0.1` only:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 \
+  ghcr.io/cabbyhq/cabby:@VERSION@ --norpc --public --http_broadcast_host=0.0.0.0
 ```
 
 The image listens on `0.0.0.0` and takes broadcasts over HTTP only, so it runs without Redis.
@@ -60,11 +80,12 @@ the variables.
 
 ### Try it
 
-`--public` accepts every connection and subscription without authentication, so use it only
-locally. Clients connect to `ws://localhost:8080/cable`. Broadcast to a stream with:
+`--public` accepts every connection, subscription, and broadcast without authentication, so use it
+only locally — never in production. Clients connect to `ws://localhost:8080/cable`. Broadcast to a
+stream with:
 
 ```sh
-curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
+curl -X POST http://127.0.0.1:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'
 ```
 

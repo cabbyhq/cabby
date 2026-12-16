@@ -53,28 +53,81 @@ streams, Cabby can skip step 2.
 
 ## Quick start
 
-```sh
-docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 ghcr.io/cabbyhq/cabby:0.8.0 --norpc --public \
-  --http_broadcast_host=0.0.0.0
+### Starting in production
 
-curl -X POST localhost:8090/_broadcast -H 'Content-Type: application/json' \
+Run Cabby next to your app with a shared secret (`openssl rand -hex 32`), your app's allowed
+origins, a private broadcast port, and the SQLite broker so history survives restarts:
+
+```sh
+docker run -d --name cabby --restart unless-stopped --network app \
+  -p 127.0.0.1:8080:8080 \
+  -e CABBY_SECRET="${CABBY_SECRET:?set CABBY_SECRET}" \
+  -e CABBY_RPC_HOST=https://app.example.com/_cabby \
+  -e CABBY_ALLOWED_ORIGINS=https://app.example.com \
+  -e CABBY_HTTP_BROADCAST_PORT=8090 \
+  -v cabby_data:/var/lib/cabby \
+  ghcr.io/cabbyhq/cabby:0.9.0 \
+  --broker=sqlite --sqlite_path=/var/lib/cabby/cabby.db
+```
+
+Port 8080 is published on `127.0.0.1` only, for a TLS reverse proxy on the same host (forwarding
+`Upgrade` and `Connection` headers for WebSockets). Port 8090 stays unpublished on the private
+`app` Docker network so your app broadcasts to `http://cabby:8090/_broadcast`. If your app doesn't
+use RPC, drop `CABBY_RPC_HOST` and add `--norpc`.
+
+Running the binary directly (via Homebrew, Debian package, or release tarball):
+
+```sh
+cabby --rpc_host=https://app.example.com/_cabby \
+  --secret="${CABBY_SECRET:?set CABBY_SECRET}" \
+  --allowed_origins=https://app.example.com \
+  --broadcast_adapter=http --http_broadcast_port=8090 \
+  --broker=sqlite --sqlite_path=/var/lib/cabby/cabby.db
+```
+
+By default the binary listens on `127.0.0.1:8080` (`/cable` for WebSockets, `/health` for health
+checks). See the [production deployment guide](https://docs.cabbyhq.com/deploy) for reverse proxy
+configs, TLS, and multi-node setups.
+
+### Starting locally
+
+Next to your app on `localhost`:
+
+```sh
+cabby --rpc_host=http://localhost:3000/_cabby --secret=change-me --broadcast_adapter=http
+```
+
+For a Rails app, add the [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) gem
+(`bundle add cabby-rails`, then `bin/rails g cabby:setup`), which sets up `bin/cabby` and your
+development command automatically; apps on `anycable-rails` keep working unchanged.
+
+To try Cabby standalone without an app, use `--norpc --public` and bind Docker ports to `127.0.0.1`
+only:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 \
+  ghcr.io/cabbyhq/cabby:0.9.0 --norpc --public --http_broadcast_host=0.0.0.0
+
+curl -X POST http://127.0.0.1:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'
 ```
 
-Clients connect to `ws://localhost:8080/cable`. `--public` skips authentication and makes every
-stream readable by anyone who can name it, so use it only locally. For a Rails app, add the [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) gem
-(`bundle add cabby-rails`, then `bin/rails g cabby:setup`) and start
-`cabby --rpc_host=http://localhost:3000/_cabby --secret=…`; apps on `anycable-rails` keep working
-unchanged. In the browser, `@rails/actioncable` works as it is, and
-[`@cabby/web`](https://github.com/cabbyhq/cabby-web) adds missed messages after a reconnect,
-presence and whispers. [Direct stream settings](docs/configuration.md#direct-stream-subscriptions)
-let you turn off public and signed stream whispers or the built-in `$pubsub` channel.
+Clients connect to `ws://localhost:8080/cable`. `--public` skips authentication and accepts every
+connection, subscription, and broadcast, so use it only for local experiments — never in
+production.
 
-Prebuilt binaries for Linux and macOS are on the
+In the browser, `@rails/actioncable` works as it is, and
+[`@cabby/web`](https://github.com/cabbyhq/cabby-web) adds missed messages after a reconnect,
+presence, whispers, binary WebSocket codecs, and HTTP long-polling fallback.
+[Direct stream settings](docs/configuration.md#direct-stream-subscriptions) let you turn off public
+and signed stream whispers or the built-in `$pubsub` channel.
+
+Prebuilt binaries for Linux and macOS (Apple silicon and Intel), Homebrew, and Debian packages are
+documented in the [install guide](https://docs.cabbyhq.com/install) and on the
 [releases page](https://github.com/cabbyhq/cabby-releases/releases); there are guides for
 [Kamal](docs/deploy-kamal.md), [Render and Railway](docs/deploy.md),
 [Kubernetes](deploy/helm/cabby/README.md),
-[Rails, Hotwire, Laravel, Node.js and Django](https://docs.cabbyhq.com/rails),
+[Rails, Hotwire, Laravel, Node.js, Django and FastAPI](https://docs.cabbyhq.com/rails),
 and [building from source](docs/development.md#build-from-source).
 
 ## What it does
