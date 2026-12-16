@@ -228,8 +228,14 @@ impl HttpService {
             return Err(RpcError::Other(super::config::HTTP_HOST_WITH_TLS.to_owned()));
         }
         let tls = if origin.https { Some(config.client_tls(&[b"http/1.1"])?) } else { None };
-        // Go's zero `MaxIdleConnsPerHost` means its default of 2.
-        let max_idle = usize::try_from(config.concurrency).ok().filter(|c| *c > 0).unwrap_or(2);
+        // Go's zero `MaxIdleConnsPerHost` means its default of 2. In dynamic mode,
+        // keep enough idle slots for scaled-up concurrency without unbounded pooling.
+        let max_idle = if config.dynamic_concurrency {
+            let initial = if config.concurrency > 0 { config.concurrency } else { super::DEFAULT_RPC_CONCURRENCY };
+            super::DynamicBarrier::http_pool_idle_limit(initial, config.max_concurrency)
+        } else {
+            usize::try_from(config.concurrency).ok().filter(|c| *c > 0).unwrap_or(2)
+        };
         let timeout = u64::try_from(config.request_timeout).ok().filter(|t| *t > 0).map(Duration::from_millis);
         let secret = if config.secret.is_empty() {
             None

@@ -36,7 +36,9 @@ pub(super) fn read_doc(path: &str) -> String {
 
 /// The Prometheus output of every metric a server can export, using
 /// each part's own registration ([`REGISTERING_FILES`]), with every optional
-/// part (SSE, Durable Streams, gRPC, each broker that has metrics) turned on.
+/// part (SSE, Durable Streams, gRPC, dynamic RPC concurrency, each broker
+/// that has metrics) turned on. `anycable_go_rpc_capacity_num` is conditional
+/// on `--rpc_dynamic_concurrency` and omitted in default fixed mode.
 pub(super) fn prometheus() -> String {
     let registry = Arc::new(Metrics::new(Vec::new(), 0));
     let m: Arc<dyn Instrumenter> = registry.clone();

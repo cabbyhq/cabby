@@ -203,9 +203,10 @@ fn server_and_doctor_refuse_invalid_dynamic_rpc_bounds() {
             "--rpc_max_concurrency (3) must be at least --rpc_min_concurrency (4)",
         ),
         (
-            &["--rpc_concurrency=0", "--rpc_max_concurrency=27"],
-            "--rpc_concurrency (28) must be within the dynamic range 2..=27",
+            &["--rpc_min_concurrency=200", "--rpc_max_concurrency=0"],
+            "automatic --rpc_max_concurrency (100) must be at least --rpc_min_concurrency (200)",
         ),
+        (&["--rpc_concurrency=0", "--rpc_max_concurrency=27"], "--rpc_concurrency (28) must be between 2 and 27"),
     ] {
         for doctor in [false, true] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));

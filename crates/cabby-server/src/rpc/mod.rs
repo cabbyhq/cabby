@@ -611,24 +611,42 @@ impl Controller {
             let started = Instant::now();
             let result = request_ctx.bound(op(client.as_ref(), &request_ctx)).await;
             let elapsed = started.elapsed();
-            if matches!(&result, Err(ClientError::Status(s)) if s.code == Code::ResourceExhausted) {
-                self.barrier.exhausted();
-            }
-            self.barrier.observe(elapsed, result.is_ok());
             let err = match result {
-                Ok(res) => return Ok(res),
+                Ok(res) => {
+                    self.barrier.observe(elapsed, true);
+                    return Ok(res);
+                }
                 Err(e) => e,
             };
 
             // A transport may report session cancellation as a gRPC status
             // or an HTTP request timeout. A remote status alone says nothing
-            // about the session. Keep any failure that led to this retry.
+            // about the session. Keep any failure that led to this retry, and
+            // never treat local cancellation as backend overload.
             if matches!(err, ClientError::Canceled) || ctx.cancel.is_cancelled() {
                 return Err(match last_seen {
                     Some(s) => CallError::Failed(RpcError::Status(s)),
                     None => CallError::Canceled,
                 });
             }
+            let overload_failure = match &err {
+                ClientError::Status(status) => {
+                    if status.code == Code::ResourceExhausted {
+                        self.barrier.exhausted();
+                    }
+                    matches!(
+                        status.code,
+                        Code::ResourceExhausted
+                            | Code::Unavailable
+                            | Code::DeadlineExceeded
+                            | Code::Internal
+                            | Code::Unknown
+                    )
+                }
+                ClientError::DeadlineExceeded | ClientError::Other(_) => true,
+                ClientError::Canceled => false,
+            };
+            self.barrier.observe(elapsed, !overload_failure);
             let ClientError::Status(status) = err else {
                 return Err(CallError::Failed(err.into()));
             };
@@ -981,6 +999,46 @@ mod tests {
             assert!(res.is_ok());
         }
         assert_eq!(controller.barrier.capacity(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_cancellations_and_client_errors_do_not_shrink_dynamic_capacity() {
+        let config = Config { dynamic_concurrency: true, concurrency: 8, ..Config::new() };
+        let (controller, _) = controller_with_config(false, config);
+        // Repeated client cancellations mid-RPC must neither shrink capacity nor block growth.
+        for _ in 0..20 {
+            let ctx = Context::default();
+            let _slot = controller.acquire(&ctx).await.unwrap().unwrap();
+            let res = controller
+                .retry::<(), _>(&ctx, "42", |_, req_ctx| {
+                    req_ctx.cancel.cancel();
+                    Box::pin(async {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        Err(ClientError::status(Code::Cancelled, "session closed"))
+                    })
+                })
+                .await;
+            assert!(matches!(res, Err(CallError::Canceled)));
+        }
+        assert_eq!(controller.barrier.capacity(), 8);
+
+        // Application-level 401/400/403/404 statuses do not signal backend overload.
+        let ctx = Context::default();
+        for code in [Code::Unauthenticated, Code::InvalidArgument, Code::PermissionDenied, Code::NotFound] {
+            for _ in 0..4 {
+                let _slot = controller.acquire(&ctx).await.unwrap().unwrap();
+                let res = controller
+                    .retry::<(), _>(&ctx, "42", |_, _| {
+                        Box::pin(async move {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            Err(ClientError::status(code, "client error"))
+                        })
+                    })
+                    .await;
+                assert!(matches!(res, Err(CallError::Failed(RpcError::Status(s))) if s.code == code));
+            }
+        }
+        assert_eq!(controller.barrier.capacity(), 8);
     }
 
     #[tokio::test]

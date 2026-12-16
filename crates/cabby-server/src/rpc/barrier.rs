@@ -123,7 +123,10 @@ impl Barrier for FixedSizeBarrier {
 const WINDOW: Duration = Duration::from_secs(1);
 const EXHAUSTION_COOLDOWN: Duration = Duration::from_secs(1);
 const MIN_SAMPLES: usize = 8;
-const BASELINE_LIFETIME: Duration = Duration::from_secs(60);
+const IDLE_WINDOW_RESET: Duration = Duration::from_secs(60);
+const SHORT_RTT_WINDOW: f64 = 8.0;
+const LONG_RTT_WINDOW: f64 = 100.0;
+const HTTP_DYNAMIC_IDLE_CAP: usize = 512;
 
 /// The async mutex is a FIFO queue. Only its head waits on `available`;
 /// dropping either wait hands the turn to the next caller, which always
@@ -159,23 +162,33 @@ impl Window {
 }
 
 struct Rtt {
-    since: Instant,
-    min: f64,
-    ewma: f64,
+    samples: u64,
+    short: f64,
+    long: f64,
 }
 
 impl Rtt {
-    fn update(&mut self, now: Instant, sample: f64) {
-        if now.duration_since(self.since) >= BASELINE_LIFETIME {
-            *self = Self { since: now, min: sample, ewma: sample };
-        } else {
-            self.min = self.min.min(sample);
-            self.ewma += (sample - self.ewma) / 8.0;
+    fn new(sample: f64) -> Self {
+        Self { samples: 1, short: sample, long: sample }
+    }
+
+    /// Dual-EWMA gradient (Gradient2): `short` tracks recent latency and `long`
+    /// tracks the long-term baseline, using an exact running mean during warm-up
+    /// so mixed-method traffic converges to its true average instead of pinning
+    /// to the first sample.
+    fn update(&mut self, sample: f64) {
+        self.samples = self.samples.saturating_add(1);
+        let short_w = (self.samples as f64).min(SHORT_RTT_WINDOW);
+        let long_w = (self.samples as f64).min(LONG_RTT_WINDOW);
+        self.short += (sample - self.short) / short_w;
+        self.long += (sample - self.long) / long_w;
+        if self.long > self.short * 2.0 {
+            self.long *= 0.95;
         }
     }
 
     fn gradient(&self) -> f64 {
-        (self.min / self.ewma).min(1.0)
+        (self.long / self.short).clamp(0.0, 1.0)
     }
 }
 
@@ -201,20 +214,31 @@ impl DynamicBarrier {
         })
     }
 
+    pub(super) fn effective_max(initial: i64, max: i64) -> i64 {
+        if max == 0 { initial.saturating_mul(2).max(100) } else { max }
+    }
+
+    pub(super) fn http_pool_idle_limit(initial: i64, max: i64) -> usize {
+        let cap = Self::effective_max(initial.max(1), max);
+        usize::try_from(cap).unwrap_or(HTTP_DYNAMIC_IDLE_CAP).clamp(2, HTTP_DYNAMIC_IDLE_CAP)
+    }
+
     pub(super) fn check_bounds(initial: i64, min: i64, max: i64) -> Result<usize, String> {
         if min < 1 {
             return Err(format!("--rpc_min_concurrency must be at least 1, got {min}"));
         }
-        let max = if max == 0 { initial.saturating_mul(2).max(100) } else { max };
+        let auto_max = max == 0;
+        let max = Self::effective_max(initial, max);
         if max < min {
-            return Err(format!("--rpc_max_concurrency ({max}) must be at least --rpc_min_concurrency ({min})"));
+            let label = if auto_max { "automatic --rpc_max_concurrency" } else { "--rpc_max_concurrency" };
+            return Err(format!("{label} ({max}) must be at least --rpc_min_concurrency ({min})"));
         }
         let ceiling = Semaphore::MAX_PERMITS;
         if max > ceiling as i64 {
             return Err(format!("effective --rpc_max_concurrency ({max}) exceeds {ceiling}"));
         }
         if !(min..=max).contains(&initial) {
-            return Err(format!("--rpc_concurrency ({initial}) must be within the dynamic range {min}..={max}"));
+            return Err(format!("--rpc_concurrency ({initial}) must be between {min} and {max}"));
         }
         Ok(max as usize)
     }
@@ -253,6 +277,10 @@ impl Barrier for DynamicBarrier {
 
     fn release(&self) {
         let mut state = self.state();
+        debug_assert!(state.in_flight > 0, "DynamicBarrier::release called without an active slot");
+        if state.in_flight == 0 {
+            return;
+        }
         // Only the transition from full to available can unblock the head.
         let was_full = state.in_flight == state.limit;
         state.in_flight -= 1;
@@ -293,13 +321,16 @@ impl Barrier for DynamicBarrier {
             return;
         }
         // Discard an incomplete sample after a long idle period.
-        if now.duration_since(state.window.start) >= BASELINE_LIFETIME {
+        if now.duration_since(state.window.start) >= IDLE_WINDOW_RESET {
             state.window = Window::new(now);
         }
-        // Only successes contribute latency. Fast errors would bias the floor.
+        // Only successes contribute latency. Fast errors would bias the baseline.
         if succeeded {
             let sample = latency.as_secs_f64().max(1e-9);
-            state.rtt.get_or_insert(Rtt { since: now, min: sample, ewma: sample }).update(now, sample);
+            match &mut state.rtt {
+                Some(rtt) => rtt.update(sample),
+                None => state.rtt = Some(Rtt::new(sample)),
+            }
         }
         state.window.samples += 1;
         state.window.failures += usize::from(!succeeded);
@@ -474,23 +505,65 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn latency_and_failures_reduce_capacity_and_the_baseline_expires() {
+    async fn latency_and_failures_reduce_capacity_and_recover_without_resetting_mid_overload() {
         let barrier = DynamicBarrier::new(16, 2, 16).unwrap();
         let ctx = Context::default();
         for _ in 0..12 {
             barrier.acquire(&ctx).await.unwrap();
         }
-        sample_window(&barrier, 10, MIN_SAMPLES).await;
+        // Warm up baseline at 10ms.
+        for _ in 0..4 {
+            sample_window(&barrier, 10, MIN_SAMPLES).await;
+        }
+        // Latency spikes 5x to 50ms under load: capacity shrinks and stays shrunk past 60s.
         sample_window(&barrier, 50, MIN_SAMPLES).await;
         assert_eq!(barrier.capacity(), 14);
-        advance(BASELINE_LIFETIME).await;
-        // The first observation after a long idle period starts a fresh window.
+        advance(IDLE_WINDOW_RESET).await;
         barrier.observe(Duration::from_millis(50), true);
         sample_window(&barrier, 50, MIN_SAMPLES).await;
-        assert_eq!(barrier.capacity(), 15);
-        sample_window(&barrier, 50, MIN_SAMPLES / 2).await;
-        assert_eq!(barrier.capacity(), 14);
+        assert!(barrier.capacity() <= 14, "sustained overload must not rebound at 60s");
+        // Once latency drops back to 10ms, capacity recovers under load.
+        let mut recovered = false;
+        for _ in 0..8 {
+            let before = barrier.capacity();
+            sample_window(&barrier, 10, MIN_SAMPLES).await;
+            if barrier.capacity() > before {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "capacity should recover once latency normalizes");
+        // Overload failure rate reduces capacity.
+        let before_failures = barrier.capacity();
+        sample_window(&barrier, 10, MIN_SAMPLES / 2).await;
+        assert!(barrier.capacity() < before_failures);
         for _ in 0..12 {
+            barrier.release();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mixed_method_and_variable_latencies_grow_under_load() {
+        // 70% fast 2ms commands + 30% 15ms connects: dual-EWMA stays near gradient 1.0 and grows.
+        let barrier = DynamicBarrier::new(16, 2, 32).unwrap();
+        let ctx = Context::default();
+        for _ in 0..14 {
+            barrier.acquire(&ctx).await.unwrap();
+        }
+        let pattern = [2_u64, 2, 15, 2, 2, 2, 15, 2, 2, 15];
+        for round in 0..12 {
+            for (i, &ms) in pattern.iter().enumerate() {
+                advance(WINDOW / pattern.len() as u32).await;
+                let jitter = ((round + i) % 3) as u64;
+                barrier.observe(Duration::from_millis(ms + jitter), true);
+            }
+        }
+        assert!(
+            barrier.capacity() > 16,
+            "mixed Connect/Command latencies should allow growth, got {}",
+            barrier.capacity()
+        );
+        for _ in 0..14 {
             barrier.release();
         }
     }

@@ -722,11 +722,17 @@ max_concurrency = 48
 In dynamic mode, startup and `cabby doctor` check that the starting limit falls between the
 minimum and maximum, inclusive. A nonpositive `--rpc_concurrency` still falls back to 28.
 
-Cabby increases the limit when successful calls use at least three quarters of the available
-slots and latency stays close to its recent minimum. It reduces the limit when calls slow
-down under load or fail frequently. gRPC `ResourceExhausted` and HTTP `429 Too Many Requests`
-trigger a faster reduction, at most once per second. In dynamic mode, HTTP 429 follows
-the same retry schedule as `ResourceExhausted`. Calls already running keep their slots.
+Cabby adapts the limit over windows of at least 1 s and 8 completed RPC attempts using a
+short-term vs long-term latency average (8-sample and 100-sample EWMAs, with running-mean
+warm-up and faster decay on recovery). It increases the limit by 10%
+(at least 1) when calls use at least 75% of the available slots with zero overload failures
+and a latency gradient (`long / short`) of at least 0.85. It reduces the limit by 12.5%
+(at least 1) when at least 25% of completed attempts fail with overload/transport errors
+(excluding local session cancellations and application-level 400/401/403/404 statuses) or when
+loaded calls slow down past a 0.5 gradient. gRPC `ResourceExhausted` and HTTP `429 Too Many
+Requests` trigger an immediate 25% reduction, at most once per second. In dynamic mode, HTTP
+429 follows the same retry schedule as `ResourceExhausted`, and the HTTP RPC idle connection
+pool scales up to the effective maximum (capped at 512). Calls already running keep their slots.
 Waiting calls enter in order as slots become available. See [RPC metrics](metrics.md#rpc)
 for the current limit and queue size.
 
