@@ -13,8 +13,8 @@ mod catch_up;
 
 pub use activations::Activations;
 pub use catch_up::{
-    Backlog, CATCH_UP_DEADLINE, CatchUp, DROP_ROUND_SPACING, Dropped, Generation, HOLD_LIMIT, READERS, SEED_BATCH,
-    SEED_COOLDOWN, SEED_DELAY, SEED_QUEUE_LIMIT, SEED_TRIES,
+    Backlog, CATCH_UP_DEADLINE, CatchUp, DROP_ROUND_SPACING, Dropped, Generation, HOLD_BYTES, HOLD_LIMIT, READERS,
+    SEED_BATCH, SEED_COOLDOWN, SEED_DELAY, SEED_QUEUE_LIMIT, SEED_TRIES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -171,6 +171,10 @@ pub trait Subscriber: Send + Sync {
     /// Starts the subscriber; fatal errors after start are sent to `done`.
     fn start(&self, done: Sender<PubSubError>) -> Result<(), PubSubError>;
     fn shutdown(&self) -> Result<(), PubSubError>;
+    /// Stops with the time left before the runner's shutdown deadline.
+    fn shutdown_within(&self, _remaining: std::time::Duration) -> Result<(), PubSubError> {
+        self.shutdown()
+    }
     fn broadcast(&self, msg: &StreamMessage);
     fn broadcast_command(&self, cmd: &RemoteCommandMessage);
     fn subscribe(&self, stream: &str);

@@ -71,7 +71,7 @@ const STREAM_HISTORY_SYNC_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long `Shutdown` waits for the connection to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How many bytes of broadcasts ([`backlog_size`]: each message's struct and
+/// How many bytes of broadcasts ([`StreamMessage::queued_bytes`]: each message's struct and
 /// text) the backlog keeps while JetStream is not ready; a broadcast that
 /// does not fit fails (D-227).
 pub const BACKLOG_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -149,12 +149,6 @@ struct Backlog {
     bytes: usize,
     /// A broadcast that did not fit was logged (once).
     full_logged: bool,
-}
-
-/// The memory a broadcast holds in the [`Backlog`]: the message and its text.
-fn backlog_size(msg: &StreamMessage) -> usize {
-    let meta = msg.meta.as_ref().map_or(0, |m| m.exclude_socket.len() + m.broadcast_type.len());
-    std::mem::size_of::<StreamMessage>() + msg.stream.len() + msg.data.len() + meta
 }
 
 /// JetStream handles, available once initialized.
@@ -684,7 +678,7 @@ impl Nats {
 
 impl Drop for Nats {
     fn drop(&mut self) {
-        self.inner.close();
+        self.inner.close(DRAIN_TIMEOUT);
     }
 }
 
@@ -1113,7 +1107,7 @@ impl Inner {
         let mut backlog = lock(&self.backlog);
         match self.ready.state() {
             ReadyState::Pending => {
-                let size = backlog_size(&msg);
+                let size = msg.queued_bytes();
                 if backlog.bytes.saturating_add(size) > self.backlog_max_bytes {
                     if !std::mem::replace(&mut backlog.full_logged, true) {
                         log_warn!(log(), "JetStream is not ready yet and its backlog is full: broadcasts fail until it is ready",
@@ -1502,7 +1496,8 @@ impl Inner {
     }
 
     /// Stops background work and closes the connection (idempotent).
-    fn close(&self) {
+    fn close(&self, remaining: Duration) {
+        let started = Instant::now();
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1522,7 +1517,11 @@ impl Inner {
         *write(&self.js) = None;
         if let Some(client) = lock(&self.client).take() {
             block_on(async move {
-                let _ = tokio::time::timeout(DRAIN_TIMEOUT, client.drain()).await;
+                let _ = tokio::time::timeout(
+                    remaining.saturating_sub(started.elapsed()).min(DRAIN_TIMEOUT),
+                    client.drain(),
+                )
+                .await;
             });
         }
         let _ = self.local.shutdown();
@@ -1886,7 +1885,11 @@ impl Broker for Nats {
     }
 
     fn shutdown(&self) -> Result<(), BrokerError> {
-        self.inner.close();
+        self.shutdown_within(DRAIN_TIMEOUT)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), BrokerError> {
+        self.inner.close(remaining);
         Ok(())
     }
 
@@ -2473,7 +2476,7 @@ mod tests {
         // Nothing listens: JetStream is not ready during the test.
         let mut broker = Nats::new(None, &Config::new(), &nats_config(unique_port()));
         let msg = |data: &str| StreamMessage { stream: "s".into(), data: data.into(), ..Default::default() };
-        let max = backlog_size(&msg("abcd")) * 2;
+        let max = msg("abcd").queued_bytes() * 2;
         assert_eq!(max, 2 * (std::mem::size_of::<StreamMessage>() + 5), "a message's struct counts too");
         Arc::get_mut(&mut broker.inner).expect("not shared yet").backlog_max_bytes = max;
         broker.start().unwrap();

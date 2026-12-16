@@ -65,6 +65,10 @@ How, with a broker whose history all servers share:
   can't be read (with both on one Redis, it often answers a moment after pub/sub is back), the
   read is tried again for up to 10 seconds; after that the held messages are delivered without
   the missed ones, and the server logs an error.
+- A stream holds up to 10,000 live messages. All streams on one subscriber share 64 MiB
+  for these messages. If a message would exceed either limit, Cabby logs a warning, delivers
+  that stream's held messages and the new one in order, and resumes live delivery for that
+  stream without the missed messages.
 - A live copy of a message the catch-up already delivered (a publication that waited in the
   server's queue while the connection was down) is dropped.
 - If the history no longer holds every missed message (`--history_limit`, `--history_ttl`), the

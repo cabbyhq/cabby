@@ -711,8 +711,12 @@ impl Drop for Unsent {
 /// Waits up to [`DRAIN_TIMEOUT`] for `publisher` to send what is queued and
 /// end, then stops it; returns how many publications it left unsent
 /// (recorded in `unsent` as it is dropped, see [`Unsent`]).
-async fn finish_publishing(mut publisher: tokio::task::JoinHandle<()>, unsent: &AtomicUsize) -> usize {
-    if tokio::time::timeout(DRAIN_TIMEOUT, &mut publisher).await.is_ok() {
+async fn finish_publishing(
+    mut publisher: tokio::task::JoinHandle<()>,
+    unsent: &AtomicUsize,
+    remaining: Duration,
+) -> usize {
+    if tokio::time::timeout(remaining.min(DRAIN_TIMEOUT), &mut publisher).await.is_ok() {
         return 0;
     }
     publisher.abort();
@@ -1032,6 +1036,10 @@ impl Subscriber for PostgresSubscriber {
     }
 
     fn shutdown(&self) -> Result<(), PubSubError> {
+        self.shutdown_within(DRAIN_TIMEOUT)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), PubSubError> {
         let Some(running) = self.running().take() else {
             return Ok(());
         };
@@ -1041,7 +1049,7 @@ impl Subscriber for PostgresSubscriber {
         // the queue) is counted.
         running.drain.cancel();
         let (publisher, unsent) = (running.publisher, running.unsent);
-        let left = connect::block_on(async move { finish_publishing(publisher, &unsent).await });
+        let left = connect::block_on(async move { finish_publishing(publisher, &unsent, remaining).await });
         if left > 0 {
             self.metrics.unpublished(left);
             log_warn!(self.log, "publications dropped at shutdown", "count" => left);
@@ -1214,7 +1222,7 @@ mod tests {
         ));
         drain.cancel();
 
-        let left = connect::block_on(async move { finish_publishing(publisher, &unsent).await });
+        let left = connect::block_on(async move { finish_publishing(publisher, &unsent, DRAIN_TIMEOUT).await });
 
         assert_eq!(MAX_BATCH + 3, left);
         drop(silent);

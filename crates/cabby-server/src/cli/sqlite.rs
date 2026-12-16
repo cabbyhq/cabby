@@ -1,6 +1,6 @@
 //! The SQLite broker in the runner (Cabby only, deviation D-065): startup
 //! validation, its metrics, and a shutdown step that gives the final
-//! write what is left of the shutdown timeout, but at least one second.
+//! write the time left before the shutdown deadline.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +24,7 @@ pub(super) const DROPPED_SESSION_COMMIT: &str = "sqlite_dropped_session_commit_t
 const DROP_CAUSES: &str = ": on queue overflow, on arrival once the writer stopped (shutdown or a panic), queued or \
                            being written when the writer panicked, or by a final write that did not finish";
 
-/// The least time the final write gets, even when the shutdown timeout is
+/// The least time a direct shutdown gives the final write, even when the timeout is
 /// already used up, so a slow shutdown still gets one try at a clean file. If
 /// it still doesn't finish, the file stays unclean and the next start rotates
 /// the epoch.
@@ -93,7 +93,7 @@ impl SqliteObserver for MetricsObserver {
 }
 
 /// The runner's view of the SQLite broker: its shutdown step gives the final
-/// write the time left of the shutdown context, at least [`FINAL_FLUSH_FLOOR`].
+/// write the remaining budget. Only direct calls use [`FINAL_FLUSH_FLOOR`].
 pub(super) struct SqliteRunnerBroker {
     pub(super) broker: Arc<SqliteBroker>,
     pub(super) ctx: ShutdownContext,
@@ -101,7 +101,11 @@ pub(super) struct SqliteRunnerBroker {
 
 impl Shutdownable for SqliteRunnerBroker {
     fn shutdown(&self) -> Result<(), CliError> {
-        self.broker.shutdown_within(final_flush_budget(remaining(&self.ctx.get())));
+        self.shutdown_within(final_flush_budget(remaining(&self.ctx.get())))
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), CliError> {
+        self.broker.shutdown_within(remaining);
         Ok(())
     }
 }

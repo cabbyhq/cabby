@@ -107,6 +107,11 @@ jobs:
         # bash: with pipefail, a service that is not ready fails this step.
         shell: bash
         run: compat/scripts/services.sh start | sed 's/^export //; s/ /\n/g' >> "$GITHUB_ENV"
+      - name: PostgreSQL upgrade and rollback tests
+        if: ${{ !cancelled() && steps.services.outcome == 'success' }}
+        env:
+          CABBY_REQUIRE_POSTGRES_TESTS: "1"
+        run: cargo test --locked -p cabby-server --lib -- postgres::upgrade_tests
       # Green while cases are pending; fails on any regression, crash or
       # abnormal exit of a test binary, missing or unmapped test, ignore, or
       # unreviewed pass (docs/implementing.md, "Workflow").

@@ -102,6 +102,7 @@ fn dirty_upgrades_reject_the_old_epoch_and_load_only_the_live_tail() {
         let broker = open(&dir);
         let report = broker.report();
         assert_eq!(Previous::Unclean, report.previous, "{tag}");
+        assert_eq!(None, broker.restore_session("sid").unwrap(), "{tag}");
         assert_ne!("abcd", report.epoch);
         assert!(broker.history_from("chat", "abcd", 41).unwrap_err().message.contains("unknown epoch"));
         assert_eq!(None, broker.history_since("gone", 0).unwrap());

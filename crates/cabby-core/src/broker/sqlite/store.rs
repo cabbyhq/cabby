@@ -355,9 +355,13 @@ pub(super) fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), 
 /// durable: with WAL and `synchronous=NORMAL` a commit isn't synced, and a
 /// power cut that lost `clean_shutdown = '0'` would let the next start reuse
 /// the epoch. So it checkpoints right away, which syncs the WAL and then the
-/// database file.
-pub(super) fn mark_running(conn: &mut Connection, epoch: &str) -> Result<(), StoreError> {
+/// database file. After an unclean stop, the same transaction clears sessions
+/// whose deletes might never have reached the file.
+pub(super) fn mark_running(conn: &mut Connection, epoch: &str, discard_sessions: bool) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
+    if discard_sessions {
+        tx.execute("DELETE FROM sessions", [])?;
+    }
     meta_set(&tx, "epoch", epoch)?;
     meta_set(&tx, "clean_shutdown", "0")?;
     tx.commit()?;
@@ -750,7 +754,7 @@ mod tests {
         let mut conn = open(&dir.file("cabby.db")).unwrap();
         meta_set(&conn, "clean_shutdown", "1").unwrap();
 
-        mark_running(&mut conn, "e1").unwrap();
+        mark_running(&mut conn, "e1", false).unwrap();
 
         assert_eq!(Some("e1".to_owned()), meta_get(&conn, "epoch").unwrap());
         assert_eq!(Some("0".to_owned()), meta_get(&conn, "clean_shutdown").unwrap());
@@ -993,7 +997,7 @@ mod tests {
         let mut conn = open(&path).unwrap();
         meta_set(&conn, "clean_shutdown", "1").unwrap();
 
-        mark_running(&mut conn, "e1").unwrap();
+        mark_running(&mut conn, "e1", false).unwrap();
 
         let copy = dir.file("copy.db");
         std::fs::copy(&path, &copy).unwrap();

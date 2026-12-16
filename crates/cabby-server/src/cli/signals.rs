@@ -1,14 +1,10 @@
 //! Graceful shutdown on SIGINT/SIGTERM (upstream `utils.GracefulSignals` as
 //! `Runner.setupSignalHandlers` configures it).
 //!
-//! The first signal starts the shutdown: every shutdownable runs in order, on a
-//! thread of its own, with a context whose deadline is the shutdown timeout.
-//! A second signal cancels that context (steps waiting on it return early);
-//! once the steps have returned, the runner stops with "Immediate termination
-//! requested". Either way the runner's [`Runner::run`](super::Runner::run)
-//! returns `Ok`, unless a step panicked: the panic is logged (`shutdown step
-//! panicked`), the later steps still run, and `run` returns the error, so the
-//! process exits 1 (D-117; a panic ends a Go process at once, with status 2).
+//! The first signal starts a thread that runs shutdown steps in order.
+//! The runner stops waiting at the shared deadline or on a second signal,
+//! even if a step ignores cancellation. A panic is logged and later steps
+//! still run. A completed shutdown reports any panic to the runner.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -20,7 +16,7 @@ use cabby_core::logger::{Attr, Level, LogValue};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
-use super::adapters::{Events, ShutdownContext, deadline_after};
+use super::adapters::{Events, ShutdownContext, deadline_after, remaining};
 use super::{CliError, Shutdownable};
 use crate::rpc::Context;
 
@@ -64,9 +60,11 @@ async fn handle(
     }
 
     let cancel = CancellationToken::new();
-    shutdown_ctx.set(Context { cancel: cancel.clone(), deadline: Some(deadline_after(timeout)), ..Context::default() });
+    let deadline = deadline_after(timeout);
+    let ctx = Context { cancel: cancel.clone(), deadline: Some(deadline), ..Context::default() };
+    shutdown_ctx.set(ctx.clone());
 
-    let (done_tx, mut done) = oneshot::channel();
+    let (done_tx, done) = oneshot::channel();
     let spawned = std::thread::Builder::new().name("cabby-shutdown".into()).spawn(move || {
         crate::metrics::log(
             Level::Info,
@@ -76,7 +74,7 @@ async fn handle(
             ),
             &[],
         );
-        let _ = done_tx.send(run_steps(shutdownables));
+        let _ = done_tx.send(run_steps(shutdownables, &ctx));
     });
     if spawned.is_err() {
         let _ = events.send(Err(CliError("failed to start the shutdown".into())));
@@ -84,24 +82,27 @@ async fn handle(
     }
 
     let result = tokio::select! {
-        result = &mut done => result,
+        result = done => result.unwrap_or_else(|_| Err(CliError("the shutdown ended unexpectedly".into()))),
         Some(()) = signals.recv() => {
             cancel.cancel();
-            // Wait for the steps to react to the cancellation.
-            let result = done.await;
             crate::metrics::log(Level::Warn, "Immediate termination requested. Stopped", &[]);
-            result
+            Ok(())
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            cancel.cancel();
+            crate::metrics::log(Level::Warn, "Shutdown timeout reached. Stopped", &[]);
+            Ok(())
         }
     };
-    let _ = events.send(result.unwrap_or_else(|_| Err(CliError("the shutdown ended unexpectedly".into()))));
+    let _ = events.send(result);
 }
 
 /// Runs every step in order. Upstream ignores the steps' errors; a step that
 /// panics is logged and the next ones still run (D-117).
-fn run_steps(shutdownables: Vec<Arc<dyn Shutdownable>>) -> Result<(), CliError> {
+fn run_steps(shutdownables: Vec<Arc<dyn Shutdownable>>, ctx: &Context) -> Result<(), CliError> {
     let mut panicked: Option<String> = None;
     for shutdownable in shutdownables {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| shutdownable.shutdown())) {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| shutdownable.shutdown_within(remaining(ctx)))) {
             let text = panic_text(panic.as_ref());
             crate::metrics::log(
                 Level::Error,
@@ -126,7 +127,6 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc as std_mpsc;
 
     use cabby_core::common::{
@@ -273,48 +273,56 @@ mod tests {
         assert!(deadline > Instant::now() + Duration::from_secs(100 * 365 * 24 * 60 * 60), "{deadline:?}");
     }
 
-    /// A step that waits for the shutdown context to be cancelled.
-    struct UntilCancelled {
-        ctx: ShutdownContext,
-        started: Mutex<std_mpsc::Sender<()>>,
-        cancelled: Arc<AtomicBool>,
+    /// This adapter cannot react to cancellation while it waits for I/O.
+    struct Stalled {
+        started: std_mpsc::Sender<Duration>,
+        release: Mutex<std_mpsc::Receiver<()>>,
     }
 
-    impl Shutdownable for UntilCancelled {
+    impl Shutdownable for Stalled {
         fn shutdown(&self) -> Result<(), CliError> {
-            let ctx = self.ctx.get();
-            let _ = self.started.lock().unwrap().send(());
-            let until = std::time::Instant::now() + Duration::from_secs(10);
-            while !ctx.cancel.is_cancelled() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            self.cancelled.store(ctx.cancel.is_cancelled(), Ordering::SeqCst);
+            panic!("expected a shutdown budget")
+        }
+
+        fn shutdown_within(&self, remaining: Duration) -> Result<(), CliError> {
+            self.started.send(remaining).unwrap();
+            let _ = self.release.lock().unwrap().recv_timeout(DEADLINE);
             Ok(())
         }
     }
 
-    /// A second signal cancels the context the steps run with; the shutdown
-    /// then ends once they return, with `Ok` (upstream `HandleForceTerminate`).
-    #[test]
-    fn a_second_signal_cancels_the_steps_context() {
-        let ctx = ShutdownContext::new(Duration::from_secs(30));
+    fn stalled_shutdown(force: bool) {
+        let timeout = if force { Duration::from_secs(30) } else { Duration::from_millis(150) };
+        let ctx = ShutdownContext::new(timeout);
         let (started_tx, started) = std_mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let ran = Ran::default();
-        let waiting = Arc::new(UntilCancelled {
-            ctx: ctx.clone(),
-            started: Mutex::new(started_tx),
-            cancelled: cancelled.clone(),
-        });
-        let harness = Harness::start(vec![waiting, step("after", &ran, false)], ctx);
+        let (release, wait) = std_mpsc::channel();
+        let stalled = Arc::new(Stalled { started: started_tx, release: Mutex::new(wait) });
+        let harness = Harness::with_timeout(vec![stalled], ctx.clone(), timeout);
 
         harness.signal();
-        started.recv_timeout(DEADLINE).expect("the step started");
-        harness.signal();
+        let budget = started.recv_timeout(DEADLINE).expect("the adapter started");
+        assert!(budget < timeout, "the adapter receives only the time left");
+        if force {
+            harness.signal();
+        }
+        // Keep the adapter blocked until the runner has received the result.
+        assert_eq!(Ok(Ok(())), harness.events.recv_timeout(Duration::from_secs(1)));
+        let ctx = ctx.get();
+        assert!(ctx.cancel.is_cancelled());
+        if !force {
+            assert!(Instant::now() >= ctx.deadline.unwrap());
+        }
+        release.send(()).unwrap();
+    }
 
-        assert_eq!(Ok(()), harness.result());
-        assert!(cancelled.load(Ordering::SeqCst), "the step saw the cancellation");
-        assert_eq!(vec!["after"], *ran.lock().unwrap(), "the later steps still ran");
+    #[test]
+    fn the_deadline_stops_waiting_for_a_stalled_adapter() {
+        stalled_shutdown(false);
+    }
+
+    #[test]
+    fn a_second_signal_stops_waiting_for_a_stalled_adapter() {
+        stalled_shutdown(true);
     }
 
     // --- The runner's steps --------------------------------------------------------

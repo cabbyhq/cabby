@@ -368,6 +368,10 @@ the entry unchanged and the new connection authenticates through the application
 connection drops after the move but before its welcome, the next attempt also authenticates
 through the application.
 
+SQLite keeps unexpired sessions across clean restarts. After an unclean shutdown, Cabby
+deletes all cached SQLite sessions before accepting connections. A crash can interrupt a
+queued deletion, so every client authenticates again even if its token was unused.
+
 Upgrade every node together. Clients with an older, unsigned `sid` authenticate once on their
 first reconnect and can restore with the new welcome from then on.
 
@@ -780,7 +784,9 @@ its `CABBY_*` variable, and takes a key under `[app]` in a configuration file (d
 The two rates are token buckets: a connection starts with `burst` tokens, gets `rate` tokens a
 second back, and keeps at most `burst`. A burst of `0` is the rate. A reconnected client, restored
 or not, starts with full buckets; the subscriptions a restored session gets back cost nothing, and
-count toward its cap. A presence joined before the client reconnected is not one joined over this
+count toward its cap. If the cached subscription count exceeds the current cap, Cabby refuses
+the whole restore, increments `failed_session_restores_total` and authenticates the connection
+afresh. A presence joined before the client reconnected is not one joined over this
 connection: a `leave` of it is charged as any command, and can be refused; unsubscribing the
 subscription is never refused, and still ends the presence. Each operation costs one token:
 
@@ -880,7 +886,8 @@ after 16 s at 64 KiB/s, as with `15`.
 ## Shutdown
 
 On `SIGTERM` or `SIGINT` the server shuts down within `--shutdown_timeout` seconds (30 by
-default); a second signal stops it at once. The steps, from the signal:
+default). All steps share that deadline, including broker writes and pub/sub drains. A second
+signal stops the wait immediately. Either cutoff can leave writes or deliveries unfinished.
 
 | From | Until | What happens |
 |---|---|---|
@@ -963,7 +970,7 @@ or `cabby_history_requests_total` with `--metrics_namespace=cabby`) and start at
 | `rejected_history_requests_total` | History requests that could not be served | The client gets `reject_history` (WebSocket, SSE) or `410 Gone` (Durable Streams): an unknown epoch, an offset no longer kept, a broker error |
 | `history_msg_total` | Messages sent from history | A history request is answered, by the number of messages it sends (none for a Durable Streams `304 Not Modified`, or a long-poll that finds none and waits) |
 | `restored_sessions_total` | Sessions restored from the session cache | A client that gives a previous session ID gets its session back (`welcome` with `"restored":true`) |
-| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), has an invalid restore token, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
+| `failed_session_restores_total` | Restores asked for that did not happen | A client gives a previous session ID and is not restored: the session is not in the cache (expired, never cached, or restored already), has an invalid restore token, exceeds the subscription cap, was disconnected remotely (D-084) or cannot be read, or the cache read fails. The client is then authenticated as a new one. A client that leaves during the restore is not counted |
 | `failed_session_restores_revocation_store_total` | Restores refused because the broker could not tell its remote disconnects | Of `failed_session_restores_total`: the broker did not answer the read of the session's remote disconnects, or what it keeps is not a time, so the client was authenticated again (D-084). On SQLite, a kept value that is not a time refuses as a remote disconnect instead |
 | `failed_revocation_writes_total` | Failed writes of a remote disconnect to the broker | A write failed twice (it is made once more after a failure). The HTTP broadcast endpoint and the API write a disconnect they take, and each server writes it again as it handles the command and after a cache write that raced with it, so one disconnect counts once per path that fails on each server. The server still refuses the restores itself until it restarts (D-084, D-215) |
 

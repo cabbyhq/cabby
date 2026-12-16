@@ -201,6 +201,10 @@ impl Shutdownable for CoreSubscriber {
     fn shutdown(&self) -> Result<(), CliError> {
         self.inner.shutdown().map_err(|e| CliError(e.0))
     }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), CliError> {
+        self.inner.shutdown_within(remaining).map_err(|e| CliError(e.0))
+    }
 }
 
 impl Subscriber for CoreSubscriber {
@@ -268,6 +272,10 @@ pub(super) struct CoreBroker(pub(super) Arc<dyn core_broker::Broker>);
 impl Shutdownable for CoreBroker {
     fn shutdown(&self) -> Result<(), CliError> {
         self.0.shutdown().map_err(|e| CliError(e.message))
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), CliError> {
+        self.0.shutdown_within(remaining).map_err(|e| CliError(e.message))
     }
 }
 
@@ -392,6 +400,10 @@ pub(super) struct CoreBroadcaster {
 impl Shutdownable for CoreBroadcaster {
     fn shutdown(&self) -> Result<(), CliError> {
         self.inner.shutdown().map_err(|e| CliError(e.0))
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), CliError> {
+        self.inner.shutdown_within(remaining).map_err(|e| CliError(e.0))
     }
 }
 

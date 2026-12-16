@@ -543,6 +543,10 @@ impl CacheEntryIn {
             && cabby_core::utils::constant_time_eq(self.tok.as_bytes(), token.as_bytes())
     }
 
+    pub(super) fn subscription_count(&self) -> usize {
+        self.subs.len()
+    }
+
     /// The streams of its subscriptions.
     pub(super) fn streams(&self) -> impl Iterator<Item = &str> {
         self.subs.values().flatten().map(String::as_str)

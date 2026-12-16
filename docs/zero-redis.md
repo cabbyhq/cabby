@@ -414,9 +414,10 @@ file or its directory is writable.
 **Restarts.** A graceful stop (`SIGTERM`, `SIGINT`: `docker stop`, `docker compose restart`,
 `kamal accessory reboot`) writes what is left before Cabby exits, and the next start keeps the
 epoch, the offsets, the history and the sessions: the log line starting `restored` says
-`clean shutdown`. After a crash or a kill, the last writes may be missing, so Cabby starts a
-new epoch (`new epoch after an unclean shutdown`) and clients that ask for what they missed are
-told the history is gone, which `@cabby/web` reports as `history` `{ ok: false }`: handle it with
+`clean shutdown`. After an unclean shutdown, the last writes may be missing. Cabby discards
+cached sessions and starts a new epoch (`new epoch after an unclean shutdown`). Clients
+authenticate again. When a client requests history with the old epoch, `@cabby/web` reports
+`history` `{ ok: false }`. Handle it with
 [recipe 1](recipes.md#recipe-1-reload-after-a-failed-history-catch-up). If you set a drain window
 (`--shutdown_drain_window`), give the container at least `--shutdown_timeout` seconds to stop
 ([Shutdown](configuration.md#shutdown)).

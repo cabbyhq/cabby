@@ -23,6 +23,19 @@ Differences from the AnyCable Go server are listed by ID in
   use a separate `--http_broadcast_port`.
 - Final releases require the Helm chart's `appVersion` to match the workspace version.
   Dry runs warn on a mismatch.
+- CI runs the PostgreSQL upgrade and rollback tests against a live database on both
+  Linux architectures and fails if the database URL is missing.
+
+### Fixed
+
+- After an unclean shutdown, SQLite discards cached sessions so a consumed restore token
+  cannot be reused. Clean restarts still preserve unexpired sessions.
+- A reconnect authenticates afresh if the cached subscriptions exceed the current
+  `--max_subscriptions_per_session`.
+- The server stops waiting for shutdown steps at `--shutdown_timeout` or on a second
+  termination signal, even when an adapter stalls.
+- NATS now limits each incoming and outgoing queue to 64 MiB. Pub/sub catch-up shares
+  a 64 MiB limit across the streams of each subscriber.
 
 ## [0.9.0] - 2026-12-15
 

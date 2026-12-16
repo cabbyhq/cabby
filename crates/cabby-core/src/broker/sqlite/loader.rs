@@ -177,7 +177,9 @@ fn read(
         (None, Some(saved)) if clean => (saved, Previous::Clean),
         (None, Some(_)) => (nanoid(4), Previous::Unclean),
     };
-    store::mark_running(conn, &epoch)?;
+    // A queued delete can be lost on a crash, even after a successful
+    // take. Discard the file's sessions before accepting any restores.
+    store::mark_running(conn, &epoch, previous == Previous::Unclean)?;
     let streams = read_streams(conn, config, clock)?;
     let sessions = if store::forget_dropped_sessions(conn, units::now_millis(clock))? {
         log_warn!(

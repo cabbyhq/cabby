@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use cabby_core::common::{RemoteCommandMessage, StreamMessage, pub_sub_message_from_json};
 use cabby_core::gojson;
@@ -287,12 +288,17 @@ impl Subscriber for RedisSubscriber {
     }
 
     fn shutdown(&self) -> Result<(), PubSubError> {
+        self.shutdown_within(Duration::MAX)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), PubSubError> {
+        let started = std::time::Instant::now();
         let Some(publisher) = self.publisher.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return Ok(());
         };
         log_debug!(self.log, "shutting down Redis pub/sub");
-        publisher.shutdown();
-        self.subscriptions.shutdown(std::time::Duration::from_secs(2));
+        publisher.shutdown(remaining.saturating_sub(started.elapsed()));
+        self.subscriptions.shutdown(remaining.saturating_sub(started.elapsed()).min(Duration::from_secs(2)));
         self.catch_up.shutdown();
         Ok(())
     }
@@ -505,9 +511,13 @@ impl Subscriber for NatsSubscriber {
     }
 
     fn shutdown(&self) -> Result<(), PubSubError> {
+        self.shutdown_within(Duration::MAX)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), PubSubError> {
         let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(c) = conn {
-            c.close();
+            c.close_within(remaining);
         }
         self.catch_up.shutdown();
         Ok(())

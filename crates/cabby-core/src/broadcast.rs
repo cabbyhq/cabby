@@ -60,6 +60,10 @@ pub trait Handler: Send + Sync {
 pub trait Broadcaster: Send + Sync {
     fn start(&self, done: Sender<BroadcastError>) -> Result<(), BroadcastError>;
     fn shutdown(&self) -> Result<(), BroadcastError>;
+    /// Stops with the time left before the runner's shutdown deadline.
+    fn shutdown_within(&self, _remaining: std::time::Duration) -> Result<(), BroadcastError> {
+        self.shutdown()
+    }
     /// Whether every node receives the same event (such broadcasters must not be
     /// combined with a real pub/sub engine).
     fn is_fanout(&self) -> bool;

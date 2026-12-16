@@ -918,6 +918,23 @@ fn alice_subscribed(rig: &Rig, sid: &str) -> Client {
     alice
 }
 
+#[test]
+fn lowering_the_subscription_cap_refuses_an_oversized_restore_and_authenticates_afresh() {
+    let previous = rig();
+    let alice = alice_subscribed(&previous, "alice-1");
+    previous.subscribe(&alice, "news");
+    previous.drop_connection(&alice);
+
+    let limits = Limits::from_config(&Config { max_subscriptions_per_session: 1, ..Config::new() });
+    let current = rig_with(previous.broker.clone(), vec![NodeOption::Limits(limits)]);
+    let (again, first) = current.connect("alice-2", Some("alice"), Some("alice-1"));
+    assert_eq!(r#"{"type":"welcome","sid":"alice-2"}"#, first);
+    assert_eq!(1, current.app.authentications());
+    assert_eq!(ALICE, again.session.get_identifiers());
+    assert!(again.session.subscriptions().channels().is_empty());
+    assert_eq!([0, 1], current.restore_counters());
+}
+
 /// Pins D-200: the subscriptions a restored session gets back cost no
 /// token, and count toward its subscription cap.
 #[test]

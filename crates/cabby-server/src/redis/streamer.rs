@@ -155,6 +155,11 @@ impl Streamer {
     }
 
     pub fn shutdown(&self) -> Result<(), RedisError> {
+        self.shutdown_within(Duration::MAX)
+    }
+
+    pub(crate) fn shutdown_within(&self, remaining: Duration) -> Result<(), RedisError> {
+        let started = std::time::Instant::now();
         let inner = &self.inner;
         inner.shutdown.cancel();
         let Some(client) = inner.current_client() else { return Ok(()) };
@@ -162,7 +167,7 @@ impl Streamer {
         log_debug!(inner.log, "shutting down Redis streamer");
 
         let block = Duration::from_millis(inner.block_ms as u64);
-        inner.finished.wait(block + SHUTDOWN_GRACE);
+        inner.finished.wait(remaining.min(block + SHUTDOWN_GRACE));
 
         // Redis runs a connection's commands in order, and a read cut short
         // by the shutdown still blocks there: the reading connection, which
@@ -190,7 +195,7 @@ impl Streamer {
             };
             remove_consumer(conn, &removal).await
         };
-        match connect::wait_on(SHUTDOWN_GRACE, remove) {
+        match connect::wait_on(remaining.saturating_sub(started.elapsed()).min(SHUTDOWN_GRACE), remove) {
             Some(Ok(true)) => {}
             Some(Ok(false)) => log_info!(inner.log, "entries are pending for the Redis stream consumer: kept"),
             Some(Err(e)) => log_error!(inner.log, "failed to remove Redis stream consumer", "error" => e.to_string()),

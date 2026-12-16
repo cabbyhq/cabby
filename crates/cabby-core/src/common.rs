@@ -93,6 +93,12 @@ fn bare_sid(value: &str) -> &str {
 }
 
 impl StreamMessage {
+    /// The size of a queued clone, including its text and metadata.
+    pub(crate) fn queued_bytes(&self) -> usize {
+        let meta = self.meta.as_ref().map_or(0, |m| m.exclude_socket.len() + m.broadcast_type.len());
+        std::mem::size_of::<Self>() + self.stream.len() + self.data.len() + self.epoch.len() + meta
+    }
+
     pub fn strip_restore_token(&mut self) {
         if let Some(meta) = self.meta.as_mut() {
             meta.strip_restore_token();

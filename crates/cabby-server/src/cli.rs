@@ -114,6 +114,10 @@ fn set_command_pool_size(config: &Config) {
 /// Upstream `cli.Shutdownable`.
 pub trait Shutdownable: Send + Sync {
     fn shutdown(&self) -> Result<(), CliError>;
+    /// Stops with the time left before the runner's shutdown deadline.
+    fn shutdown_within(&self, _remaining: std::time::Duration) -> Result<(), CliError> {
+        self.shutdown()
+    }
 }
 
 /// Upstream `broadcast.Handler`: receives publications from broadcasters.

@@ -7,7 +7,7 @@
 //! file (`store`); at startup the loader (`loader`) fills the memory broker
 //! from the file before Cabby accepts connections. A graceful shutdown writes
 //! the last batch and marks the file clean, so the next start keeps the
-//! epoch; after a crash the next start rotates it.
+//! epoch; after a crash the next start rotates it and discards cached sessions.
 //!
 //! Remote disconnects (D-084) do not go through the queue: they are written
 //! to the file before `record_revocation` returns, on a connection of their
@@ -440,7 +440,11 @@ impl Broker for SqliteBroker {
     }
 
     fn shutdown(&self) -> Result<(), BrokerError> {
-        self.shutdown_within(SHUTDOWN_BUDGET);
+        Broker::shutdown_within(self, SHUTDOWN_BUDGET)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), BrokerError> {
+        SqliteBroker::shutdown_within(self, remaining);
         Ok(())
     }
 
@@ -506,6 +510,11 @@ impl Broker for SqliteBroker {
         let taken = self.memory.take_session(sid, take)?;
         if taken.is_some() {
             self.enqueue(WriteOp::SessionDelete { sid: sid.to_owned() });
+            // A concurrent shutdown may already have taken the final batch
+            // and marked it clean. Never acknowledge a take past that point.
+            if self.queue.closed().is_some() {
+                return Err(BrokerError { message: shut_down().to_string() });
+            }
         }
         Ok(taken)
     }
@@ -1075,6 +1084,35 @@ mod tests {
         assert_eq!(None, broker.restore_session("taken").unwrap());
         assert_eq!(Some(b"kept".to_vec()), broker.restore_session("refused").unwrap());
         assert!(broker.shutdown_within(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_taken_session_cannot_be_replayed_after_a_crash_before_the_delete_flushes() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        with_kept_session(&dir, &clock);
+        let broker = open(&dir, &clock);
+        // Leave the writer unstarted so the delete cannot reach the file.
+        let mut accept = |data: &[u8]| data == b"kept";
+        assert_eq!(Some(b"kept".to_vec()), broker.take_session("kept", &mut accept).unwrap());
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert_eq!(Previous::Unclean, broker.report().previous);
+        assert_eq!(None, broker.take_session("kept", &mut accept).unwrap());
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        drop(broker);
+
+        // A later clean restart must not bring the old row back either.
+        assert_eq!(None, open(&dir, &clock).take_session("kept", &mut accept).unwrap());
+    }
+
+    #[test]
+    fn a_take_after_the_final_flush_cannot_report_success() {
+        let (dir, clock) = (TempDir::new(), TestClock::new());
+        let broker = open(&dir, &clock);
+        broker.commit_session("sid", &Bytes(b"state".to_vec())).unwrap();
+        assert!(broker.shutdown_within(Duration::from_secs(5)));
+        assert!(broker.take_session("sid", &mut |_| true).is_err());
     }
 
     #[test]

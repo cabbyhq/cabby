@@ -128,6 +128,7 @@ enum Unrestored {
     Undecodable,
     InvalidToken,
     Unrecoverable,
+    TooManySubscriptions,
     /// Its identifiers were disconnected remotely since (D-084).
     Revoked,
     /// The broker's revocations could not be read (D-084): the session is
@@ -152,6 +153,9 @@ impl Unrestored {
             Unrestored::InvalidToken => log_debug!(s.logger(), "session restore token mismatch", "old_sid" => prev_sid),
             Unrestored::Unrecoverable => {
                 log_error!(s.logger(), failed, "old_sid" => prev_sid, "error" => NOT_RECOVERABLE);
+            }
+            Unrestored::TooManySubscriptions => {
+                log_debug!(s.logger(), "session not restored: subscription limit exceeded", "old_sid" => prev_sid);
             }
             Unrestored::Revoked => {
                 log_debug!(s.logger(), "session not restored: disconnected remotely", "old_sid" => prev_sid);
@@ -1433,6 +1437,9 @@ impl Node {
         }
         if self.revocations.refuses(&entry.ids, entry.authenticated_at, self.clock.now()) {
             return Err(Unrestored::Revoked);
+        }
+        if self.limits.max_subscriptions.is_some_and(|max| entry.subscription_count() > max) {
+            return Err(Unrestored::TooManySubscriptions);
         }
         // The client subscribes again, and is told of the refusal.
         if let Some((stream, reason)) =

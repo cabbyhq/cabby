@@ -78,9 +78,9 @@ impl Publisher {
 
     /// Sends the publications queued so far and stops, waiting for that at
     /// most [`DRAIN_TIMEOUT`]; then what is left is dropped.
-    pub(crate) fn shutdown(&self) {
+    pub(crate) fn shutdown(&self, remaining: Duration) {
         self.drain.cancel();
-        if !self.finished.wait(DRAIN_TIMEOUT) {
+        if !self.finished.wait(remaining.min(DRAIN_TIMEOUT)) {
             self.stop.cancel();
         }
     }
@@ -320,6 +320,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_exhausted_shutdown_budget_stops_a_stalled_publisher_immediately() {
+        let (mut publisher, _rx) = Publisher::recording();
+        publisher.finished = Arc::new(Signal::default());
+        let start = std::time::Instant::now();
+        publisher.shutdown(Duration::ZERO);
+        assert!(publisher.stop.is_cancelled());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn cluster_batches_are_split_by_slot_keeping_channel_order() {
         let msgs: Vec<Publication> =
             ["a", "b", "a", "{a}x", "c"].iter().map(|c| (c.to_string(), b"1".to_vec())).collect();
@@ -369,7 +379,7 @@ mod tests {
         while master.count("PUBLISH") < 2 && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        publisher.shutdown();
+        publisher.shutdown(DRAIN_TIMEOUT);
         assert_eq!(2, master.count("PUBLISH"));
         assert_eq!(connections, master.connections(), "the check dropped the connection");
 

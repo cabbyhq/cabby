@@ -63,7 +63,7 @@
 //! [`READERS`] threads read, one stream at a time each: a slow read holds
 //! back its own stream only. A read that fails is tried again, with growing
 //! waits, until [`CATCH_UP_DEADLINE`] after the connection came back; a
-//! stream still unread then (or holding more than [`HOLD_LIMIT`] messages)
+//! stream still unread then, or exceeding [`HOLD_LIMIT`] or the shared [`HOLD_BYTES`],
 //! hands its held messages over without the missed ones. A catch-up logs one
 //! line when it is done, plus one warning for the streams whose missed
 //! messages are no longer all in the history (or which got a new epoch), one
@@ -92,6 +92,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use super::{Activations, Handler};
 use crate::broker::{Broker, BrokerError, StreamPosition};
 use crate::common::{RemoteCommandMessage, StreamMessage};
@@ -105,6 +107,8 @@ pub const READERS: usize = 4;
 pub const CATCH_UP_DEADLINE: Duration = Duration::from_secs(10);
 /// The most live messages a stream holds while it is caught up.
 pub const HOLD_LIMIT: usize = 10_000;
+/// The most bytes held across all streams of one subscriber.
+pub const HOLD_BYTES: usize = 64 << 20;
 /// How long a stream keeps a subscriber here before its position is read:
 /// long enough that a page that subscribes and is left right away (a
 /// redirect, a prefetch, a quick navigation) costs nothing, short enough
@@ -277,6 +281,24 @@ struct Hold {
     /// waited for.
     reset_by: Option<Cause>,
     held: Vec<StreamMessage>,
+    /// Returned on every exit, including unsubscribe and interrupted reads.
+    bytes: Option<OwnedSemaphorePermit>,
+}
+
+impl Hold {
+    fn push(&mut self, msg: &StreamMessage, budget: &Arc<Semaphore>) -> bool {
+        if self.held.len() >= HOLD_LIMIT {
+            return false;
+        }
+        let Ok(size) = u32::try_from(msg.queued_bytes()) else { return false };
+        let Ok(charge) = budget.clone().try_acquire_many_owned(size) else { return false };
+        match &mut self.bytes {
+            Some(total) => total.merge(charge),
+            None => self.bytes = Some(charge),
+        }
+        self.held.push(msg.clone());
+        true
+    }
 }
 
 /// Why a read handed nothing over.
@@ -619,6 +641,7 @@ struct Shared {
     /// Holds let go of because they held too many messages (logged at most
     /// every [`HOLD_WARN_EVERY`], and with the next catch-up's line).
     overflowed: Mutex<Overflowed>,
+    hold_bytes: Arc<Semaphore>,
     /// [`CATCH_UP_DEADLINE`], [`SEED_DELAY`] and [`DROP_ROUND_SPACING`]
     /// (shorter in tests).
     deadline: Duration,
@@ -703,6 +726,7 @@ impl CatchUp {
                 down: AtomicBool::new(false),
                 rounds: AtomicU64::new(0),
                 overflowed: Mutex::default(),
+                hold_bytes: Arc::new(Semaphore::new(HOLD_BYTES)),
                 deadline,
                 seed_delay,
                 drop_spacing,
@@ -853,13 +877,12 @@ impl Handler for CatchUp {
         };
         let mut st = lane.state();
         if let Some(hold) = &mut st.hold {
-            if hold.held.len() < HOLD_LIMIT {
-                hold.held.push(msg.clone());
+            if hold.push(msg, &shared.hold_bytes) {
                 return;
             }
             shared.warn_overflowed(Some(&msg.stream), HOLD_WARN_EVERY);
-            let held = st.hold.take().map(|h| h.held).unwrap_or_default();
-            shared.hand_over(&mut st, held);
+            let hold = st.hold.take().expect("holding live messages");
+            shared.hand_over(&mut st, hold.held);
         }
         shared.deliver(&mut st, msg);
         if st.position != StreamPosition::Unknown
@@ -1158,9 +1181,9 @@ impl Shared {
     fn finish(&self, lane: &Lane, round: u64, missed: Vec<StreamMessage>) -> Result<usize, Unread> {
         let mut st = lane.state();
         st.waits_for(round)?;
-        let held = st.hold.take().map(|h| h.held).unwrap_or_default();
+        let hold = st.hold.take().expect("waiting for this round");
         let read = ReadEpochs::of(&missed, &st.position);
-        let (older, held): (Vec<_>, Vec<_>) = held.into_iter().partition(|m| read.goes_first(m));
+        let (older, held): (Vec<_>, Vec<_>) = hold.held.into_iter().partition(|m| read.goes_first(m));
         self.hand_over(&mut st, older);
         let this_read = st.recovered.len();
         let mut delivered = 0;
@@ -1521,7 +1544,7 @@ impl Shared {
         };
         if let Some((releases, stream)) = due {
             log_warn!(self.log, "too many live messages held while reading missed ones; delivering them without the missed messages",
-                "stream" => &*stream, "held" => HOLD_LIMIT, "releases" => releases);
+                "stream" => &*stream, "message_limit" => HOLD_LIMIT, "byte_limit" => HOLD_BYTES, "releases" => releases);
         }
     }
 
@@ -2760,6 +2783,32 @@ mod tests {
         f.wait_handed("s", &["1", "3"]);
         f.live("s", "4");
         f.wait_handed("s", &["1", "3", "4"]);
+    }
+
+    #[test]
+    fn catch_up_shares_its_byte_limit_across_streams_and_releases_it_on_overflow_and_unsubscribe() {
+        let f = Fixture::manual();
+        f.follow("s");
+        f.follow("t");
+        f.catch_up.lost();
+        let shared = &f.catch_up.shared;
+        let msg = StreamMessage { stream: "s".into(), data: "x".repeat(512 << 10), ..Default::default() };
+        let size = msg.queued_bytes();
+        // Leave room for exactly two copies, well below the message limit.
+        let _reserved = shared.hold_bytes.try_acquire_many((HOLD_BYTES - size * 2) as u32).unwrap();
+        f.catch_up.broadcast(&msg);
+        let other = StreamMessage { stream: "t".into(), ..msg.clone() };
+        f.catch_up.broadcast(&other);
+        assert_eq!(0, shared.hold_bytes.available_permits());
+        assert_eq!((Some(1), Some(1)), (f.held("s"), f.held("t")));
+
+        f.catch_up.broadcast(&msg);
+        assert_eq!((None, Some(1)), (f.held("s"), f.held("t")));
+        assert_eq!(vec!["1", &msg.data, &msg.data], f.handed("s"));
+        assert_eq!(1, lock(&shared.overflowed).releases.count);
+        assert_eq!(size, shared.hold_bytes.available_permits());
+        f.catch_up.unsubscribed("t");
+        assert_eq!(2 * size, shared.hold_bytes.available_permits());
     }
 
     #[test]

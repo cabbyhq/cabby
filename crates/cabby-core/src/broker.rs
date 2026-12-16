@@ -249,6 +249,10 @@ impl PresenceInfoOptions {
 pub trait Broker: Send + Sync {
     fn start(&self) -> Result<(), BrokerError>;
     fn shutdown(&self) -> Result<(), BrokerError>;
+    /// Stops with the time left before the runner's shutdown deadline.
+    fn shutdown_within(&self, _remaining: std::time::Duration) -> Result<(), BrokerError> {
+        self.shutdown()
+    }
     fn announce(&self) -> String;
     fn handle_broadcast(&self, msg: &StreamMessage) -> Result<(), BrokerError>;
     fn handle_command(&self, msg: &RemoteCommandMessage) -> Result<(), BrokerError>;

@@ -30,7 +30,11 @@ use Release::*;
 const RELEASES: [Release; 5] = [V030, V056, V060, V072, V080];
 
 fn test_url() -> Option<String> {
-    let Ok(mut url) = std::env::var("CABBY_TEST_POSTGRES_URL") else {
+    let Some(mut url) = std::env::var("CABBY_TEST_POSTGRES_URL").ok().filter(|url| !url.trim().is_empty()) else {
+        assert!(
+            std::env::var("CABBY_REQUIRE_POSTGRES_TESTS").as_deref() != Ok("1"),
+            "CABBY_REQUIRE_POSTGRES_TESTS=1 requires a nonempty CABBY_TEST_POSTGRES_URL"
+        );
         eprintln!("Skipping database test without CABBY_TEST_POSTGRES_URL");
         return None;
     };

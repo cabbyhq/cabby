@@ -29,7 +29,7 @@
 //!   handlers) are delivered from a dedicated dispatcher thread per client,
 //!   never from a runtime worker, so a slow handler cannot stall NATS I/O and
 //!   handlers may call back into synchronous NATS APIs. Behind a slow
-//!   handler, at most [`DISPATCH_QUEUE_CAPACITY`] messages wait; further ones
+//!   handler, at most [`DISPATCH_QUEUE_CAPACITY`] messages and 64 MiB wait. Further ones
 //!   are dropped (and logged), as nats.go drops a slow consumer's messages.
 //!
 //! No lock is held across an `.await` or a blocking wait.
@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use async_nats::{Client, ConnectOptions, ServerAddr};
 use tokio::runtime::Runtime;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{DEFAULT_URL, NatsConfig, NatsError};
 use crate::logger::Logger;
@@ -529,20 +530,29 @@ pub(crate) fn next_retry(step: u32) -> Duration {
 /// message that finds the queue full is dropped.
 pub const DISPATCH_QUEUE_CAPACITY: usize = 65_536;
 
+/// Per connection, each direction has its own budget for subjects and payloads.
+const QUEUE_BYTES: usize = 64 << 20;
+
 /// A thread delivering incoming messages to synchronous handlers in arrival
 /// order, through a queue of [`DISPATCH_QUEUE_CAPACITY`]: a message that
 /// finds it full is dropped and counted, and the drops are logged (at the
 /// 1st, 2nd, 4th, 8th, ... one). Dropping the sender (or the dispatcher)
 /// stops the thread once the queue is drained.
 pub struct Dispatcher<T: Send + 'static> {
-    tx: tokio::sync::mpsc::Sender<T>,
+    tx: tokio::sync::mpsc::Sender<(T, OwnedSemaphorePermit)>,
+    bytes: Arc<Semaphore>,
     dropped: Arc<AtomicUsize>,
     log: Logger,
 }
 
 impl<T: Send + 'static> Clone for Dispatcher<T> {
     fn clone(&self) -> Self {
-        Self { tx: self.tx.clone(), dropped: Arc::clone(&self.dropped), log: self.log.clone() }
+        Self {
+            tx: self.tx.clone(),
+            bytes: self.bytes.clone(),
+            dropped: Arc::clone(&self.dropped),
+            log: self.log.clone(),
+        }
     }
 }
 
@@ -553,26 +563,35 @@ impl<T: Send + 'static> Dispatcher<T> {
 
     fn with_capacity(name: &str, capacity: usize, log: Logger, mut handle: impl FnMut(T) + Send + 'static) -> Self {
         // Tokio's channel takes memory as messages come, not for its capacity up front.
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<T>(capacity);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(T, OwnedSemaphorePermit)>(capacity);
         std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
-                while let Some(item) = rx.blocking_recv() {
+                while let Some((item, charge)) = rx.blocking_recv() {
+                    drop(charge);
                     // A panicking handler must not stop delivery.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(item)));
                 }
             })
             .expect("spawn a NATS dispatcher thread");
-        Self { tx, dropped: Arc::new(AtomicUsize::new(0)), log }
+        Self { tx, bytes: Arc::new(Semaphore::new(QUEUE_BYTES)), dropped: Arc::new(AtomicUsize::new(0)), log }
     }
 
     /// Queues `item` for the handler, without waiting: a full queue drops it.
     pub fn send(&self, item: T) {
-        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = self.tx.try_send(item) {
-            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-            if dropped.is_power_of_two() {
-                log_warn!(self.log, "the node is not keeping up with NATS messages; dropped messages", "dropped" => dropped);
-            }
+        self.send_sized(item, std::mem::size_of::<T>());
+    }
+
+    fn send_sized(&self, item: T, size: usize) {
+        if let Ok(size) = u32::try_from(size)
+            && let Ok(charge) = self.bytes.clone().try_acquire_many_owned(size)
+            && !matches!(self.tx.try_send((item, charge)), Err(tokio::sync::mpsc::error::TrySendError::Full(_)))
+        {
+            return;
+        }
+        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        if dropped.is_power_of_two() {
+            log_warn!(self.log, "the node is not keeping up with NATS messages; dropped messages", "dropped" => dropped);
         }
     }
 }
@@ -582,6 +601,13 @@ impl<T: Send + 'static> Dispatcher<T> {
 pub struct Incoming {
     pub subject: String,
     pub payload: Vec<u8>,
+}
+
+impl Dispatcher<Incoming> {
+    fn incoming(&self, item: Incoming) {
+        let size = item.subject.capacity() + item.payload.capacity();
+        self.send_sized(item, size);
+    }
 }
 
 /// Subscription changes and closing, applied before any queued publication.
@@ -603,6 +629,52 @@ pub const PUBLISH_QUEUE_CAPACITY: usize = 1024;
 /// of a stalled connection).
 pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 
+type Publication = (String, Vec<u8>, OwnedSemaphorePermit);
+
+struct Publications {
+    tx: tokio::sync::mpsc::Sender<Publication>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Publications {
+    fn new() -> (Self, tokio::sync::mpsc::Receiver<Publication>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(PUBLISH_QUEUE_CAPACITY);
+        (Self { tx, bytes: Arc::new(Semaphore::new(QUEUE_BYTES)) }, rx)
+    }
+
+    /// The byte and message limits share one timeout. The permit travels
+    /// with the publication so a failed send or aborted actor releases it.
+    fn send(&self, subject: &str, payload: Vec<u8>, timeout: Duration) -> Result<(), NatsError> {
+        let size = subject.len().saturating_add(payload.capacity());
+        if size > QUEUE_BYTES {
+            return Err(NatsError("nats: publication exceeds the queue byte limit".into()));
+        }
+        let started = Instant::now();
+        let charge = match self.bytes.clone().try_acquire_many_owned(size as u32) {
+            Ok(charge) => charge,
+            Err(_) => {
+                let bytes = self.bytes.clone();
+                block_on(async move {
+                    tokio::time::timeout(
+                        timeout.saturating_sub(started.elapsed()),
+                        bytes.acquire_many_owned(size as u32),
+                    )
+                    .await
+                    .map_err(|_| NatsError("nats: timeout".into()))?
+                    .map_err(|_| NatsError("nats: connection closed".into()))
+                })?
+            }
+        };
+        let item = (subject.to_owned(), payload, charge);
+        backpressure::send_blocking(&self.tx, item, runtime(), Some(timeout.saturating_sub(started.elapsed()))).map_err(
+            |e| match e {
+                backpressure::SendError::Closed => NatsError("nats: connection closed".into()),
+                backpressure::SendError::TimedOut => NatsError("nats: timeout".into()),
+            },
+        )
+    }
+}
+
 /// A core NATS connection for pub/sub with a synchronous API (Go `*nats.Conn`
 /// as used by the pub/sub subscriber and the legacy broadcaster).
 ///
@@ -614,7 +686,7 @@ pub const PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 /// (see the module documentation). Incoming messages of all subscriptions go
 /// to one handler, called from a dedicated thread in arrival order.
 pub struct Connection {
-    publications: tokio::sync::mpsc::Sender<(String, Vec<u8>)>,
+    publications: Publications,
     control: tokio::sync::mpsc::UnboundedSender<Control>,
     /// The actor task, aborted when it does not finish closing in time.
     actor: tokio::task::AbortHandle,
@@ -659,7 +731,7 @@ impl Connection {
         let conn_log = log.clone();
         let client = block_on(async move { connect_watched(&config, conn_log, catch_up, gave_up).await })?;
         let dispatcher = Dispatcher::spawn(name, log.clone(), on_message);
-        let (publications, publications_rx) = tokio::sync::mpsc::channel(PUBLISH_QUEUE_CAPACITY);
+        let (publications, publications_rx) = Publications::new();
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
         let actor = runtime().spawn(run_connection(client, control_rx, publications_rx, dispatcher, log));
         Ok(Self { publications, control, actor: actor.abort_handle() })
@@ -667,12 +739,9 @@ impl Connection {
 
     /// Queues a publication, waiting while the queue is full (up to
     /// [`PUBLISH_TIMEOUT`], after which it fails like Go's write deadline).
+    /// A publication larger than the byte budget fails immediately.
     pub fn publish(&self, subject: &str, payload: Vec<u8>) -> Result<(), NatsError> {
-        backpressure::send_blocking(&self.publications, (subject.to_owned(), payload), runtime(), Some(PUBLISH_TIMEOUT))
-            .map_err(|e| match e {
-                backpressure::SendError::Closed => NatsError("nats: connection closed".into()),
-                backpressure::SendError::TimedOut => NatsError("nats: timeout".into()),
-            })
+        self.publications.send(subject, payload, PUBLISH_TIMEOUT)
     }
 
     /// Subscribes to `subject` (no-op when already subscribed).
@@ -699,10 +768,14 @@ impl Connection {
     /// then (it waits for a stalled client) is aborted, which lets the client,
     /// the subscriptions' tasks and the dispatcher thread go.
     pub fn close(&self) {
+        self.close_within(Duration::MAX);
+    }
+
+    /// Closes within the remaining shutdown budget, aborting a stalled actor.
+    pub fn close_within(&self, remaining: Duration) {
+        let timeout = remaining.min(DRAIN_TIMEOUT * 2 + Duration::from_secs(1));
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.control.send(Control::Close(tx)).is_ok()
-            && blocking::wait(move || rx.recv_timeout(DRAIN_TIMEOUT * 2 + Duration::from_secs(1))).is_err()
-        {
+        if self.control.send(Control::Close(tx)).is_ok() && blocking::wait(move || rx.recv_timeout(timeout)).is_err() {
             self.actor.abort();
         }
     }
@@ -726,7 +799,7 @@ impl Drop for SubscriptionTask {
 async fn run_connection(
     client: Arc<Client>,
     mut control: tokio::sync::mpsc::UnboundedReceiver<Control>,
-    mut publications: tokio::sync::mpsc::Receiver<(String, Vec<u8>)>,
+    mut publications: tokio::sync::mpsc::Receiver<Publication>,
     dispatcher: Dispatcher<Incoming>,
     log: Logger,
 ) {
@@ -758,7 +831,7 @@ async fn run_connection(
                     // Publications queued before closing still go out (Go
                     // flushes the connection's buffer when closing).
                     let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-                        while let Ok((subject, payload)) = publications.try_recv() {
+                        while let Ok((subject, payload, _charge)) = publications.try_recv() {
                             let _ = client.publish(subject, payload.into()).await;
                         }
                     })
@@ -770,7 +843,7 @@ async fn run_connection(
             },
             p = publications.recv() => match p {
                 None => return,
-                Some((subject, payload)) => {
+                Some((subject, payload, _charge)) => {
                     // A publication the client refuses (larger than the server takes, say).
                     if let Err(e) = client.publish(subject, payload.into()).await {
                         log_error!(log, "failed to publish message", "error" => e.to_string());
@@ -799,7 +872,7 @@ async fn subscribe(
         loop {
             tokio::select! {
                 msg = sub.next() => match msg {
-                    Some(m) => d.send(Incoming { subject: m.subject.to_string(), payload: m.payload.to_vec() }),
+                    Some(m) => d.incoming(Incoming { subject: m.subject.to_string(), payload: m.payload.to_vec() }),
                     None => return,
                 },
                 ack = &mut stop_rx => {
@@ -1129,6 +1202,51 @@ mod tests {
 
         assert_eq!(vec![0, 1, 2, 3, 4], handled.iter().collect::<Vec<_>>());
         assert_eq!(6, dropped);
+    }
+
+    #[test]
+    fn a_busy_dispatcher_drops_and_counts_messages_over_its_byte_limit() {
+        let (started_tx, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (handled_tx, handled) = mpsc::channel();
+        let dispatcher = Dispatcher::spawn("cabby-test-bytes", Logger::root(), move |msg: Incoming| {
+            if msg.payload.is_empty() {
+                started_tx.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+            handled_tx.send(msg.payload.len()).unwrap();
+        });
+        let message = |len| Incoming { subject: "s".into(), payload: vec![0; len] };
+        dispatcher.incoming(message(0));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let len = 512 << 10;
+        let _reserved = dispatcher.bytes.try_acquire_many((QUEUE_BYTES - len - 1) as u32).unwrap();
+        dispatcher.incoming(message(len));
+        dispatcher.clone().incoming(message(len));
+        assert_eq!(1, dispatcher.dropped.load(Ordering::Relaxed));
+        assert_eq!(0, dispatcher.bytes.available_permits());
+        release.send(()).unwrap();
+        assert_eq!(0, handled.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(len, handled.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(len + 1, dispatcher.bytes.available_permits());
+    }
+
+    #[test]
+    fn queued_publications_hold_bytes_until_sent_or_discarded() {
+        let (queue, mut rx) = Publications::new();
+        let len = 512 << 10;
+        let _reserved = queue.bytes.try_acquire_many((QUEUE_BYTES - len - 1) as u32).unwrap();
+        let send = || queue.send("s", vec![0; len], Duration::from_millis(10));
+        send().unwrap();
+        assert_eq!(0, queue.bytes.available_permits());
+        assert_eq!("nats: timeout", send().unwrap_err().0);
+        assert_eq!(1, rx.len());
+        drop(rx.try_recv().unwrap());
+        send().unwrap();
+        drop(rx);
+        assert_eq!(len + 1, queue.bytes.available_permits());
+        assert_eq!("nats: connection closed", send().unwrap_err().0);
+        assert_eq!(len + 1, queue.bytes.available_permits());
     }
 
     /// Closing a connection whose actor waits for the NATS client (here a

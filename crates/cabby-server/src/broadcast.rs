@@ -5,6 +5,7 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use cabby_core::broadcast::{BroadcastError, Broadcaster, Handler};
 use cabby_core::logger::{Attr, Level, LogValue, Logger};
@@ -508,6 +509,10 @@ impl Broadcaster for RedisBroadcaster {
         self.streamer.shutdown().map_err(|e| BroadcastError(e.0))
     }
 
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), BroadcastError> {
+        self.streamer.shutdown_within(remaining).map_err(|e| BroadcastError(e.0))
+    }
+
     fn is_fanout(&self) -> bool {
         false
     }
@@ -642,11 +647,15 @@ impl Broadcaster for LegacyRedisBroadcaster {
     }
 
     fn shutdown(&self) -> Result<(), BroadcastError> {
+        self.shutdown_within(Duration::MAX)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), BroadcastError> {
         if !self.started.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
         log_debug!(self.log, "shutting down Redis pub/sub");
-        self.subscriptions.shutdown(std::time::Duration::from_secs(2));
+        self.subscriptions.shutdown(remaining.min(Duration::from_secs(2)));
         Ok(())
     }
 
@@ -734,9 +743,13 @@ impl Broadcaster for LegacyNatsBroadcaster {
     }
 
     fn shutdown(&self) -> Result<(), BroadcastError> {
+        self.shutdown_within(Duration::MAX)
+    }
+
+    fn shutdown_within(&self, remaining: Duration) -> Result<(), BroadcastError> {
         let conn = self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(c) = conn {
-            c.close();
+            c.close_within(remaining);
         }
         Ok(())
     }
