@@ -89,7 +89,7 @@ impl Config {
         let signed = (!streams.pubsub_channel.is_empty() && !streams.secret.is_empty())
             || (streams.turbo && streams.turbo_key().is_some_and(|key| !key.is_empty()))
             || (streams.cable_ready && streams.cable_ready_key().is_some_and(|key| !key.is_empty()));
-        (self.enabled() && self.public_channel_prefix.is_empty() && (rpc || signed)).then_some(
+        (self.enabled() && self.public_channel_prefix.is_empty() && !streams.public && (rpc || signed)).then_some(
             "Pusher public channels share stream names with Action Cable. Set --pusher_public_channel_prefix to isolate public channels",
         )
     }

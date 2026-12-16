@@ -21,8 +21,16 @@ Differences from the AnyCable Go server are listed by ID in
 ### Changed
 
 - Embedded NATS routes and gateways use URL credentials or separate passwords derived from
-  `--secret` or client credentials. The Fly preset also derives client credentials from
-  `--secret`. Use the same settings across nodes when upgrading ([details](docs/enats.md#peer-credentials)).
+  `--secret` or client credentials. Clusters whose nodes used different `--enats_addr` tokens
+  without `--secret` will no longer connect to each other unless they share `--secret` or
+  configure matching credentials on `--enats_cluster` / `--enats_cluster_routes`.
+- The Fly preset derives client credentials from `--secret` when `--enats_addr` has none.
+  External NATS clients publishing to the embedded server on Fly with `--secret` set now need
+  credentials (set an explicit token in `--enats_addr` or broadcast over HTTP;
+  [details](docs/enats.md#peer-credentials)).
+- With Redis Sentinel, `rediss://` and `valkeys://` in `--redis_url` now enable TLS to the
+  discovered data nodes (deployments whose data nodes do not accept TLS should use `redis://`).
+  `--redis_sentinel_tls` still controls the Sentinel connections.
 - Startup and `cabby doctor` now refuse to share a port between the HTTP broadcast endpoint
   and a listener on another host (or a dedicated `--metrics_host` listener on the same port).
   Set `--http_broadcast_host` to match the shared host, set `--broadcast_key`/`--secret`, or
@@ -42,15 +50,11 @@ Differences from the AnyCable Go server are listed by ID in
   termination signal, even when an adapter stalls.
 - NATS now limits each incoming and outgoing queue to 64 MiB. Pub/sub catch-up shares
   a 64 MiB limit across the streams of each subscriber.
-
-### Fixed
-
 - Session restore honors the original JWT `exp` across reconnects. At expiry the connection
   authenticates afresh. Existing cache entries without an expiration still restore.
-- With Redis Sentinel, `rediss://` and `valkeys://` in `--redis_url` enable TLS to the discovered
-  data nodes. `--redis_sentinel_tls` still controls the Sentinel connections.
-- Each native pong resets the outstanding deadline to one timeout from receipt. Repeated
-  responses no longer accumulate extra time.
+- Each native pong clears the outstanding pong deadline until the next ping, and command
+  processing resets an armed deadline to one timeout from receipt instead of accumulating
+  extra time.
 
 ## [0.9.0] - 2026-12-15
 

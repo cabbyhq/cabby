@@ -501,7 +501,7 @@ struct CacheEntryOut<'a> {
     /// Cabby only (D-084); Go ignores unknown fields when it restores an entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     authenticated_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<i64>,
     tok: &'a str,
 }
@@ -2094,9 +2094,11 @@ impl Session {
 
     /// Native pong received (upstream `HandleNativePong`). As upstream, where
     /// nothing reads them, they no longer count after an undecodable message.
+    /// Clears the outstanding pong deadline (like `keepalive`) so the next ping
+    /// arms one fresh timeout without accumulating extra credit.
     pub fn handle_native_pong(&self) {
         if !lock(&self.lifecycle).discarding {
-            self.reset_pong();
+            self.keepalive();
         }
     }
 
@@ -2827,8 +2829,8 @@ mod tests {
         assert_eq!(0, clock.pending(), "a closed session arms no timer");
     }
 
-    /// A pong moves the pong deadline only. While another deadline is the earliest, the
-    /// timer that is armed for it stays.
+    /// A native pong clears the pong deadline only. While another deadline is the earliest,
+    /// the timer that is armed for it stays and repeated pongs arm no extra timers.
     #[test]
     fn pongs_arm_no_timer_while_another_deadline_is_earlier() {
         const PONGS: u32 = 10_000;
@@ -2840,21 +2842,23 @@ mod tests {
         );
         s.set_connected(true);
         s.start_timers();
-        let deadline = clock.now() + pong_timeout;
+        let ping = lock(&s.timers).ping.unwrap();
         for _ in 0..PONGS {
             s.handle_native_pong();
         }
-        assert_eq!(Some(deadline), lock(&s.timers).pong, "pongs at the same instant share a deadline");
+        assert_eq!(None, lock(&s.timers).pong, "native pongs clear the outstanding pong deadline");
         assert_eq!(1, clock.armed(), "timers armed since the start");
 
-        // The ping comes on time all the same, and the next one is armed.
+        // The ping comes on time all the same, and arms the next ping and a fresh pong deadline.
         clock.advance(Duration::from_millis(4500));
         assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
+        assert_eq!(Some(ping + pong_timeout), lock(&s.timers).pong);
         assert_eq!((2, 1), (clock.armed(), clock.pending()));
     }
 
-    /// The pong deadline is the earliest: a pong re-arms the timer, so the session is not
-    /// disconnected at the old deadline but at the new one.
+    /// The pong deadline is the earliest: a native pong clears it and re-arms the timer for
+    /// the next ping, while `reset_pong` moves an outstanding deadline to `now + pong_timeout`
+    /// without accumulating extra time.
     #[test]
     fn a_pong_moves_the_armed_deadline() {
         let clock = TestClock::new();
@@ -2872,7 +2876,7 @@ mod tests {
         clock.advance(ping - clock.now() + Duration::from_millis(5900));
         assert_eq!(Some(TimerEvent::Pong), lock(&s.timers).earliest().map(|(ev, _)| ev));
         for _ in 0..100 {
-            s.handle_native_pong();
+            s.reset_pong();
             assert_eq!(Some(clock.now() + Duration::from_secs(6)), lock(&s.timers).pong);
         }
         clock.advance(Duration::from_millis(5999));
@@ -2880,6 +2884,38 @@ mod tests {
         clock.advance(Duration::from_millis(1));
         assert!(s.is_closed(), "the new deadline passed");
         assert_eq!(0, clock.pending());
+    }
+
+    /// Native pongs keep a responsive client connected even when `pong_timeout <= ping_interval`
+    /// and response latency varies between pings, while unsolicited pongs never extend the
+    /// deadline past one timeout after the next unanswered ping.
+    #[test]
+    fn native_pongs_survive_equal_ping_interval_and_do_not_bank_credit() {
+        let clock = TestClock::new();
+        let interval = Duration::from_secs(3);
+        let pong_timeout = Duration::from_secs(3);
+        let (s, _rx) =
+            session(&clock, vec![SessionOption::PingInterval(interval), SessionOption::PongTimeout(pong_timeout)]);
+        s.set_connected(true);
+        s.start_timers();
+        let mut ping = lock(&s.timers).ping.unwrap();
+        for delay_ms in [50_u64, 60, 100, 20, 250, 80] {
+            clock.advance(ping - clock.now());
+            assert!(!s.is_closed());
+            ping = lock(&s.timers).ping.unwrap();
+            clock.advance(Duration::from_millis(delay_ms));
+            for _ in 0..10 {
+                s.handle_native_pong();
+            }
+            assert_eq!(None, lock(&s.timers).pong);
+        }
+        // Stop answering: disconnects one pong_timeout after the next ping.
+        clock.advance(ping - clock.now());
+        assert_eq!(Some(clock.now() + pong_timeout), lock(&s.timers).pong);
+        clock.advance(pong_timeout - Duration::from_millis(1));
+        assert!(!s.is_closed());
+        clock.advance(Duration::from_millis(1));
+        assert!(s.is_closed());
     }
 
     /// A timer that fired just before the session's timer was re-armed or stopped does
@@ -2903,7 +2939,7 @@ mod tests {
             assert_eq!(Some(TimerEvent::Pong), lock(&s.timers).armed.map(|(ev, _)| ev));
             let fired = clock.fire_later();
             match answer {
-                // Armed for the new pong deadline.
+                // Armed for the next ping (pong clears the outstanding deadline).
                 "pong" => s.handle_native_pong(),
                 // Armed for the next ping.
                 "message" => s.keepalive(),
@@ -2921,16 +2957,11 @@ mod tests {
 
             // The timer armed instead fires at its time.
             let Some((event, at)) = armed.filter(|_| answer != "close") else { continue };
-            let expected = if answer == "pong" { TimerEvent::Pong } else { TimerEvent::Ping };
-            assert_eq!(expected, event);
+            assert_eq!(TimerEvent::Ping, event);
             clock.advance(at - clock.now() - Duration::from_millis(1));
             assert_eq!(before, state(), "{answer}");
             clock.advance(Duration::from_millis(1));
-            if answer == "pong" {
-                assert!(s.is_closed());
-            } else {
-                assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
-            }
+            assert!(next(&rx).starts_with(r#"{"type":"ping","message":"#));
         }
     }
 
@@ -2938,8 +2969,7 @@ mod tests {
     /// message) and one that stops answering.
     #[test]
     fn pong_timeout_spares_clients_that_answer() {
-        // A native pong restarts the timeout, so the next ping must arrive within it.
-        for (interval, native) in [(3, true), (3, false), (10, false)] {
+        for (interval, native) in [(3, true), (3, false), (10, true), (10, false)] {
             let clock = TestClock::new();
             let interval = Duration::from_secs(interval);
             let pong_timeout = Duration::from_secs(6);
@@ -3399,8 +3429,8 @@ mod tests {
 
             clock.advance(Duration::from_millis(1));
             s.handle_native_pong();
-            let expected = if count { clock.now() + Duration::from_secs(4) } else { deadline };
-            assert_eq!(Some(expected), lock(&s.timers).pong);
+            let expected = if count { None } else { Some(deadline) };
+            assert_eq!(expected, lock(&s.timers).pong);
         }
     }
 

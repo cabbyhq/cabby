@@ -223,8 +223,9 @@ fn peer_urls<'a>(
     default: Option<&PeerAuth>,
 ) -> Result<String, EnatsError> {
     let urls = urls
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
         .map(|url| {
-            let url = url.trim();
             let explicit = PeerAuth::parse(url, flag)?;
             Ok(explicit.as_ref().or(default).map_or_else(|| url.to_owned(), |auth| with_userinfo(url, &auth.userinfo)))
         })

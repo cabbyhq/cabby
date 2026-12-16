@@ -534,8 +534,9 @@ WRN Turbo Streams signed names are also accepted by $pubsub (the same key verifi
 ## Pusher public channels
 
 Startup and `cabby doctor` warn when Pusher is enabled alongside RPC or signed streams with
-an empty `--pusher_public_channel_prefix`. Startup continues. A public-only server with
-`--norpc` and no signing keys needs no prefix warning.
+an empty `--pusher_public_channel_prefix` and `--public_streams` off. Startup continues. A
+server with `--public_streams`, or a public-only server with `--norpc` and no signing keys,
+needs no prefix warning.
 
 A Pusher public channel (a name without `private-` or `presence-`) is a stream. A client that
 knows the application key can subscribe to any public channel name, without a signature, and
@@ -1009,7 +1010,7 @@ reason the server had; one the client closes, or that is lost, does not count.
 | `max_conn` | the server refuses a WebSocket connection because it is at capacity. No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
-| `no_pong` | the client stops answering pings. Each native pong resets an outstanding deadline to `--pong_timeout` seconds after receipt |
+| `no_pong` | the client stops answering pings. Each native pong clears an outstanding pong deadline until the next ping (`--pong_timeout`) |
 | `invalid_frame` | the client sends a frame the WebSocket protocol does not allow: a protocol error, a message over `--max_message_size`, text that is not UTF-8 |
 | `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
 | `server_restart` | the server shuts down: WebSocket and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |

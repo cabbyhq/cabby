@@ -3386,7 +3386,7 @@ authorization"
         };
         assert!(!warns(&Config::new()));
         assert!(warns(&config(&[])));
-        assert!(warns(&config(&["--public_streams"])), "RPC still handles other channels");
+        assert!(!warns(&config(&["--public_streams"])), "public streams already expose every stream name");
         assert!(!warns(&config(&["--pusher_public_channel_prefix=public-"])));
         for flag in ["--public_streams", "--public"] {
             assert!(!warns(&config(&["--norpc", flag])));
