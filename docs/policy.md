@@ -13,8 +13,9 @@ The policy covers these interfaces.
 
 - **Configuration** includes CLI flags, `CABBY_*` and `ANYCABLE_*` environment variables,
   and TOML configuration keys.
-- **Wire protocols** include Action Cable v1 and its extended protocol
-  (`actioncable-v1-ext-json`), Pusher v7, SSE and Durable Streams.
+- **Wire protocols** include Action Cable v1 (`actioncable-v1-json`, `actioncable-v1-ext-json`,
+  `actioncable-v1-msgpack`, `actioncable-v1-ext-msgpack`, `actioncable-v1-protobuf` and
+  `actioncable-v1-ext-protobuf`), Pusher v7, SSE and Durable Streams.
 - **Prometheus metric names** are stable within a major release. Cabby may add an
   `app` label for multi-app deployments.
 - **PostgreSQL and SQLite storage schemas** evolve through additive changes while

@@ -19,7 +19,17 @@ use crate::rpc::Context;
 use crate::server::HttpServer;
 use crate::server::tests::support::{connect, start};
 
-struct App;
+use std::sync::Mutex;
+
+struct App {
+    urls: Mutex<Vec<String>>,
+}
+
+impl App {
+    fn new() -> Self {
+        Self { urls: Mutex::new(Vec::new()) }
+    }
+}
 
 impl Controller for App {
     fn start(&self) -> Result<(), ControllerError> {
@@ -29,7 +39,10 @@ impl Controller for App {
         Ok(())
     }
 
-    fn authenticate(&self, sid: &str, _: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+    fn authenticate(&self, sid: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+        if let Some(env) = env {
+            self.urls.lock().unwrap().push(env.url.clone());
+        }
         Outcome {
             result: Some(ConnectResult {
                 status: Status::Success,
@@ -76,6 +89,7 @@ impl Controller for App {
 }
 
 struct Rig {
+    app: Arc<App>,
     node: Arc<Node>,
     broker: Arc<Memory>,
     server: Arc<HttpServer>,
@@ -84,10 +98,18 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_max_message_size(None)
+    }
+
+    fn with_max_message_size(max_message_size: Option<i64>) -> Self {
         let mut config = Config::new();
         // Trigger pings explicitly so they never race the expected replies.
         config.app.ping_interval = 0;
-        let node = Node::new(config.app.clone(), vec![NodeOption::Controller(Arc::new(App))]);
+        if let Some(limit) = max_message_size {
+            config.ws.max_message_size = limit;
+        }
+        let app = Arc::new(App::new());
+        let node = Node::new(config.app.clone(), vec![NodeOption::Controller(app.clone())]);
         let subscriber = Arc::new(LegacySubscriber::new(node.weak_subscriber_handler()));
         let broker =
             Arc::new(Memory::new(Some(subscriber), Some(node.weak_presenter()), &config.broker, Arc::new(SystemClock)));
@@ -98,7 +120,7 @@ impl Rig {
         let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
         server.setup_handler("/cable", default_websocket_handler(node.clone(), &config));
         let addr = start(&server);
-        Self { node, broker, server, addr }
+        Self { app, node, broker, server, addr }
     }
 
     fn client(&self, offered: &str, protocol: &'static str, query: &str) -> Client {
@@ -264,5 +286,40 @@ fn signed_restore_history_and_whispers() {
         rig.broadcast(3);
         restored.broadcast(3);
         peer.broadcast(3);
+    }
+}
+
+#[test]
+fn deviation_d244_binary_frames_enforce_discard_size_and_restore_redaction() {
+    for (protocol, invalid) in
+        [(ACTION_CABLE_V1_EXT_MSGPACK, &b"\xc1"[..]), (ACTION_CABLE_V1_EXT_PROTOBUF, &b"\x10\x80"[..])]
+    {
+        // 1. D-238 restore token redaction from RPC env URL on binary -ext- protocols.
+        let rig = Rig::with_max_message_size(Some(64));
+        let mut client = rig.client(protocol, protocol, "?sid=old--secret_tok");
+        let welcome = client.read();
+        assert_eq!(welcome["type"], "welcome");
+        let urls = rig.app.urls.lock().unwrap().clone();
+        assert!(urls.iter().all(|u| !u.contains("secret_tok")), "restore token leaked in RPC env: {urls:?}");
+
+        // 2. D-074 discarding after an undecodable binary frame: subsequent valid subscribe is ignored.
+        client.ws.send(Message::Binary(invalid.to_vec().into())).unwrap();
+        client.command(json!({"command":"subscribe","identifier":"room"}), b"\x10\x01\x1a\x04room");
+        client.ws.get_mut().set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+        assert!(client.ws.read().is_err(), "session must discard commands after an undecodable binary frame");
+        client.ws.get_mut().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // 3. --max_message_size closes oversized binary frames with 1009 (MessageTooBig).
+        let mut oversized = rig.client(protocol, protocol, "");
+        assert_eq!(oversized.read()["type"], "welcome");
+        oversized.ws.send(Message::Binary(vec![b'x'; 128].into())).unwrap();
+        let closed = loop {
+            match oversized.ws.read() {
+                Ok(Message::Close(frame)) => break frame.map(|f| u16::from(f.code)),
+                Ok(_) => continue,
+                Err(_) => break None,
+            }
+        };
+        assert_eq!(closed, Some(1009), "oversized binary frame should close with 1009");
     }
 }

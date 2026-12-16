@@ -238,8 +238,12 @@ impl<'a> Decoder<'a> {
                 }
                 let mut map = Map::new();
                 for _ in 0..len {
+                    self.charge(1)?;
                     let [key_tag] = self.read()?;
                     let key = self.string(key_tag)?;
+                    if map.contains_key(&key) {
+                        return Err(EncodeError("duplicate MessagePack map key".into()));
+                    }
                     map.insert(key, self.value(depth)?);
                 }
                 Value::Object(map)
@@ -337,9 +341,14 @@ mod tests {
         assert!(encode(&Value::Array(vec![value])).is_err());
         deep.insert(0, 0x91);
         assert!(decode(&deep).is_err());
-        let mut bin = vec![0xc6, 0, 4, 0, 0];
+        let mut bin = Vec::with_capacity(MAX_VALUES + 5);
+        bin.push(0xc6);
+        bin.extend_from_slice(&(MAX_VALUES as u32).to_be_bytes());
         bin.resize(MAX_VALUES + 5, 0);
         assert!(decode(&bin).is_err());
+        // Duplicate map keys are rejected.
+        assert!(decode(b"\x82\xa1a\x01\xa1a\x02").is_err());
+        assert!(MsgpackEncoder.decode(b"\x82\xa7command\x01\xa7command\xa9subscribe").is_err());
         assert!(MsgpackEncoder.decode(&[0xc0]).is_err());
         assert!(MsgpackEncoder.decode(b"\x81\xa7command\x01").is_err());
     }

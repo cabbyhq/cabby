@@ -347,10 +347,11 @@ JSON remains the default. To request binary frames, offer the desired binary pro
 | `actioncable-v1-protobuf` | Binary | `ProtobufEncoder` from `@anycable/protobuf-encoder` |
 | `actioncable-v1-ext-protobuf` | Binary | `ProtobufEncoderV2` from `@anycable/protobuf-encoder` |
 
-MessagePack uses the same command and reply fields as JSON, with string map keys.
-Cabby accepts up to 128 nested containers and 262,144 decoded values per MessagePack
-input. Binary strings become arrays of byte values, with each byte counting toward the
-limit. Extension types and non-finite numbers are unsupported.
+MessagePack uses the same command and reply fields as JSON, with unique string map keys.
+Cabby accepts up to 128 nested containers and 262,144 decoded values and map keys per
+MessagePack input. Binary strings become arrays of byte values, with each byte counting toward
+the limit. Extension types, duplicate map keys and non-finite numbers are unsupported. The
+128-level nesting limit also applies to outgoing binary frames.
 
 Both Protobuf variants take `action_cable.Message` commands. The base protocol returns
 `action_cable.Message` and the extended protocol returns `action_cable.Reply`. The

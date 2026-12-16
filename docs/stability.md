@@ -12,9 +12,11 @@ Cabby may add compatible options and features.
   and TOML keys keep their names and meanings. The top-level TOML key `apps` is reserved
   for future multi-app configuration. See [configuration](configuration.md) for precedence
   and defaults.
-- **Wire protocols.** Cabby supports Action Cable v1 (`actioncable-v1-json`), its
-  `actioncable-v1-ext-json` extension, Pusher v7, Server-Sent Events (SSE) and Durable
-  Streams. Existing clients can keep using their subprotocols and query parameters.
+- **Wire protocols.** Cabby supports Action Cable v1 (`actioncable-v1-json`,
+  `actioncable-v1-ext-json`, `actioncable-v1-msgpack`, `actioncable-v1-ext-msgpack`,
+  `actioncable-v1-protobuf` and `actioncable-v1-ext-protobuf`), Pusher v7, Server-Sent Events
+  (SSE) and Durable Streams. Existing clients can keep using their subprotocols and query
+  parameters.
 - **Prometheus.** [Metric names](metrics.md) remain stable. An `app` label may be added
   for multi-app deployments. Group by the labels your queries need.
 - **Storage.** PostgreSQL and SQLite keep `schema_version = 1`. Schema changes are

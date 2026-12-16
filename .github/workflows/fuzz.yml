@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       seconds:
-        description: Seconds per target (at most 900; 7 targets fit within the 120m job timeout)
+        description: Seconds per target (at most 700; 9 targets fit within the 120m job timeout)
         required: false
         default: "300"
 

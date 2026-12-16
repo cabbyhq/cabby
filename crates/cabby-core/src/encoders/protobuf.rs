@@ -151,6 +151,29 @@ impl WireReply {
     }
 }
 
+const MAX_WHISPER_DEPTH: usize = 127;
+
+fn check_whisper_depth(value: &Value, depth: usize) -> Result<(), EncodeError> {
+    match value {
+        Value::Array(items) => {
+            let next =
+                depth.checked_sub(1).ok_or_else(|| EncodeError("Protobuf whisper nesting limit exceeded".into()))?;
+            for item in items {
+                check_whisper_depth(item, next)?;
+            }
+        }
+        Value::Object(map) => {
+            let next =
+                depth.checked_sub(1).ok_or_else(|| EncodeError("Protobuf whisper nesting limit exceeded".into()))?;
+            for item in map.values() {
+                check_whisper_depth(item, next)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn decode(payload: &[u8]) -> Result<Message, EncodeError> {
     let msg = WireMessage::decode(payload).map_err(|e| EncodeError(e.to_string()))?;
     let command = match msg.command {
@@ -162,16 +185,22 @@ fn decode(payload: &[u8]) -> Result<Message, EncodeError> {
         6 => common::WHISPER_COMMAND,
         _ => return Err(EncodeError("unknown Protobuf command".into())),
     };
-    let data = msg.data.map(|s| {
-        // The JS encoder stringifies structured whispers. Perform data, by
-        // contrast, is the JSON string the application expects to receive.
-        if command == common::WHISPER_COMMAND
-            && let Ok(value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(&s)
-        {
-            return MessageData::Json(value);
+    let data = match msg.data {
+        Some(s) => {
+            // The JS encoder stringifies structured whispers. Perform data, by
+            // contrast, is the JSON string the application expects to receive.
+            if command == common::WHISPER_COMMAND
+                && let Ok(mut value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(&s)
+            {
+                crate::gojson::to_go_interface(&mut value).map_err(|e| EncodeError(e.to_string()))?;
+                check_whisper_depth(&value, MAX_WHISPER_DEPTH)?;
+                Some(MessageData::Json(value))
+            } else {
+                Some(MessageData::Json(Value::String(s)))
+            }
         }
-        MessageData::Json(Value::String(s))
-    });
+        None => None,
+    };
     let mut result = Message { command: command.into(), identifier: msg.identifier, data, ..Default::default() };
     if let Some(history) = msg.history {
         result.history.since = history.since;
@@ -249,7 +278,10 @@ pub fn decode_protobuf_reply(payload: &[u8], extended: bool) -> Result<common::R
             ..Default::default()
         }
     };
-    let kind = TYPES.get(reply.kind as usize).ok_or_else(|| EncodeError("unknown Protobuf type".into()))?;
+    let kind = usize::try_from(reply.kind)
+        .ok()
+        .and_then(|i| TYPES.get(i))
+        .ok_or_else(|| EncodeError("unknown Protobuf type".into()))?;
     Ok(common::Reply {
         kind: (*kind).into(),
         message: (!reply.message.is_empty()).then(|| msgpack::decode(&reply.message)).transpose()?,
@@ -307,6 +339,26 @@ mod tests {
             ..Default::default()
         };
         assert!(decode(&negative.encode_to_vec()).is_err());
+        let overflow_whisper = WireMessage {
+            command: 6,
+            identifier: "room".into(),
+            data: Some(r#"{"x":1e400}"#.into()),
+            ..Default::default()
+        };
+        assert!(decode(&overflow_whisper.encode_to_vec()).is_err());
+        let max_whisper = WireMessage {
+            command: 6,
+            identifier: "room".into(),
+            data: Some(format!("{}0{}", "[".repeat(MAX_WHISPER_DEPTH), "]".repeat(MAX_WHISPER_DEPTH))),
+            ..Default::default()
+        };
+        let decoded_whisper = decode(&max_whisper.encode_to_vec()).unwrap();
+        let Some(MessageData::Json(body)) = decoded_whisper.data else { panic!("expected whisper json") };
+        assert!(
+            msgpack::MsgpackEncoder
+                .encode(&Reply { identifier: "room".into(), message: Some(body), ..Default::default() })
+                .is_ok()
+        );
     }
 
     #[test]

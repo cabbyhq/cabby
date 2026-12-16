@@ -23,9 +23,13 @@ pub const ACTION_CABLE_V1_JSON: &str = "actioncable-v1-json";
 /// Upstream `common.ActionCableV1ExtJSON`.
 pub const ACTION_CABLE_V1_EXT_JSON: &str = "actioncable-v1-ext-json";
 
+/// MessagePack Action Cable v1 WebSocket subprotocol.
 pub const ACTION_CABLE_V1_MSGPACK: &str = "actioncable-v1-msgpack";
+/// Extended MessagePack Action Cable v1 WebSocket subprotocol.
 pub const ACTION_CABLE_V1_EXT_MSGPACK: &str = "actioncable-v1-ext-msgpack";
+/// Protobuf Action Cable v1 WebSocket subprotocol.
 pub const ACTION_CABLE_V1_PROTOBUF: &str = "actioncable-v1-protobuf";
+/// Extended Protobuf Action Cable v1 WebSocket subprotocol.
 pub const ACTION_CABLE_V1_EXT_PROTOBUF: &str = "actioncable-v1-ext-protobuf";
 
 /// WebSocket subprotocols in server preference order.
