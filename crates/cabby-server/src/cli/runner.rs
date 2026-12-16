@@ -1513,8 +1513,13 @@ fn every_origin_warning(c: &Config) -> String {
         [one] => format!(", and read {one} responses, without them"),
         [names @ .., last] => format!(", and read {} and {last} responses, without them", names.join(", ")),
     };
+    let open = if c.poll.enabled {
+        "open WebSocket connections and send HTTP long polling requests"
+    } else {
+        "open WebSocket connections"
+    };
     format!(
-        "allowed_origins allows every origin: pages on any site can open WebSocket connections in a user's browser, \
+        "allowed_origins allows every origin: pages on any site can {open} in a user's browser, \
 with the user's cookies{reads}. Set allowed_origins (--allowed_origins, CABBY_ALLOWED_ORIGINS) to your \
 application's origins to silence this warning"
     )
@@ -1754,12 +1759,98 @@ fn check_http_broadcast_port_conflict(c: &Config) -> Result<(), CliError> {
     )))
 }
 
+/// Refuse `--poll_path` when it would replace or be shadowed by another route
+/// mounted on the main listener.
+fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
+    if !c.poll.enabled {
+        return Ok(());
+    }
+    let path = &c.poll.path;
+    let conflicts = |pattern: &str| -> bool {
+        if let Some(prefix) = pattern.strip_suffix("/*") {
+            path == prefix || path.starts_with(&format!("{prefix}/"))
+        } else {
+            path == pattern
+        }
+    };
+    for ws_path in &c.ws.paths {
+        if conflicts(ws_path) {
+            return Err(CliError(format!(
+                "--poll_path ({path}) conflicts with the WebSocket path ({ws_path}): choose a distinct --poll_path"
+            )));
+        }
+    }
+    if conflicts(&c.server.health_path) {
+        return Err(CliError(format!(
+            "--poll_path ({path}) conflicts with the health path ({}): choose a distinct --poll_path",
+            c.server.health_path
+        )));
+    }
+    if c.sse.enabled && conflicts(&c.sse.path) {
+        return Err(CliError(format!(
+            "--poll_path ({path}) conflicts with the SSE path ({}): choose a distinct --poll_path",
+            c.sse.path
+        )));
+    }
+    if c.ds.enabled && conflicts(&format!("{}/*", c.ds.path)) {
+        return Err(CliError(format!(
+            "--poll_path ({path}) conflicts with the Durable Streams path ({}/*): choose a distinct --poll_path",
+            c.ds.path
+        )));
+    }
+    if c.pusher.enabled() {
+        let pws = c.pusher.websocket_path();
+        if conflicts(&pws) {
+            return Err(CliError(format!(
+                "--poll_path ({path}) conflicts with the Pusher WebSocket path ({pws}): choose a distinct --poll_path"
+            )));
+        }
+        if c.pusher.api_port == 0 {
+            let papi = c.pusher.api_path();
+            if conflicts(&papi) {
+                return Err(CliError(format!(
+                    "--poll_path ({path}) conflicts with the Pusher API path ({papi}): choose a distinct --poll_path"
+                )));
+            }
+        }
+    }
+    if api_enabled(c) && api_on_main_server(c) && (c.api.port == 0 || i64::from(c.api.port) == c.server.port) {
+        let api_pat = format!("{}/*", c.api.path);
+        if conflicts(&api_pat) {
+            return Err(CliError(format!(
+                "--poll_path ({path}) conflicts with the API path ({api_pat}): choose a distinct --poll_path"
+            )));
+        }
+    }
+    if let Some(ep) = metrics_endpoint(c)
+        && ep.dedicated_host.is_none()
+        && ep.port == c.server.port
+        && conflicts(&ep.path)
+    {
+        return Err(CliError(format!(
+            "--poll_path ({path}) conflicts with the metrics path ({}): choose a distinct --poll_path",
+            ep.path
+        )));
+    }
+    if c.broadcasts("http")
+        && c.http_broadcast.port == c.server.port
+        && matches!(http_broadcast_listener(c, shared_metrics_port(c)), BroadcastListener::Shared(_))
+        && conflicts(&c.http_broadcast.path)
+    {
+        return Err(CliError(format!(
+            "--poll_path ({path}) conflicts with the HTTP broadcast path ({}): choose a distinct --poll_path",
+            c.http_broadcast.path
+        )));
+    }
+    Ok(())
+}
+
 /// The startup warning about who may connect, with whether it carries
 /// `context=config`: upstream's public mode line, which also says when every
 /// origin is allowed, or else [`every_origin_warning`] when every origin is.
 fn access_warning(c: &Config) -> Option<(String, bool)> {
-    let every_origin =
-        !c.ws.paths.is_empty() && server::AllowedOrigins::new(&c.server.allowed_origins).allows_every_site();
+    let every_origin = (!c.ws.paths.is_empty() || c.poll.enabled)
+        && server::AllowedOrigins::new(&c.server.allowed_origins).allows_every_site();
     match (c.public_mode, every_origin) {
         (true, true) => Some((PUBLIC_MODE_EVERY_ORIGIN_WARNING.to_owned(), false)),
         (true, false) => Some((PUBLIC_MODE_WARNING.to_owned(), false)),
@@ -1899,6 +1990,7 @@ fn unsupported(kind: &str, adapter: &str) -> CliError {
 pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(), CliError> {
     c.rpc.check_concurrency().map_err(CliError)?;
     c.poll.validate().map_err(CliError)?;
+    check_poll_path_conflict(c)?;
     check_pusher_secret(c)?;
     check_api_port_conflict(c)?;
     check_http_broadcast_port_conflict(c)?;
@@ -3329,6 +3421,32 @@ origins to silence this warning";
         let mut api_cors = cli_config(&["cabby"]);
         api_cors.api.add_cors_headers = true;
         assert_eq!(every_origin(""), access_warning(&api_cors));
+
+        assert_eq!(
+            Some((
+                format!(
+                    "allowed_origins allows every origin: pages on any site can open WebSocket connections and send \
+HTTP long polling requests in a user's browser, with the user's cookies, and read HTTP long polling responses, \
+without them{SET}"
+                ),
+                true
+            )),
+            warning(&["--poll"])
+        );
+
+        // Poll path collisions are refused when polling is enabled and ignored when off.
+        for args in [
+            &["--poll", "--poll_path=/cable"][..],
+            &["--poll", "--poll_path=/health"][..],
+            &["--poll", "--sse", "--poll_path=/events"][..],
+            &["--poll", "--ds", "--poll_path=/ds/stream"][..],
+            &["--poll", "--public", "--poll_path=/api/v1"][..],
+            &["--poll", "--poll_path=/lp/*"][..],
+        ] {
+            let c = cli_config(&[&["cabby"], args].concat());
+            let res = c.poll.validate().map_err(CliError).and_then(|()| check_poll_path_conflict(&c));
+            assert!(res.is_err(), "expected collision error for {args:?}");
+        }
 
         assert_eq!(
             Some((

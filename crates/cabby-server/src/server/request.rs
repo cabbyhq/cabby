@@ -255,7 +255,10 @@ impl RequestInfo {
     ) -> Result<RequestInfo, RequestError> {
         let mut headers = extractor.map(|e| e.extract_headers(req)).unwrap_or_default();
         headers.retain(|name, _| {
-            !name.eq_ignore_ascii_case("x-anycable-restore-sid") && !name.eq_ignore_ascii_case("x-cabby-restore-sid")
+            !name.eq_ignore_ascii_case("x-anycable-restore-sid")
+                && !name.eq_ignore_ascii_case("x-cabby-restore-sid")
+                && !name.eq_ignore_ascii_case("x-anycable-poll-id")
+                && !name.eq_ignore_ascii_case("x-cabby-poll-id")
         });
 
         // `X-AnyCable-*` headers; the last value of a repeated header wins.

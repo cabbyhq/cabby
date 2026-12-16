@@ -230,9 +230,16 @@ fn server_and_doctor_refuse_invalid_dynamic_rpc_bounds() {
 
 #[test]
 fn server_and_doctor_refuse_invalid_poll_settings_only_when_enabled() {
-    for flag in
-        ["--poll_path=", "--poll_path=relative", "--poll_interval=0", "--poll_session_ttl=0", "--poll_max_body_size=-1"]
-    {
+    for flag in [
+        "--poll_path=",
+        "--poll_path=relative",
+        "--poll_path=/lp/*",
+        "--poll_path=/cable",
+        "--poll_path=/health",
+        "--poll_interval=0",
+        "--poll_session_ttl=0",
+        "--poll_max_body_size=-1",
+    ] {
         for doctor in [false, true] {
             for enabled in [true, false] {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));

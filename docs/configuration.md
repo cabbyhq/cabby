@@ -279,7 +279,8 @@ WRN allowed_origins allows every origin: pages on any site can open WebSocket co
 
 The list may name HTTP long polling (with `--poll`), SSE (with `--sse`), Durable Streams (with `--ds`), and with
 `--http_broadcast_cors` HTTP broadcast (when the `http` broadcast adapter is in use) and the
-Pusher REST API (when Pusher is configured).
+Pusher REST API (when Pusher is configured). With `--poll`, the warning also notes that other sites
+can send HTTP long polling requests with the user's cookies unless `--allowed_origins` is set.
 
 With `--public`, the public mode warning says it instead:
 `WRN Server is running in the public mode; allowed_origins allows every origin, so pages on any
@@ -374,34 +375,42 @@ on the main listener. It is disabled by default. All five settings are Cabby-onl
 | Flag | Environment variable | Key in `[poll]` | Default | Meaning |
 |---|---|---|---|---|
 | `--poll` | `CABBY_POLL` | `enabled` | `false` | Mount the endpoint |
-| `--poll_path` | `CABBY_POLL_PATH` | `path` | `"/lp"` | Path starting with `/` |
-| `--poll_interval` | `CABBY_POLL_INTERVAL` | `interval` | `5` | Maximum wait in seconds for a reply, at least 1 |
+| `--poll_path` | `CABBY_POLL_PATH` | `path` | `"/lp"` | Exact path starting with `/` (no `*`, distinct from other routes on the main listener) |
+| `--poll_interval` | `CABBY_POLL_INTERVAL` | `interval` | `5` | Maximum wait in seconds for an empty poll, at least 1 |
 | `--poll_session_ttl` | `CABBY_POLL_SESSION_TTL` | `session_ttl` | `15` | Idle seconds between requests before disconnect, at least 1 |
 | `--poll_max_body_size` | `CABBY_POLL_MAX_BODY_SIZE` | `max_body_size` | `1048576` | Bytes per POST. Set to 0 for unlimited. Negative values are invalid |
 
-Send a `POST /lp` without a poll ID to authenticate. The response carries the welcome and
-the same random 256-bit token in `X-Anycable-Poll-ID` and `X-Cabby-Poll-ID`. Send either
-header on each subsequent POST. Treat the token as a bearer credential. Use HTTPS and keep
-it out of proxy logs. A signed `?sid=` can restore a cached session on a new opening POST.
-Each opening gets a fresh poll ID. An unknown or expired ID returns `401`.
+Send a `POST /lp` without a poll ID to authenticate. Authentication runs before reading the
+request body. The response carries the welcome and the same random 256-bit token in
+`X-Anycable-Poll-ID` and `X-Cabby-Poll-ID`. Send either header on each subsequent POST (duplicate
+or conflicting poll ID headers return `400`). Treat the token as a bearer credential. Use HTTPS
+and keep it out of proxy logs; Cabby never forwards poll ID headers to application RPCs. A signed
+`?sid=` can restore a cached session on a new opening POST. Each opening gets a fresh poll ID.
+An unknown or expired ID returns `401`.
 
-Each POST can carry one JSON command per line. Responses contain newline-delimited JSON
-frames in order. An empty `200` means the wait ended without frames. A new request replaces
-the waiting request, so a client can abort a poll to send commands. An active poll stays
-alive even when the interval exceeds the session TTL. The idle timer starts again when
-the poll finishes or is aborted. WebSocket ping and pong timers are disabled.
+Each POST can carry up to 256 non-empty JSON commands, one per line. Requests that carry commands
+return promptly with any queued replies; empty polls wait up to `--poll_interval` for replies.
+Responses contain newline-delimited JSON frames in order. An empty `200` means no frames were
+available before the wait ended. A new request replaces the waiting request, so a client can abort
+an idle poll to send commands (because the protocol has no per-frame acknowledgements, aborting a
+request after the server has already written frames into the response body can lose those frames;
+clients should avoid aborting once response headers arrive). An active poll stays alive even when
+the interval exceeds the session TTL. The idle timer starts again when the poll finishes or is
+aborted. WebSocket ping and pong timers are disabled.
 
 **Use sticky sessions** in a cluster. Route the opening request and all later polls to
 the same node, even with a shared broker. Set the proxy read timeout above the poll interval.
-`--max-conn` limits open sockets on the listener. A POST over `--poll_max_body_size` gets `413`.
-`--max_message_size` applies per command line and `--ws_max_pending_size` bounds queued
-replies between polls (0 disables that limit). Exceeding those limits disconnects the
-session with `invalid_frame` or `too_slow`, respectively.
+`--max_conn` limits both open sockets on the listener and active poll sessions (new openings
+beyond the cap return `503`). A POST over `--poll_max_body_size` gets `413`.
+`--max_message_size` applies per command line, at most 256 commands are accepted per POST, and
+`--ws_max_pending_size` bounds queued replies between polls (0 disables that limit). Exceeding
+those limits disconnects the session with `invalid_frame` or `too_slow`, respectively.
 
-`--allowed_origins` applies to POST and OPTIONS. Disallowed origins get `403`. A successful
-preflight returns `204` and allows both poll ID headers, `X-JID`, `Authorization` and the
-standard request headers. CORS exposes both poll ID headers. To send cookies across origins,
-list the page's origin explicitly. Wildcard access never grants credentials.
+`--allowed_origins` applies to POST and OPTIONS. Disallowed origins get `403`. Set
+`--allowed_origins` in production so other sites cannot open poll sessions or send commands with
+the user's cookies. A successful preflight returns `204` and allows both poll ID headers, `X-JID`,
+`Authorization` and the standard request headers. CORS exposes both poll ID headers. To send
+cookies across origins, list the page's origin explicitly. Wildcard access never grants credentials.
 
 ## Session ids
 

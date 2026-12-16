@@ -53,6 +53,9 @@ impl Config {
         if !self.path.starts_with('/') {
             return Err("--poll_path must start with /".into());
         }
+        if self.path.contains('*') {
+            return Err("--poll_path must not contain *".into());
+        }
         if self.interval < 1 {
             return Err("--poll_interval must be at least 1".into());
         }
@@ -80,6 +83,8 @@ impl Config {
 }
 
 pub(crate) const POLL_HEADERS: &str = "X-Anycable-Poll-ID, X-Cabby-Poll-ID";
+const MAX_COMMANDS_PER_POST: usize = 256;
+const COMMAND_REPLY_WAIT: Duration = Duration::from_millis(100);
 const CORS: server::Cors = server::Cors {
     allow_methods: server::CORS_ALLOW_METHODS,
     allow_headers: concat!(server::cors_allow_headers!(), ", X-JID, X-Anycable-Poll-ID, X-Cabby-Poll-ID"),
@@ -210,14 +215,16 @@ impl Client {
         let mut discarding = self.discarding.clone().lock_owned().await;
         let session = self.session.clone();
         let _ = node_call(move || {
+            let mut count = 0usize;
             for line in body.split(|b| *b == b'\n') {
-                if session.is_closed() {
-                    break;
-                }
                 if line.trim_ascii().is_empty() {
                     continue;
                 }
-                if max_message > 0 && line.len() > max_message {
+                if session.is_closed() {
+                    break;
+                }
+                count += 1;
+                if count > MAX_COMMANDS_PER_POST || (max_message > 0 && line.len() > max_message) {
                     let reason = DisconnectReason::InvalidFrame;
                     session.note_disconnect_reason(reason);
                     session.disconnect_with_message(&DisconnectMessage::new(reason.label(), false), reason.label());
@@ -247,9 +254,16 @@ impl Client {
     }
 }
 
+enum OpenError {
+    Gone,
+    AtCapacity,
+    Unavailable,
+}
+
 struct Registry {
     clients: Mutex<HashMap<String, Arc<Client>>>,
     ttl: Duration,
+    max_sessions: usize,
     shutdown: CancellationToken,
 }
 
@@ -258,21 +272,57 @@ impl Registry {
         self.clients.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    // Claim under the registry lock so expiry cannot race a new request.
-    fn claim(self: &Arc<Self>, token: &str, new: Option<Arc<Client>>, gone: CancellationToken) -> Option<Poll> {
-        let mut clients = self.clients();
-        let opening = new.is_some();
-        if let Some(client) = new {
-            if self.shutdown.is_cancelled() || clients.contains_key(token) {
-                drop(clients);
-                client.disconnect(true);
-                return None;
-            }
-            clients.insert(token.to_owned(), client);
+    fn at_capacity(&self) -> bool {
+        self.max_sessions > 0 && self.clients().len() >= self.max_sessions
+    }
+
+    fn remove_and_disconnect(&self, token: &str) {
+        let removed = self.clients().remove(token);
+        if let Some(client) = removed {
+            client.disconnect(false);
         }
+    }
+
+    // Claim under the registry lock so expiry and capacity cannot race a new request.
+    fn claim_new(
+        self: &Arc<Self>,
+        token: &str,
+        client: Arc<Client>,
+        gone: CancellationToken,
+    ) -> Result<Poll, OpenError> {
+        let mut clients = self.clients();
+        if gone.is_cancelled() {
+            drop(clients);
+            client.disconnect(false);
+            return Err(OpenError::Gone);
+        }
+        if self.shutdown.is_cancelled() || clients.contains_key(token) {
+            drop(clients);
+            client.disconnect(true);
+            return Err(OpenError::Unavailable);
+        }
+        if self.max_sessions > 0 && clients.len() >= self.max_sessions {
+            drop(clients);
+            client.disconnect(false);
+            return Err(OpenError::AtCapacity);
+        }
+        let wake = Arc::new(Notify::new());
+        {
+            let mut state = client.conn.state();
+            state.waiter = Some(wake.clone());
+            state.last_seen = Instant::now();
+        }
+        clients.insert(token.to_owned(), client.clone());
+        drop(clients);
+        Ok(Poll { registry: self.clone(), token: token.to_owned(), client, wake, gone })
+    }
+
+    // Claim under the registry lock so expiry cannot race a new request.
+    fn claim(self: &Arc<Self>, token: &str, gone: CancellationToken) -> Option<Poll> {
+        let mut clients = self.clients();
         let client = clients.get(token)?.clone();
         let mut state = client.conn.state();
-        if !opening && state.idle(self.ttl) {
+        if state.idle(self.ttl) {
             clients.remove(token);
             drop(state);
             drop(clients);
@@ -407,6 +457,7 @@ impl Endpoint {
         let registry = Arc::new(Registry {
             clients: Mutex::default(),
             ttl: Duration::from_secs(c.poll.session_ttl as u64),
+            max_sessions: usize::try_from(c.server.max_conn).unwrap_or(0),
             shutdown: shutdown.child_token(),
         });
         server::runtime_handle().spawn(registry.clone().sweep());
@@ -463,28 +514,25 @@ impl Endpoint {
         body: hyper::body::Incoming,
         gone: CancellationToken,
     ) -> Response {
-        // An explicitly empty ID is unknown. Only absence opens a session.
-        let cabby = headers.get("x-cabby-poll-id");
-        let id = cabby.filter(|v| !v.is_empty()).or_else(|| headers.get("x-anycable-poll-id")).or(cabby);
-        let poll = if let Some(id) = id {
-            let Some(poll) = id.to_str().ok().and_then(|token| self.registry.claim(token, None, gone.clone())) else {
-                return server::status_response(401);
-            };
-            Some(poll)
-        } else {
-            None
+        let Ok(id) = extract_poll_id(headers) else {
+            return server::status_response(400);
         };
         if self.max_body.is_some_and(|limit| body.size_hint().lower() > limit) {
             return server::status_response(413);
         }
-        let body = match server::read_body_within(body, self.max_body, server::BODY_READ_TIMEOUT).await {
-            Ok(data) => data,
-            Err(server::BodyError::TooLarge(_)) => return server::status_response(413),
-            Err(server::BodyError::Read(_)) => return server::status_response(400),
-        };
-        if let Some(poll) = poll {
+        if let Some(id) = id {
+            let Some(poll) = id.to_str().ok().and_then(|token| self.registry.claim(token, gone)) else {
+                return server::status_response(401);
+            };
+            let body = match server::read_body_within(body, self.max_body, server::BODY_READ_TIMEOUT).await {
+                Ok(data) => data,
+                Err(server::BodyError::TooLarge(_)) => return server::status_response(413),
+                Err(server::BodyError::Read(_)) => return server::status_response(400),
+            };
+            let has_commands = !body.trim_ascii().is_empty();
             poll.client.commands(body, self.max_message).await;
-            return poll.response(self.interval).await;
+            let wait = if has_commands { self.interval.min(COMMAND_REPLY_WAIT) } else { self.interval };
+            return poll.response(wait).await;
         }
 
         let Ok(info) = RequestInfo::for_session(req, Some(&self.extractor), self.request_id_as_session_id) else {
@@ -498,6 +546,17 @@ impl Endpoint {
             Ok(poll) => poll,
             Err(response) => return *response,
         };
+        let body = match server::read_body_within(body, self.max_body, server::BODY_READ_TIMEOUT).await {
+            Ok(data) => data,
+            Err(err) => {
+                self.registry.remove_and_disconnect(&poll.token);
+                drop(poll);
+                return match err {
+                    server::BodyError::TooLarge(_) => server::status_response(413),
+                    server::BodyError::Read(_) => server::status_response(400),
+                };
+            }
+        };
         poll.client.commands(body, self.max_message).await;
         let mut id = HeaderValue::from_str(&poll.token).expect("hexadecimal poll ID");
         id.set_sensitive(true);
@@ -508,6 +567,13 @@ impl Endpoint {
     }
 
     fn open(&self, info: RequestInfo, gone: CancellationToken) -> Result<Poll, Box<Response>> {
+        if gone.is_cancelled() {
+            return Err(Box::new(server::status_response(200)));
+        }
+        if self.registry.at_capacity() {
+            DisconnectReason::MaxConn.count(self.node.instrumenter().as_ref());
+            return Err(Box::new(server::status_response(503)));
+        }
         let conn = Arc::new(PollConnection::new(self.max_pending));
         let opts = self.settings.poll_options(&info);
         let session = Session::new(&self.node, conn.clone(), &info.url, info.headers, &info.uid, opts);
@@ -536,8 +602,40 @@ impl Endpoint {
             return Err(Box::new(server::status_response(500)));
         }
         let client = Arc::new(Client { session, conn, discarding: Arc::default() });
-        self.registry.claim(&token, Some(client), gone).ok_or_else(|| Box::new(server::status_response(503)))
+        self.registry.claim_new(&token, client, gone).map_err(|err| {
+            let status = match err {
+                OpenError::Gone => 200,
+                OpenError::AtCapacity => {
+                    DisconnectReason::MaxConn.count(self.node.instrumenter().as_ref());
+                    503
+                }
+                OpenError::Unavailable => 503,
+            };
+            Box::new(server::status_response(status))
+        })
     }
+}
+
+/// Returns the poll ID header if present, rejecting duplicate or conflicting values.
+fn extract_poll_id(headers: &http::HeaderMap) -> Result<Option<&HeaderValue>, ()> {
+    let mut cabby_all = headers.get_all("x-cabby-poll-id").iter();
+    let cabby = cabby_all.next();
+    if cabby_all.next().is_some() {
+        return Err(());
+    }
+    let mut anycable_all = headers.get_all("x-anycable-poll-id").iter();
+    let anycable = anycable_all.next();
+    if anycable_all.next().is_some() {
+        return Err(());
+    }
+    if let (Some(c), Some(a)) = (cabby, anycable)
+        && !c.is_empty()
+        && !a.is_empty()
+        && c != a
+    {
+        return Err(());
+    }
+    Ok(cabby.filter(|v| !v.is_empty()).or(anycable).or(cabby))
 }
 
 #[cfg(test)]

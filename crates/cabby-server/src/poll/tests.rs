@@ -287,7 +287,7 @@ fn deviation_d245_dropped_or_superseded_body_never_consumes_frames() {
     let s = Served::standard();
     let open = s.open(SUBSCRIBE);
     let id = token(&open);
-    let claim = |gone| s.registry.claim(id, None, gone).unwrap();
+    let claim = |gone| s.registry.claim(id, gone).unwrap();
     let first = claim(CancellationToken::new());
     s.broadcast("1");
     let runtime = server::runtime_handle();
@@ -406,9 +406,16 @@ fn deviation_d245_timeout_and_discard_after_decode_failure() {
     let s = Served::new(c, Arc::new(App::default()));
     let open = s.open(&format!("{}\n{SUBSCRIBE}\n{{\n{MESSAGE}", " ".repeat(1_048_576)));
     assert_eq!(2, lines(&open).len());
+    // Command POSTs return promptly even when commands produce no reply (here discarded after bad JSON).
     let start = Instant::now();
-    let empty = s.poll(token(&open), MESSAGE);
-    assert!(start.elapsed() >= Duration::from_millis(950));
+    let discarded = s.poll(token(&open), MESSAGE);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(200, discarded.status());
+    assert!(discarded.body().is_empty());
+    // Empty idle polls wait up to poll_interval.
+    let idle_start = Instant::now();
+    let empty = s.poll(token(&open), "");
+    assert!(idle_start.elapsed() >= Duration::from_millis(950));
     assert_eq!(200, empty.status());
     assert!(empty.body().is_empty());
     s.broadcast("1");
@@ -469,19 +476,34 @@ fn deviation_d245_poll_respects_the_shared_socket_limit_and_mount_path() {
     let s = Served::new(c, Arc::new(App::default()));
     assert_eq!(404, s.open("").status());
     let open = post(s.addr, "/custom", None, "");
-    let mut first = support::connect(s.addr);
     let id = token(&open);
+    // Opening a second live session while the first is active is refused with 503 under max_conn=1.
+    assert_eq!(503, post(s.addr, "/custom", None, "").status());
+    assert_eq!(want(Some(DisconnectReason::MaxConn)), counts(&s.metrics));
+    // Polling the existing session respects the socket limit while another socket is held.
+    let mut first = support::connect(s.addr);
     write!(first, "POST /custom HTTP/1.1\r\nHost: x\r\nX-Cabby-Poll-ID: {id}\r\n\r\n").unwrap();
     wait_until("the socket slot to be held", || s.client(id).conn.state().waiter.is_some());
     let mut next = support::connect(s.addr);
-    write!(next, "POST /custom HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let body = format!("{SUBSCRIBE}\n");
+    write!(
+        next,
+        "POST /custom HTTP/1.1\r\nHost: x\r\nX-Cabby-Poll-ID: {id}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
     next.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
     let err = next.read(&mut [0]).unwrap_err();
     assert!(matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
     drop(first);
     next.set_read_timeout(Some(IO_DEADLINE)).unwrap();
     assert_eq!(200, support::read_response(&mut next).status);
-    assert_eq!(want(None), counts(&s.metrics));
+    drop(next);
+    // Once the first session closes and retires, opening a new session succeeds.
+    s.client(id).disconnect(true);
+    assert_eq!(200, post(s.addr, "/custom", Some(("x-cabby-poll-id", id)), "").status());
+    wait_until("retired session to leave the registry", || s.registry.clients().is_empty());
+    assert_eq!(200, post(s.addr, "/custom", None, "").status());
 }
 
 #[test]
@@ -535,4 +557,83 @@ fn deviation_d245_open_extracts_jwt_and_strips_restore_headers() {
     assert_eq!(headers["x-jid"], "token");
     assert!(!headers.keys().any(|key| key.ends_with("restore-sid")));
     assert_eq!(401, s.poll("chosen", "").status());
+}
+
+#[test]
+fn deviation_d245_auth_before_body_command_cap_and_duplicate_headers() {
+    // Unauthenticated chunked request fails 401 before reading body.
+    let s_unauth = Served::new(crate::config::Config::new(), Auth::new(None));
+    let mut sock = support::connect(s_unauth.addr);
+    write!(sock, "POST /lp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+    assert_eq!(401, support::read_response(&mut sock).status);
+    assert!(s_unauth.registry.clients().is_empty());
+
+    // Authenticated chunked request over max_body_size cleans up the newly opened session.
+    let mut c = crate::config::Config::new();
+    c.poll.max_body_size = 16;
+    let s = Served::new(c, Arc::new(App::default()));
+    let mut sock = support::connect(s.addr);
+    write!(
+        sock,
+        "POST /lp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{}\r\n0\r\n\r\n",
+        "a".repeat(32)
+    )
+    .unwrap();
+    assert_eq!(413, support::read_response(&mut sock).status);
+    assert!(s.registry.clients().is_empty());
+
+    // Oversized Content-Length on an existing session returns 413 without preempting the active waiter.
+    let open = s.open("");
+    let id = token(&open);
+    let mut c2 = crate::config::Config::new();
+    c2.poll.max_body_size = 64;
+    let s_limit = Served::new(c2, Arc::new(App::default()));
+    let open_sub = s_limit.open(SUBSCRIBE);
+    let sub_id = token(&open_sub);
+    let waiting = s_limit.waiting(sub_id);
+    assert_eq!(413, s_limit.poll(sub_id, &"a".repeat(65)).status());
+    assert!(s_limit.client(sub_id).conn.state().waiter.is_some());
+    s_limit.broadcast("after-413");
+    assert_eq!(lines(&waiting.join().unwrap())[0]["message"], "after-413");
+
+    // Duplicate or conflicting poll ID headers return 400.
+    let dup = support::request(
+        s.addr,
+        &format!("POST /lp HTTP/1.1\r\nHost: localhost\r\nX-Anycable-Poll-ID: {id}\r\nX-Anycable-Poll-ID: {id}"),
+        b"",
+    );
+    assert_eq!(400, dup.status);
+    let conflict = support::request(
+        s.addr,
+        &format!("POST /lp HTTP/1.1\r\nHost: localhost\r\nX-Anycable-Poll-ID: {id}\r\nX-Cabby-Poll-ID: other"),
+        b"",
+    );
+    assert_eq!(400, conflict.status);
+
+    // Per-POST command cap disconnects with invalid_frame; blank lines do not count toward the cap.
+    let s2 = Served::standard();
+    let open2 = s2.open(SUBSCRIBE);
+    let id2 = token(&open2);
+    let blanks = "\n".repeat(10_000);
+    assert_eq!(lines(&s2.poll(id2, &format!("{blanks}{MESSAGE}")))[0]["message"], "hello");
+    let too_many = vec![r#"{"command":"pong"}"#; MAX_COMMANDS_PER_POST + 1].join("\n");
+    assert_eq!(lines(&s2.poll(id2, &too_many))[0]["reason"], "invalid_frame");
+    assert_eq!(401, s2.poll(id2, "").status());
+
+    // Cancelled opening request leaves no orphan session.
+    let gone = CancellationToken::new();
+    gone.cancel();
+    let req = HttpRequest {
+        method: "POST".into(),
+        target: "/lp".into(),
+        host: "localhost".into(),
+        tls: false,
+        headers: Vec::new(),
+        remote_addr: String::new(),
+    };
+    let info = RequestInfo::for_session(&req, None, false).unwrap();
+    let endpoint = Endpoint::new(s2.node.clone(), s2.server.shutdown_token(), &crate::config::Config::new());
+    let res = endpoint.open(info, gone);
+    assert!(res.is_err());
+    assert!(endpoint.registry.clients().is_empty());
 }

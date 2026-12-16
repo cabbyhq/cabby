@@ -79,7 +79,7 @@ and [building from source](docs/development.md#build-from-source).
 
 ## What it does
 
-- **Protocols:** Action Cable, Pusher, Server-Sent Events, Durable Streams
+- **Protocols:** Action Cable (WebSocket & HTTP long polling), Pusher, Server-Sent Events, Durable Streams
 - **Your app:** RPC over HTTP or gRPC; broadcasts over HTTP, Redis, NATS or PostgreSQL
 - **Rails and browsers:** the `cabby-rails` gem and the `@cabby/web` client; AnyCable's and
   Pusher's libraries work too
