@@ -1497,6 +1497,52 @@ fn deviation_d246_channel_queries() {
     assert_eq!(400, query(&api, "/apps/app/channels/public", &[("info", "user_count")]).status());
     assert_eq!(400, query(&api, "/apps/app/channels/public/users", &[]).status());
     assert_json(query(&api, "/apps/app/channels/presence-room/users", &[("info", "unknown")]), json!({"users":[]}));
+
+    // Cap repeated info attributes.
+    let too_many = vec!["subscription_count"; MAX_INFO_ATTRIBUTES + 1].join(",");
+    assert_eq!(400, query(&api, room, &[("info", &too_many)]).status());
+    assert_eq!(400, publish(&api, "events", json!({"channel":"chat","info":too_many})).status());
+}
+
+#[test]
+fn deviation_d246_query_parameters_are_exact_and_unique() {
+    let (conf, api, _) = rest_api(|_| {});
+    let list = "/apps/app/channels";
+    let room = "/apps/app/channels/presence-room";
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let sign_raw = |method: &str, path: &str, raw_query: &str| {
+        let pairs = query_pairs(raw_query).unwrap();
+        let method_http: http::Method = method.parse().unwrap();
+        let sig = Verifier::new(&conf.app_key, &conf.secret).sign_bytes(&string_to_sign(
+            &method_http,
+            path.as_bytes(),
+            &pairs,
+        ));
+        format!("{path}?{raw_query}&auth_signature={sig}")
+    };
+
+    // Case mutation of recognized parameters must not strip filters or info while keeping the signature valid.
+    for raw in [
+        format!("Filter_by_prefix=presence-&auth_key=key&auth_timestamp={ts}&auth_version=1.0"),
+        format!("Info=subscription_count&auth_key=key&auth_timestamp={ts}&auth_version=1.0"),
+        format!("Auth_Key=key&auth_timestamp={ts}&auth_version=1.0"),
+        format!("auth_key=key&Auth_Timestamp={ts}&auth_version=1.0"),
+        format!("auth_key=key&auth_timestamp={ts}&Auth_Version=1.0"),
+        // Duplicate recognized parameters (same case or mixed case) are refused.
+        format!("auth_key=key&auth_timestamp={ts}&auth_version=1.0&filter_by_prefix=a&filter_by_prefix=b"),
+        format!("auth_key=key&auth_timestamp={ts}&auth_version=1.0&Filter_by_prefix=a&filter_by_prefix=b"),
+        format!("auth_key=key&auth_timestamp={ts}&auth_version=1.0&info=subscription_count&info=user_count"),
+        format!("auth_key=key&auth_timestamp={ts}&auth_version=1.0&Info=subscription_count&info=user_count"),
+    ] {
+        assert_eq!(401, call(&api, "GET", &sign_raw("GET", list, &raw), b"").0, "{raw}");
+    }
+    let mixed_info = format!("Info=user_count&auth_key=key&auth_timestamp={ts}&auth_version=1.0");
+    assert_eq!(401, call(&api, "GET", &sign_raw("GET", room, &mixed_info), b"").0);
+    let body = br#"{"name":"e","channel":"chat","data":"{}"}"#;
+    use md5::Digest as _;
+    let md5 = hex(&md5::Md5::digest(body));
+    let mixed_md5 = format!("Body_md5={md5}&auth_key=key&auth_timestamp={ts}&auth_version=1.0");
+    assert_eq!(401, call(&api, "POST", &sign_raw("POST", "/apps/app/events", &mixed_md5), body).0);
 }
 
 #[test]
@@ -1663,11 +1709,30 @@ fn deviation_d246_presence_read_errors() {
     let api = RestApi::new(recorded.clone(), Arc::new(broker), conf);
     assert_eq!(500, query(&api, "/apps/app/channels/presence-room", &[("info", "user_count")]).status());
     assert_eq!(400, query(&api, "/apps/app/channels/presence-room/users", &[]).status());
-    assert_eq!(500, publish(&api, "events", json!({"channel":"presence-room","info":"user_count"})).status());
-    assert_eq!(1, recorded.0.lock().unwrap().len());
+    // After broadcasting, a failed presence read omits `user_count` instead of
+    // returning 500 so retrying publishers do not deliver the event twice.
+    assert_json(
+        publish(&api, "events", json!({"channel":"presence-room","info":"user_count,subscription_count"})),
+        json!({"channels":{"presence-room":{"subscription_count":0}}}),
+    );
+    assert_json(
+        publish(
+            &api,
+            "batch_events",
+            json!({"batch":[{"channel":"presence-room","info":"user_count,subscription_count"}]}),
+        ),
+        json!({"batch":[{"subscription_count":0}]}),
+    );
+    assert_eq!(2, recorded.0.lock().unwrap().len());
     let api = api.with_channel_query(Arc::new(TestChannels));
     let params = [("filter_by_prefix", "presence-"), ("info", "user_count")];
     assert_eq!(500, query(&api, "/apps/app/channels", &params).status());
+
+    // A cancelled token stops `get_channels` before calling the broker.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let err = api.get_channels(b"presence-", b"user_count", Some(&cancelled)).err().expect("cancelled");
+    assert_eq!(499, err.status);
 }
 
 #[test]

@@ -32,7 +32,11 @@ The first two queries accept `info=subscription_count`, `info=user_count` or bot
 a comma. `occupied` and `subscription_count` reflect Pusher subscriptions on **this node**.
 Other subscriptions to the same stream are excluded. `user_count` counts distinct users in the
 configured broker's presence data. For example, two sockets for one user can give
-`{"occupied":true,"subscription_count":2,"user_count":1}`.
+`{"occupied":true,"subscription_count":2,"user_count":1}`. Because presence expires on
+`--presence_ttl` and is shared across nodes in a cluster, a channel can report
+`{"occupied":false,"user_count":1}` when no socket is subscribed on this node, and multi-node
+counts depend on which node handled the request. An unfiltered `GET /apps/<app_id>/channels`
+scans all local subscriptions on this node.
 
 To query `user_count`, the channel name or the list's `filter_by_prefix` must start with
 `presence-`. Otherwise the response is `400`. Reading presence without a broker that supports
@@ -51,7 +55,8 @@ Both endpoints return `{}` when all `info` fields are absent or empty. The same 
 are available as for channel queries. Only `presence-` targets include a requested `user_count`.
 Cabby checks the entire request before broadcasting. Unknown attributes, empty segments in a
 comma-separated list and exceeded event or channel limits return `400`. A request that needs
-unsupported presence returns `501`. A failed presence read can return `500` after publication.
+unsupported presence returns `501`. If a presence read fails after events have already been
+broadcast, Cabby logs the error and omits `user_count` rather than returning `500`.
 
 Other paths, including `POST /apps/<app_id>/users/<user_id>/terminate_connections`, return `404`.
 

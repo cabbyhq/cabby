@@ -458,22 +458,22 @@ impl<S: ?Sized + HubSession> Gate<S> {
     }
 
     /// Counts sessions once per matching stream, omitting zero counts.
-    /// Both predicates run under the gate's read lock and must not re-enter it.
-    pub fn matching_stream_counts<P, M>(&self, mut stream_matches: P, mut identifier_matches: M) -> Vec<(String, usize)>
+    /// `matcher_for` runs once per matching stream under the gate's read lock;
+    /// neither callback may re-enter the gate.
+    pub fn matching_stream_counts<P, F, M>(&self, mut stream_matches: P, mut matcher_for: F) -> Vec<(String, usize)>
     where
         P: FnMut(&str) -> bool,
-        M: FnMut(&str, &str) -> bool,
+        F: FnMut(&str) -> M,
+        M: Fn(&str) -> bool,
     {
         let mut counts = Vec::new();
         for (stream, subs) in read(&self.shared.streams).iter() {
             if !stream_matches(stream) {
                 continue;
             }
-            let count = subs
-                .sessions
-                .values()
-                .filter(|sub| sub.identifiers.iter().any(|id| identifier_matches(stream, id)))
-                .count();
+            let identifier_matches = matcher_for(stream);
+            let count =
+                subs.sessions.values().filter(|sub| sub.identifiers.iter().any(|id| identifier_matches(id))).count();
             if count > 0 {
                 counts.push((stream.to_owned(), count));
             }
@@ -899,15 +899,16 @@ impl<S: ?Sized + HubSession> Hub<S> {
     }
 
     /// Counts matching sessions once per stream, omitting zero counts. Reads one gate
-    /// at a time. Predicates run under its read lock and must not re-enter the hub.
-    pub fn matching_stream_counts<P, M>(&self, mut stream_matches: P, mut identifier_matches: M) -> Vec<(String, usize)>
+    /// at a time. Callbacks run under its read lock and must not re-enter the hub.
+    pub fn matching_stream_counts<P, F, M>(&self, mut stream_matches: P, mut matcher_for: F) -> Vec<(String, usize)>
     where
         P: FnMut(&str) -> bool,
-        M: FnMut(&str, &str) -> bool,
+        F: FnMut(&str) -> M,
+        M: Fn(&str) -> bool,
     {
         let mut counts = Vec::new();
         for gate in &self.inner.gates {
-            counts.extend(gate.matching_stream_counts(&mut stream_matches, &mut identifier_matches));
+            counts.extend(gate.matching_stream_counts(&mut stream_matches, &mut matcher_for));
         }
         counts
     }
@@ -1292,9 +1293,10 @@ mod tests {
         }
         let mut counts = hub.matching_stream_counts(
             |s| s != "d",
-            |s, id| {
+            |s| {
                 assert_ne!("d", s);
-                id.starts_with(s)
+                let prefix = s.to_owned();
+                move |id: &str| id.starts_with(&prefix)
             },
         );
         counts.sort();

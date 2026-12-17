@@ -8,6 +8,21 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- Pusher REST API channel queries (D-246): `GET /apps/<app_id>/channels` (with optional
+  `filter_by_prefix` and `info`) and `GET /apps/<app_id>/channels/<channel>` (with `occupied` and
+  optional `info` for `subscription_count` and `user_count`), plus `info` attribute responses on
+  `POST /apps/<app_id>/events` and `POST /apps/<app_id>/batch_events`.
+
+### Changed
+
+- Pusher REST API requests reject duplicate or non-lowercase recognized query parameters
+  (`auth_key`, `auth_timestamp`, `auth_version`, `body_md5`, `filter_by_prefix`, `info`) with `401`
+  (D-246).
+
 ## [0.9.0] - 2026-12-16
 
 Cabby 0.9.0 is the pre-1.0 freeze release. It adds opt-in adaptive RPC concurrency, MessagePack

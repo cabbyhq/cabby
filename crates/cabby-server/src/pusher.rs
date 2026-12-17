@@ -634,16 +634,36 @@ pub fn channel_to_identifier(channel: &str) -> String {
     gojson::to_string(&Identifier { channel: CHANNEL_NAME, stream: channel })
 }
 
-/// Matches the exact identifier emitted by `channel_to_identifier`. Only
-/// names escaped by the JSON formatter need a freshly encoded identifier.
-fn is_pusher_channel_identifier(stream: &str, id: &str) -> bool {
-    let Some(name) = id.strip_prefix(IDENTIFIER_PREFIX).and_then(|rest| rest.strip_suffix("\"}")) else {
-        return false;
-    };
-    if stream.chars().any(|c| matches!(c, '\0'..='\x1f' | '"' | '\\' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}')) {
-        return id == channel_to_identifier(stream);
+/// Per-stream matcher for the exact identifier emitted by `channel_to_identifier`.
+/// Built once per stream so subscribers on escaped names do not re-encode JSON.
+enum PusherIdentifierMatcher {
+    Unescaped(String),
+    Escaped(String),
+}
+
+impl PusherIdentifierMatcher {
+    fn new(stream: &str) -> Self {
+        if stream.chars().any(|c| matches!(c, '\0'..='\x1f' | '"' | '\\' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}')) {
+            Self::Escaped(channel_to_identifier(stream))
+        } else {
+            Self::Unescaped(stream.to_owned())
+        }
     }
-    name == stream
+
+    fn matches(&self, id: &str) -> bool {
+        match self {
+            Self::Unescaped(stream) => id
+                .strip_prefix(IDENTIFIER_PREFIX)
+                .and_then(|rest| rest.strip_suffix("\"}"))
+                .is_some_and(|n| n == stream),
+            Self::Escaped(expected) => id == expected,
+        }
+    }
+}
+
+#[cfg(test)]
+fn is_pusher_channel_identifier(stream: &str, id: &str) -> bool {
+    PusherIdentifierMatcher::new(stream).matches(id)
 }
 
 /// Pusher protocol encoder (upstream `pusher.Encoder`).
@@ -1438,13 +1458,22 @@ pub struct NodeChannelQuery(pub Arc<Node>);
 
 impl ChannelQuery for NodeChannelQuery {
     fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)> {
-        self.0.hub().matching_stream_counts(|stream| stream.starts_with(prefix), is_pusher_channel_identifier)
+        self.0.hub().matching_stream_counts(
+            |stream| stream.starts_with(prefix),
+            |stream| {
+                let matcher = PusherIdentifierMatcher::new(stream);
+                move |id: &str| matcher.matches(id)
+            },
+        )
     }
 
     fn channel_subscription_count(&self, channel: &str) -> usize {
         self.0.hub().stream_identifier_count(channel, &channel_to_identifier(channel))
     }
 }
+
+/// Upper bound on comma-separated attributes in a single `info` parameter.
+const MAX_INFO_ATTRIBUTES: usize = 16;
 
 #[derive(Clone, Copy, Default)]
 struct Info {
@@ -1456,7 +1485,12 @@ impl Info {
     fn parse(raw: &str) -> Result<Self, ApiResponse> {
         let mut info = Self::default();
         if !raw.is_empty() {
+            let mut count = 0usize;
             for part in raw.split(',') {
+                count += 1;
+                if count > MAX_INFO_ATTRIBUTES {
+                    return Err(ApiResponse::bad_request("Too many info attributes".into()));
+                }
                 match part.trim() {
                     "user_count" => info.user_count = true,
                     "subscription_count" => info.subscription_count = true,
@@ -1631,11 +1665,26 @@ impl RestApi {
             log(Level::Debug, "invalid query", &[]);
             return Err(401);
         };
-        let param =
-            |key: &str| pairs.iter().find(|(k, _)| k == key.as_bytes()).map(|(_, v)| v.clone()).unwrap_or_default();
-        let key = param("auth_key");
-        let auth_timestamp = param("auth_timestamp");
-        let auth_version = param("auth_version");
+        // Every recognized parameter must appear at most once and in exact
+        // lowercase so the signed string and handler cannot disagree.
+        let single_param = |key: &str| -> Result<Vec<u8>, u16> {
+            let mut matches = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key.as_bytes()));
+            match (matches.next(), matches.next()) {
+                (None, _) => Ok(Vec::new()),
+                (Some((k, v)), None) if k == key.as_bytes() => Ok(v.clone()),
+                _ => {
+                    log(
+                        Level::Debug,
+                        "invalid or duplicate query parameter",
+                        &[Attr::new("key", LogValue::String(key.to_owned()))],
+                    );
+                    Err(401)
+                }
+            }
+        };
+        let key = single_param("auth_key")?;
+        let auth_timestamp = single_param("auth_timestamp")?;
+        let auth_version = single_param("auth_version")?;
         // D-205: exactly one `auth_signature`, as the only key `string_to_sign`
         // leaves out whatever its case.
         let mut signatures = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case(b"auth_signature"));
@@ -1694,15 +1743,15 @@ impl RestApi {
         }
 
         // D-205: a body is read only when the signature covers its digest.
-        let body_md5 = param("body_md5");
+        let body_md5 = single_param("body_md5")?;
         if endpoint.has_body() && body_md5.is_empty() {
             log(Level::Debug, "body_md5 is missing", &[]);
             return Err(401);
         }
 
         let (filter_by_prefix, info) = match endpoint {
-            Endpoint::Channels => (param("filter_by_prefix"), param("info")),
-            Endpoint::Channel(_) => (Vec::new(), param("info")),
+            Endpoint::Channels => (single_param("filter_by_prefix")?, single_param("info")?),
+            Endpoint::Channel(_) => (Vec::new(), single_param("info")?),
             _ => (Vec::new(), Vec::new()),
         };
         Ok(Authorized { endpoint, body_md5, filter_by_prefix, info })
@@ -1731,49 +1780,62 @@ impl RestApi {
     }
 
     /// Body checks and the endpoint itself.
-    fn complete(&self, auth: Authorized, body: impl FnOnce(u64) -> BodyResult) -> ApiResponse {
+    fn complete(
+        &self,
+        auth: Authorized,
+        body: impl FnOnce(u64) -> BodyResult,
+        closed: Option<&tokio_util::sync::CancellationToken>,
+    ) -> ApiResponse {
         let Authorized { endpoint, body_md5, filter_by_prefix, info } = auth;
         match endpoint {
-            Endpoint::Channels => ApiResponse::json(self.get_channels(&filter_by_prefix, &info)),
+            Endpoint::Channels => ApiResponse::json(self.get_channels(&filter_by_prefix, &info, closed)),
             Endpoint::Channel(channel) => ApiResponse::json(self.get_channel(&channel, &info)),
             Endpoint::Users(channel) => self.handle_get_users(&channel),
             Endpoint::Events | Endpoint::BatchEvents => {
-                let body = match body(self.body_limit()) {
+                let body = match self.verify_post_body(&body_md5, body(self.body_limit())) {
                     Ok(body) => body,
-                    Err(status) => {
-                        if status == 413 {
-                            log(
-                                Level::Debug,
-                                "request body is too large",
-                                &[Attr::new("limit", LogValue::Int(self.conf.max_body_size))],
-                            );
-                        } else {
-                            log(Level::Error, "failed to read request body", &[]);
-                        }
-                        return ApiResponse::status(status);
-                    }
+                    Err(res) => return res,
                 };
-
-                use md5::Digest as _;
-                let actual_md5 = hex(&md5::Md5::digest(&body));
-                if actual_md5.as_bytes() != body_md5 {
-                    log(
-                        Level::Debug,
-                        "body_md5 mismatch",
-                        &[
-                            Attr::new("expected", LogValue::String(text(&body_md5))),
-                            Attr::new("actual", LogValue::String(actual_md5)),
-                        ],
-                    );
-                    return ApiResponse::status(401);
-                }
-
                 if matches!(endpoint, Endpoint::BatchEvents) {
                     return self.handle_batch_events(&body);
                 }
                 self.handle_events(&body)
             }
         }
+    }
+
+    fn verify_post_body(&self, body_md5: &[u8], read: BodyResult) -> Result<Vec<u8>, ApiResponse> {
+        let body = match read {
+            Ok(body) => body,
+            Err(status) => {
+                if status == 413 {
+                    log(
+                        Level::Debug,
+                        "request body is too large",
+                        &[Attr::new("limit", LogValue::Int(self.conf.max_body_size))],
+                    );
+                } else {
+                    log(Level::Error, "failed to read request body", &[]);
+                }
+                return Err(ApiResponse::status(status));
+            }
+        };
+
+        use md5::Digest as _;
+        let actual_md5 = hex(&md5::Md5::digest(&body));
+        if actual_md5.as_bytes() != body_md5 {
+            log(
+                Level::Debug,
+                "body_md5 mismatch",
+                &[
+                    Attr::new("expected", LogValue::String(text(body_md5))),
+                    Attr::new("actual", LogValue::String(actual_md5)),
+                ],
+            );
+            return Err(ApiResponse::status(401));
+        }
+
+        Ok(body)
     }
 
     fn subscription_count(&self, channel: &str) -> usize {
@@ -1795,38 +1857,57 @@ impl RestApi {
         Ok(info)
     }
 
-    fn attributes(&self, channel: &str, info: Info, count: Option<usize>) -> Result<ChannelAttributes, ApiResponse> {
+    fn attributes(
+        &self,
+        channel: &str,
+        info: Info,
+        count: Option<usize>,
+        fail_on_presence_error: bool,
+    ) -> Result<ChannelAttributes, ApiResponse> {
         let subscription_count =
             info.subscription_count.then(|| count.unwrap_or_else(|| self.subscription_count(channel)));
         let user_count = if info.user_count && channel.starts_with("presence-") {
             let options = PresenceInfoOptions { return_records: false };
-            let presence = self.broker.presence_info(channel, Some(&options)).map_err(|err| {
-                log(
-                    Level::Debug,
-                    "failed to get presence info",
-                    &[
-                        Attr::new("channel", LogValue::String(channel.to_owned())),
-                        Attr::new("error", LogValue::String(err.message)),
-                    ],
-                );
-                ApiResponse::status(500)
-            })?;
-            Some(presence.total)
+            match self.broker.presence_info(channel, Some(&options)) {
+                Ok(presence) => Some(presence.total),
+                Err(err) => {
+                    log(
+                        Level::Debug,
+                        "failed to get presence info",
+                        &[
+                            Attr::new("channel", LogValue::String(channel.to_owned())),
+                            Attr::new("error", LogValue::String(err.message)),
+                        ],
+                    );
+                    if fail_on_presence_error {
+                        return Err(ApiResponse::status(500));
+                    }
+                    None
+                }
+            }
         } else {
             None
         };
         Ok(ChannelAttributes { occupied: None, subscription_count, user_count })
     }
 
-    fn get_channels(&self, prefix: &[u8], raw: &[u8]) -> Result<Channels, ApiResponse> {
+    fn get_channels(
+        &self,
+        prefix: &[u8],
+        raw: &[u8],
+        closed: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Channels, ApiResponse> {
         let prefix =
             std::str::from_utf8(prefix).map_err(|_| ApiResponse::bad_request("Invalid filter_by_prefix".into()))?;
         let info = self.query_info(raw, prefix, "filter_by_prefix")?;
         let mut result = Channels::default();
         if let Some(query) = &self.query {
             for (channel, count) in query.occupied_channels(prefix) {
+                if info.user_count && closed.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                    return Err(ApiResponse::status(499));
+                }
                 if count > 0 {
-                    let attrs = self.attributes(&channel, info, Some(count))?;
+                    let attrs = self.attributes(&channel, info, Some(count), true)?;
                     result.channels.insert(channel, attrs);
                 }
             }
@@ -1838,7 +1919,7 @@ impl RestApi {
         let channel = std::str::from_utf8(channel).map_err(|_| ApiResponse::bad_request("Invalid channel".into()))?;
         let info = self.query_info(raw, channel, "channel")?;
         let count = self.subscription_count(channel);
-        let mut attrs = self.attributes(channel, info, Some(count))?;
+        let mut attrs = self.attributes(channel, info, Some(count), true)?;
         attrs.occupied = Some(count > 0);
         Ok(attrs)
     }
@@ -1854,41 +1935,47 @@ impl RestApi {
         Ok(info)
     }
 
-    fn publish_with_info(&self, event: &PusherEvent) -> Result<Channels, ApiResponse> {
-        let info = self.event_info(event)?;
+    fn publish_validated_event(&self, event: &PusherEvent, info: Info) -> Channels {
         self.broadcast_event(event);
         let mut result = Channels::default();
         for channel in event.targets() {
             if !result.channels.contains_key(channel) {
-                result.channels.insert(channel.clone(), self.attributes(channel, info, None)?);
+                let attrs = self.attributes(channel, info, None, false).unwrap_or_default();
+                result.channels.insert(channel.clone(), attrs);
             }
         }
-        Ok(result)
+        result
     }
 
-    fn handle_events(&self, body: &[u8]) -> ApiResponse {
+    fn decode_event(&self, body: &[u8]) -> Result<PusherEvent, ApiResponse> {
         let event = match PusherEvent::decode(body) {
             Ok(event) => event,
             Err(_) => {
                 log(Level::Error, "failed to parse Pusher event", &[]);
-                return ApiResponse::status(422);
+                return Err(ApiResponse::status(422));
             }
         };
-        if let Err(res) = event.check_channels() {
-            return res;
-        }
+        event.check_channels()?;
+        Ok(event)
+    }
+
+    fn handle_events(&self, body: &[u8]) -> ApiResponse {
+        let event = match self.decode_event(body) {
+            Ok(event) => event,
+            Err(res) => return res,
+        };
         if event.info.is_empty() {
             self.broadcast_event(&event);
             return ApiResponse::broadcast();
         }
-        ApiResponse::json(self.publish_with_info(&event))
+        let info = match self.event_info(&event) {
+            Ok(info) => info,
+            Err(res) => return res,
+        };
+        ApiResponse::json(Ok(self.publish_validated_event(&event, info)))
     }
 
-    /// Pusher's `POST /apps/<id>/batch_events`: `{"batch": [event, ...]}`, at most
-    /// [`MAX_BATCH_EVENTS`] events, each with its own `channel`, `name`, `data` and
-    /// optional `socket_id`. Upstream has no batch endpoint: it decodes the batch as a
-    /// single event without channels, broadcasts nothing and answers 200 (D-057).
-    fn handle_batch_events(&self, body: &[u8]) -> ApiResponse {
+    fn decode_batch_events(&self, body: &[u8]) -> Result<Vec<PusherEvent>, ApiResponse> {
         let events = match serde_json::from_slice::<Value>(body).ok().and_then(|v| match v {
             Value::Object(mut obj) => match obj.remove("batch") {
                 Some(Value::Array(items)) => Some(items),
@@ -1899,12 +1986,12 @@ impl RestApi {
             Some(items) => items,
             None => {
                 log(Level::Error, "failed to parse Pusher batch", &[]);
-                return ApiResponse::status(422);
+                return Err(ApiResponse::status(422));
             }
         };
         if events.len() > MAX_BATCH_EVENTS {
             log(Level::Debug, "Pusher batch too large", &[Attr::new("size", LogValue::Int(events.len() as i64))]);
-            return ApiResponse::bad_request(format!("Batch too large ({} > {MAX_BATCH_EVENTS})", events.len()));
+            return Err(ApiResponse::bad_request(format!("Batch too large ({} > {MAX_BATCH_EVENTS})", events.len())));
         }
         let mut decoded = Vec::with_capacity(events.len());
         for item in &events {
@@ -1912,23 +1999,15 @@ impl RestApi {
                 Ok(event) => decoded.push(event),
                 Err(_) => {
                     log(Level::Error, "failed to parse Pusher event", &[]);
-                    return ApiResponse::status(422);
+                    return Err(ApiResponse::status(422));
                 }
             }
         }
-        if let Err(res) = decoded.iter().try_for_each(PusherEvent::check_channels) {
-            return res;
-        }
-        if decoded.iter().any(|event| !event.info.is_empty()) {
-            return ApiResponse::json(self.publish_batch_with_info(&decoded));
-        }
-        for event in &decoded {
-            self.broadcast_event(event);
-        }
-        ApiResponse::broadcast()
+        decoded.iter().try_for_each(PusherEvent::check_channels)?;
+        Ok(decoded)
     }
 
-    fn publish_batch_with_info(&self, events: &[PusherEvent]) -> Result<Batch, ApiResponse> {
+    fn validate_batch_infos(&self, events: &[PusherEvent]) -> Result<Vec<Info>, ApiResponse> {
         let mut infos = Vec::with_capacity(events.len());
         for event in events {
             if !event.info.is_empty() && event.targets().len() > 1 {
@@ -1936,17 +2015,43 @@ impl RestApi {
             }
             infos.push(self.event_info(event)?);
         }
+        Ok(infos)
+    }
+
+    fn publish_validated_batch(&self, events: &[PusherEvent], infos: &[Info]) -> Batch {
         for event in events {
             self.broadcast_event(event);
         }
         let mut batch = Vec::with_capacity(events.len());
-        for (event, info) in events.iter().zip(infos) {
+        for (event, &info) in events.iter().zip(infos) {
             batch.push(match event.targets().first() {
-                Some(channel) => self.attributes(channel, info, None)?,
+                Some(channel) => self.attributes(channel, info, None, false).unwrap_or_default(),
                 None => ChannelAttributes::default(),
             });
         }
-        Ok(Batch { batch })
+        Batch { batch }
+    }
+
+    /// Pusher's `POST /apps/<id>/batch_events`: `{"batch": [event, ...]}`, at most
+    /// [`MAX_BATCH_EVENTS`] events, each with its own `channel`, `name`, `data` and
+    /// optional `socket_id`. Upstream has no batch endpoint: it decodes the batch as a
+    /// single event without channels, broadcasts nothing and answers 200 (D-057).
+    fn handle_batch_events(&self, body: &[u8]) -> ApiResponse {
+        let decoded = match self.decode_batch_events(body) {
+            Ok(decoded) => decoded,
+            Err(res) => return res,
+        };
+        if decoded.iter().any(|event| !event.info.is_empty()) {
+            let infos = match self.validate_batch_infos(&decoded) {
+                Ok(infos) => infos,
+                Err(res) => return res,
+            };
+            return ApiResponse::json(Ok(self.publish_validated_batch(&decoded, &infos)));
+        }
+        for event in &decoded {
+            self.broadcast_event(event);
+        }
+        ApiResponse::broadcast()
     }
 
     /// Broadcasts one decoded event to its channels (upstream `handleEvents` body).
@@ -2044,14 +2149,18 @@ impl RestApi {
         let mut headers = http::HeaderMap::new();
         let res = match self.authorize(&parts.method, &parts.uri, &parts.headers, &mut headers) {
             Err(status) => ApiResponse::status(status),
-            Ok(auth) => self.complete(auth, |limit| {
-                let mut buf = Vec::new();
-                match (&mut body).take(limit.saturating_add(1)).read_to_end(&mut buf) {
-                    Ok(_) if buf.len() as u64 > limit => Err(413),
-                    Ok(_) => Ok(buf),
-                    Err(_) => Err(422),
-                }
-            }),
+            Ok(auth) => self.complete(
+                auth,
+                |limit| {
+                    let mut buf = Vec::new();
+                    match (&mut body).take(limit.saturating_add(1)).read_to_end(&mut buf) {
+                        Ok(_) if buf.len() as u64 > limit => Err(413),
+                        Ok(_) => Ok(buf),
+                        Err(_) => Err(422),
+                    }
+                },
+                None,
+            ),
         };
         build_response(res, headers, |b| b)
     }
@@ -2063,36 +2172,90 @@ impl RestApi {
         Arc::new(self.clone()).serve_http(req).await
     }
 
+    async fn run_blocking(self: Arc<Self>, f: impl FnOnce(Arc<Self>) -> ApiResponse + Send + 'static) -> ApiResponse {
+        tokio::task::spawn_blocking(move || f(self)).await.unwrap_or_else(|err| {
+            let level = if err.is_cancelled() { Level::Debug } else { Level::Error };
+            log(level, "Pusher request failed", &[Attr::new("error", LogValue::String(err.to_string()))]);
+            ApiResponse::status(500)
+        })
+    }
+
+    async fn complete_post(self: Arc<Self>, auth: Authorized, read: BodyResult) -> ApiResponse {
+        let body = match self.verify_post_body(&auth.body_md5, read) {
+            Ok(body) => body,
+            Err(res) => return res,
+        };
+        match auth.endpoint {
+            Endpoint::Events => {
+                let event = match self.decode_event(&body) {
+                    Ok(event) => event,
+                    Err(res) => return res,
+                };
+                if event.info.is_empty() {
+                    self.broadcast_event(&event);
+                    return ApiResponse::broadcast();
+                }
+                let info = match self.event_info(&event) {
+                    Ok(info) => info,
+                    Err(res) => return res,
+                };
+                if info.user_count && event.targets().iter().any(|ch| ch.starts_with("presence-")) {
+                    return self
+                        .run_blocking(move |api| ApiResponse::json(Ok(api.publish_validated_event(&event, info))))
+                        .await;
+                }
+                ApiResponse::json(Ok(self.publish_validated_event(&event, info)))
+            }
+            Endpoint::BatchEvents => {
+                let decoded = match self.decode_batch_events(&body) {
+                    Ok(decoded) => decoded,
+                    Err(res) => return res,
+                };
+                if !decoded.iter().any(|event| !event.info.is_empty()) {
+                    for event in &decoded {
+                        self.broadcast_event(event);
+                    }
+                    return ApiResponse::broadcast();
+                }
+                let infos = match self.validate_batch_infos(&decoded) {
+                    Ok(infos) => infos,
+                    Err(res) => return res,
+                };
+                let needs_presence = decoded.iter().zip(&infos).any(|(event, info)| {
+                    info.user_count && event.targets().first().is_some_and(|ch| ch.starts_with("presence-"))
+                });
+                if needs_presence {
+                    return self
+                        .run_blocking(move |api| ApiResponse::json(Ok(api.publish_validated_batch(&decoded, &infos))))
+                        .await;
+                }
+                ApiResponse::json(Ok(self.publish_validated_batch(&decoded, &infos)))
+            }
+            _ => unreachable!("complete_post only handles POST endpoints"),
+        }
+    }
+
     async fn serve_http(self: Arc<Self>, req: server::Request) -> server::Response {
+        let closed = server::client_closed(&req);
         let (parts, body) = req.into_parts();
         let mut headers = http::HeaderMap::new();
         let res = match self.authorize(&parts.method, &parts.uri, &parts.headers, &mut headers) {
             Err(status) => ApiResponse::status(status),
-            Ok(auth) => {
-                let read = if auth.endpoint.has_body() {
-                    Some(match server::read_body_within(body, Some(self.body_limit()), self.body_timeout).await {
-                        Ok(bytes) => Ok(bytes.to_vec()),
-                        Err(server::BodyError::TooLarge(_)) => Err(413),
-                        Err(server::BodyError::Read(_)) => {
-                            // Go closes a connection whose request body failed.
-                            headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
-                            Err(422)
-                        }
-                    })
-                } else {
-                    None
+            Ok(auth) if auth.endpoint.has_body() => {
+                let read = match server::read_body_within(body, Some(self.body_limit()), self.body_timeout).await {
+                    Ok(bytes) => Ok(bytes.to_vec()),
+                    Err(server::BodyError::TooLarge(_)) => Err(413),
+                    Err(server::BodyError::Read(_)) => {
+                        // Go closes a connection whose request body failed.
+                        headers.insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
+                        Err(422)
+                    }
                 };
-                // Presence reads and broadcasts may wait for the configured broker.
-                tokio::task::spawn_blocking(move || self.complete(auth, |_| read.unwrap_or_else(|| Ok(Vec::new()))))
-                    .await
-                    .unwrap_or_else(|err| {
-                        log(
-                            Level::Error,
-                            "Pusher request failed",
-                            &[Attr::new("error", LogValue::String(err.to_string()))],
-                        );
-                        ApiResponse::status(500)
-                    })
+                self.complete_post(auth, read).await
+            }
+            Ok(auth) => {
+                // Channel and presence queries may scan local state or wait for the broker.
+                self.run_blocking(move |api| api.complete(auth, |_| Ok(Vec::new()), closed.as_ref())).await
             }
         };
         build_response(res, headers, server::full)
