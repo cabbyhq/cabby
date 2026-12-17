@@ -1,7 +1,8 @@
 # Pusher client tests
 
-[pusher-js](https://github.com/pusher/pusher-js) 8 and [Laravel Echo](https://github.com/laravel/echo)
-2, run from Node against a release build of `cabby`. CI runs them in the "Pusher clients" job.
+[pusher-js](https://github.com/pusher/pusher-js) 8, [Laravel Echo](https://github.com/laravel/echo)
+2 and the official [`pusher` server SDK (pusher-http-node)](https://github.com/pusher/pusher-http-node)
+run from Node against a release build of `cabby`. CI runs them in the "Pusher clients" job.
 
 The test files run one at a time; each starts its own `cabby` on a free port on 127.0.0.1 (`--norpc`, memory broker,
 Pusher app `e2e-app` / key `e2e-key` / secret `e2e-secret`) and an authorization endpoint that
@@ -17,6 +18,8 @@ as the Pusher server libraries (pusher-http-node) sign them. The tests use only 
 | `presence.test.js` | members, `member_added`, `member_removed` (unsubscribe, and disconnect after `--presence_ttl`); a duplicate subscribe with other `channel_data` is ignored and keeps the member data; a numeric `user_id` is the member with that id as text |
 | `client-events.test.js` | `client-*` events reach the other subscribers of private and presence channels, and are not delivered on public channels or from a socket not subscribed |
 | `rest.test.js` | REST requests signed as the Pusher server libraries sign them, every query parameter included, are accepted; an unsigned parameter, another `auth_key` or `auth_version` is 401, a path that is not an endpoint 404, an event with more than 100 channels 400 |
+| `query-api.test.js` | SDK authorization for pusher-js and Echo, occupied channels, prefix filters, presence users, counts, invalid queries and delivery with `trigger` and `triggerBatch` attributes |
+| `webhooks.test.js` | SDK verification of signed batches, occupancy, membership and expiry, opt-in client events, size limits, retries, redirects and loopback delivery |
 | `reconnect.test.js` | after a restart of `cabby`, the client reconnects, resubscribes and receives events |
 | `echo.test.js` | `Echo.channel`, `Echo.private` and `Echo.join` with `listen`, `whisper`, `listenForWhisper`, `here`, `joining` and `leaving`; `error` on a 403* |
 

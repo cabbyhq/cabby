@@ -152,7 +152,8 @@ uses, with [`cabby doctor`](docs/doctor.md). Pusher clients:
 dashboard in about 15 minutes, or on Rails 8 with Kamal or Laravel:
 [`docs/zero-redis.md`](docs/zero-redis.md). Patterns for pages that use history:
 [`docs/recipes.md`](docs/recipes.md). Moving an existing deployment:
-[Migrating from AnyCable](https://docs.cabbyhq.com/migrating-from-anycable). Building and testing:
+[Migrating from AnyCable](https://docs.cabbyhq.com/migrating-from-anycable) or
+[Migrating from Pusher or Soketi](docs/migrating-from-pusher.md). Building and testing:
 [`docs/development.md`](docs/development.md). Third-party licenses:
 [`docs/third-party.md`](docs/third-party.md).
 

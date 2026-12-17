@@ -1,5 +1,7 @@
 # Pusher clients
 
+For setup and SDK examples, see [Migrating from Pusher or Soketi](migrating-from-pusher.md).
+
 With `--pusher_app_id`, `--pusher_app_key` and a secret (`--pusher_secret`, or `--secret`), Cabby
 serves Pusher clients (pusher-js, Laravel Echo) at `/app/<app_key>` and the Pusher REST API at
 `/apps/<app_id>/...` (or on `--pusher_api_port`). Public channel names:

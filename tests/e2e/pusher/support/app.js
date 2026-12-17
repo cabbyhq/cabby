@@ -38,7 +38,7 @@ function respond(res, status, body) {
  * token of the request, as with Laravel Sanctum. Returns the endpoint's URL
  * and a function that stops the server.
  */
-export async function startAuthEndpoint() {
+export async function startAuthEndpoint(sign = authorize) {
   const server = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
@@ -49,8 +49,10 @@ export async function startAuthEndpoint() {
 
     if (!socketId || !channel || !userId) return respond(res, 400, { message: 'bad request' });
     if (channel === FORBIDDEN_CHANNEL) return respond(res, 403, { message: 'forbidden' });
-    const secret = channel === MISSIGNED_CHANNEL ? 'another-secret' : APP_SECRET;
-    respond(res, 200, authorize(socketId, channel, userId, { secret }));
+    const auth = channel === MISSIGNED_CHANNEL
+      ? authorize(socketId, channel, userId, { secret: 'another-secret' })
+      : sign(socketId, channel, userId);
+    respond(res, 200, auth);
   });
   server.listen(0, HOST);
   await once(server, 'listening');

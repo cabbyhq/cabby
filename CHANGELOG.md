@@ -12,6 +12,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- [Migrating from Pusher or Soketi](docs/migrating-from-pusher.md) covers Laravel, Node.js,
+  Ruby, Python and Go. The Pusher client tests now exercise channel queries, publishing and
+  signed webhooks with the official Node.js server SDK.
 - Optional [Pusher webhooks](docs/pusher.md#webhooks) for a single node (D-247). Set
   `--pusher_webhook_url` to receive signed batches of channel and presence changes.
   Client events require an explicit `client_event` selection.
