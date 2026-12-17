@@ -14,8 +14,10 @@ cabby --norpc --host=127.0.0.1 --port=8080 --broker=memory \
   --pusher_app_id=123 --pusher_app_key=demo-key --pusher_secret=demo-secret
 ```
 
-For production, set `CABBY_PUSHER_APP_ID`, `CABBY_PUSHER_APP_KEY` and `CABBY_PUSHER_SECRET`
-in Cabby's environment to your application's values. Give Cabby a writable database directory.
+For production, set `CABBY_PUSHER_APP_ID`, `CABBY_PUSHER_APP_KEY`, `CABBY_PUSHER_SECRET` and
+`CABBY_BROADCAST_KEY` in Cabby's environment (generate a random value for `CABBY_BROADCAST_KEY`
+so the separate HTTP broadcast endpoint requires authorization). Give Cabby a writable database
+directory.
 
 ```sh
 cabby --norpc --host=127.0.0.1 --port=8080 --allowed_origins=https://app.example.com \
@@ -32,11 +34,14 @@ cabby --norpc --host=127.0.0.1 --port=8080 --allowed_origins=https://app.example
 - SQLite keeps durable stream history on one node. Pusher clients receive live events only.
   For several nodes replace both SQLite flags with `--broker=redis --redis_url=redis://redis.internal:6379/0`
   on each node for [shared presence and pub/sub](redis-broker.md).
-- Optionally add `--pusher_public_channel_prefix=public-` to restrict public subscriptions.
-  Use `public-orders` in place of `orders` on both sides if you set this prefix.
+- Public channels require no per-channel authorization and share stream names with Action Cable
+  and signed streams when both are enabled. Add `--pusher_public_channel_prefix=public-` to
+  isolate [Pusher public channels](configuration.md#pusher-public-channels), and use
+  `public-orders` in place of `orders` on both sides.
 - To receive [signed webhooks](pusher.md#webhooks), add
-  `--pusher_webhook_url=https://app.example.com/hooks/pusher`. For a local receiver on
-  loopback, also set `--pusher_webhook_allow_private_ips` during development.
+  `--pusher_webhook_url=https://app.example.com/hooks/pusher`. Private, loopback and link-local
+  IP addresses are blocked by default; leave `--pusher_webhook_allow_private_ips` off in
+  production and set it only for a local loopback receiver during development.
 
 ## Switch your stack in 5 minutes
 
@@ -53,7 +58,9 @@ handle duplicates and return a 2xx response on success.
 ### Laravel
 
 Use Laravel Echo, `pusher-js` and [`pusher/pusher-php-server`](https://github.com/pusher/pusher-http-php).
-Set the following in `.env`.
+On Laravel 11+, run `php artisan install:broadcasting` if `config/broadcasting.php` does not
+exist yet (Laravel 10 uses `BROADCAST_DRIVER` instead of `BROADCAST_CONNECTION`). Set the
+following in `.env`.
 
 ```dotenv
 BROADCAST_CONNECTION=pusher
@@ -106,13 +113,18 @@ $pusher->getChannels();
 $pusher->getChannelInfo('orders', ['info' => 'subscription_count']);
 ```
 
-In the webhook controller, check the key and signature against the raw request.
+In the webhook controller, exempt the webhook path from CSRF middleware (for example via
+`validateCsrfTokens(except: ['hooks/pusher'])` in `bootstrap/app.php`) and check the key and
+signature against the raw request:
 
 ```php
 $config = config('broadcasting.connections.pusher');
+$key = (string) ($config['key'] ?? '');
+$secret = (string) ($config['secret'] ?? '');
 $body = $request->getContent();
-$expected = hash_hmac('sha256', $body, $config['secret']);
-abort_unless($request->header('X-Pusher-Key') === $config['key']
+$expected = hash_hmac('sha256', $body, $secret);
+abort_unless($key !== '' && $secret !== ''
+    && hash_equals($key, (string) $request->header('X-Pusher-Key'))
     && hash_equals($expected, (string) $request->header('X-Pusher-Signature')), 401);
 $events = json_decode($body, true, 512, JSON_THROW_ON_ERROR)['events'];
 // Process $events.
@@ -187,12 +199,27 @@ PUSHER.channel_info("orders", info: "subscription_count")
 ```
 
 ```ruby
-# Controller action
-hook = Pusher::WebHook.new(request, PUSHER)
-return head(:unauthorized) unless hook.valid?
-events = hook.events
-# Process events.
-head :no_content
+# Controller
+class PusherWebhooksController < ApplicationController
+  skip_forgery_protection only: :create
+
+  def create
+    body = request.raw_post
+    key = PUSHER.key.to_s
+    secret = PUSHER.secret.to_s
+    expected = OpenSSL::HMAC.hexdigest("SHA256", secret, body)
+    valid = key.present? && secret.present? &&
+      ActiveSupport::SecurityUtils.secure_compare(request.headers["X-Pusher-Key"].to_s, key) &&
+      ActiveSupport::SecurityUtils.secure_compare(request.headers["X-Pusher-Signature"].to_s, expected)
+    return head(:unauthorized) unless valid
+
+    events = JSON.parse(body).fetch("events", [])
+    # Process events.
+    head :no_content
+  rescue JSON::ParserError
+    head :bad_request
+  end
+end
 ```
 
 ### Python or Django
@@ -204,17 +231,25 @@ The Django view reads the original UTF-8 body.
 import os
 import pusher
 from django.http import HttpResponse
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 
 client = pusher.Pusher(
     app_id=os.environ["PUSHER_APP_ID"], key=os.environ["PUSHER_APP_KEY"],
     secret=os.environ["PUSHER_APP_SECRET"], host="127.0.0.1", port=8080, ssl=False,
 )
 
+@csrf_exempt
+@require_POST
 def webhook(request):
+    try:
+        body = request.body.decode("utf-8")
+    except UnicodeDecodeError:
+        return HttpResponse(status=400)
     batch = client.validate_webhook(
         request.headers.get("X-Pusher-Key", ""),
         request.headers.get("X-Pusher-Signature", ""),
-        request.body.decode("utf-8"),
+        body,
     )
     if batch is None:
         return HttpResponse(status=401)
@@ -260,6 +295,10 @@ func orders() (*pusher.Channel, error) {
 }
 
 func webhook(w http.ResponseWriter, r *http.Request) {
+    if client.Key == "" || client.Secret == "" {
+        w.WriteHeader(http.StatusInternalServerError)
+        return
+    }
     body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
     if err != nil {
         w.WriteHeader(http.StatusBadRequest)
@@ -292,6 +331,13 @@ copy the values into Cabby's environment or pass the corresponding flags.
 | `SOKETI_DEBUG=true` or `false` | `CABBY_LOG_LEVEL=debug` or `info` | `--log_level=debug` or `--log_level=info` |
 
 Keeping the previous port and hostname lets you reuse the existing SDK addresses.
+Two differences to note before switching:
+- Cabby always allows `client-*` events on authorized `private-` and `presence-` channels (there
+  is no toggle corresponding to `SOKETI_DEFAULT_APP_ENABLE_CLIENT_MESSAGES=false`).
+- `--pusher_webhook_events` accepts only `channel_occupied`, `channel_vacated`, `member_added`,
+  `member_removed` and `client_event`; other Soketi webhook event names such as
+  `subscription_count` are refused at startup.
+
 After the switch, reconnect clients and check one public and one authorized subscription.
 
 ## What is supported
