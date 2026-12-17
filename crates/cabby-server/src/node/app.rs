@@ -549,6 +549,7 @@ pub struct Node {
     metrics: Arc<dyn Instrumenter>,
     clock: Arc<dyn Clock>,
     hub: Hub,
+    webhooks: OnceLock<Arc<crate::pusher::webhooks::Hooks>>,
     broker: RwLock<Arc<dyn Broker>>,
     /// The pub/sub subscriber, asked which streams it cannot carry (D-178).
     /// Set only for the pub/sub that refuses streams (Redis, NATS).
@@ -625,6 +626,7 @@ impl Node {
             metrics: metrics.unwrap_or_else(|| Arc::new(NoopMetrics)),
             clock,
             hub,
+            webhooks: OnceLock::new(),
             broker: RwLock::new(Arc::new(UnsetBroker)),
             subscriber: OnceLock::new(),
             controller: RwLock::new(controller),
@@ -1022,6 +1024,10 @@ impl Node {
     /// The node's broker (upstream unexported field `broker`).
     pub fn broker(&self) -> Arc<dyn Broker> {
         read(&self.broker)
+    }
+
+    pub(crate) fn set_webhooks(&self, hooks: Arc<crate::pusher::webhooks::Hooks>) {
+        assert!(self.webhooks.set(hooks).is_ok(), "webhooks already installed");
     }
 
     /// The node's hub (upstream unexported field `hub`).
@@ -2129,7 +2135,14 @@ impl Node {
 
         match self.broker().handle_broadcast(&broadcast) {
             Err(e) => log_error!(s.logger(), "failed to whisper", "stream" => &broadcast.stream, "err" => e.message),
-            Ok(()) => log_debug!(s.logger(), "whispered", "stream" => &broadcast.stream),
+            Ok(()) => {
+                if let Some(hooks) = self.webhooks.get()
+                    && s.is_pusher()
+                {
+                    hooks.client_event(s, msg, &broadcast.stream);
+                }
+                log_debug!(s.logger(), "whispered", "stream" => &broadcast.stream);
+            }
         }
 
         Ok(())
@@ -2396,6 +2409,10 @@ impl Node {
         } else {
             JOINING_PUSHER_SOCKET.take().unwrap_or_default()
         };
+        if let Some(hooks) = self.webhooks.get() {
+            // handle_presence_reply marks the joining Pusher socket until the broker announces it.
+            hooks.announcement(stream, msg, !exclude_socket.is_empty());
+        }
         let _ = self.broker().handle_broadcast(&StreamMessage {
             stream: stream.to_owned(),
             data: cabby_core::gojson::to_string(msg),

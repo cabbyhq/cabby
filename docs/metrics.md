@@ -39,6 +39,16 @@ which move as clients come and go.
 | `ds_poll_requests_total` | counter | requests | Durable Streams long-poll reads that waited for messages; one answered at once from history is not counted (with `--ds`) |
 | `ds_sse_requests_total` | counter | requests | Durable Streams SSE requests (with `--ds`) |
 
+## Pusher webhooks
+
+These counters appear when [webhooks](pusher.md#webhooks) are enabled.
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `pusher_webhook_sent_total` | counter | batches | Deliveries acknowledged with HTTP 2xx |
+| `pusher_webhook_failed_total` | counter | batches | Deliveries refused or unsuccessful after retries |
+| `pusher_webhook_dropped_total` | counter | events | Events too large to send or dropped when the queue was full |
+
 ## Disconnects and rejections
 
 | Metric | Type | Unit | Meaning |

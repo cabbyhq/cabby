@@ -126,3 +126,56 @@ A socket that unsubscribes leaves at once: when it was the user's last socket on
 other subscribers get `member_removed`. A socket that disconnects stays a member until its
 presence expires: the disconnect is its last touch, so the others get `member_removed` about
 `--presence_ttl` seconds (default 15) after it.
+
+## Webhooks
+
+Set `--pusher_webhook_url=https://example.org/hooks/pusher` to receive events from a single
+Cabby node. An empty URL disables delivery. Each node observes its own subscriptions and sends
+its own requests. There is no cluster-wide count or deduplication.
+
+By default Cabby sends four events. Each event includes `name` and `channel`.
+
+- `channel_occupied` reports the first local Pusher subscription to a channel.
+- `channel_vacated` reports the last local Pusher unsubscribe or disconnect.
+- `member_added` includes `user_id` when a user's first socket joins a presence channel.
+- `member_removed` includes `user_id` when that user's last socket leaves or its presence
+  [expires](#leaving-a-presence-channel).
+
+To choose events, set `--pusher_webhook_events` to a comma-separated list. Include
+`client_event` explicitly to forward accepted client events. For example,
+`--pusher_webhook_events=member_added,member_removed,client_event` selects three events.
+A client event includes `event`, `socket_id` and `data`. Only presence channels include
+`user_id`. String data passes through unchanged. Other values become JSON text, with an
+empty string for null or missing data.
+
+### Verifying a request
+
+Cabby sends a JSON `POST` with `Content-Type: application/json`, `User-Agent: Cabby`,
+`X-Pusher-Key` and `X-Pusher-Signature`. Check the key against your application key.
+Before parsing JSON, compute HMAC-SHA256 over the exact request body bytes with the Pusher
+secret. Compare its lowercase hexadecimal encoding with the signature using a constant-time
+comparison. Reformatting JSON changes the signed bytes.
+
+A batch looks like this. The timestamp is in milliseconds since the Unix epoch.
+
+```json
+{"time_ms":1734400000000,"events":[{"name":"channel_occupied","channel":"orders"},{"name":"member_added","channel":"presence-room","user_id":"42"}]}
+```
+
+### Delivery and retries
+
+The worker waits up to 50 ms by default and sends up to 100 events or 256 KiB per request.
+A 2xx response acknowledges the batch. Network errors, timeouts, HTTP 429 and 5xx responses
+cause up to three retries by default, with randomized exponential delays capped at 30 seconds.
+Each retry uses the same signed body. Handle duplicates as for at-least-once delivery, since
+a response can be lost after processing. Cabby never follows redirects.
+
+The queue is in memory. New events are dropped when it fills, and events too large to fit
+a batch are skipped. Unsent events can be lost on shutdown or after retries run out.
+The [webhook counters](metrics.md#pusher-webhooks) track successful batches
+(`pusher_webhook_sent_total`), failed batches (`pusher_webhook_failed_total`) and dropped
+events (`pusher_webhook_dropped_total`).
+
+Private, loopback and link-local IP addresses are blocked by default. If any address for the
+destination is blocked, Cabby skips the request. Set `--pusher_webhook_allow_private_ips` for
+local development. See [Pusher webhook settings](configuration.md#pusher-webhooks) for all limits.

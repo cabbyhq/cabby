@@ -32,6 +32,8 @@ use crate::node::{Executor as NodeExecutor, Node, NodeError, Session, SessionOpt
 use crate::server::{self, HttpServer, ServerError};
 use crate::ws::{self, SharedHeadersExtractor, WebsocketHandler};
 
+pub(crate) mod webhooks;
+
 /// Default REST API body limit (upstream `defaultMaxBodySize`, 1 MB).
 pub const DEFAULT_MAX_BODY_SIZE: i64 = 1_048_576;
 
@@ -43,7 +45,7 @@ fn log(level: Level, msg: &str, attrs: &[Attr]) {
 }
 
 /// Pusher settings (upstream `pusher.Config`). TOML keys follow the upstream tags.
-#[derive(Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub app_id: String,
@@ -62,15 +64,49 @@ pub struct Config {
     /// subscribed to only when its name starts with this prefix; empty, the
     /// default, allows every name (D-168).
     pub public_channel_prefix: String,
+    pub webhook_url: String,
+    pub webhook_events: String,
+    pub webhook_timeout: i64,
+    pub webhook_batch_window: i64,
+    pub webhook_max_queue: i64,
+    pub webhook_max_retries: i64,
+    pub webhook_max_rate: i64,
+    pub webhook_allow_private_ips: bool,
+    pub webhook_max_client_event_size: i64,
 }
 
 cabby_core::redacted_debug!(
     Config,
     show [
-        app_id, app_key, api_port, add_cors_headers, cors_hosts, max_body_size, public_channel_prefix
+        app_id, app_key, api_port, add_cors_headers, cors_hosts, max_body_size, public_channel_prefix,
+        webhook_events, webhook_timeout, webhook_batch_window, webhook_max_queue, webhook_max_retries, webhook_max_rate, webhook_allow_private_ips, webhook_max_client_event_size
     ],
-    hide [secret]
+    hide [secret, webhook_url]
 );
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            app_key: String::new(),
+            secret: String::new(),
+            api_port: 0,
+            add_cors_headers: false,
+            cors_hosts: String::new(),
+            max_body_size: 0,
+            public_channel_prefix: String::new(),
+            webhook_url: String::new(),
+            webhook_events: String::new(),
+            webhook_timeout: 5,
+            webhook_batch_window: 50,
+            webhook_max_queue: 1000,
+            webhook_max_retries: 3,
+            webhook_max_rate: 100,
+            webhook_allow_private_ips: false,
+            webhook_max_client_event_size: 10240,
+        }
+    }
+}
 
 impl Config {
     /// Upstream `NewConfig()`.
@@ -134,6 +170,24 @@ impl Config {
             "# Public channels clients may subscribe to: names that start with this prefix (empty = any name) (Cabby only)\n",
         );
         optional(&mut out, "public_channel_prefix", &self.public_channel_prefix);
+        out.push_str("# HTTP or HTTPS webhook destination (empty disables delivery)\n");
+        optional(&mut out, "webhook_url", &self.webhook_url);
+        out.push_str("# Comma-separated webhook events (default occupancy and membership changes)\n");
+        optional(&mut out, "webhook_events", &self.webhook_events);
+        out.push_str("# Timeout per webhook attempt in seconds\n");
+        out.push_str(&format!("webhook_timeout = {}\n", self.webhook_timeout));
+        out.push_str("# Webhook batch window in milliseconds (0 sends immediately)\n");
+        out.push_str(&format!("webhook_batch_window = {}\n", self.webhook_batch_window));
+        out.push_str("# Maximum queued webhook events\n");
+        out.push_str(&format!("webhook_max_queue = {}\n", self.webhook_max_queue));
+        out.push_str("# Maximum retries per webhook batch\n");
+        out.push_str(&format!("webhook_max_retries = {}\n", self.webhook_max_retries));
+        out.push_str("# Webhook requests per second (0 is unlimited)\n");
+        out.push_str(&format!("webhook_max_rate = {}\n", self.webhook_max_rate));
+        out.push_str("# Allow webhook delivery to private, loopback and link-local addresses\n");
+        out.push_str(&format!("webhook_allow_private_ips = {}\n", self.webhook_allow_private_ips));
+        out.push_str("# Maximum client event data size in bytes for webhooks\n");
+        out.push_str(&format!("webhook_max_client_event_size = {}\n", self.webhook_max_client_event_size));
         out.push('\n');
         out
     }
@@ -155,6 +209,16 @@ cabby_core::toml_section!(Config, "pusher.Config" {
     "CORSHosts" => cors_hosts,
     "max_body_size" => max_body_size,
     "public_channel_prefix" => public_channel_prefix,
+    "webhook_url" => webhook_url,
+    "webhook_events" => webhook_events,
+    "webhook_timeout" => webhook_timeout,
+    "webhook_batch_window" => webhook_batch_window,
+    "webhook_max_queue" => webhook_max_queue,
+    "webhook_max_retries" => webhook_max_retries,
+    "webhook_max_rate" => webhook_max_rate,
+    "webhook_allow_private_ips" => webhook_allow_private_ips,
+    "webhook_max_client_event_size" => webhook_max_client_event_size,
+
 });
 
 // --- Socket IDs (pusher.go) ---

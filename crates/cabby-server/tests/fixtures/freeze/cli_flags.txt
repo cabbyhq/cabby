@@ -119,6 +119,15 @@
 --pusher_app_key Str("")
 --pusher_public_channel_prefix Str("")
 --pusher_secret Str("")
+--pusher_webhook_allow_private_ips Bool(false) no-form=none
+--pusher_webhook_batch_window Int(50)
+--pusher_webhook_events Str("")
+--pusher_webhook_max_client_event_size Int(10240)
+--pusher_webhook_max_queue Int(1000)
+--pusher_webhook_max_rate Int(100)
+--pusher_webhook_max_retries Int(3)
+--pusher_webhook_timeout Int(5)
+--pusher_webhook_url Str("")
 --read_buffer_size Int(1024) hidden
 --redis_broker_key_prefix Str("__cabby__")
 --redis_broker_timeout Int(5)

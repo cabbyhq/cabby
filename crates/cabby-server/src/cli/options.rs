@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -778,7 +778,7 @@ pub(super) fn definitions(c: &Config) -> Vec<Flag> {
     flags.extend(embedded_nats_flags(c));
     flags.extend(sse_flags(c));
     flags.extend(poll_flags(c));
-    flags.extend(pusher_flags());
+    flags.extend(pusher_flags(c));
     flags.extend(ds_flags(c));
     flags.extend(api_flags(c));
     flags.extend(misc_flags());
@@ -1653,7 +1653,8 @@ fn signed_streams_flags(c: &Config) -> Vec<Flag> {
     )
 }
 
-fn pusher_flags() -> Vec<Flag> {
+fn pusher_flags(c: &Config) -> Vec<Flag> {
+    let p = &c.pusher;
     with_defaults(
         PUSHER,
         vec![
@@ -1669,6 +1670,60 @@ fn pusher_flags() -> Vec<Flag> {
                 "",
                 "Let Pusher clients subscribe only to the public channels whose names start with this prefix (empty: any name) (Cabby only)",
                 |s, v| s.c.pusher.public_channel_prefix = v,
+            )),
+            cabby_only(str_flag(
+                "pusher_webhook_url",
+                &p.webhook_url,
+                "HTTP or HTTPS webhook destination (empty disables delivery)",
+                |s, v| s.c.pusher.webhook_url = v,
+            )),
+            cabby_only(str_flag(
+                "pusher_webhook_events",
+                &p.webhook_events,
+                "Comma-separated webhook events (default occupancy and membership changes)",
+                |s, v| s.c.pusher.webhook_events = v,
+            )),
+            cabby_only(int_flag(
+                "pusher_webhook_timeout",
+                p.webhook_timeout,
+                "Timeout per webhook attempt in seconds",
+                |s, v| s.c.pusher.webhook_timeout = v,
+            )),
+            cabby_only(int_flag(
+                "pusher_webhook_batch_window",
+                p.webhook_batch_window,
+                "Webhook batch window in milliseconds (0 sends immediately)",
+                |s, v| s.c.pusher.webhook_batch_window = v,
+            )),
+            cabby_only(int_flag(
+                "pusher_webhook_max_queue",
+                p.webhook_max_queue,
+                "Maximum queued webhook events",
+                |s, v| s.c.pusher.webhook_max_queue = v,
+            )),
+            cabby_only(int_flag(
+                "pusher_webhook_max_retries",
+                p.webhook_max_retries,
+                "Maximum retries per webhook batch",
+                |s, v| s.c.pusher.webhook_max_retries = v,
+            )),
+            cabby_only(int_flag(
+                "pusher_webhook_max_rate",
+                p.webhook_max_rate,
+                "Webhook requests per second (0 is unlimited)",
+                |s, v| s.c.pusher.webhook_max_rate = v,
+            )),
+            cabby_only(bool_flag(
+                "pusher_webhook_allow_private_ips",
+                p.webhook_allow_private_ips,
+                "Allow webhook delivery to private, loopback and link-local addresses",
+                |s, v| s.c.pusher.webhook_allow_private_ips = v,
+            )),
+            cabby_only(int_flag(
+                "pusher_webhook_max_client_event_size",
+                p.webhook_max_client_event_size,
+                "Maximum client event data size in bytes for webhooks",
+                |s, v| s.c.pusher.webhook_max_client_event_size = v,
             )),
         ],
     )
@@ -3068,6 +3123,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deviation_d247_webhook_flags_env_and_print_config() {
+        let settings = [
+            ("url", "https://example.org/hook?a=do-not-log&b=2"),
+            ("events", "channel_occupied,client_event"),
+            ("timeout", "3"),
+            ("batch_window", "0"),
+            ("max_queue", "2"),
+            ("max_retries", "0"),
+            ("max_rate", "0"),
+            ("allow_private_ips", "true"),
+            ("max_client_event_size", "15"),
+        ];
+        let flags = settings.map(|(name, value)| format!("--pusher_webhook_{name}={value}"));
+        let mut args = flags.iter().map(String::as_str).collect::<Vec<_>>();
+        let cli = run(&args, &[]).0.unwrap().0.pusher;
+        assert!(!format!("{cli:?}").contains("do-not-log"));
+        let env = settings.map(|(name, _)| format!("CABBY_PUSHER_WEBHOOK_{}", name.to_uppercase()));
+        let aliases = env.each_ref().map(|k| k.replace("CABBY_", "ANYCABLE_"));
+        let from_env = |keys: &[String]| {
+            let vars = keys.iter().zip(settings).map(|(k, (_, v))| (k.as_str(), v)).collect::<Vec<_>>();
+            run(&[], &vars).0.unwrap().0.pusher
+        };
+        assert_eq!(cli, from_env(&env));
+        assert_eq!(crate::pusher::Config::new(), from_env(&aliases));
+        args.push("--print-config");
+        let (_, printed) = run(&args, &[]);
+        let file = config_file("pusher-webhooks", &printed);
+        let back = run_file(&file, &[], &[]).unwrap().0;
+        std::fs::remove_file(file).unwrap();
+        assert!(back.unknown_config_keys.is_empty());
+        assert_eq!(cli, back.pusher);
+        assert_eq!(cli.webhook_url, settings[0].1);
+        assert_eq!(cli.webhook_events, settings[1].1);
+        assert_eq!(
+            (
+                cli.webhook_timeout,
+                cli.webhook_batch_window,
+                cli.webhook_max_queue,
+                cli.webhook_max_retries,
+                cli.webhook_max_rate,
+                cli.webhook_allow_private_ips,
+                cli.webhook_max_client_event_size
+            ),
+            (3, 0, 2, 0, 0, true, 15)
+        );
+    }
+
     /// `--pusher_public_channel_prefix` is Cabby-only
     /// (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, no `ANYCABLE_*` alias, `[pusher]`
     /// `public_channel_prefix` in a configuration file) and empty by default.
@@ -3192,12 +3295,22 @@ mod tests {
             "CABBY_POLL_SESSION_TTL",
             "CABBY_POLL_MAX_BODY_SIZE",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
+            "CABBY_PUSHER_WEBHOOK_URL",
+            "CABBY_PUSHER_WEBHOOK_EVENTS",
+            "CABBY_PUSHER_WEBHOOK_TIMEOUT",
+            "CABBY_PUSHER_WEBHOOK_BATCH_WINDOW",
+            "CABBY_PUSHER_WEBHOOK_MAX_QUEUE",
+            "CABBY_PUSHER_WEBHOOK_MAX_RETRIES",
+            "CABBY_PUSHER_WEBHOOK_MAX_RATE",
+            "CABBY_PUSHER_WEBHOOK_ALLOW_PRIVATE_IPS",
+            "CABBY_PUSHER_WEBHOOK_MAX_CLIENT_EVENT_SIZE",
             "CABBY_API_HOST",
         ])
         .collect();
         assert_eq!(cabby_only, expected);
         for v in &cabby_only {
             let named = ENV_FOOTER.contains(v.as_str())
+                || (v.starts_with("CABBY_PUSHER_WEBHOOK_") && ENV_FOOTER.contains("CABBY_PUSHER_WEBHOOK_*"))
                 || (v.starts_with("CABBY_POSTGRES_") && ENV_FOOTER.contains("CABBY_POSTGRES_*"));
             assert!(named, "{v} is not in the help footer: {ENV_FOOTER}");
         }

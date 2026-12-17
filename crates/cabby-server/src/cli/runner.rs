@@ -949,6 +949,14 @@ impl Runner {
                 shut_down_server(&runtime, &ctx, |time_left| srv.shutdown(time_left))
             })));
         }
+        if !c.pusher.webhook_url.is_empty() {
+            let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
+            let worker =
+                crate::pusher::webhooks::Worker::start(&c.pusher, node, &self.metrics, &runtime).map_err(CliError)?;
+            // Drain after the node has detached its sockets.
+            self.shutdownables
+                .push(Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |left| worker.shutdown(left)))));
+        }
         Ok(())
     }
 
@@ -1994,6 +2002,7 @@ pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(),
     c.poll.validate().map_err(CliError)?;
     check_poll_path_conflict(c)?;
     check_pusher_secret(c)?;
+    crate::pusher::webhooks::validate(&c.pusher).map_err(CliError)?;
     check_api_port_conflict(c)?;
     check_http_broadcast_port_conflict(c)?;
     drain::validate(c.app.shutdown_delay, c.app.shutdown_drain_window, c.app.shutdown_timeout)?;

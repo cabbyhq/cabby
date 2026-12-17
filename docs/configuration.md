@@ -141,7 +141,8 @@ in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_su
 [Per-connection limits](#per-connection-limits)), and for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
 [Pusher public channels](#pusher-public-channels)).
-The [HTTP long polling](#http-long-polling) settings also use only their `CABBY_*` names.
+The [HTTP long polling](#http-long-polling) and [Pusher webhook](#pusher-webhooks) settings
+also use only their `CABBY_*` names.
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -647,6 +648,24 @@ default, allows every public channel name. It is a Cabby-only setting with no `A
 and `--print-config` writes `# public_channel_prefix = ""` when it is empty.
 
 For subscriptions, client events and presence, see [`pusher.md`](pusher.md).
+
+## Pusher webhooks
+
+These settings use only `CABBY_*` environment variables. Startup and `cabby doctor` check
+them when Pusher is enabled and `webhook_url` is set. See [Webhooks](pusher.md#webhooks) for
+the event fields and signature verification.
+
+| Flag | Environment variable | Key in `[pusher]` | Default | Meaning |
+|---|---|---|---|---|
+| `--pusher_webhook_url` | `CABBY_PUSHER_WEBHOOK_URL` | `webhook_url` | `""` | HTTP or HTTPS URL with a host and no user information or fragment. Empty disables delivery. |
+| `--pusher_webhook_events` | `CABBY_PUSHER_WEBHOOK_EVENTS` | `webhook_events` | `""` | Comma-separated names. Empty selects `channel_occupied,channel_vacated,member_added,member_removed`. Include `client_event` explicitly to forward client data. |
+| `--pusher_webhook_timeout` | `CABBY_PUSHER_WEBHOOK_TIMEOUT` | `webhook_timeout` | `5` | Positive timeout in seconds per attempt, including name resolution and connection setup. |
+| `--pusher_webhook_batch_window` | `CABBY_PUSHER_WEBHOOK_BATCH_WINDOW` | `webhook_batch_window` | `50` | Milliseconds to collect events. Zero sends immediately. |
+| `--pusher_webhook_max_queue` | `CABBY_PUSHER_WEBHOOK_MAX_QUEUE` | `webhook_max_queue` | `1000` | Positive number of events the queue can hold. |
+| `--pusher_webhook_max_retries` | `CABBY_PUSHER_WEBHOOK_MAX_RETRIES` | `webhook_max_retries` | `3` | Retries after the first attempt. Zero disables retries. |
+| `--pusher_webhook_max_rate` | `CABBY_PUSHER_WEBHOOK_MAX_RATE` | `webhook_max_rate` | `100` | Requests per second including retries, with a burst of up to one second's allowance. Zero is unlimited. |
+| `--pusher_webhook_allow_private_ips` | `CABBY_PUSHER_WEBHOOK_ALLOW_PRIVATE_IPS` | `webhook_allow_private_ips` | `false` | Allow private, loopback and link-local destinations for local development. |
+| `--pusher_webhook_max_client_event_size` | `CABBY_PUSHER_WEBHOOK_MAX_CLIENT_EVENT_SIZE` | `webhook_max_client_event_size` | `10240` | Positive limit in bytes for forwarded client event data. Larger events are skipped. |
 
 ## Whispers
 

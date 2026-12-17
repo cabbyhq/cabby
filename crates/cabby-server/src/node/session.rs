@@ -1338,7 +1338,7 @@ impl Session {
     }
 
     /// Reads a channel state field (upstream `env.GetChannelStateField`).
-    pub(super) fn channel_state_field(&self, id: &str, field: &str) -> String {
+    pub(crate) fn channel_state_field(&self, id: &str, field: &str) -> String {
         lock(&self.env).get_channel_state_field(id, field)
     }
 

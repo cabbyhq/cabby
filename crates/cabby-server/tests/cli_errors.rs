@@ -261,3 +261,45 @@ fn server_and_doctor_refuse_invalid_poll_settings_only_when_enabled() {
         }
     }
 }
+
+#[test]
+fn deviation_d247_server_and_doctor_validate_enabled_webhooks() {
+    for flag in [
+        "--pusher_webhook_url=ftp://example.org",
+        "--pusher_webhook_url=http:///path",
+        "--pusher_webhook_url=http://user:do-not-log@example.org",
+        "--pusher_webhook_url=https://example.org/?do-not-log#fragment",
+        "--pusher_webhook_url=https://example.org:99999/",
+        "--pusher_webhook_events=member_added,",
+        "--pusher_webhook_events=unknown",
+        "--pusher_webhook_timeout=0",
+        "--pusher_webhook_batch_window=-1",
+        "--pusher_webhook_max_queue=0",
+        "--pusher_webhook_max_retries=-1",
+        "--pusher_webhook_max_rate=-1",
+        "--pusher_webhook_max_client_event_size=0",
+    ] {
+        for doctor in [false, true] {
+            for enabled in [true, false] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+                if doctor {
+                    cmd.arg("doctor");
+                }
+                cmd.env_clear().args(["--ignore-config-path", "--disconnect_rate=0", flag]);
+                let invalid_url = flag.starts_with("--pusher_webhook_url=");
+                if enabled || !invalid_url {
+                    cmd.args(["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s"]);
+                }
+                if enabled && !invalid_url {
+                    cmd.arg("--pusher_webhook_url=https://example.org/");
+                }
+                let out = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let expected = if enabled { flag.split_once('=').unwrap().0 } else { "disconnect rate" };
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(stdout.contains(expected), "{flag} {enabled} {out:?}");
+                assert!(!stdout.contains("do-not-log") && !String::from_utf8_lossy(&out.stderr).contains("do-not-log"));
+            }
+        }
+    }
+}

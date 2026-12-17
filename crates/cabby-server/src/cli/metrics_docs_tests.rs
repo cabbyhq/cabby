@@ -14,10 +14,11 @@ use crate::node::{self, DisconnectReason, Node, NodeOption};
 
 /// The source files whose non-test code registers metrics: the parts
 /// [`prometheus`] registers, one each.
-const REGISTERING_FILES: [&str; 8] = [
+const REGISTERING_FILES: [&str; 9] = [
     "cabby-server/src/broker/redis.rs",
     "cabby-server/src/cli/sqlite.rs",
     "cabby-server/src/ds.rs",
+    "cabby-server/src/metrics/mod.rs",
     "cabby-server/src/node/app.rs",
     "cabby-server/src/postgres/mod.rs",
     "cabby-server/src/redis/mod.rs",
@@ -79,6 +80,7 @@ pub(super) fn prometheus() -> String {
     crate::redis::DroppedMessages::register(m.clone());
     super::sqlite::MetricsObserver::new(m);
 
+    registry.register_pusher_webhooks();
     registry.prometheus()
 }
 

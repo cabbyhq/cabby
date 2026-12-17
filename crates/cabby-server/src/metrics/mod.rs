@@ -256,6 +256,12 @@ fn sorted<T>(map: &HashMap<String, Arc<T>>) -> Vec<&Arc<T>> {
 }
 
 impl Metrics {
+    pub(crate) fn register_pusher_webhooks(&self) {
+        self.register_counter("pusher_webhook_sent_total", "Pusher webhook batches delivered");
+        self.register_counter("pusher_webhook_failed_total", "Pusher webhook batches that failed delivery");
+        self.register_counter("pusher_webhook_dropped_total", "Pusher webhook events dropped before delivery");
+    }
+
     /// Upstream `NewMetrics(writers, rotateIntervalSeconds)`.
     pub fn new(writers: Vec<Arc<dyn IntervalWriter>>, rotate_interval_seconds: u64) -> Self {
         Self::in_namespace(writers, rotate_interval_seconds, PROMETHEUS_NAMESPACE)

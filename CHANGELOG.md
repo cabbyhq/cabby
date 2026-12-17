@@ -12,6 +12,9 @@ Differences from the AnyCable Go server are listed by ID in
 
 ### Added
 
+- Optional [Pusher webhooks](docs/pusher.md#webhooks) for a single node (D-247). Set
+  `--pusher_webhook_url` to receive signed batches of channel and presence changes.
+  Client events require an explicit `client_event` selection.
 - Pusher REST API channel queries (D-246): `GET /apps/<app_id>/channels` (with optional
   `filter_by_prefix` and `info`) and `GET /apps/<app_id>/channels/<channel>` (with `occupied` and
   optional `info` for `subscription_count` and `user_count`), plus `info` attribute responses on

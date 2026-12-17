@@ -215,3 +215,21 @@ fn shutdown_waits_for_a_remote_disconnect_revocation() {
     stopping.join().unwrap();
     assert_node_dropped(&weak, WAIT);
 }
+
+#[test]
+fn deviation_d247_webhook_worker_does_not_own_the_node() {
+    let node = Node::new(Config::new(), vec![]);
+    let config = crate::pusher::Config {
+        app_id: "app".into(),
+        app_key: "key".into(),
+        secret: "secret".into(),
+        webhook_url: "http://example.org".into(),
+        ..crate::pusher::Config::new()
+    };
+    let runtime = crate::server::runtime_handle();
+    let metrics = crate::metrics::Metrics::new(Vec::new(), 0);
+    let worker = crate::pusher::webhooks::Worker::start(&config, &node, &metrics, &runtime).unwrap();
+    node.start().unwrap();
+    stop(node);
+    runtime.block_on(worker.shutdown(WAIT)).unwrap();
+}

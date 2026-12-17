@@ -351,6 +351,16 @@ fn app_with_pubsub(streams: &cabby_core::streams::Config) -> App {
 }
 
 fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config>, public_channel_prefix: &str) -> App {
+    configured_app(ws_config, pubsub, public_channel_prefix, crate::node::Config::new(), 15)
+}
+
+fn configured_app(
+    ws_config: &ws::Config,
+    pubsub: Option<&cabby_core::streams::Config>,
+    public_channel_prefix: &str,
+    node_config: crate::node::Config,
+    presence_ttl: i64,
+) -> App {
     let mut conf = Config::new();
     conf.public_channel_prefix = public_channel_prefix.into();
     conf.app_id = "my-test-id".into();
@@ -358,13 +368,13 @@ fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config
     conf.secret = "7ad3773142a6692b25b8".into();
 
     let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
-    let node = Node::new(crate::node::Config::new(), vec![crate::node::NodeOption::Instrumenter(metrics.clone())]);
+    let node = Node::new(node_config, vec![crate::node::NodeOption::Instrumenter(metrics.clone())]);
     let loopback = Arc::new(Loopback::default());
     loopback.0.set(Arc::downgrade(&node)).ok();
     let broker: Arc<dyn Broker> = Arc::new(core_broker::Memory::new(
         Some(loopback),
-        Some(node.clone()),
-        &core_broker::Config::new(),
+        Some(node.weak_presenter()),
+        &core_broker::Config { presence_ttl, ..core_broker::Config::new() },
         Arc::new(core_broker::SystemClock),
     ));
     broker.start().unwrap();
@@ -380,7 +390,7 @@ fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config
     node.start().unwrap();
 
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
-    server.setup_handler(&conf.websocket_path(), websocket_handler(node.clone(), &conf, ws_config, None, 15));
+    server.setup_handler(&conf.websocket_path(), websocket_handler(node.clone(), &conf, ws_config, None, presence_ttl));
     let api = Arc::new(
         RestApi::new(Arc::new(NodeBroadcastHandler(node.clone())), broker, conf.clone())
             .with_channel_query(Arc::new(NodeChannelQuery(node.clone()))),
@@ -1836,3 +1846,5 @@ fn deviation_d246_live_channels() {
     assert_eq!(json!({"occupied":false,"subscription_count":0,"user_count":0}), get("/presence-room", &[info]));
     assert_eq!(json!({"channels":{}}), get("", &counts));
 }
+
+mod webhook_tests;

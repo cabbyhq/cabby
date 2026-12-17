@@ -226,6 +226,24 @@ secret = "pusher-secret"
 max_body_size = 1048576
 # Public channels clients may subscribe to: names that start with this prefix (empty = any name) (Cabby only)
 # public_channel_prefix = ""
+# HTTP or HTTPS webhook destination (empty disables delivery)
+# webhook_url = ""
+# Comma-separated webhook events (default occupancy and membership changes)
+# webhook_events = ""
+# Timeout per webhook attempt in seconds
+webhook_timeout = 5
+# Webhook batch window in milliseconds (0 sends immediately)
+webhook_batch_window = 50
+# Maximum queued webhook events
+webhook_max_queue = 1000
+# Maximum retries per webhook batch
+webhook_max_retries = 3
+# Webhook requests per second (0 is unlimited)
+webhook_max_rate = 100
+# Allow webhook delivery to private, loopback and link-local addresses
+webhook_allow_private_ips = false
+# Maximum client event data size in bytes for webhooks
+webhook_max_client_event_size = 10240
 
 # Durable Streams configuration
 [ds]

@@ -123,6 +123,15 @@ pusher.app_key string
 pusher.max_body_size integer
 pusher.public_channel_prefix string
 pusher.secret string
+pusher.webhook_allow_private_ips boolean
+pusher.webhook_batch_window integer
+pusher.webhook_events string
+pusher.webhook_max_client_event_size integer
+pusher.webhook_max_queue integer
+pusher.webhook_max_rate integer
+pusher.webhook_max_retries integer
+pusher.webhook_timeout integer
+pusher.webhook_url string
 redis table
 redis.disable_cache boolean
 redis.keepalive_ping_interval integer
