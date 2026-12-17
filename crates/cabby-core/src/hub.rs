@@ -450,6 +450,37 @@ impl<S: ?Sized + HubSession> Gate<S> {
         read(&self.shared.streams).len()
     }
 
+    /// Number of sessions subscribed to this stream under this identifier.
+    pub fn stream_identifier_count(&self, stream: &str, identifier: &str) -> usize {
+        let streams = read(&self.shared.streams);
+        let Some(subs) = streams.get(stream) else { return 0 };
+        subs.sessions.values().filter(|sub| sub.identifiers.iter().any(|id| **id == *identifier)).count()
+    }
+
+    /// Counts sessions once per matching stream, omitting zero counts.
+    /// Both predicates run under the gate's read lock and must not re-enter it.
+    pub fn matching_stream_counts<P, M>(&self, mut stream_matches: P, mut identifier_matches: M) -> Vec<(String, usize)>
+    where
+        P: FnMut(&str) -> bool,
+        M: FnMut(&str, &str) -> bool,
+    {
+        let mut counts = Vec::new();
+        for (stream, subs) in read(&self.shared.streams).iter() {
+            if !stream_matches(stream) {
+                continue;
+            }
+            let count = subs
+                .sessions
+                .values()
+                .filter(|sub| sub.identifiers.iter().any(|id| identifier_matches(stream, id)))
+                .count();
+            if count > 0 {
+                counts.push((stream.to_owned(), count));
+            }
+        }
+        counts
+    }
+
     /// Number of sessions with at least one subscription in this gate (upstream
     /// tests read the unexported `sessionsStreams` map, which upstream declares
     /// but never fills; this is the index it describes).
@@ -862,6 +893,25 @@ impl<S: ?Sized + HubSession> Hub<S> {
         self.inner.gates.iter().map(Gate::size).sum()
     }
 
+    /// Counts sessions subscribed under this identifier, reading only the stream's gate.
+    pub fn stream_identifier_count(&self, stream: &str, identifier: &str) -> usize {
+        self.inner.gate(stream).stream_identifier_count(stream, identifier)
+    }
+
+    /// Counts matching sessions once per stream, omitting zero counts. Reads one gate
+    /// at a time. Predicates run under its read lock and must not re-enter the hub.
+    pub fn matching_stream_counts<P, M>(&self, mut stream_matches: P, mut identifier_matches: M) -> Vec<(String, usize)>
+    where
+        P: FnMut(&str) -> bool,
+        M: FnMut(&str, &str) -> bool,
+    {
+        let mut counts = Vec::new();
+        for gate in &self.inner.gates {
+            counts.extend(gate.matching_stream_counts(&mut stream_matches, &mut identifier_matches));
+        }
+        counts
+    }
+
     /// Registers a session. A session registered again keeps its
     /// subscriptions: they are removed with it.
     pub fn add_session(&self, session: Arc<S>) {
@@ -1210,6 +1260,46 @@ mod tests {
         let session: SessionRef = Arc::new(Recorder { sid: "1".into(), frames: tx });
         hub.add_session(Arc::clone(&session));
         (hub, session)
+    }
+
+    #[test]
+    fn stream_identifier_count_tracks_only_the_requested_subscription() {
+        let (hub, session) = hub_with_a_session();
+        assert_eq!(0, hub.stream_identifier_count("room", "chat"));
+        hub.subscribe_session(&session, "room", "other");
+        hub.subscribe_session(&session, "elsewhere", "chat");
+        assert_eq!(0, hub.stream_identifier_count("room", "chat"));
+        hub.subscribe_session(&session, "room", "chat");
+        assert_eq!(1, hub.stream_identifier_count("room", "chat"));
+        hub.unsubscribe_session(&session, "room", "chat");
+        assert_eq!(0, hub.stream_identifier_count("room", "chat"));
+        assert_eq!(1, hub.stream_identifier_count("room", "other"));
+        hub.shutdown();
+    }
+
+    #[test]
+    fn matching_stream_counts_counts_each_matching_session_once() {
+        let hub: Hub = Hub::new(4);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        for sid in ["1", "2"] {
+            let session: SessionRef = Arc::new(Recorder { sid: sid.into(), frames: tx.clone() });
+            hub.add_session(session.clone());
+            hub.subscribe_session(&session, "a", "a1");
+            hub.subscribe_session(&session, "a", "a2");
+            hub.subscribe_session(&session, "b", if sid == "1" { "b1" } else { "other" });
+            hub.subscribe_session(&session, "c", "other");
+            hub.subscribe_session(&session, "d", "d1");
+        }
+        let mut counts = hub.matching_stream_counts(
+            |s| s != "d",
+            |s, id| {
+                assert_ne!("d", s);
+                id.starts_with(s)
+            },
+        );
+        counts.sort();
+        assert_eq!(vec![("a".into(), 2), ("b".into(), 1)], counts);
+        hub.shutdown();
     }
 
     /// Registers the session again once the next call has looked its entry up.

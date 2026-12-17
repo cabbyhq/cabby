@@ -11,12 +11,13 @@
 //!   server ([`RestApi::into_handler`]) or, with `api_port`, served by its own
 //!   [`Server`].
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cabby_core::broadcast::{BroadcastError, Handler as BroadcastHandler};
-use cabby_core::broker::Broker;
+use cabby_core::broker::{Broker, PresenceInfoOptions};
 use cabby_core::common::{
     self, CommandResult, ConnectResult, Controller as NodeController, ControllerError, Message, MessageData, Outcome,
     PresenceEvent, Reply, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap,
@@ -631,6 +632,18 @@ pub fn channel_to_identifier(channel: &str) -> String {
         stream: &'a str,
     }
     gojson::to_string(&Identifier { channel: CHANNEL_NAME, stream: channel })
+}
+
+/// Matches the exact identifier emitted by `channel_to_identifier`. Only
+/// names escaped by the JSON formatter need a freshly encoded identifier.
+fn is_pusher_channel_identifier(stream: &str, id: &str) -> bool {
+    let Some(name) = id.strip_prefix(IDENTIFIER_PREFIX).and_then(|rest| rest.strip_suffix("\"}")) else {
+        return false;
+    };
+    if stream.chars().any(|c| matches!(c, '\0'..='\x1f' | '"' | '\\' | '<' | '>' | '&' | '\u{2028}' | '\u{2029}')) {
+        return id == channel_to_identifier(stream);
+    }
+    name == stream
 }
 
 /// Pusher protocol encoder (upstream `pusher.Encoder`).
@@ -1412,10 +1425,67 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// The channel of `/channels/<channel>/users`, the path after `/apps/<app_id>`.
-fn channel_users_path(rest: &[u8]) -> Option<&[u8]> {
-    let channel = rest.strip_prefix(b"/channels/")?.strip_suffix(b"/users")?;
-    (!channel.is_empty() && !channel.contains(&b'/')).then_some(channel)
+/// Local Pusher subscriptions available to the HTTP Query API.
+pub trait ChannelQuery: Send + Sync {
+    /// Occupied channels starting with `prefix` and their subscription counts.
+    fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)>;
+    /// Number of Pusher subscriptions to this channel.
+    fn channel_subscription_count(&self, channel: &str) -> usize;
+}
+
+/// Reads Pusher subscriptions from a single node.
+pub struct NodeChannelQuery(pub Arc<Node>);
+
+impl ChannelQuery for NodeChannelQuery {
+    fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)> {
+        self.0.hub().matching_stream_counts(|stream| stream.starts_with(prefix), is_pusher_channel_identifier)
+    }
+
+    fn channel_subscription_count(&self, channel: &str) -> usize {
+        self.0.hub().stream_identifier_count(channel, &channel_to_identifier(channel))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Info {
+    user_count: bool,
+    subscription_count: bool,
+}
+
+impl Info {
+    fn parse(raw: &str) -> Result<Self, ApiResponse> {
+        let mut info = Self::default();
+        if !raw.is_empty() {
+            for part in raw.split(',') {
+                match part.trim() {
+                    "user_count" => info.user_count = true,
+                    "subscription_count" => info.subscription_count = true,
+                    _ => return Err(ApiResponse::bad_request("Invalid info attribute".into())),
+                }
+            }
+        }
+        Ok(info)
+    }
+}
+
+#[derive(Default, Serialize)]
+struct ChannelAttributes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    occupied: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_count: Option<usize>,
+}
+
+#[derive(Default, Serialize)]
+struct Channels {
+    channels: BTreeMap<String, ChannelAttributes>,
+}
+
+#[derive(Serialize)]
+struct Batch {
+    batch: Vec<ChannelAttributes>,
 }
 
 /// The endpoints of the REST API (D-205).
@@ -1424,6 +1494,10 @@ enum Endpoint {
     Events,
     /// `POST /apps/<app_id>/batch_events`.
     BatchEvents,
+    /// `GET /apps/<app_id>/channels`.
+    Channels,
+    /// `GET /apps/<app_id>/channels/<channel>`.
+    Channel(Vec<u8>),
     /// `GET /apps/<app_id>/channels/<channel>/users`, with the decoded channel.
     Users(Vec<u8>),
 }
@@ -1431,7 +1505,7 @@ enum Endpoint {
 impl Endpoint {
     /// Whether the endpoint's requests have a body (the `POST` endpoints).
     fn has_body(&self) -> bool {
-        !matches!(self, Self::Users(_))
+        matches!(self, Self::Events | Self::BatchEvents)
     }
 }
 
@@ -1440,6 +1514,8 @@ struct Authorized {
     endpoint: Endpoint,
     /// The `body_md5` parameter, signed, that the body must match.
     body_md5: Vec<u8>,
+    filter_by_prefix: Vec<u8>,
+    info: Vec<u8>,
 }
 
 /// A request body as read: the bytes, or the status a failed read answers.
@@ -1462,15 +1538,23 @@ impl ApiResponse {
         Self { status: 400, content_type: Some("text/plain; charset=utf-8"), body: text.into_bytes() }
     }
 
+    fn json(result: Result<impl Serialize, Self>) -> Self {
+        match result {
+            Ok(value) => Self { status: 200, content_type: Some("application/json"), body: gojson::to_vec(&value) },
+            Err(response) => response,
+        }
+    }
+
     /// The `{}` body of a broadcast (Go's server sniffs its content type).
     fn broadcast() -> Self {
         Self { status: 200, content_type: Some("text/plain; charset=utf-8"), body: b"{}".to_vec() }
     }
 }
 
-/// Pusher HTTP API: `POST .../events` broadcasts, `GET .../channels/<presence>/users`
-/// (upstream `pusher.RestAPI`).
+/// Pusher HTTP API for events, channels and presence users.
+#[derive(Clone)]
 pub struct RestApi {
+    query: Option<Arc<dyn ChannelQuery>>,
     handler: Arc<dyn BroadcastHandler>,
     broker: Arc<dyn Broker>,
     conf: Config,
@@ -1487,7 +1571,13 @@ impl RestApi {
     pub fn new(handler: Arc<dyn BroadcastHandler>, broker: Arc<dyn Broker>, conf: Config) -> Self {
         let verifier = Verifier::new(&conf.app_key, &conf.secret);
         let cors_hosts = conf.add_cors_headers.then(|| server::AllowedOrigins::new(&conf.cors_hosts));
-        Self { handler, broker, conf, verifier, cors_hosts, body_timeout: server::BODY_READ_TIMEOUT }
+        Self { query: None, handler, broker, conf, verifier, cors_hosts, body_timeout: server::BODY_READ_TIMEOUT }
+    }
+
+    /// Sets the source of local subscriptions. Without one, all channels are unoccupied.
+    pub fn with_channel_query(mut self, query: Arc<dyn ChannelQuery>) -> Self {
+        self.query = Some(query);
+        self
     }
 
     /// The request body limit (Go `http.MaxBytesReader` with `max_body_size`).
@@ -1610,14 +1700,28 @@ impl RestApi {
             return Err(401);
         }
 
-        Ok(Authorized { endpoint, body_md5 })
+        let (filter_by_prefix, info) = match endpoint {
+            Endpoint::Channels => (param("filter_by_prefix"), param("info")),
+            Endpoint::Channel(_) => (Vec::new(), param("info")),
+            _ => (Vec::new(), Vec::new()),
+        };
+        Ok(Authorized { endpoint, body_md5, filter_by_prefix, info })
     }
 
     /// The endpoint `method` and the decoded `path` name (D-205).
     fn route(&self, method: &http::Method, path: &[u8]) -> Option<Endpoint> {
         let rest = path.strip_prefix(b"/apps/")?.strip_prefix(self.conf.app_id.as_bytes())?;
         if method == http::Method::GET {
-            return channel_users_path(rest).map(|channel| Endpoint::Users(channel.to_vec()));
+            if rest == b"/channels" {
+                return Some(Endpoint::Channels);
+            }
+            let mut parts = rest.strip_prefix(b"/channels/")?.split(|&b| b == b'/');
+            let channel = parts.next().filter(|name| !name.is_empty())?;
+            return match (parts.next(), parts.next()) {
+                (None, None) => Some(Endpoint::Channel(channel.to_vec())),
+                (Some(b"users"), None) => Some(Endpoint::Users(channel.to_vec())),
+                _ => None,
+            };
         }
         match rest {
             b"/events" => Some(Endpoint::Events),
@@ -1628,8 +1732,10 @@ impl RestApi {
 
     /// Body checks and the endpoint itself.
     fn complete(&self, auth: Authorized, body: impl FnOnce(u64) -> BodyResult) -> ApiResponse {
-        let Authorized { endpoint, body_md5 } = auth;
+        let Authorized { endpoint, body_md5, filter_by_prefix, info } = auth;
         match endpoint {
+            Endpoint::Channels => ApiResponse::json(self.get_channels(&filter_by_prefix, &info)),
+            Endpoint::Channel(channel) => ApiResponse::json(self.get_channel(&channel, &info)),
             Endpoint::Users(channel) => self.handle_get_users(&channel),
             Endpoint::Events | Endpoint::BatchEvents => {
                 let body = match body(self.body_limit()) {
@@ -1670,6 +1776,96 @@ impl RestApi {
         }
     }
 
+    fn subscription_count(&self, channel: &str) -> usize {
+        self.query.as_ref().map_or(0, |query| query.channel_subscription_count(channel))
+    }
+
+    fn query_info(&self, raw: &[u8], name: &str, field: &str) -> Result<Info, ApiResponse> {
+        let info = Info::parse(std::str::from_utf8(raw).map_err(|_| ApiResponse::bad_request("Invalid info".into()))?)?;
+        if info.user_count {
+            if !name.starts_with("presence-") {
+                return Err(ApiResponse::bad_request(format!(
+                    "To request user_count, {field} must start with presence-"
+                )));
+            }
+            if !self.broker.supports_presence() {
+                return Err(ApiResponse::status(501));
+            }
+        }
+        Ok(info)
+    }
+
+    fn attributes(&self, channel: &str, info: Info, count: Option<usize>) -> Result<ChannelAttributes, ApiResponse> {
+        let subscription_count =
+            info.subscription_count.then(|| count.unwrap_or_else(|| self.subscription_count(channel)));
+        let user_count = if info.user_count && channel.starts_with("presence-") {
+            let options = PresenceInfoOptions { return_records: false };
+            let presence = self.broker.presence_info(channel, Some(&options)).map_err(|err| {
+                log(
+                    Level::Debug,
+                    "failed to get presence info",
+                    &[
+                        Attr::new("channel", LogValue::String(channel.to_owned())),
+                        Attr::new("error", LogValue::String(err.message)),
+                    ],
+                );
+                ApiResponse::status(500)
+            })?;
+            Some(presence.total)
+        } else {
+            None
+        };
+        Ok(ChannelAttributes { occupied: None, subscription_count, user_count })
+    }
+
+    fn get_channels(&self, prefix: &[u8], raw: &[u8]) -> Result<Channels, ApiResponse> {
+        let prefix =
+            std::str::from_utf8(prefix).map_err(|_| ApiResponse::bad_request("Invalid filter_by_prefix".into()))?;
+        let info = self.query_info(raw, prefix, "filter_by_prefix")?;
+        let mut result = Channels::default();
+        if let Some(query) = &self.query {
+            for (channel, count) in query.occupied_channels(prefix) {
+                if count > 0 {
+                    let attrs = self.attributes(&channel, info, Some(count))?;
+                    result.channels.insert(channel, attrs);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn get_channel(&self, channel: &[u8], raw: &[u8]) -> Result<ChannelAttributes, ApiResponse> {
+        let channel = std::str::from_utf8(channel).map_err(|_| ApiResponse::bad_request("Invalid channel".into()))?;
+        let info = self.query_info(raw, channel, "channel")?;
+        let count = self.subscription_count(channel);
+        let mut attrs = self.attributes(channel, info, Some(count))?;
+        attrs.occupied = Some(count > 0);
+        Ok(attrs)
+    }
+
+    fn event_info(&self, event: &PusherEvent) -> Result<Info, ApiResponse> {
+        let info = Info::parse(&event.info)?;
+        if info.user_count
+            && event.targets().iter().any(|ch| ch.starts_with("presence-"))
+            && !self.broker.supports_presence()
+        {
+            return Err(ApiResponse::status(501));
+        }
+        Ok(info)
+    }
+
+    fn publish_with_info(&self, event: &PusherEvent) -> Result<Channels, ApiResponse> {
+        let info = self.event_info(event)?;
+        self.broadcast_event(event);
+        let mut result = Channels::default();
+        for channel in event.targets() {
+            if !result.channels.contains_key(channel) {
+                result.channels.insert(channel.clone(), self.attributes(channel, info, None)?);
+            }
+        }
+        Ok(result)
+    }
+
     fn handle_events(&self, body: &[u8]) -> ApiResponse {
         let event = match PusherEvent::decode(body) {
             Ok(event) => event,
@@ -1681,8 +1877,11 @@ impl RestApi {
         if let Err(res) = event.check_channels() {
             return res;
         }
-        self.broadcast_event(&event);
-        ApiResponse::broadcast()
+        if event.info.is_empty() {
+            self.broadcast_event(&event);
+            return ApiResponse::broadcast();
+        }
+        ApiResponse::json(self.publish_with_info(&event))
     }
 
     /// Pusher's `POST /apps/<id>/batch_events`: `{"batch": [event, ...]}`, at most
@@ -1720,10 +1919,34 @@ impl RestApi {
         if let Err(res) = decoded.iter().try_for_each(PusherEvent::check_channels) {
             return res;
         }
+        if decoded.iter().any(|event| !event.info.is_empty()) {
+            return ApiResponse::json(self.publish_batch_with_info(&decoded));
+        }
         for event in &decoded {
             self.broadcast_event(event);
         }
         ApiResponse::broadcast()
+    }
+
+    fn publish_batch_with_info(&self, events: &[PusherEvent]) -> Result<Batch, ApiResponse> {
+        let mut infos = Vec::with_capacity(events.len());
+        for event in events {
+            if !event.info.is_empty() && event.targets().len() > 1 {
+                return Err(ApiResponse::bad_request("Batch events with info may name only one channel".into()));
+            }
+            infos.push(self.event_info(event)?);
+        }
+        for event in events {
+            self.broadcast_event(event);
+        }
+        let mut batch = Vec::with_capacity(events.len());
+        for (event, info) in events.iter().zip(infos) {
+            batch.push(match event.targets().first() {
+                Some(channel) => self.attributes(channel, info, None)?,
+                None => ChannelAttributes::default(),
+            });
+        }
+        Ok(Batch { batch })
     }
 
     /// Broadcasts one decoded event to its channels (upstream `handleEvents` body).
@@ -1811,7 +2034,7 @@ impl RestApi {
         }
 
         let users = Users { users: info.records.iter().map(|r| User { id: &r.id }).collect() };
-        ApiResponse { status: 200, content_type: Some("application/json"), body: gojson::to_vec(&users) }
+        ApiResponse::json(Ok(users))
     }
 
     /// Serves one request synchronously (upstream `RestAPI.Handler`); the body is
@@ -1837,6 +2060,10 @@ impl RestApi {
     /// limit, within [`server::BODY_READ_TIMEOUT`], D-119) only after the
     /// signature checks.
     pub async fn serve(&self, req: server::Request) -> server::Response {
+        Arc::new(self.clone()).serve_http(req).await
+    }
+
+    async fn serve_http(self: Arc<Self>, req: server::Request) -> server::Response {
         let (parts, body) = req.into_parts();
         let mut headers = http::HeaderMap::new();
         let res = match self.authorize(&parts.method, &parts.uri, &parts.headers, &mut headers) {
@@ -1855,7 +2082,17 @@ impl RestApi {
                 } else {
                     None
                 };
-                self.complete(auth, move |_| read.unwrap_or_else(|| Ok(Vec::new())))
+                // Presence reads and broadcasts may wait for the configured broker.
+                tokio::task::spawn_blocking(move || self.complete(auth, |_| read.unwrap_or_else(|| Ok(Vec::new()))))
+                    .await
+                    .unwrap_or_else(|err| {
+                        log(
+                            Level::Error,
+                            "Pusher request failed",
+                            &[Attr::new("error", LogValue::String(err.to_string()))],
+                        );
+                        ApiResponse::status(500)
+                    })
             }
         };
         build_response(res, headers, server::full)
@@ -1864,10 +2101,7 @@ impl RestApi {
     /// The handler to mount at [`Config::api_path`] (upstream
     /// `http.HandlerFunc(api.Handler)`).
     pub fn into_handler(self: Arc<Self>) -> impl server::Handler {
-        move |req: server::Request| {
-            let api = Arc::clone(&self);
-            async move { api.serve(req).await }
-        }
+        move |req: server::Request| Arc::clone(&self).serve_http(req)
     }
 }
 
@@ -1916,6 +2150,12 @@ impl Server {
             server: std::sync::Mutex::new(None),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Sets the source of local subscriptions before starting the server.
+    pub fn with_channel_query(mut self, query: Arc<dyn ChannelQuery>) -> Self {
+        Arc::make_mut(&mut self.api).query = Some(query);
+        self
     }
 
     fn http_server(&self) -> Option<Arc<HttpServer>> {

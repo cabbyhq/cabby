@@ -928,13 +928,15 @@ impl Runner {
 
         let handler: Arc<dyn cabby_core::broadcast::Handler> =
             Arc::new(crate::pusher::NodeBroadcastHandler(node.clone()));
+        let query = Arc::new(crate::pusher::NodeChannelQuery(node.clone()));
         if c.pusher.api_port == 0 {
             let api_path = c.pusher.api_path();
-            let rest = Arc::new(crate::pusher::RestApi::new(handler, broker, c.pusher.clone()));
+            let rest =
+                Arc::new(crate::pusher::RestApi::new(handler, broker, c.pusher.clone()).with_channel_query(query));
             ws_server.setup_handler(&api_path, rest.into_handler());
             log_info(&format!("Handle Pusher API requests at {}{api_path}", ws_server.address()));
         } else {
-            let api = Arc::new(crate::pusher::Server::new(handler, broker, c.pusher.clone()));
+            let api = Arc::new(crate::pusher::Server::new(handler, broker, c.pusher.clone()).with_channel_query(query));
             api.start().map_err(|e| {
                 decorate(
                     CliError(e.to_string()),

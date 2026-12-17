@@ -12,19 +12,48 @@ REST API (D-066).
 
 ## REST API
 
-The REST API serves three endpoints: `POST /apps/<app_id>/events`,
-`POST /apps/<app_id>/batch_events` (at most 10 events) and
-`GET /apps/<app_id>/channels/<channel>/users` (presence channels; `501` without a broker that keeps
-presence). Any other path is `404`. A request is signed as the
-[Pusher HTTP API](https://pusher.com/docs/channels/library_auth_reference/rest-api/) defines and
-the official server libraries do: `auth_key` is the application key, `auth_version` is `1.0`,
-`auth_timestamp` is within 600 seconds of the server's clock, every query parameter is signed
-(keys lowercased, sorted, unescaped) by the one `auth_signature`, and a `POST` carries `body_md5`;
-a request that fails a check, or whose query does not parse, is `401`, and a `POST` without
-`body_md5` is refused before its body is read. An event names at most 100 channels; more is `400`
-and nothing is broadcast. `info` in an events body is accepted and ignored: the answer is always
-`{}`. `GET /apps/<app_id>/channels`, `GET /apps/<app_id>/channels/<channel>` and
-`POST /apps/<app_id>/users/<user_id>/terminate_connections` are not served.
+Sign each request as the [Pusher HTTP API](https://pusher.com/docs/channels/library_auth_reference/rest-api/)
+defines. Use the application key as `auth_key`, `1.0` as `auth_version` and an `auth_timestamp` within
+600 seconds of the server's clock. The single `auth_signature` covers the method, decoded path and
+all other query parameters, including `filter_by_prefix` and `info` (lowercase keys, sorted by key,
+unescaped). A `POST` also requires a signed `body_md5`. A failed check or a query that does not parse
+returns `401`. Cabby checks for the digest before reading the body.
+
+### Channel queries
+
+- `GET /apps/<app_id>/channels` lists occupied Pusher channels. Use `filter_by_prefix` to select
+  names that start with a given string. Without `info`, each channel maps to an empty object,
+  as in `{"channels":{"orders":{}}}`.
+- `GET /apps/<app_id>/channels/<channel>` always returns `occupied`, including
+  `{"occupied":false}` for an unknown channel.
+- `GET /apps/<app_id>/channels/<channel>/users` lists the user IDs on a presence channel.
+
+The first two queries accept `info=subscription_count`, `info=user_count` or both separated by
+a comma. `occupied` and `subscription_count` reflect Pusher subscriptions on **this node**.
+Other subscriptions to the same stream are excluded. `user_count` counts distinct users in the
+configured broker's presence data. For example, two sockets for one user can give
+`{"occupied":true,"subscription_count":2,"user_count":1}`.
+
+To query `user_count`, the channel name or the list's `filter_by_prefix` must start with
+`presence-`. Otherwise the response is `400`. Reading presence without a broker that supports
+it returns `501`.
+
+### Publishing events
+
+- `POST /apps/<app_id>/events` accepts up to 100 target channels. Add `info` to the event body
+  to receive the requested attributes for each distinct target, including unoccupied channels.
+  For example, `"info":"subscription_count"` can return `{"channels":{"orders":{"subscription_count":0}}}`.
+- `POST /apps/<app_id>/batch_events` accepts up to 10 events. If any event requests attributes,
+  the response contains a `batch` array in request order. An event with `info` may name at most
+  one channel. An event without a target or requested attributes contributes `{}`.
+
+Both endpoints return `{}` when all `info` fields are absent or empty. The same two attributes
+are available as for channel queries. Only `presence-` targets include a requested `user_count`.
+Cabby checks the entire request before broadcasting. Unknown attributes, empty segments in a
+comma-separated list and exceeded event or channel limits return `400`. A request that needs
+unsupported presence returns `501`. A failed presence read can return `500` after publication.
+
+Other paths, including `POST /apps/<app_id>/users/<user_id>/terminate_connections`, return `404`.
 
 ## Private and presence subscriptions
 

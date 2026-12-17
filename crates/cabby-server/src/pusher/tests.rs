@@ -381,7 +381,10 @@ fn build_app(ws_config: &ws::Config, pubsub: Option<&cabby_core::streams::Config
 
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler(&conf.websocket_path(), websocket_handler(node.clone(), &conf, ws_config, None, 15));
-    let api = Arc::new(RestApi::new(Arc::new(NodeBroadcastHandler(node.clone())), broker, conf.clone()));
+    let api = Arc::new(
+        RestApi::new(Arc::new(NodeBroadcastHandler(node.clone())), broker, conf.clone())
+            .with_channel_query(Arc::new(NodeChannelQuery(node.clone()))),
+    );
     server.setup_handler(&conf.api_path(), api.into_handler());
     let addr = start(&server);
 
@@ -1254,20 +1257,22 @@ fn deviation_d204_rest_events_to_cache_channels_are_accepted() {
 
 /// Serves one request with [`RestApi::handle`]: the status and the body.
 fn call(api: &RestApi, method: &str, target: &str, body: &[u8]) -> (u16, String) {
+    let res = response(api, method, target, body);
+    (res.status().as_u16(), String::from_utf8(res.into_body()).unwrap())
+}
+
+fn response(api: &RestApi, method: &str, target: &str, body: &[u8]) -> http::Response<Vec<u8>> {
     let req = http::Request::builder()
         .method(method)
         .uri(target)
         .body(Box::new(Cursor::new(body.to_vec())) as Box<dyn Read + Send>)
         .unwrap();
-    let res = api.handle(req);
-    (res.status().as_u16(), String::from_utf8(res.into_body()).unwrap())
+    api.handle(req)
 }
 
 /// Pins D-205: a REST request is served only when `auth_key` is the
 /// application key, `auth_version` is `1.0`, every query parameter is signed
-/// (keys sorted) and the query parses, and only at `POST .../events`,
-/// `POST .../batch_events` and `GET .../channels/<channel>/users`; other
-/// paths are 404.
+/// (keys sorted) and the query parses. Unknown paths are 404.
 #[test]
 fn deviation_d205_rest_requests_are_checked_as_pusher_defines() {
     let (conf, api, recorded) = rest_api(|_| {});
@@ -1305,7 +1310,7 @@ fn deviation_d205_rest_requests_are_checked_as_pusher_defines() {
     for path in ["/apps/app/anything", "/apps/app/channels/batch_events", "/apps/app/events/more", "/apps/app/"] {
         assert_eq!(404, post(path, &[]), "POST {path}");
     }
-    for path in ["/apps/app/more/channels/presence-room/users", "/apps/app/channels", "/apps/app/events"] {
+    for path in ["/apps/app/more/channels/presence-room/users", "/apps/app/channels/", "/apps/app/events"] {
         assert_eq!(404, get(path, &[]), "GET {path}");
     }
     assert_eq!(1, recorded.0.lock().unwrap().len(), "only the first event is broadcast");
@@ -1417,4 +1422,352 @@ fn deviation_d206_the_socket_id_is_generated_with_request_id_as_session_id() {
     let session = app.node.hub().sessions().into_iter().find(|s| s.get_id() == socket_id).expect("the session");
     let context = session.logger().context().iter().map(|a| format!("{}={:?}", a.key, a.value)).collect::<Vec<_>>();
     assert!(context.iter().any(|a| a.starts_with("request_id=") && a.contains("1234.5678")), "{context:?}");
+}
+
+// --- D-246: channel queries and event information ---
+
+fn query(api: &RestApi, path: &str, params: &[(&str, &str)]) -> http::Response<Vec<u8>> {
+    let target = signed_target_with(&api.conf, "GET", path, None, params);
+    response(api, "GET", &target.replace(' ', "%20"), b"")
+}
+
+fn publish(api: &RestApi, endpoint: &str, value: Value) -> http::Response<Vec<u8>> {
+    let path = format!("/apps/{}/{endpoint}", api.conf.app_id);
+    let body = serde_json::to_vec(&value).unwrap();
+    response(api, "POST", &signed_target(&api.conf, "POST", &path, Some(&body)), &body)
+}
+
+fn assert_json(res: http::Response<Vec<u8>>, expected: Value) {
+    assert_eq!(200, res.status(), "{res:?}");
+    assert_eq!("application/json", res.headers()[http::header::CONTENT_TYPE]);
+    assert_eq!(expected, serde_json::from_slice::<Value>(res.body()).unwrap());
+}
+
+#[test]
+fn deviation_d246_channel_queries() {
+    let (conf, api, _) = rest_api(|_| {});
+    let list = "/apps/app/channels";
+    let room = "/apps/app/channels/presence-room";
+    assert_json(query(&api, list, &[]), json!({"channels":{}}));
+    assert_json(query(&api, room, &[("info", "")]), json!({"occupied":false}));
+    assert_json(
+        query(&api, room, &[("info", "user_count, subscription_count ,user_count")]),
+        json!({"occupied":false,"user_count":0,"subscription_count":0}),
+    );
+    assert_json(
+        query(&api, "/apps/app/channels/users", &[("info", "subscription_count")]),
+        json!({"occupied":false,"subscription_count":0}),
+    );
+    for path in [list, room] {
+        for info in [",", "user_count,", "cache", "unknown", " ", "subscription_count,,user_count"] {
+            let res = query(&api, path, &[("filter_by_prefix", "presence-"), ("info", info)]);
+            assert_eq!(400, res.status(), "{info}");
+            assert_eq!("text/plain; charset=utf-8", res.headers()[http::header::CONTENT_TYPE]);
+        }
+        assert_eq!(401, call(&api, "GET", path, b"").0);
+        let target = signed_target_with(
+            &conf,
+            "GET",
+            path,
+            None,
+            &[("filter_by_prefix", "presence-"), ("info", "subscription_count")],
+        );
+        assert_eq!(401, call(&api, "GET", &target.replace("subscription_count", "user_count"), b"").0);
+        assert_eq!(401, call(&api, "GET", &target.replace("=presence-", "=private-"), b"").0);
+        assert_eq!(401, call(&api, "GET", &format!("{target}&auth_signature=x"), b"").0);
+        for pair in [("auth_version", "2.0"), ("auth_key", "bad"), ("auth_timestamp", "1")] {
+            assert_eq!(401, query(&api, path, &[pair]).status());
+        }
+    }
+    let target = signed_target(&conf, "GET", room, None);
+    assert_eq!(200, call(&api, "GET", &target.replace("-room", "%2Droom"), b"").0);
+    assert_eq!(401, call(&api, "GET", &target.replace("-room", "-other"), b"").0);
+    for path in [
+        "/apps/app/channels/",
+        "/apps/app/channels/a/b",
+        "/apps/app/channels//users",
+        "/apps/app/channels/a/b/users",
+        "/apps/app/channels/a%2Fb",
+        "/apps/app/channels/a/users/",
+    ] {
+        assert_eq!(404, query(&api, path, &[]).status(), "{path}");
+    }
+    assert_eq!(400, query(&api, list, &[("info", "user_count")]).status());
+    assert_eq!(400, query(&api, list, &[("filter_by_prefix", "presence"), ("info", "user_count")]).status());
+    assert_eq!(400, query(&api, "/apps/app/channels/public", &[("info", "user_count")]).status());
+    assert_eq!(400, query(&api, "/apps/app/channels/public/users", &[]).status());
+    assert_json(query(&api, "/apps/app/channels/presence-room/users", &[("info", "unknown")]), json!({"users":[]}));
+}
+
+#[test]
+fn deviation_d246_signed_invalid_utf8() {
+    let (conf, api, _) = rest_api(|_| {});
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for (suffix, extra) in [
+        ("/%FF", ""),
+        ("/presence-%FF/users", ""),
+        ("", "&filter_by_prefix=%FF"),
+        ("", "&info=%FF"),
+        ("/chat", "&info=%FF"),
+    ] {
+        let path = format!("/apps/app/channels{suffix}");
+        let params = format!("auth_key=key&auth_timestamp={ts}&auth_version=1.0{extra}");
+        let raw = server::percent_decode(&format!("GET\n{path}\n{params}"));
+        let signature = Verifier::new(&conf.app_key, &conf.secret).sign_bytes(&raw);
+        let target = format!("{path}?{params}&auth_signature={signature}");
+        assert_eq!(400, call(&api, "GET", &target, b"").0, "{target}");
+    }
+}
+
+#[test]
+fn deviation_d246_event_info() {
+    let (_, api, recorded) = rest_api(|_| {});
+    for info in ["cache", "subscription_count,", "user_count,,subscription_count"] {
+        let res = publish(&api, "events", json!({"channel":"chat","info":info}));
+        assert_eq!(400, res.status());
+        assert_eq!("text/plain; charset=utf-8", res.headers()[http::header::CONTENT_TYPE]);
+    }
+    assert!(recorded.0.lock().unwrap().is_empty());
+    api.broker.presence_add("presence-room", "s", "member", json!({})).unwrap();
+    let res = publish(
+        &api,
+        "events",
+        json!({"name":"e","channels":["presence-room","chat","chat"],
+        "info":" user_count , subscription_count,subscription_count "}),
+    );
+    assert_json(
+        res,
+        json!({"channels":{"chat":{"subscription_count":0},"presence-room":{"subscription_count":0,"user_count":1}}}),
+    );
+    assert_eq!(3, recorded.0.lock().unwrap().len());
+    assert_json(publish(&api, "events", json!({"info":"subscription_count"})), json!({"channels":{}}));
+    let res = publish(&api, "events", json!({"channel":"chat","info":""}));
+    assert_eq!(200, res.status());
+    assert_eq!("text/plain; charset=utf-8", res.headers()[http::header::CONTENT_TYPE]);
+    assert_eq!(b"{}", res.body().as_slice());
+}
+
+#[test]
+fn deviation_d246_batch_info() {
+    let (_, api, recorded) = rest_api(|_| {});
+    for last in [
+        json!({"channel":"chat","info":"unknown"}),
+        json!({"channel":"chat","info":","}),
+        json!({"channels":["x","y"],"info":"subscription_count"}),
+    ] {
+        let res = publish(&api, "batch_events", json!({"batch":[{"channel":"first"},last]}));
+        assert_eq!(400, res.status());
+    }
+    assert!(recorded.0.lock().unwrap().is_empty());
+    let res = publish(
+        &api,
+        "batch_events",
+        json!({"batch":[
+            {"channels":["x","y"]},
+            {"channels":["presence-room"],"info":"user_count,subscription_count"},
+            {"channel":"chat","info":"user_count"},
+            {"info":"subscription_count"},
+            {"channel":"chat","info":"subscription_count"}
+        ]}),
+    );
+    assert_json(res, json!({"batch":[{},{"user_count":0,"subscription_count":0},{},{},{"subscription_count":0}]}));
+    assert_eq!(5, recorded.0.lock().unwrap().len());
+    let res = publish(&api, "batch_events", json!({"batch":[{"channel":"chat","info":""}]}));
+    assert_eq!(200, res.status());
+    assert_eq!("text/plain; charset=utf-8", res.headers()[http::header::CONTENT_TYPE]);
+    assert_eq!(b"{}", res.body().as_slice());
+}
+
+#[test]
+fn deviation_d246_presence_support_checked_before_broadcast() {
+    let (conf, _, recorded) = rest_api(|_| {});
+    let broker = Arc::new(core_broker::Legacy::new(Arc::new(Loopback::default())));
+    let api = RestApi::new(recorded.clone(), broker, conf);
+    let params = [("filter_by_prefix", "presence-"), ("info", "user_count")];
+    for path in ["/apps/app/channels", "/apps/app/channels/presence-room", "/apps/app/channels/presence-room/users"] {
+        assert_eq!(501, query(&api, path, &params).status());
+    }
+    assert_eq!(400, query(&api, "/apps/app/channels", &[("info", "user_count")]).status());
+    assert_eq!(501, publish(&api, "events", json!({"channels":["chat","presence-room"],"info":"user_count"})).status());
+    let batch = json!({"batch":[{"channel":"chat"}, {"channel":"presence-room","info":"user_count"}]});
+    assert_eq!(501, publish(&api, "batch_events", batch).status());
+    assert!(recorded.0.lock().unwrap().is_empty());
+    assert_json(
+        publish(&api, "events", json!({"channel":"chat","info":"user_count"})),
+        json!({"channels":{"chat":{}}}),
+    );
+    assert_json(
+        query(&api, "/apps/app/channels/presence-room", &[("info", "subscription_count")]),
+        json!({"occupied":false,"subscription_count":0}),
+    );
+}
+
+struct TestChannels;
+
+tokio::task_local! {
+    static HTTP_REQUEST: ();
+}
+
+impl ChannelQuery for TestChannels {
+    fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)> {
+        assert!(HTTP_REQUEST.try_with(|_| ()).is_err(), "query ran in the HTTP request task");
+        assert_eq!("presence-", prefix);
+        vec![("presence-z".into(), 2), ("presence-a".into(), 1)]
+    }
+
+    fn channel_subscription_count(&self, _: &str) -> usize {
+        panic!("a list query should reuse the counts from occupied_channels")
+    }
+}
+
+#[test]
+fn deviation_d246_channel_list_runs_outside_the_http_task() {
+    use crate::server::Handler;
+
+    let (conf, api, _) = rest_api(|c| c.add_cors_headers = true);
+    let handler = Arc::new(api.with_channel_query(Arc::new(TestChannels))).into_handler();
+    let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
+    server.setup_handler(&conf.api_path(), move |req| HTTP_REQUEST.scope((), handler.call(req)));
+    let addr = start(&server);
+    let _guard = crate::server::tests::support::ServerGuard(server);
+    let target = signed_target_with(
+        &conf,
+        "GET",
+        "/apps/app/channels",
+        None,
+        &[("filter_by_prefix", "presence-"), ("info", "subscription_count")],
+    );
+    let res = crate::server::tests::support::get(addr, &target);
+    assert_eq!(200, res.status);
+    assert_eq!(Some("*"), res.header("access-control-allow-origin"));
+    assert_eq!(
+        br#"{"channels":{"presence-a":{"subscription_count":1},"presence-z":{"subscription_count":2}}}"#,
+        res.body.as_slice()
+    );
+}
+
+#[test]
+fn deviation_d246_presence_read_errors() {
+    // A closed broker supports presence, but cannot complete a read.
+    let broker = crate::broker::RedisBroker::new(
+        None,
+        None,
+        &core_broker::Config::new(),
+        &crate::redis::RedisConfig::new(),
+        &crate::broker::RedisBrokerConfig::new(),
+        None,
+    )
+    .unwrap();
+    broker.shutdown().unwrap();
+    let (conf, _, recorded) = rest_api(|_| {});
+    let api = RestApi::new(recorded.clone(), Arc::new(broker), conf);
+    assert_eq!(500, query(&api, "/apps/app/channels/presence-room", &[("info", "user_count")]).status());
+    assert_eq!(400, query(&api, "/apps/app/channels/presence-room/users", &[]).status());
+    assert_eq!(500, publish(&api, "events", json!({"channel":"presence-room","info":"user_count"})).status());
+    assert_eq!(1, recorded.0.lock().unwrap().len());
+    let api = api.with_channel_query(Arc::new(TestChannels));
+    let params = [("filter_by_prefix", "presence-"), ("info", "user_count")];
+    assert_eq!(500, query(&api, "/apps/app/channels", &params).status());
+}
+
+#[test]
+fn deviation_d246_identifiers_match_the_encoded_channel_exactly() {
+    for name in ["chat", "日本語", "a\\b", "a\"b", "a\nb", "<>&", "\u{2028}", "\u{2029}"] {
+        let id = channel_to_identifier(name);
+        assert!(is_pusher_channel_identifier(name, &id));
+        assert!(!is_pusher_channel_identifier("other", &id));
+        assert!(!is_pusher_channel_identifier(name, &id.replace("$pusher", "ChatChannel")));
+        assert!(!is_pusher_channel_identifier(name, &format!("{id} ")));
+    }
+    assert!(!is_pusher_channel_identifier("<", &format!("{IDENTIFIER_PREFIX}<\"}}")));
+}
+
+#[test]
+fn deviation_d246_live_channels() {
+    let mut streams = cabby_core::streams::Config::new();
+    streams.public = true;
+    let app = app_with_pubsub(&streams);
+    let node = &app.node;
+    let cable = Session::new(node, Arc::new(Discard), "/cable", None, "cable-1", Vec::new());
+    node.authenticated(&cable, "cable-1");
+    for stream in ["orders", "only-cable"] {
+        let identifier = json!({"channel":"$pubsub","stream_name":stream}).to_string();
+        node.subscribe(
+            &cable,
+            &Message { command: "subscribe".into(), identifier: identifier.clone(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(1, node.hub().stream_identifier_count(stream, &identifier));
+    }
+
+    // Serve the same node on the main HTTP listener and a dedicated API port.
+    let port = cabby_bench::ports::reserve();
+    let mut conf = app.conf.clone();
+    conf.api_port = i64::from(port.get());
+    let (http, _) = server::for_host_port("127.0.0.1", &port.get().to_string()).unwrap();
+    let api = Server::new(Arc::new(NodeBroadcastHandler(node.clone())), node.broker(), conf)
+        .with_channel_query(Arc::new(NodeChannelQuery(node.clone())));
+    api.start().unwrap();
+    api.run().unwrap();
+    let addr = http.local_addr().unwrap();
+    let _guard = crate::server::tests::support::ServerGuard(http);
+    let get = |suffix: &str, params: &[(&str, &str)]| {
+        let path = format!("/apps/my-test-id/channels{suffix}");
+        let target = signed_target_with(&app.conf, "GET", &path, None, params);
+        let (status, body) = app.api("GET", &target, b"");
+        assert_eq!(200, status, "{body}");
+        let other = crate::server::tests::support::get(addr, &target);
+        assert_eq!(200, other.status);
+        assert_eq!(body.as_bytes(), other.body);
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let counts = [("info", "subscription_count")];
+    assert_eq!(json!({"channels":{}}), get("", &[]));
+    assert_eq!(json!({"occupied":false,"subscription_count":0}), get("/orders", &counts));
+
+    let (mut a, aid) = app.connect();
+    let (mut b, bid) = app.connect();
+    let member = Some(r#"{"user_id":"42"}"#);
+    assert!(app.subscribe(&mut a, &aid, "orders", None).contains("subscription_succeeded"));
+    assert!(app.subscribe(&mut a, &aid, "presence-room", member).contains("subscription_succeeded"));
+    app.wait_for_users("presence-room", &["42"]);
+    assert!(app.subscribe(&mut b, &bid, "presence-room", member).contains("subscription_succeeded"));
+    assert_eq!(json!({"channels":{"orders":{},"presence-room":{}}}), get("", &[]));
+    assert_eq!(
+        json!({"channels":{"orders":{"subscription_count":1}}}),
+        get("", &[("filter_by_prefix", "ord"), ("info", "subscription_count")])
+    );
+    assert_eq!(json!({"occupied":true,"subscription_count":1}), get("/orders", &counts));
+    let info = ("info", "subscription_count,user_count");
+    assert_eq!(
+        json!({"channels":{"presence-room":{"subscription_count":2,"user_count":1}}}),
+        get("", &[("filter_by_prefix", "presence-"), info])
+    );
+    assert_eq!(json!({"occupied":true,"subscription_count":2,"user_count":1}), get("/presence-room", &[info]));
+
+    let event = json!({"name":"e","channels":["orders","presence-room"],"info":info.1});
+    assert_json(
+        publish(&api.api, "events", event),
+        json!({"channels":{
+            "orders":{"subscription_count":1},"presence-room":{"subscription_count":2,"user_count":1}
+        }}),
+    );
+    assert_json(
+        publish(
+            &api.api,
+            "batch_events",
+            json!({"batch":[
+                {"name":"e","channel":"presence-room","info":info.1},{"name":"e","channel":"orders","info":info.1}
+            ]}),
+        ),
+        json!({"batch":[{"subscription_count":2,"user_count":1},{"subscription_count":1}]}),
+    );
+
+    send(&mut a, r#"{"event":"pusher:unsubscribe","data":{"channel":"orders"}}"#);
+    let leave = r#"{"event":"pusher:unsubscribe","data":{"channel":"presence-room"}}"#;
+    send(&mut a, leave);
+    send(&mut b, leave);
+    app.wait_for_users("presence-room", &[]);
+    assert_eq!(json!({"occupied":false,"subscription_count":0,"user_count":0}), get("/presence-room", &[info]));
+    assert_eq!(json!({"channels":{}}), get("", &counts));
 }
