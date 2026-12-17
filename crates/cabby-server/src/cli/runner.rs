@@ -953,9 +953,11 @@ impl Runner {
             let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
             let worker =
                 crate::pusher::webhooks::Worker::start(&c.pusher, node, &self.metrics, &runtime).map_err(CliError)?;
-            // Drain after the node has detached its sockets.
-            self.shutdownables
-                .push(Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |left| worker.shutdown(left)))));
+            // Drain after the node has detached its sockets and before metrics flush.
+            let step = Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |left| worker.shutdown(left))));
+            let tail = if c.embedded_nats.enabled { 2 } else { 1 };
+            let pos = self.shutdownables.len().saturating_sub(tail);
+            self.shutdownables.insert(pos, step);
         }
         Ok(())
     }

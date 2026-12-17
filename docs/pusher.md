@@ -171,7 +171,12 @@ Each retry uses the same signed body. Handle duplicates as for at-least-once del
 a response can be lost after processing. Cabby never follows redirects.
 
 The queue is in memory. New events are dropped when it fills, and events too large to fit
-a batch are skipped. Unsent events can be lost on shutdown or after retries run out.
+a batch are skipped. On shutdown Cabby waits up to one second (within the remaining shutdown
+deadline) to flush queued batches; unsent events can be lost after that or after retries run out.
+Presence membership tracking for `member_added` and `member_removed` also lives in memory on
+this node, so presence carried across a restart in an external broker does not emit
+`member_removed`, and sharing a `presence-*` stream name with an already-joined non-Pusher
+session can suppress `member_added`.
 The [webhook counters](metrics.md#pusher-webhooks) track successful batches
 (`pusher_webhook_sent_total`), failed batches (`pusher_webhook_failed_total`) and dropped
 events (`pusher_webhook_dropped_total`).

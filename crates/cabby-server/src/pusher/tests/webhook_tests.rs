@@ -318,3 +318,20 @@ fn deviation_d247_retry_budget_counts_one_failure() {
     wait(|| r.app.counter(FAILED) == 1);
     r.finish(0, 1);
 }
+
+#[test]
+fn deviation_d247_worker_requires_enabled_pusher_and_secret() {
+    let app = app();
+    let metrics = crate::metrics::Metrics::new(Vec::new(), 0);
+    let rt = server::runtime_handle();
+
+    let mut no_secret = app.conf.clone();
+    no_secret.secret.clear();
+    no_secret.webhook_url = "https://example.org/hook".into();
+    assert!(webhooks::Worker::start(&no_secret, &app.node, &metrics, &rt).is_err());
+
+    let mut disabled = app.conf.clone();
+    disabled.app_id.clear();
+    disabled.webhook_url = "https://example.org/hook".into();
+    assert!(webhooks::Worker::start(&disabled, &app.node, &metrics, &rt).is_err());
+}

@@ -54,7 +54,13 @@ fn endpoint(url: &str) -> Result<Uri, String> {
         || url.contains('#')
         || authority.contains('@')
         || (authority != host && uri.port_u16().is_none())
+        || uri.port_u16() == Some(0)
         || (host.starts_with('[') && host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_err())
+    {
+        return Err(ERROR.into());
+    }
+    if uri.scheme_str() == Some("https")
+        && rustls::pki_types::ServerName::try_from(host.trim_matches(['[', ']']).to_owned()).is_err()
     {
         return Err(ERROR.into());
     }
@@ -142,28 +148,27 @@ impl Hooks {
             return;
         }
         // The broker only announces first joins and last leaves. Track the user
-        // as well as the stream so unrelated presence on a shared name stays out.
-        let name = {
-            let mut members = self.members.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            match msg.kind.as_str() {
-                PRESENCE_JOIN_TYPE if joining_pusher => {
-                    if !members.entry(stream.into()).or_default().insert(msg.id.clone()) {
-                        return;
-                    }
-                    "member_added"
+        // and enqueue while holding `members` so concurrent join/leave events
+        // stay in order relative to membership state.
+        let mut members = self.members.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = match msg.kind.as_str() {
+            PRESENCE_JOIN_TYPE if joining_pusher => {
+                if !members.entry(stream.into()).or_default().insert(msg.id.clone()) {
+                    return;
                 }
-                PRESENCE_LEAVE_TYPE => {
-                    let Some(users) = members.get_mut(stream) else { return };
-                    if !users.remove(&msg.id) {
-                        return;
-                    }
-                    if users.is_empty() {
-                        members.remove(stream);
-                    }
-                    "member_removed"
-                }
-                _ => return,
+                "member_added"
             }
+            PRESENCE_LEAVE_TYPE => {
+                let Some(users) = members.get_mut(stream) else { return };
+                if !users.remove(&msg.id) {
+                    return;
+                }
+                if users.is_empty() {
+                    members.remove(stream);
+                }
+                "member_removed"
+            }
+            _ => return,
         };
         if self.names.contains(name) {
             self.enqueue(Event { name, channel: stream.into(), user_id: Some(msg.id.clone()), client: None });
@@ -213,6 +218,12 @@ impl Worker {
         metrics: &Metrics,
         runtime: &tokio::runtime::Handle,
     ) -> Result<Self, String> {
+        if !c.enabled() {
+            return Err("Pusher webhooks require Pusher to be enabled".into());
+        }
+        if c.secret.is_empty() {
+            return Err("Pusher webhooks require a secret (--pusher_secret or --secret)".into());
+        }
         validate(c)?;
         let url = endpoint(&c.webhook_url)?;
         let tls = if url.scheme_str() == Some("https") {
@@ -461,9 +472,8 @@ fn global(ip: IpAddr) -> bool {
             }
             let b = ip.octets();
             match ip.segments() {
+                // RFC 6052 Well-Known Prefix (64:ff9b::/96); local-use 64:ff9b:1::/48 falls through to false.
                 [0x64, 0xff9b, 0, 0, 0, 0, _, _] => global_v4(Ipv4Addr::new(b[12], b[13], b[14], b[15])),
-                // RFC 6052 embeds the IPv4 address around the reserved byte in a /48.
-                [0x64, 0xff9b, 1, ..] => global_v4(Ipv4Addr::new(b[6], b[7], b[9], b[10])),
                 // Globally reachable exceptions in the IETF protocol assignments.
                 [0x2001, 1, 0, 0, 0, 0, 0, 1..=3] | [0x2001, 3 | 0x20..=0x3f, ..] | [0x2001, 4, 0x112, ..] => true,
                 [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..] => false,
@@ -505,6 +515,9 @@ mod tests {
             assert_eq!(uri.host(), Some(host));
             assert_eq!(uri.path_and_query().unwrap().as_str(), target);
         }
+        for bad in ["http://example.org:0/hook", "https://bad..example/hook", "https://ex%20ample.org/hook"] {
+            assert!(endpoint(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -536,6 +549,9 @@ mod tests {
             "64:ff9b::127.0.0.1",
             "64:ff9b:1::127.0.0.1",
             "64:ff9b:1:7f00:0:100::",
+            "64:ff9b:1:808:8:800::",
+            "64:ff9b:1:808:8:800:169.254.169.254",
+            "64:ff9b:1:100:0:100:127.0.0.1",
             "100::1",
             "2001:db8::1",
             "fc00::1",
@@ -555,7 +571,6 @@ mod tests {
             "2001:4860:4860::8888",
             "::ffff:8.8.8.8",
             "64:ff9b::8.8.8.8",
-            "64:ff9b:1:808:8:800::",
         ] {
             assert!(global(addr.parse().unwrap()), "{addr}");
         }

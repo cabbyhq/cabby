@@ -253,7 +253,12 @@ pub enum Transition {
     Vacated,
 }
 
-type Observer = Box<dyn Fn(&str, &str, Transition) + Send + Sync>;
+type Observer = Arc<dyn Fn(&str, &str, Transition) + Send + Sync>;
+
+struct ObservedCounts {
+    counts: HashMap<String, HashMap<Arc<str>, usize>>,
+    observer: Observer,
+}
 
 struct StreamSubscribers<S: ?Sized> {
     sessions: BySession<Subscriber<S>>,
@@ -288,8 +293,8 @@ struct GateState<S: ?Sized> {
     /// stream -> session -> identifiers (upstream `streams`).
     streams: HashMap<String, StreamSubscribers<S>>,
     // Only observed gates maintain counts. The same write lock protects both
-    // indexes, and unobserved streams need no extra storage.
-    counts: Option<HashMap<String, HashMap<Arc<str>, usize>>>,
+    // indexes and orders transition notifications per stream.
+    counts: Option<ObservedCounts>,
 }
 
 struct GateShared<S: ?Sized> {
@@ -422,7 +427,7 @@ impl<S: ?Sized + HubSession> Gate<S> {
     /// [`Gate::subscribe`] with the session id already known (the hub calls it
     /// while holding the session's subscription list, where session methods must
     /// not be called).
-    fn subscribe_as(&self, session: &Arc<S>, sid: &str, stream: &str, identifier: &str) -> bool {
+    fn subscribe_as(&self, session: &Arc<S>, sid: &str, stream: &str, identifier: &str) {
         let key = session_key(session);
 
         let _garbage: Option<Arc<Snapshot<S>>>;
@@ -430,8 +435,8 @@ impl<S: ?Sized + HubSession> Gate<S> {
         let GateState { streams, counts } = &mut *state;
         if !streams.contains_key(stream) {
             streams.insert(stream.to_owned(), StreamSubscribers::new());
-            if let Some(counts) = counts {
-                counts.insert(stream.to_owned(), HashMap::new());
+            if let Some(observed) = counts {
+                observed.counts.insert(stream.to_owned(), HashMap::new());
             }
         }
         let subs = streams.get_mut(stream).expect("stream entry");
@@ -442,50 +447,48 @@ impl<S: ?Sized + HubSession> Gate<S> {
         });
         if !sub.identifiers.iter().any(|id| **id == *identifier) {
             let id: Arc<str> = identifier.into();
-            let first = counts.as_mut().is_some_and(|index| {
-                let counts = index.get_mut(stream).expect("observed stream");
-                let count = counts.entry(id.clone()).or_default();
+            if let Some(observed) = counts {
+                let entry = observed.counts.get_mut(stream).expect("observed stream");
+                let count = entry.entry(id.clone()).or_default();
                 *count += 1;
-                *count == 1
-            });
+                if *count == 1 {
+                    (observed.observer)(stream, &id, Transition::Occupied);
+                }
+            }
             sub.identifiers.push(id);
             _garbage = subs.snapshot.take();
-            return first;
         }
-        false
     }
 
     pub fn unsubscribe(&self, session: &Arc<S>, stream: &str, identifier: &str) {
         self.remove(session_key(session), stream, identifier);
     }
 
-    fn remove(&self, key: usize, stream: &str, identifier: &str) -> bool {
+    fn remove(&self, key: usize, stream: &str, identifier: &str) {
         let _garbage: Garbage<S>;
         let mut state = write(&self.shared.state);
         let GateState { streams, counts } = &mut *state;
-        let Some(subs) = streams.get_mut(stream) else { return false };
-        let Some(sub) = subs.sessions.get_mut(&key) else { return false };
-        let Some(pos) = sub.identifiers.iter().position(|id| **id == *identifier) else { return false };
+        let Some(subs) = streams.get_mut(stream) else { return };
+        let Some(sub) = subs.sessions.get_mut(&key) else { return };
+        let Some(pos) = sub.identifiers.iter().position(|id| **id == *identifier) else { return };
 
         sub.identifiers.swap_remove(pos);
         let removed = if sub.identifiers.is_empty() { subs.sessions.remove(&key) } else { None };
         let snapshot = subs.snapshot.take();
-        let last = counts.as_mut().is_some_and(|index| {
-            let counts = index.get_mut(stream).expect("observed stream");
-            let count = counts.get_mut(identifier).expect("subscribed identifier");
+        if let Some(observed) = counts {
+            let entry = observed.counts.get_mut(stream).expect("observed stream");
+            let count = entry.get_mut(identifier).expect("subscribed identifier");
             *count -= 1;
-            if *count != 0 {
-                return false;
+            if *count == 0 {
+                entry.remove(identifier);
+                if entry.is_empty() {
+                    observed.counts.remove(stream);
+                }
+                (observed.observer)(stream, identifier, Transition::Vacated);
             }
-            counts.remove(identifier);
-            if counts.is_empty() {
-                index.remove(stream);
-            }
-            true
-        });
+        }
         let stream_entry = if subs.sessions.is_empty() { streams.remove(stream) } else { None };
         _garbage = (removed, stream_entry, snapshot);
-        last
     }
 
     /// Number of unique streams.
@@ -496,8 +499,8 @@ impl<S: ?Sized + HubSession> Gate<S> {
     /// Number of sessions subscribed to this stream under this identifier.
     pub fn stream_identifier_count(&self, stream: &str, identifier: &str) -> usize {
         let state = read(&self.shared.state);
-        if let Some(index) = &state.counts {
-            return index.get(stream).and_then(|counts| counts.get(identifier)).copied().unwrap_or(0);
+        if let Some(observed) = &state.counts {
+            return observed.counts.get(stream).and_then(|counts| counts.get(identifier)).copied().unwrap_or(0);
         }
         let Some(subs) = state.streams.get(stream) else { return 0 };
         subs.sessions.values().filter(|sub| sub.identifiers.iter().any(|id| **id == *identifier)).count()
@@ -937,23 +940,21 @@ impl<S: ?Sized + HubSession> Hub<S> {
         read(&self.inner.state).identifiers.len()
     }
 
-    /// Install once before accepting subscriptions. Calls run after both the
-    /// gate and the session stream list have been unlocked.
+    /// Install once before accepting subscriptions. Calls run while the
+    /// stream's gate write lock is held so transitions for a stream stay in
+    /// order; the observer must not block or call back into the hub.
     pub fn observe_subscriptions(&self, observer: impl Fn(&str, &str, Transition) + Send + Sync + 'static) {
-        assert!(self.inner.observer.set(Box::new(observer)).is_ok(), "observer already installed");
+        let observer: Observer = Arc::new(observer);
+        assert!(self.inner.observer.set(Arc::clone(&observer)).is_ok(), "observer already installed");
         for gate in &self.inner.gates {
             let mut state = write(&gate.shared.state);
             assert!(state.streams.is_empty(), "install observer before subscribing");
-            state.counts = Some(HashMap::new());
+            state.counts = Some(ObservedCounts { counts: HashMap::new(), observer: Arc::clone(&observer) });
         }
     }
 
-    fn notify(&self, stream: &str, identifier: &str, transition: Transition) {
-        self.inner.observer.get().expect("observed stream")(stream, identifier, transition);
-    }
-
-    fn remove_subscription(&self, session: &Arc<S>, stream: &str, identifier: &str) -> bool {
-        self.inner.gate(stream).remove(session_key(session), stream, identifier)
+    fn remove_subscription(&self, session: &Arc<S>, stream: &str, identifier: &str) {
+        self.inner.gate(stream).remove(session_key(session), stream, identifier);
     }
 
     /// Number of unique streams across gates.
@@ -1039,9 +1040,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
             std::mem::take(&mut streams.list)
         };
         for (stream, identifier) in &streams {
-            if self.remove_subscription(session, stream, identifier) {
-                self.notify(stream, identifier, Transition::Vacated);
-            }
+            self.remove_subscription(session, stream, identifier);
         }
 
         log_debug!(self.inner.log, "unregistered", "sid" => uid);
@@ -1068,21 +1067,15 @@ impl<S: ?Sized + HubSession> Hub<S> {
     }
 
     fn remove_channels(&self, session: &Arc<S>, channel: Option<&str>) {
-        let mut vacated = Vec::new();
         self.with_streams(session, |streams| {
             streams.list.retain(|(stream, id)| {
                 if channel.is_some_and(|c| c != id) {
                     return true;
                 }
-                if self.remove_subscription(session, stream, id) {
-                    vacated.push((stream.clone(), id.clone()));
-                }
+                self.remove_subscription(session, stream, id);
                 channel.is_none()
             });
         });
-        for (stream, id) in vacated {
-            self.notify(&stream, &id, Transition::Vacated);
-        }
     }
 
     /// Removes every stream subscribed under the channel `identifier`.
@@ -1097,21 +1090,17 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// Unregistered sessions are ignored (upstream logs an error).
     pub fn subscribe_session(&self, session: &Arc<S>, stream: &str, identifier: &str) {
         let sid = session.get_id();
-        let mut first = false;
         let registered = self
             .with_streams(session, |streams| {
                 if streams.removed {
                     return false;
                 }
-                first = self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
+                self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
                 streams.list.push((stream.to_owned(), identifier.to_owned()));
                 true
             })
             .unwrap_or(false);
 
-        if first {
-            self.notify(stream, identifier, Transition::Occupied);
-        }
         if !registered {
             log_error!(self.inner.log, "attempted to subscribe a session without registration", "sid" => sid);
             return;
@@ -1126,17 +1115,16 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// the list's lock, as a subscription adds it), so a subscription made
     /// meanwhile is kept or removed in full.
     pub fn unsubscribe_session(&self, session: &Arc<S>, stream: &str, identifier: &str) {
-        let last = self
+        if self
             .with_streams(session, |streams| {
-                let last = self.remove_subscription(session, stream, identifier);
+                self.remove_subscription(session, stream, identifier);
                 if let Some(pos) = streams.list.iter().position(|(s, id)| s == stream && id == identifier) {
                     streams.list.remove(pos);
                 }
-                last
             })
-            .unwrap_or_else(|| self.remove_subscription(session, stream, identifier));
-        if last {
-            self.notify(stream, identifier, Transition::Vacated);
+            .is_none()
+        {
+            self.remove_subscription(session, stream, identifier);
         }
 
         log_debug!(self.inner.log, "unsubscribed",
@@ -1347,13 +1335,11 @@ mod tests {
     }
 
     #[test]
-    fn subscription_transitions_run_outside_hub_locks() {
+    fn subscription_transitions_preserve_per_stream_order() {
         let (hub, session) = hub_with_a_session();
-        let weak = Arc::downgrade(&hub);
         let (tx, rx) = std::sync::mpsc::channel();
         hub.observe_subscriptions(move |stream, id, change| {
-            let hub = weak.upgrade().unwrap();
-            tx.send((change, hub.stream_identifier_count(stream, id))).unwrap();
+            tx.send((stream.to_owned(), id.to_owned(), change)).unwrap();
         });
         hub.subscribe_session(&session, "room", "chat");
         hub.subscribe_session(&session, "room", "chat");
@@ -1361,7 +1347,43 @@ mod tests {
         hub.subscribe_session(&session, "room", "chat");
         hub.unsubscribe_session_from_all_channels(&session);
         hub.remove_session(&session);
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(Transition::Occupied, 1), (Transition::Vacated, 0)].repeat(2));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                ("room".to_owned(), "chat".to_owned(), Transition::Occupied),
+                ("room".to_owned(), "chat".to_owned(), Transition::Vacated),
+                ("room".to_owned(), "chat".to_owned(), Transition::Occupied),
+                ("room".to_owned(), "chat".to_owned(), Transition::Vacated),
+            ]
+        );
+
+        // Concurrent subscribe/unsubscribe across sessions must strictly alternate Occupied/Vacated.
+        let (frames_tx, _frames_rx) = std::sync::mpsc::channel();
+        let sessions: Vec<SessionRef> = (0..4)
+            .map(|i| {
+                let s: SessionRef = Arc::new(Recorder { sid: format!("s{i}"), frames: frames_tx.clone() });
+                hub.add_session(Arc::clone(&s));
+                s
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for s in &sessions {
+                let hub = Arc::clone(&hub);
+                scope.spawn(move || {
+                    for _ in 0..200 {
+                        hub.subscribe_session(s, "shared", "chat");
+                        hub.unsubscribe_session(s, "shared", "chat");
+                    }
+                });
+            }
+        });
+        let events: Vec<Transition> = rx.try_iter().map(|(_, _, t)| t).collect();
+        assert!(!events.is_empty());
+        assert_eq!(0, events.len() % 2);
+        for (i, &t) in events.iter().enumerate() {
+            let expected = if i % 2 == 0 { Transition::Occupied } else { Transition::Vacated };
+            assert_eq!(expected, t, "out-of-order transition at index {i}");
+        }
         hub.shutdown();
     }
 
