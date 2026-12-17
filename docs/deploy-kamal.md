@@ -16,9 +16,9 @@ env:
 
 accessories:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:0.8.0
+    image: ghcr.io/cabbyhq/cabby:0.9.0
     host: 203.0.113.10                 # the same host as the app in this example
-    port: "8080:8080"                  # WebSocket /cable; terminate TLS in front of it
+    port: "127.0.0.1:8080:8080"        # WebSocket /cable; proxy TLS (port 443) here on this host
     options:
       stop-timeout: 45
     env:
@@ -142,11 +142,11 @@ network with TLS. The app broadcasts over HTTP or by inserting rows into Cabby's
 ```yaml
 accessories:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:0.8.0
+    image: ghcr.io/cabbyhq/cabby:0.9.0
     hosts:
       - 203.0.113.10
       - 203.0.113.11
-    port: "8080:8080"
+    port: "8080:8080"                  # allow port 8080 only from your TLS load balancer's private network
     options:
       stop-timeout: 45
     files:

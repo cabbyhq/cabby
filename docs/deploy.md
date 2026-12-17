@@ -2,7 +2,7 @@
 
 For other deployments, see [Kamal](deploy-kamal.md) or the [Helm chart](../deploy/helm/cabby/README.md).
 
-These examples use the public image `ghcr.io/cabbyhq/cabby:0.8.0` and a Rails app with
+These examples use the public image `ghcr.io/cabbyhq/cabby:0.9.0` and a Rails app with
 [`cabby-rails`](https://github.com/cabbyhq/cabby-rails) mounted at `/_cabby`. Keep the image's
 entrypoint. Set **the same `CABBY_SECRET`** on the app and Cabby through the platform's secret
 settings. Generate it once (for example, with `openssl rand -hex 32`). Both sides derive the
