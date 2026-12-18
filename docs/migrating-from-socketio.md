@@ -33,13 +33,16 @@ messages across server restarts), and optional HTTP long-polling fallback (`--po
 export CABBY_SECRET=$(openssl rand -hex 32)
 export CABBY_BROADCAST_KEY=$(openssl rand -hex 32)
 
-cabby --norpc --noauth --poll \
+cabby --norpc --noauth --poll --streams_whisper \
   --secret="${CABBY_SECRET:?set CABBY_SECRET}" \
   --broadcast_key="${CABBY_BROADCAST_KEY:?set CABBY_BROADCAST_KEY}" \
   --broadcast_adapter=http --http_broadcast_port=8090 \
   --allowed_origins=https://app.example.com \
   --broker=sqlite --sqlite_path=/var/lib/cabby/cabby.db
 ```
+
+- `--streams_whisper` lets subscribers of a signed stream send each other whispers, such as typing
+  indicators.
 
 - Put a TLS reverse proxy in front forwarding `/cable` (WebSocket) and `/lp` (long polling) to
   `http://127.0.0.1:8080`. Keep port `8090` (`/_broadcast`) on your private network.
@@ -120,10 +123,15 @@ Install `@anycable/web` (or use `@cabby/web`):
 npm install @anycable/web
 ```
 
+Name the `actioncable-v1-ext-json` protocol when you create the cable so sessions restore and
+missed messages replay:
+
 ```ts
 import { createCable } from "@anycable/web"
 
-const cable = createCable("wss://cable.example.com/cable")
+const cable = createCable("wss://cable.example.com/cable", {
+  protocol: "actioncable-v1-ext-json",
+})
 
 const { signedStream } = await fetch(`/api/rooms/${roomId}/token`).then((r) => r.json())
 const room = cable.streamFromSigned(signedStream)
@@ -138,7 +146,7 @@ async function sendMessage(text: string) {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      ...(cable.sessionId ? { "X-Socket-ID": cable.sessionId } : {}),
+      ...(cable.sessionId ? { "X-Socket-ID": cable.sessionId.split("--")[0] } : {}),
     },
     body: JSON.stringify({ text }),
   })

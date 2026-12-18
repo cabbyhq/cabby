@@ -193,6 +193,10 @@ export function subscribeRun(
 }
 ```
 
+After a page reload, the saved offset skips text the page already rendered. If your page does not
+persist that text locally, clear the saved offset before calling `subscribeRun` so the full reply
+replays from the start.
+
 ### Long-polling mode (strict proxies or non-browser clients)
 
 If a client cannot keep an SSE stream open, replace `live=sse` with `live=long-poll`. Cabby
