@@ -8,7 +8,12 @@ release may contain breaking changes; they are listed under "Changed" and "Remov
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-18
+
+Cabby 0.10.0 adds single-node Pusher HTTP channel queries, `info` responses on Pusher event
+publishes, opt-in signed Pusher webhooks with bounded retries and destination checks, official
+Pusher Node.js SDK end-to-end tests, and a five-minute migration guide for Pusher and Soketi
+deployments.
 
 ### Added
 

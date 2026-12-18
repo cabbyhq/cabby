@@ -16,7 +16,7 @@ env:
 
 accessories:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:0.9.0
+    image: ghcr.io/cabbyhq/cabby:0.10.0
     host: 203.0.113.10                 # the same host as the app in this example
     port: "127.0.0.1:8080:8080"        # WebSocket /cable; proxy TLS (port 443) here on this host
     options:
@@ -142,7 +142,7 @@ network with TLS. The app broadcasts over HTTP or by inserting rows into Cabby's
 ```yaml
 accessories:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:0.9.0
+    image: ghcr.io/cabbyhq/cabby:0.10.0
     hosts:
       - 203.0.113.10
       - 203.0.113.11
