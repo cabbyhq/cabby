@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-labelledby="t d">
-<title id="t">Messages delivered per second, Pusher protocol</title><desc id="d">What each server delivered of the offered load (50k, 100k, 150k, 100k msg/s); higher is better. 50k msg/s: Soketi (Node.js) 50 thousand msg/s, Reverb (PHP) 41 thousand msg/s, AnyCable (Go) 50 thousand msg/s, Cabby (Rust) 50 thousand msg/s; 100k msg/s: Soketi (Node.js) 67 thousand msg/s, Reverb (PHP) 40 thousand msg/s, AnyCable (Go) 100 thousand msg/s, Cabby (Rust) 100 thousand msg/s; 150k msg/s: Soketi (Node.js) 66 thousand msg/s, Reverb (PHP) 40 thousand msg/s, AnyCable (Go) 150 thousand msg/s, Cabby (Rust) 150 thousand msg/s; 5,000-client room, 100k msg/s: Soketi (Node.js) 84 thousand msg/s, Reverb (PHP) 90 thousand msg/s, AnyCable (Go) 100 thousand msg/s, Cabby (Rust) 100 thousand msg/s</desc>
+<title id="t">Messages delivered per second, Pusher protocol</title><desc id="d">What each server delivered of the offered load (50k, 100k, 150k, 100k msg/s); higher is better. 50k msg/s: Soketi (Node.js) 50 thousand msg/s, Reverb (PHP) 45 thousand msg/s, AnyCable (Go) 50 thousand msg/s, Cabby (Rust) 50 thousand msg/s; 100k msg/s: Soketi (Node.js) 81 thousand msg/s, Reverb (PHP) 45 thousand msg/s, AnyCable (Go) 100 thousand msg/s, Cabby (Rust) 100 thousand msg/s; 150k msg/s: Soketi (Node.js) 80 thousand msg/s, Reverb (PHP) 45 thousand msg/s, AnyCable (Go) 150 thousand msg/s, Cabby (Rust) 150 thousand msg/s; 5,000-client room, 100k msg/s: Soketi (Node.js) 100 thousand msg/s, Reverb (PHP) 99 thousand msg/s, AnyCable (Go) 100 thousand msg/s, Cabby (Rust) 100 thousand msg/s</desc>
 <style>
   .surface { fill: #ffffff; } .actioncable { fill: #059669; } .anycable-go { fill: #0284c7; } .cabby { fill: #f43f5e; }
   .soketi { fill: #d97706; } .reverb { fill: #7c3aed; }
@@ -35,39 +35,39 @@
 <text class="t2" x="14" y="192" font-size="11" transform="rotate(-90 14 192)" text-anchor="middle">thousand msg/s</text>
 <path class="soketi" d="M92.6,292.0 V246.0 Q92.6,242.0 96.6,242.0 H112.3 Q116.3,242.0 116.3,246.0 V292.0 Z"/>
 <text class="t1" x="104.4" y="236.0" font-size="10" text-anchor="middle">50</text>
-<path class="reverb" d="M118.3,292.0 V255.2 Q118.3,251.2 122.3,251.2 H138.0 Q142.0,251.2 142.0,255.2 V292.0 Z"/>
-<text class="t1" x="130.2" y="245.2" font-size="10" text-anchor="middle">41</text>
+<path class="reverb" d="M118.3,292.0 V250.5 Q118.3,246.5 122.3,246.5 H138.0 Q142.0,246.5 142.0,250.5 V292.0 Z"/>
+<text class="t1" x="130.2" y="240.5" font-size="10" text-anchor="middle">45</text>
 <path class="anycable-go" d="M144.0,292.0 V246.0 Q144.0,242.0 148.0,242.0 H163.7 Q167.7,242.0 167.7,246.0 V292.0 Z"/>
 <text class="t1" x="155.8" y="236.0" font-size="10" text-anchor="middle">50</text>
 <path class="cabby" d="M169.7,292.0 V246.0 Q169.7,242.0 173.7,242.0 H189.4 Q193.4,242.0 193.4,246.0 V292.0 Z"/>
 <text class="t1" x="181.5" y="236.0" font-size="10" text-anchor="middle">50</text>
 <text class="t2" x="143.0" y="311" font-size="12" text-anchor="middle">50k msg/s</text>
-<path class="soketi" d="M250.6,292.0 V229.0 Q250.6,225.0 254.6,225.0 H270.3 Q274.3,225.0 274.3,229.0 V292.0 Z"/>
-<text class="t1" x="262.4" y="219.0" font-size="10" text-anchor="middle">67</text>
-<path class="reverb" d="M276.3,292.0 V255.7 Q276.3,251.7 280.3,251.7 H296.0 Q300.0,251.7 300.0,255.7 V292.0 Z"/>
-<text class="t1" x="288.2" y="245.7" font-size="10" text-anchor="middle">40</text>
+<path class="soketi" d="M250.6,292.0 V215.3 Q250.6,211.3 254.6,211.3 H270.3 Q274.3,211.3 274.3,215.3 V292.0 Z"/>
+<text class="t1" x="262.4" y="205.3" font-size="10" text-anchor="middle">81</text>
+<path class="reverb" d="M276.3,292.0 V250.7 Q276.3,246.7 280.3,246.7 H296.0 Q300.0,246.7 300.0,250.7 V292.0 Z"/>
+<text class="t1" x="288.2" y="240.7" font-size="10" text-anchor="middle">45</text>
 <path class="anycable-go" d="M302.0,292.0 V196.0 Q302.0,192.0 306.0,192.0 H321.7 Q325.7,192.0 325.7,196.0 V292.0 Z"/>
 <text class="t1" x="313.9" y="186.0" font-size="10" text-anchor="middle">100</text>
 <path class="cabby" d="M327.7,292.0 V196.0 Q327.7,192.0 331.7,192.0 H347.4 Q351.4,192.0 351.4,196.0 V292.0 Z"/>
 <text class="t1" x="339.6" y="186.0" font-size="10" text-anchor="middle">100</text>
 <text class="t2" x="301.0" y="311" font-size="12" text-anchor="middle">100k msg/s</text>
-<path class="soketi" d="M408.6,292.0 V229.5 Q408.6,225.5 412.6,225.5 H428.3 Q432.3,225.5 432.3,229.5 V292.0 Z"/>
-<text class="t1" x="420.5" y="219.5" font-size="10" text-anchor="middle">66</text>
-<path class="reverb" d="M434.3,292.0 V255.7 Q434.3,251.7 438.3,251.7 H454.0 Q458.0,251.7 458.0,255.7 V292.0 Z"/>
-<text class="t1" x="446.2" y="245.7" font-size="10" text-anchor="middle">40</text>
+<path class="soketi" d="M408.6,292.0 V215.6 Q408.6,211.6 412.6,211.6 H428.3 Q432.3,211.6 432.3,215.6 V292.0 Z"/>
+<text class="t1" x="420.5" y="205.6" font-size="10" text-anchor="middle">80</text>
+<path class="reverb" d="M434.3,292.0 V250.7 Q434.3,246.7 438.3,246.7 H454.0 Q458.0,246.7 458.0,250.7 V292.0 Z"/>
+<text class="t1" x="446.2" y="240.7" font-size="10" text-anchor="middle">45</text>
 <path class="anycable-go" d="M460.0,292.0 V146.1 Q460.0,142.1 464.0,142.1 H479.7 Q483.7,142.1 483.7,146.1 V292.0 Z"/>
 <text class="t1" x="471.9" y="136.1" font-size="10" text-anchor="middle">150</text>
 <path class="cabby" d="M485.7,292.0 V146.1 Q485.7,142.1 489.7,142.1 H505.4 Q509.4,142.1 509.4,146.1 V292.0 Z"/>
 <text class="t1" x="497.6" y="136.1" font-size="10" text-anchor="middle">150</text>
 <text class="t2" x="459.0" y="311" font-size="12" text-anchor="middle">150k msg/s</text>
-<path class="soketi" d="M566.6,292.0 V211.6 Q566.6,207.6 570.6,207.6 H586.3 Q590.3,207.6 590.3,211.6 V292.0 Z"/>
-<text class="t1" x="578.5" y="201.6" font-size="10" text-anchor="middle">84</text>
-<path class="reverb" d="M592.3,292.0 V206.1 Q592.3,202.1 596.3,202.1 H612.0 Q616.0,202.1 616.0,206.1 V292.0 Z"/>
-<text class="t1" x="604.2" y="196.1" font-size="10" text-anchor="middle">90</text>
+<path class="soketi" d="M566.6,292.0 V196.3 Q566.6,192.3 570.6,192.3 H586.3 Q590.3,192.3 590.3,196.3 V292.0 Z"/>
+<text class="t1" x="578.5" y="186.3" font-size="10" text-anchor="middle">100</text>
+<path class="reverb" d="M592.3,292.0 V196.7 Q592.3,192.7 596.3,192.7 H612.0 Q616.0,192.7 616.0,196.7 V292.0 Z"/>
+<text class="t1" x="604.2" y="186.7" font-size="10" text-anchor="middle">99</text>
 <path class="anycable-go" d="M618.0,292.0 V196.2 Q618.0,192.2 622.0,192.2 H637.7 Q641.7,192.2 641.7,196.2 V292.0 Z"/>
 <text class="t1" x="629.9" y="186.2" font-size="10" text-anchor="middle">100</text>
-<path class="cabby" d="M643.7,292.0 V196.2 Q643.7,192.2 647.7,192.2 H663.4 Q667.4,192.2 667.4,196.2 V292.0 Z"/>
-<text class="t1" x="655.6" y="186.2" font-size="10" text-anchor="middle">100</text>
+<path class="cabby" d="M643.7,292.0 V196.1 Q643.7,192.1 647.7,192.1 H663.4 Q667.4,192.1 667.4,196.1 V292.0 Z"/>
+<text class="t1" x="655.6" y="186.1" font-size="10" text-anchor="middle">100</text>
 <text class="t2" x="617.0" y="311" font-size="12" text-anchor="middle">5,000-client room</text>
 <text class="t2" x="617.0" y="326" font-size="12" text-anchor="middle">100k msg/s</text>
 </svg>

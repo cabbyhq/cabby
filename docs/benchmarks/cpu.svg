@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-labelledby="t d">
-<title id="t">Server CPU at the same delivered rate</title><desc id="d">Average cores used while delivering the load; lower is better. 50k msg/s: Action Cable (Ruby) not sustained, AnyCable (Go) 0.92 cores, Cabby (Rust) 0.76 cores; 100k msg/s: Action Cable (Ruby) not sustained, AnyCable (Go) 1.50 cores, Cabby (Rust) 1.33 cores; 150k msg/s: Action Cable (Ruby) not sustained, AnyCable (Go) 2.05 cores, Cabby (Rust) 1.70 cores</desc>
+<title id="t">Server CPU at the same delivered rate</title><desc id="d">Average cores used while delivering the load; lower is better. 50k msg/s: Action Cable (Ruby) not sustained, AnyCable (Go) 0.76 cores, Cabby (Rust) 0.61 cores; 100k msg/s: Action Cable (Ruby) not sustained, AnyCable (Go) 1.35 cores, Cabby (Rust) 1.13 cores; 150k msg/s: Action Cable (Ruby) not sustained, AnyCable (Go) 2.00 cores, Cabby (Rust) 1.62 cores</desc>
 <style>
   .surface { fill: #ffffff; } .actioncable { fill: #059669; } .anycable-go { fill: #0284c7; } .cabby { fill: #f43f5e; }
   .soketi { fill: #d97706; } .reverb { fill: #7c3aed; }
@@ -35,23 +35,23 @@
 <text class="t2" x="14" y="192" font-size="11" transform="rotate(-90 14 192)" text-anchor="middle">cores</text>
 <text class="t2" x="125.2" y="270.0" font-size="10" text-anchor="middle">not</text>
 <text class="t2" x="125.2" y="282.0" font-size="10" text-anchor="middle">sustained</text>
-<path class="anycable-go" d="M148.3,292.0 V222.4 Q148.3,218.4 152.3,218.4 H186.4 Q190.4,218.4 190.4,222.4 V292.0 Z"/>
-<text class="t1" x="169.3" y="212.4" font-size="11" text-anchor="middle">0.92</text>
-<path class="cabby" d="M192.4,292.0 V235.2 Q192.4,231.2 196.4,231.2 H230.5 Q234.5,231.2 234.5,235.2 V292.0 Z"/>
-<text class="t1" x="213.5" y="225.2" font-size="11" text-anchor="middle">0.76</text>
+<path class="anycable-go" d="M148.3,292.0 V235.2 Q148.3,231.2 152.3,231.2 H186.4 Q190.4,231.2 190.4,235.2 V292.0 Z"/>
+<text class="t1" x="169.3" y="225.2" font-size="11" text-anchor="middle">0.76</text>
+<path class="cabby" d="M192.4,292.0 V247.2 Q192.4,243.2 196.4,243.2 H230.5 Q234.5,243.2 234.5,247.2 V292.0 Z"/>
+<text class="t1" x="213.5" y="237.2" font-size="11" text-anchor="middle">0.61</text>
 <text class="t2" x="169.3" y="311" font-size="12" text-anchor="middle">50k msg/s</text>
 <text class="t2" x="335.9" y="270.0" font-size="10" text-anchor="middle">not</text>
 <text class="t2" x="335.9" y="282.0" font-size="10" text-anchor="middle">sustained</text>
-<path class="anycable-go" d="M358.9,292.0 V176.0 Q358.9,172.0 362.9,172.0 H397.1 Q401.1,172.0 401.1,176.0 V292.0 Z"/>
-<text class="t1" x="380.0" y="166.0" font-size="11" text-anchor="middle">1.50</text>
-<path class="cabby" d="M403.1,292.0 V189.6 Q403.1,185.6 407.1,185.6 H441.2 Q445.2,185.6 445.2,189.6 V292.0 Z"/>
-<text class="t1" x="424.1" y="179.6" font-size="11" text-anchor="middle">1.33</text>
+<path class="anycable-go" d="M358.9,292.0 V188.0 Q358.9,184.0 362.9,184.0 H397.1 Q401.1,184.0 401.1,188.0 V292.0 Z"/>
+<text class="t1" x="380.0" y="178.0" font-size="11" text-anchor="middle">1.35</text>
+<path class="cabby" d="M403.1,292.0 V205.6 Q403.1,201.6 407.1,201.6 H441.2 Q445.2,201.6 445.2,205.6 V292.0 Z"/>
+<text class="t1" x="424.1" y="195.6" font-size="11" text-anchor="middle">1.13</text>
 <text class="t2" x="380.0" y="311" font-size="12" text-anchor="middle">100k msg/s</text>
 <text class="t2" x="546.5" y="270.0" font-size="10" text-anchor="middle">not</text>
 <text class="t2" x="546.5" y="282.0" font-size="10" text-anchor="middle">sustained</text>
-<path class="anycable-go" d="M569.6,292.0 V132.0 Q569.6,128.0 573.6,128.0 H607.7 Q611.7,128.0 611.7,132.0 V292.0 Z"/>
-<text class="t1" x="590.7" y="122.0" font-size="11" text-anchor="middle">2.05</text>
-<path class="cabby" d="M613.7,292.0 V160.0 Q613.7,156.0 617.7,156.0 H651.9 Q655.9,156.0 655.9,160.0 V292.0 Z"/>
-<text class="t1" x="634.8" y="150.0" font-size="11" text-anchor="middle">1.70</text>
+<path class="anycable-go" d="M569.6,292.0 V136.0 Q569.6,132.0 573.6,132.0 H607.7 Q611.7,132.0 611.7,136.0 V292.0 Z"/>
+<text class="t1" x="590.7" y="126.0" font-size="11" text-anchor="middle">2.00</text>
+<path class="cabby" d="M613.7,292.0 V166.4 Q613.7,162.4 617.7,162.4 H651.9 Q655.9,162.4 655.9,166.4 V292.0 Z"/>
+<text class="t1" x="634.8" y="156.4" font-size="11" text-anchor="middle">1.62</text>
 <text class="t2" x="590.7" y="311" font-size="12" text-anchor="middle">150k msg/s</text>
 </svg>

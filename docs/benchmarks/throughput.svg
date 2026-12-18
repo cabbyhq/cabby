@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-labelledby="t d">
-<title id="t">Messages delivered per second</title><desc id="d">What each server delivered of the offered load (50k, 100k, 150k, 100k msg/s); higher is better. 50k msg/s: Action Cable (Ruby) 21.8 thousand msg/s, AnyCable (Go) 50.0 thousand msg/s, Cabby (Rust) 50.0 thousand msg/s; 100k msg/s: Action Cable (Ruby) 17.7 thousand msg/s, AnyCable (Go) 100.0 thousand msg/s, Cabby (Rust) 100.0 thousand msg/s; 150k msg/s: Action Cable (Ruby) 14.3 thousand msg/s, AnyCable (Go) 149.9 thousand msg/s, Cabby (Rust) 149.9 thousand msg/s; 5,000-client room, 100k msg/s: Action Cable (Ruby) 16.2 thousand msg/s, AnyCable (Go) 99.8 thousand msg/s, Cabby (Rust) 99.8 thousand msg/s</desc>
+<title id="t">Messages delivered per second</title><desc id="d">What each server delivered of the offered load (50k, 100k, 150k, 100k msg/s); higher is better. 50k msg/s: Action Cable (Ruby) 25.2 thousand msg/s, AnyCable (Go) 50.0 thousand msg/s, Cabby (Rust) 50.0 thousand msg/s; 100k msg/s: Action Cable (Ruby) 23.1 thousand msg/s, AnyCable (Go) 100.0 thousand msg/s, Cabby (Rust) 100.0 thousand msg/s; 150k msg/s: Action Cable (Ruby) 18.2 thousand msg/s, AnyCable (Go) 149.9 thousand msg/s, Cabby (Rust) 149.9 thousand msg/s; 5,000-client room, 100k msg/s: Action Cable (Ruby) 19.6 thousand msg/s, AnyCable (Go) 99.8 thousand msg/s, Cabby (Rust) 99.9 thousand msg/s</desc>
 <style>
   .surface { fill: #ffffff; } .actioncable { fill: #059669; } .anycable-go { fill: #0284c7; } .cabby { fill: #f43f5e; }
   .soketi { fill: #d97706; } .reverb { fill: #7c3aed; }
@@ -31,33 +31,33 @@
 <line class="grid" x1="64" x2="696" y1="92.0" y2="92.0" stroke-width="1"/>
 <text class="t2" x="56" y="96.0" font-size="11" text-anchor="end">200</text>
 <text class="t2" x="14" y="192" font-size="11" transform="rotate(-90 14 192)" text-anchor="middle">thousand msg/s</text>
-<path class="actioncable" d="M93.6,292.0 V274.2 Q93.6,270.2 97.6,270.2 H121.2 Q125.2,270.2 125.2,274.2 V292.0 Z"/>
-<text class="t1" x="109.4" y="264.2" font-size="11" text-anchor="middle">21.8</text>
+<path class="actioncable" d="M93.6,292.0 V270.8 Q93.6,266.8 97.6,266.8 H121.2 Q125.2,266.8 125.2,270.8 V292.0 Z"/>
+<text class="t1" x="109.4" y="260.8" font-size="11" text-anchor="middle">25.2</text>
 <path class="anycable-go" d="M127.2,292.0 V246.0 Q127.2,242.0 131.2,242.0 H154.8 Q158.8,242.0 158.8,246.0 V292.0 Z"/>
 <text class="t1" x="143.0" y="236.0" font-size="11" text-anchor="middle">50.0</text>
 <path class="cabby" d="M160.8,292.0 V246.0 Q160.8,242.0 164.8,242.0 H188.4 Q192.4,242.0 192.4,246.0 V292.0 Z"/>
 <text class="t1" x="176.6" y="236.0" font-size="11" text-anchor="middle">50.0</text>
 <text class="t2" x="143.0" y="311" font-size="12" text-anchor="middle">50k msg/s</text>
-<path class="actioncable" d="M251.6,292.0 V278.3 Q251.6,274.3 255.6,274.3 H279.2 Q283.2,274.3 283.2,278.3 V292.0 Z"/>
-<text class="t1" x="267.4" y="268.3" font-size="11" text-anchor="middle">17.7</text>
+<path class="actioncable" d="M251.6,292.0 V272.9 Q251.6,268.9 255.6,268.9 H279.2 Q283.2,268.9 283.2,272.9 V292.0 Z"/>
+<text class="t1" x="267.4" y="262.9" font-size="11" text-anchor="middle">23.1</text>
 <path class="anycable-go" d="M285.2,292.0 V196.0 Q285.2,192.0 289.2,192.0 H312.8 Q316.8,192.0 316.8,196.0 V292.0 Z"/>
 <text class="t1" x="301.0" y="186.0" font-size="11" text-anchor="middle">100.0</text>
 <path class="cabby" d="M318.8,292.0 V196.0 Q318.8,192.0 322.8,192.0 H346.4 Q350.4,192.0 350.4,196.0 V292.0 Z"/>
 <text class="t1" x="334.6" y="186.0" font-size="11" text-anchor="middle">100.0</text>
 <text class="t2" x="301.0" y="311" font-size="12" text-anchor="middle">100k msg/s</text>
-<path class="actioncable" d="M409.6,292.0 V281.7 Q409.6,277.7 413.6,277.7 H437.2 Q441.2,277.7 441.2,281.7 V292.0 Z"/>
-<text class="t1" x="425.4" y="271.7" font-size="11" text-anchor="middle">14.3</text>
+<path class="actioncable" d="M409.6,292.0 V277.8 Q409.6,273.8 413.6,273.8 H437.2 Q441.2,273.8 441.2,277.8 V292.0 Z"/>
+<text class="t1" x="425.4" y="267.8" font-size="11" text-anchor="middle">18.2</text>
 <path class="anycable-go" d="M443.2,292.0 V146.1 Q443.2,142.1 447.2,142.1 H470.8 Q474.8,142.1 474.8,146.1 V292.0 Z"/>
 <text class="t1" x="459.0" y="136.1" font-size="11" text-anchor="middle">149.9</text>
 <path class="cabby" d="M476.8,292.0 V146.1 Q476.8,142.1 480.8,142.1 H504.4 Q508.4,142.1 508.4,146.1 V292.0 Z"/>
 <text class="t1" x="492.6" y="136.1" font-size="11" text-anchor="middle">149.9</text>
 <text class="t2" x="459.0" y="311" font-size="12" text-anchor="middle">150k msg/s</text>
-<path class="actioncable" d="M567.6,292.0 V279.8 Q567.6,275.8 571.6,275.8 H595.2 Q599.2,275.8 599.2,279.8 V292.0 Z"/>
-<text class="t1" x="583.4" y="269.8" font-size="11" text-anchor="middle">16.2</text>
+<path class="actioncable" d="M567.6,292.0 V276.4 Q567.6,272.4 571.6,272.4 H595.2 Q599.2,272.4 599.2,276.4 V292.0 Z"/>
+<text class="t1" x="583.4" y="266.4" font-size="11" text-anchor="middle">19.6</text>
 <path class="anycable-go" d="M601.2,292.0 V196.2 Q601.2,192.2 605.2,192.2 H628.8 Q632.8,192.2 632.8,196.2 V292.0 Z"/>
 <text class="t1" x="617.0" y="186.2" font-size="11" text-anchor="middle">99.8</text>
-<path class="cabby" d="M634.8,292.0 V196.2 Q634.8,192.2 638.8,192.2 H662.4 Q666.4,192.2 666.4,196.2 V292.0 Z"/>
-<text class="t1" x="650.6" y="186.2" font-size="11" text-anchor="middle">99.8</text>
+<path class="cabby" d="M634.8,292.0 V196.1 Q634.8,192.1 638.8,192.1 H662.4 Q666.4,192.1 666.4,196.1 V292.0 Z"/>
+<text class="t1" x="650.6" y="186.1" font-size="11" text-anchor="middle">99.9</text>
 <text class="t2" x="617.0" y="311" font-size="12" text-anchor="middle">5,000-client room</text>
 <text class="t2" x="617.0" y="326" font-size="12" text-anchor="middle">100k msg/s</text>
 </svg>

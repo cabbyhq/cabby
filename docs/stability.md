@@ -1,7 +1,8 @@
 # Stability at 1.0.0
 
-The 0.9 snapshots record the settings, protocols, metrics and storage layouts that Cabby
-plans to support at 1.0.0. Until then, check the [changelog](../CHANGELOG.md) before upgrading.
+Starting at `1.0.0`, Cabby's frozen snapshots record the settings, protocols, metrics and
+storage layouts covered by the 1.x compatibility commitment. Check the
+[changelog](../CHANGELOG.md) for additions in each minor release.
 
 ## Frozen at 1.0.0
 

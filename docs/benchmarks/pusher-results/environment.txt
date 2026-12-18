@@ -1,10 +1,10 @@
-date=2026-12-01T18:43:12Z
-cpu=Intel(R) Xeon(R) Platinum 8280 CPU @ 2.70GHz
-kernel=7.0.0-43-generic
+date=2026-12-18T10:46:29Z
+cpu=Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz
+kernel=7.0.0-48-generic
 protocol=pusher publish_batch=1
 server_cpus=0-3 bench_cpus=4-11 bench_threads=4 runs=5 warmup=1 order=shuffled seed=42 smoke=0
-suts=soketi reverb anycable-go cabby cabby-v0511
-cabby=b0aa3f4
-anycable-go="ef995afbfa177e8e0b789cc651c7d11a550ccc70"
+suts=soketi reverb anycable-go cabby
+cabby=1b59454
+anycable-go="e93f02aa6fea82a6576e317f81be2eaff4a011d4"
 soketi=soketi 1.6.1 (node v18.20.8)
 reverb=reverb v1.14.0 (laravel v13.43.0, php 8.4.28, event loop ExtEvLoop)

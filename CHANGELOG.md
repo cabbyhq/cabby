@@ -2,11 +2,34 @@
 
 All notable changes to Cabby are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Cabby uses
-[Semantic Versioning](https://semver.org/). While the version is 0.x, a minor
-release may contain breaking changes; they are listed under "Changed" and "Removed".
+[Semantic Versioning](https://semver.org/). Starting at 1.0.0, external configuration,
+wire protocols, Prometheus metric names and storage schemas follow the 1.x compatibility
+commitment in [`docs/stability.md`](docs/stability.md).
 
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
+
+## [1.0.0] - 2026-12-18
+
+Cabby 1.0.0 is the first stable release under the 1.x [Semantic Versioning](docs/policy.md) and
+[interface stability](docs/stability.md) commitment. It locks the configuration, Action Cable
+(WebSocket JSON/MessagePack/Protobuf and HTTP long polling `/lp`), Pusher v7 (REST Query API and
+opt-in signed webhooks), Server-Sent Events, Durable Streams, Prometheus metric names and
+SQLite/PostgreSQL v1 storage schemas across the 1.x line.
+
+### Added
+
+- [Migrating from Laravel Reverb](docs/migrating-from-reverb.md) and
+  [Migrating from Socket.IO](docs/migrating-from-socketio.md) migration guides.
+- [Resumable LLM token streaming](docs/llm-streaming.md) guide for Node.js and TypeScript over
+  Durable Streams and SSE.
+
+### Changed
+
+- Refreshed the 5-round [benchmarks](docs/benchmarks.md) on a DigitalOcean c-16 (Xeon Platinum
+  8358) against Action Cable 8.1.4.1, AnyCable 1.6.23, Soketi 1.6.1 and Laravel Reverb 1.14.0.
+- Updated `compat/scripts/bench-charts.py` so the one-core ceiling chart excludes
+  generator-saturated runs consistently with `compat/scripts/bench-summary.py`.
 
 ## [0.10.0] - 2026-12-18
 

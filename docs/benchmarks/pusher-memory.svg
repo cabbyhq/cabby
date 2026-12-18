@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-labelledby="t d">
-<title id="t">Server memory (RSS), Pusher protocol</title><desc id="d">Peak resident memory; lower is better. 1,000 idle clients: Soketi (Node.js) 118 MB, Reverb (PHP) 64 MB, AnyCable (Go) 56 MB, Cabby (Rust) 23 MB; 10,000 idle clients: Soketi (Node.js) 150 MB, Reverb (PHP) 233 MB, AnyCable (Go) 277 MB, Cabby (Rust) 103 MB; 5,000-client room, 100k msg/s: Soketi (Node.js) not sustained, Reverb (PHP) not sustained, AnyCable (Go) 176 MB, Cabby (Rust) 61 MB</desc>
+<title id="t">Server memory (RSS), Pusher protocol</title><desc id="d">Peak resident memory; lower is better. 1,000 idle clients: Soketi (Node.js) 114 MB, Reverb (PHP) 63 MB, AnyCable (Go) 54 MB, Cabby (Rust) 24 MB; 10,000 idle clients: Soketi (Node.js) 149 MB, Reverb (PHP) 233 MB, AnyCable (Go) 272 MB, Cabby (Rust) 106 MB; 5,000-client room, 100k msg/s: Soketi (Node.js) 150 MB, Reverb (PHP) 146 MB, AnyCable (Go) 175 MB, Cabby (Rust) 63 MB</desc>
 <style>
   .surface { fill: #ffffff; } .actioncable { fill: #059669; } .anycable-go { fill: #0284c7; } .cabby { fill: #f43f5e; }
   .soketi { fill: #d97706; } .reverb { fill: #7c3aed; }
@@ -33,30 +33,32 @@
 <line class="grid" x1="64" x2="696" y1="92.0" y2="92.0" stroke-width="1"/>
 <text class="t2" x="56" y="96.0" font-size="11" text-anchor="end">400</text>
 <text class="t2" x="14" y="192" font-size="11" transform="rotate(-90 14 192)" text-anchor="middle">MB</text>
-<path class="soketi" d="M103.1,292.0 V236.8 Q103.1,232.8 107.1,232.8 H130.7 Q134.7,232.8 134.7,236.8 V292.0 Z"/>
-<text class="t1" x="118.9" y="226.8" font-size="10" text-anchor="middle">118</text>
-<path class="reverb" d="M136.7,292.0 V264.2 Q136.7,260.2 140.7,260.2 H164.3 Q168.3,260.2 168.3,264.2 V292.0 Z"/>
-<text class="t1" x="152.5" y="254.2" font-size="10" text-anchor="middle">64</text>
-<path class="anycable-go" d="M170.3,292.0 V268.1 Q170.3,264.1 174.3,264.1 H197.9 Q201.9,264.1 201.9,268.1 V292.0 Z"/>
-<text class="t1" x="186.1" y="258.1" font-size="10" text-anchor="middle">56</text>
-<path class="cabby" d="M203.9,292.0 V284.4 Q203.9,280.4 207.9,280.4 H231.5 Q235.5,280.4 235.5,284.4 V292.0 Z"/>
-<text class="t1" x="219.7" y="274.4" font-size="10" text-anchor="middle">23</text>
+<path class="soketi" d="M103.1,292.0 V238.8 Q103.1,234.8 107.1,234.8 H130.7 Q134.7,234.8 134.7,238.8 V292.0 Z"/>
+<text class="t1" x="118.9" y="228.8" font-size="10" text-anchor="middle">114</text>
+<path class="reverb" d="M136.7,292.0 V264.3 Q136.7,260.3 140.7,260.3 H164.3 Q168.3,260.3 168.3,264.3 V292.0 Z"/>
+<text class="t1" x="152.5" y="254.3" font-size="10" text-anchor="middle">63</text>
+<path class="anycable-go" d="M170.3,292.0 V268.9 Q170.3,264.9 174.3,264.9 H197.9 Q201.9,264.9 201.9,268.9 V292.0 Z"/>
+<text class="t1" x="186.1" y="258.9" font-size="10" text-anchor="middle">54</text>
+<path class="cabby" d="M203.9,292.0 V283.9 Q203.9,279.9 207.9,279.9 H231.5 Q235.5,279.9 235.5,283.9 V292.0 Z"/>
+<text class="t1" x="219.7" y="273.9" font-size="10" text-anchor="middle">24</text>
 <text class="t2" x="169.3" y="311" font-size="12" text-anchor="middle">1,000 idle clients</text>
-<path class="soketi" d="M313.8,292.0 V220.8 Q313.8,216.8 317.8,216.8 H341.4 Q345.4,216.8 345.4,220.8 V292.0 Z"/>
-<text class="t1" x="329.6" y="210.8" font-size="10" text-anchor="middle">150</text>
+<path class="soketi" d="M313.8,292.0 V221.3 Q313.8,217.3 317.8,217.3 H341.4 Q345.4,217.3 345.4,221.3 V292.0 Z"/>
+<text class="t1" x="329.6" y="211.3" font-size="10" text-anchor="middle">149</text>
 <path class="reverb" d="M347.4,292.0 V179.3 Q347.4,175.3 351.4,175.3 H375.0 Q379.0,175.3 379.0,179.3 V292.0 Z"/>
 <text class="t1" x="363.2" y="169.3" font-size="10" text-anchor="middle">233</text>
-<path class="anycable-go" d="M381.0,292.0 V157.6 Q381.0,153.6 385.0,153.6 H408.6 Q412.6,153.6 412.6,157.6 V292.0 Z"/>
-<text class="t1" x="396.8" y="147.6" font-size="10" text-anchor="middle">277</text>
-<path class="cabby" d="M414.6,292.0 V244.5 Q414.6,240.5 418.6,240.5 H442.2 Q446.2,240.5 446.2,244.5 V292.0 Z"/>
-<text class="t1" x="430.4" y="234.5" font-size="10" text-anchor="middle">103</text>
+<path class="anycable-go" d="M381.0,292.0 V160.2 Q381.0,156.2 385.0,156.2 H408.6 Q412.6,156.2 412.6,160.2 V292.0 Z"/>
+<text class="t1" x="396.8" y="150.2" font-size="10" text-anchor="middle">272</text>
+<path class="cabby" d="M414.6,292.0 V242.8 Q414.6,238.8 418.6,238.8 H442.2 Q446.2,238.8 446.2,242.8 V292.0 Z"/>
+<text class="t1" x="430.4" y="232.8" font-size="10" text-anchor="middle">106</text>
 <text class="t2" x="380.0" y="311" font-size="12" text-anchor="middle">10,000 idle clients</text>
-<text class="t2" x="543.3" y="286.0" font-size="10" transform="rotate(-90 543.3 286.0)">not sustained</text>
-<text class="t2" x="576.9" y="286.0" font-size="10" transform="rotate(-90 576.9 286.0)">not sustained</text>
-<path class="anycable-go" d="M591.7,292.0 V208.0 Q591.7,204.0 595.7,204.0 H619.3 Q623.3,204.0 623.3,208.0 V292.0 Z"/>
-<text class="t1" x="607.5" y="198.0" font-size="10" text-anchor="middle">176</text>
-<path class="cabby" d="M625.3,292.0 V265.6 Q625.3,261.6 629.3,261.6 H652.9 Q656.9,261.6 656.9,265.6 V292.0 Z"/>
-<text class="t1" x="641.1" y="255.6" font-size="10" text-anchor="middle">61</text>
+<path class="soketi" d="M524.5,292.0 V220.9 Q524.5,216.9 528.5,216.9 H552.1 Q556.1,216.9 556.1,220.9 V292.0 Z"/>
+<text class="t1" x="540.3" y="210.9" font-size="10" text-anchor="middle">150</text>
+<path class="reverb" d="M558.1,292.0 V223.0 Q558.1,219.0 562.1,219.0 H585.7 Q589.7,219.0 589.7,223.0 V292.0 Z"/>
+<text class="t1" x="573.9" y="213.0" font-size="10" text-anchor="middle">146</text>
+<path class="anycable-go" d="M591.7,292.0 V208.6 Q591.7,204.6 595.7,204.6 H619.3 Q623.3,204.6 623.3,208.6 V292.0 Z"/>
+<text class="t1" x="607.5" y="198.6" font-size="10" text-anchor="middle">175</text>
+<path class="cabby" d="M625.3,292.0 V264.6 Q625.3,260.6 629.3,260.6 H652.9 Q656.9,260.6 656.9,264.6 V292.0 Z"/>
+<text class="t1" x="641.1" y="254.6" font-size="10" text-anchor="middle">63</text>
 <text class="t2" x="590.7" y="311" font-size="12" text-anchor="middle">5,000-client room</text>
 <text class="t2" x="590.7" y="326" font-size="12" text-anchor="middle">100k msg/s</text>
 </svg>

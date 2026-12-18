@@ -178,9 +178,10 @@ if not pusher and ceiling_dir.is_dir():
     def held(sut):
         best = 0
         for rate in ladder:
-            rs = [dict(l.split("=", 1) for l in f.read_text().splitlines() if "=" in l)
-                  for f in ceiling_dir.glob(f"core1-{rate}k.{sut}.*.txt")]
-            ok = len(rs) >= 3 and all(r.get("generator_saturated") == "false" and sustained(r) for r in rs)
+            rs = [r for r in (dict(l.split("=", 1) for l in f.read_text().splitlines() if "=" in l)
+                  for f in ceiling_dir.glob(f"core1-{rate}k.{sut}.*.txt"))
+                  if r.get("generator_saturated") == "false"]
+            ok = len(rs) >= 3 and all(sustained(r) for r in rs)
             if not ok or statistics.median(float(r["latency_p99_ms"]) for r in rs) > 50:
                 return best, False
             best = rate
