@@ -77,8 +77,11 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 unsafe_code = "forbid"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+strip = "debuginfo"
+# Keep catch_unwind effective at task and callback boundaries.
+panic = "unwind"
 
 # Keep test builds small on disk: line tables still give file:line backtraces
 # for Cabby's code; dependencies carry no debug info.
