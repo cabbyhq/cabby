@@ -841,6 +841,11 @@ impl Session {
         write(&self.settings).broker = Some(broker);
     }
 
+    /// The id of the session's encoder, which tells its transport.
+    pub(crate) fn encoder_id(&self) -> String {
+        self.encoder().id()
+    }
+
     pub(super) fn is_inactive(&self) -> bool {
         self.settings().inactive
     }
@@ -1815,6 +1820,11 @@ impl Session {
     pub(crate) fn disconnect_for(self: &Arc<Self>, why: DisconnectReason, reason: &str, code: i32) {
         self.note_disconnect_reason(why);
         self.disconnect(reason, code);
+    }
+
+    /// Why the server ended the session, if it did.
+    pub(crate) fn disconnect_reason(&self) -> Option<DisconnectReason> {
+        lock(&self.lifecycle).disconnect_reason
     }
 
     /// Records that the server ends the session for `why`, and counts it in

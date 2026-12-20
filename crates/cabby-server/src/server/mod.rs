@@ -21,6 +21,7 @@ pub(crate) use origins::OriginMatch;
 pub use origins::{AllowedOrigins, EntryProblem, InvalidEntry};
 
 pub use cabby_core::logger::TomlError;
+pub(crate) use http_server::write_stall;
 pub use http_server::{
     AcceptHold, BODY_READ_TIMEOUT, Body, BodyError, BoxError, ConnInfo, Handler, HttpServer, Request, Response,
     ResponseFuture, ServerDefaults, ServerError, client_closed, conn_info, current_defaults, empty, error_response,
@@ -35,7 +36,7 @@ pub use request::{
     fetch_request_id, fetch_uid, health_handler, query_param, query_param_utf8, write_cors_headers,
     write_cors_headers_with,
 };
-pub(crate) use request::{cors_allow_headers, logged_protocols, percent_decode};
+pub(crate) use request::{cors_allow_headers, logged_protocols, percent_decode, query_get};
 #[cfg(test)]
 pub(crate) use response_writer::channel_response_with_limits;
 pub use response_writer::{

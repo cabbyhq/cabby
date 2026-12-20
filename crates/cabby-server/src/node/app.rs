@@ -32,6 +32,7 @@ use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_ent
 use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
+use crate::debug_console::{DebugTape, Kind, NewEvent, session_protocol};
 use crate::metrics::{Instrumenter, NoopMetrics};
 use crate::rpc::Context;
 
@@ -111,6 +112,9 @@ pub enum NodeOption {
     Clock(Arc<dyn Clock>),
     /// The per-connection limits (default: the config's, D-200).
     Limits(Limits),
+    /// Where the node records what passes through it, for the debug console
+    /// (D-248; default: nowhere).
+    DebugTape(Arc<DebugTape>),
 }
 
 /// Authentication options (upstream `AuthOption` functions).
@@ -550,6 +554,8 @@ pub struct Node {
     clock: Arc<dyn Clock>,
     hub: Hub,
     webhooks: OnceLock<Arc<crate::pusher::webhooks::Hooks>>,
+    /// The debug console's events; `None` unless the console is on (D-248).
+    debug_tape: Option<Arc<DebugTape>>,
     broker: RwLock<Arc<dyn Broker>>,
     /// The pub/sub subscriber, asked which streams it cannot carry (D-178).
     /// Set only for the pub/sub that refuses streams (Redis, NATS).
@@ -604,6 +610,7 @@ impl Node {
         let mut metrics: Option<Arc<dyn Instrumenter>> = None;
         let mut clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let mut limits = Limits::from_config(&config);
+        let mut debug_tape = None;
         for opt in opts {
             match opt {
                 NodeOption::Controller(c) => controller = c,
@@ -611,11 +618,15 @@ impl Node {
                 NodeOption::Id(v) => id = v,
                 NodeOption::Clock(c) => clock = c,
                 NodeOption::Limits(l) => limits = l,
+                NodeOption::DebugTape(tape) => debug_tape = Some(tape),
             }
         }
 
         let log = Logger::default().with("context", "node");
         let hub = Hub::with_logger(config.hub_gopool_size.max(0) as usize, &log);
+        if let Some(tape) = debug_tape.clone() {
+            hub.observe_subscriptions(move |stream, id, change| tape.subscription(stream, id, change));
+        }
         let touches_log = log.clone();
 
         let registered = metrics.is_some();
@@ -627,6 +638,7 @@ impl Node {
             clock,
             hub,
             webhooks: OnceLock::new(),
+            debug_tape,
             broker: RwLock::new(Arc::new(UnsetBroker)),
             subscriber: OnceLock::new(),
             controller: RwLock::new(controller),
@@ -1026,6 +1038,21 @@ impl Node {
         read(&self.broker)
     }
 
+    /// Where the node records events for the debug console, when it is on.
+    pub(crate) fn debug_tape(&self) -> Option<&Arc<DebugTape>> {
+        self.debug_tape.as_ref()
+    }
+
+    /// The error of a failed call to the application, which the debug
+    /// console shows.
+    fn call_failed(&self, s: &Session, call: &str, err: &ControllerError, msg: String) -> NodeError {
+        let err = decorate(err, msg);
+        if let Some(tape) = &self.debug_tape {
+            tape.session(s, Kind::Error, call, &err.0);
+        }
+        err
+    }
+
     pub(crate) fn set_webhooks(&self, hooks: Arc<crate::pusher::webhooks::Hooks>) {
         assert!(self.webhooks.set(hooks).is_ok(), "webhooks already installed");
     }
@@ -1329,7 +1356,7 @@ impl Node {
             if disconnect_on_failure {
                 s.disconnect_for(DisconnectReason::AuthFailed, "Auth Error", CLOSE_INTERNAL_SERVER_ERR);
             }
-            return Err(decorate(&err, "failed to authenticate".into()));
+            return Err(self.call_failed(s, "authenticate", &err, "failed to authenticate".into()));
         }
         let Some(res) = result else { return Ok(None) };
 
@@ -1338,6 +1365,9 @@ impl Node {
         if !authenticated {
             if res.status == Status::Failure {
                 self.metrics.counter_increment(METRICS_FAILED_AUTHS);
+                if let Some(tape) = &self.debug_tape {
+                    tape.session(s, Kind::Error, "authenticate", "Connection rejected");
+                }
             }
             if disconnect_after {
                 // Before the reply's transmissions, whose writes may fail too.
@@ -1403,6 +1433,9 @@ impl Node {
         s.mark_authenticated(Some(at), expires_at);
         if !s.is_inactive() {
             self.hub.add_session(s.clone());
+            if let Some(tape) = &self.debug_tape {
+                tape.session(s, Kind::Connect, "", "Client connected");
+            }
         }
         s.set_connected(true);
     }
@@ -1570,6 +1603,9 @@ impl Node {
                 log_debug!(s.logger(), "session restored", "old_sid" => prev_sid);
                 s.set_connected(true);
                 s.mark_authenticated(authenticated_at, expires_at);
+                if let Some(tape) = &self.debug_tape {
+                    tape.session(s, Kind::Connect, "restored", "Client connected, session restored");
+                }
 
                 // Resubscribe to streams
                 for (identifier, streams) in s.subscriptions().to_map() {
@@ -1822,9 +1858,11 @@ impl Node {
 
         let mut confirmed = false;
         match (&error, &result) {
-            (Some(err), None) => return Err(decorate(err, format!("subscribe failed for {}", filtered(id)))),
+            (Some(err), None) => {
+                return Err(self.call_failed(s, "subscribe", err, format!("subscribe failed for {}", filtered(id))));
+            }
             (Some(err), Some(res)) if res.status == Status::Error => {
-                return Err(decorate(err, format!("subscribe failed for {}", filtered(id))));
+                return Err(self.call_failed(s, "subscribe", err, format!("subscribe failed for {}", filtered(id))));
             }
             (None, Some(res)) if res.status == Status::Success => {
                 confirmed = true;
@@ -1833,6 +1871,9 @@ impl Node {
             }
             (None, Some(_)) => {
                 log_debug!(s.logger(), "subscription rejected", "identifier" => filtered_identifier(id).log_value());
+                if let Some(tape) = &self.debug_tape {
+                    tape.session(s, Kind::Error, "subscribe", &format!("Subscription rejected: {}", filtered(id)));
+                }
             }
             _ => {}
         }
@@ -1978,9 +2019,13 @@ impl Node {
 
         let mut presence_stream = String::new();
         match (&error, result.as_mut()) {
-            (Some(err), None) => return Err(decorate(err, format!("failed to unsubscribe from {}", filtered(id)))),
+            (Some(err), None) => {
+                let msg = format!("failed to unsubscribe from {}", filtered(id));
+                return Err(self.call_failed(s, "unsubscribe", err, msg));
+            }
             (Some(err), Some(res)) if res.status == Status::Error => {
-                return Err(decorate(err, format!("failed to unsubscribe from {}", filtered(id))));
+                let msg = format!("failed to unsubscribe from {}", filtered(id));
+                return Err(self.call_failed(s, "unsubscribe", err, msg));
             }
             (Some(_), Some(_)) => {}
             (None, res) => {
@@ -2060,7 +2105,7 @@ impl Node {
         if let Some(err) = &error
             && result.as_ref().is_none_or(|r| r.status == Status::Error)
         {
-            return Err(decorate(err, format!("perform failed for {}", filtered(id))));
+            return Err(self.call_failed(s, "perform", err, format!("perform failed for {}", filtered(id))));
         }
 
         if let Some(res) = &result
@@ -2276,6 +2321,9 @@ impl Node {
                 "id" => id, "seq" => seq);
             return;
         }
+        if let Some(tape) = &self.debug_tape {
+            tape.broadcast(msg);
+        }
         self.hub.broadcast_message(msg.clone());
     }
 
@@ -2334,7 +2382,13 @@ impl Node {
 
             // Make sure the session is removed from the hub, so we don't try to
             // send broadcast messages to it
-            self.hub.remove_session(s);
+            let registered = self.hub.remove_session(s);
+            if let Some(tape) = &self.debug_tape
+                && registered
+            {
+                let reason = s.disconnect_reason().map_or("", DisconnectReason::label);
+                tape.session(s, Kind::Disconnect, reason, "Client disconnected");
+            }
         }
 
         let sid = s.get_id();
@@ -2377,6 +2431,7 @@ impl Node {
         let subscriptions = s.subscriptions().channels();
         let (env, sid, log) = (s.get_env(), s.get_id(), s.logger());
         let controller = self.controller();
+        let on_failure = self.debug_tape.clone().map(|tape| (tape, session_protocol(s)));
         move || {
             log_debug!(log, "disconnect",
                 "ids" => &env.identifiers,
@@ -2387,6 +2442,18 @@ impl Node {
             let res = controller.disconnect(&sid, Some(&env), &env.identifiers, &subscriptions);
             if let Err(e) = &res {
                 log_error!(log, "controller disconnect failed", "error" => e.to_string());
+                if let Some((tape, protocol)) = on_failure {
+                    let summary = format!("disconnect failed, cause: {e}");
+                    let payload = serde_json::json!({ "sid": sid, "identifiers": env.identifiers }).to_string();
+                    tape.record(NewEvent {
+                        kind: Kind::Error,
+                        protocol,
+                        channel: "",
+                        event: "disconnect",
+                        summary: &summary,
+                        payload: &payload,
+                    });
+                }
             } else {
                 log_debug!(log, "controller disconnect succeeded");
             }

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Config, PusherIdentifierMatcher, Verifier};
 use crate::client_tls::{self, ClientStream, TlsOptions};
+use crate::debug_console::DebugTape;
 use crate::metrics::{Counter, Metrics};
 use crate::node::{Node, Session};
 
@@ -122,12 +123,22 @@ pub(crate) struct Hooks {
     max_data: u64,
     // A leave may come from the expiry timer long after the socket left the hub.
     members: Mutex<HashMap<String, HashSet<String>>>,
+    tape: Option<Arc<DebugTape>>,
+}
+
+/// Counts a webhook event that is not sent, and shows it in the debug console.
+fn drop_event(dropped: &Counter, tape: Option<&Arc<DebugTape>>, channel: &str, name: &str, why: &str) {
+    dropped.inc();
+    if let Some(tape) = tape {
+        tape.webhook("dropped", channel, &format!("{name} dropped: {why}"), "");
+    }
 }
 
 impl Hooks {
     fn enqueue(&self, event: Event) {
-        if self.queue.try_send(event).is_err() {
-            self.dropped.inc();
+        if let Err(e) = self.queue.try_send(event) {
+            let event = e.into_inner();
+            drop_event(&self.dropped, self.tape.as_ref(), &event.channel, event.name, "the queue is full or closed");
         }
     }
 
@@ -187,7 +198,7 @@ impl Hooks {
             other => Cow::Owned(gojson::to_string(other)),
         };
         if data.len() as u64 > self.max_data {
-            self.dropped.inc();
+            drop_event(&self.dropped, self.tape.as_ref(), stream, "client_event", "its data is too large");
             return;
         }
         let user_id = if stream.starts_with("presence-") {
@@ -241,6 +252,7 @@ impl Worker {
             dropped: dropped.clone(),
             max_data: c.webhook_max_client_event_size as u64,
             members: Mutex::default(),
+            tape: node.debug_tape().cloned(),
         });
         if hooks.names.contains("channel_occupied") || hooks.names.contains("channel_vacated") {
             let observer = hooks.clone();
@@ -261,6 +273,7 @@ impl Worker {
             dropped,
             sent: counter("pusher_webhook_sent_total"),
             failed: counter("pusher_webhook_failed_total"),
+            tape: node.debug_tape().cloned(),
         };
         let mut tasks = JoinSet::new();
         tasks.spawn_on(delivery.run(rx, stop.clone()), runtime);
@@ -321,6 +334,7 @@ struct Delivery {
     sent: Arc<Counter>,
     failed: Arc<Counter>,
     dropped: Arc<Counter>,
+    tape: Option<Arc<DebugTape>>,
 }
 
 enum Failure {
@@ -355,7 +369,8 @@ impl Delivery {
                 let bytes = serde_json::to_vec(&event).expect("serializable webhook");
                 if body.len() + bytes.len() + usize::from(count > 0) + 2 > MAX_BYTES {
                     if count == 0 {
-                        self.dropped.inc();
+                        let why = "it does not fit a request";
+                        drop_event(&self.dropped, self.tape.as_ref(), &event.channel, event.name, why);
                     } else {
                         pending = Some(event);
                     }
@@ -378,19 +393,32 @@ impl Delivery {
             }
             if count > 0 {
                 body.extend_from_slice(b"]}");
-                self.deliver(body.into()).await;
+                let body = Bytes::from(body);
+                let attempt = self.deliver(body.clone()).await;
+                if let Some(tape) = &self.tape {
+                    let (outcome, attempts) = match attempt {
+                        Ok(attempts) => ("sent", attempts),
+                        Err(attempts) => ("failed", attempts),
+                    };
+                    let summary = format!("{count} webhook events {outcome} (attempts: {attempts})");
+                    tape.webhook(outcome, "", &summary, &String::from_utf8_lossy(&body));
+                }
             }
         }
     }
 
-    async fn deliver(&mut self, body: Bytes) {
+    /// Posts `body`, with retries. Returns the attempts made, in `Err` when
+    /// none succeeded.
+    async fn deliver(&mut self, body: Bytes) -> Result<i64, i64> {
         let signature = self.verifier.sign_bytes(&body);
+        let mut attempts = 0;
         for attempt in 0..=self.retries {
+            attempts += 1;
             self.rate.acquire().await;
             match timeout(self.limit, self.post(body.clone(), &signature)).await {
                 Ok(Ok(())) => {
                     self.sent.inc();
-                    return;
+                    return Ok(attempts);
                 }
                 Ok(Err(Failure::Final)) => break,
                 _ if attempt == self.retries => break,
@@ -403,6 +431,7 @@ impl Delivery {
             }
         }
         self.failed.inc();
+        Err(attempts)
     }
 
     async fn post(&self, body: Bytes, signature: &str) -> Result<(), Failure> {

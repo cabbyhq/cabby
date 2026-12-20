@@ -347,3 +347,107 @@ fn deviation_d249_server_and_doctor_validate_graphql() {
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("GraphQL connections allow anonymous clients"), "{out:?}");
 }
+
+/// Runs the server, or `doctor`, with the debug console on and `args`. The
+/// server fails at the disconnect rate, checked last, when `args` are accepted.
+fn debug_console(doctor: bool, args: &[&str]) -> (Option<i32>, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+    cmd.arg(if doctor { "doctor" } else { "--disconnect_rate=0" });
+    let out = cmd
+        .env_clear()
+        .args(["--ignore-config-path", "--rpc_impl=none", "--pubsub=none", "--broadcast_adapter=http"])
+        .arg("--debug_console")
+        .args(args)
+        .output()
+        .expect("running cabby");
+    assert!(out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), String::from_utf8(out.stdout).unwrap())
+}
+
+/// Pins D-248: the console needs a secret of its own, whatever else is open
+/// or configured.
+#[test]
+fn deviation_d248_server_and_doctor_refuse_a_debug_console_without_a_secret() {
+    for args in [
+        &[][..],
+        &["--public"],
+        &["--noauth"],
+        &["--secret=application-secret"],
+        &["--debug_console_secret="],
+        &["--debug_console_secret=none"],
+        &["--public", "--noauth", "--secret=application-secret", "--debug_console_port=0"],
+    ] {
+        for doctor in [false, true] {
+            let (code, out) = debug_console(doctor, args);
+            assert_eq!(code, Some(1), "{args:?}: {out}");
+            let prefix = if doctor { "fail  config: flags and environment: " } else { "" };
+            assert!(
+                out.starts_with(&format!("{prefix}--debug_console requires --debug_console_secret")),
+                "{args:?}: {out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deviation_d248_server_and_doctor_check_the_debug_console_settings() {
+    const SECRET: &str = "--debug_console_secret=do-not-log";
+    for (args, expected) in [
+        (&["--debug_console_path=debug"][..], "--debug_console_path must start with /"),
+        (&["--debug_console_max_events=0"], "--debug_console_max_events must be between 1 and 10000"),
+        (&["--debug_console_max_events=-1"], "--debug_console_max_events must be between 1 and 10000"),
+        (&["--debug_console_max_events=10001"], "--debug_console_max_events must be between 1 and 10000"),
+        (&["--debug_console_allowed_hosts=a,*"], "--debug_console_allowed_hosts contains \"*\""),
+        (&["--debug_console_port=8080"], "The debug console cannot share port 8080 with the main server"),
+        (&["--debug_console_port=8090"], "cannot share port 8090 with the HTTP broadcast endpoint"),
+        (&["--api_port=8091"], "cannot share port 8091 with the API"),
+        (&["--metrics_http=/metrics", "--metrics_port=8091"], "cannot share port 8091 with the metrics endpoint"),
+        (
+            &["--metrics_http=/metrics", "--metrics_port=8091", "--metrics_host=127.0.0.2"],
+            "cannot share port 8091 with the metrics endpoint",
+        ),
+        (
+            &["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s", "--pusher_api_port=8091"],
+            "cannot share port 8091 with the Pusher API",
+        ),
+        (
+            &["--debug_console_port=0", "--debug_console_path=/cable"],
+            "--debug_console_path (/cable) conflicts with the WebSocket path (/cable)",
+        ),
+        (
+            &["--debug_console_port=0", "--debug_console_path=/lp", "--poll"],
+            "--debug_console_path (/lp) conflicts with the HTTP long-polling path (/lp)",
+        ),
+        (
+            &["--debug_console_port=0", "--debug_console_path=/graphql", "--graphql"],
+            "--debug_console_path (/graphql) conflicts with the GraphQL path (/graphql)",
+        ),
+        (
+            &["--debug_console_port=0", "--debug_console_path=/ops", "--metrics_http=/ops/metrics"],
+            "--debug_console_path (/ops) conflicts with the metrics path (/ops/metrics)",
+        ),
+        (
+            &["--debug_console_port=0", "--debug_console_path=/api/debug", "--secret=s"],
+            "--debug_console_path (/api/debug) conflicts with the API path (/api/*)",
+        ),
+    ] {
+        for doctor in [false, true] {
+            let (code, out) = debug_console(doctor, &[&[SECRET], args].concat());
+            assert_eq!(code, Some(1), "{args:?}: {out}");
+            assert!(out.contains(expected) && !out.contains("do-not-log"), "{args:?}: {out}");
+        }
+    }
+
+    for (args, warned) in [
+        (&[][..], false),
+        (&["--debug_console_host=0.0.0.0"], true),
+        (&["--debug_console_port=0", "--host=0.0.0.0"], true),
+        (&["--debug_console_port=0", "--debug_console_path=/debugger", "--health-path=/debug"], false),
+    ] {
+        let (code, out) = debug_console(true, &[&[SECRET], args].concat());
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        let warning = out.lines().any(|l| l.starts_with("warn  config: The debug console listens on"));
+        assert_eq!(warned, warning, "{args:?}: {out}");
+        assert!(!out.contains("do-not-log"), "{out}");
+    }
+}

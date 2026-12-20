@@ -144,7 +144,8 @@ and [building from source](docs/development.md#build-from-source).
   uses the signed `sid` from the latest welcome and moves the session to one new connection.
 - **Several nodes:** Redis, PostgreSQL or NATS pub/sub
 - **Security and operations:** JWT, signed streams, presence, [Prometheus metrics](docs/metrics.md)
-  with a [Grafana dashboard and alert rules](docs/monitoring/README.md)
+  with a [Grafana dashboard and alert rules](docs/monitoring/README.md), and an opt-in
+  [debug console](docs/debug-console.md) with live events and active streams
 
 See [Stability at 1.0.0](docs/stability.md) for the interfaces covered by the 1.x compatibility commitment.
 

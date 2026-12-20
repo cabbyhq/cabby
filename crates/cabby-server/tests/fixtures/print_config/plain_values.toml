@@ -86,6 +86,12 @@ servers = "nats://localhost:4222,nats://localhost:4223"
 path = "/broadcast"
 secret = "http-secret"
 
+[debug_console]
+host = "localhost"
+path = "/console"
+secret = "console-secret"
+allowed_hosts = "debug.example.com"
+
 [redis_stream_broadcast]
 stream = "cabby-stream"
 group = "cabby-group"

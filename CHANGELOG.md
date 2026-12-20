@@ -16,6 +16,15 @@ Differences from the AnyCable Go server are listed by ID in
 - [GraphQL subscriptions](docs/graphql.md) over `graphql-transport-ws` (D-249). Enable
   `--graphql` for Apollo Client and other GraphQL WebSocket clients. Operations can run
   through a backend channel or receive results from signed or public streams.
+- Enable a built-in [debug console](docs/debug-console.md) with `--debug_console` to watch a
+  node's counters, active streams, presence and events live, and to send test events. It is off
+  by default, listens on `127.0.0.1:8091` and always requires its own
+  `--debug_console_secret`.
+
+### Changed
+
+- For embedders, `Hub::observe_subscriptions` can be called more than once: each observer
+  receives every transition. `Hub::remove_session` returns whether the session was registered.
 
 ## [1.0.0] - 2026-12-18
 

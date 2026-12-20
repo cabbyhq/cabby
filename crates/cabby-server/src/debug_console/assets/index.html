@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Cabby debug console</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23f2b01e'/%3E%3Cpath d='M3 6h2.5v2H3zm5 0h2.5v2H8zM5.5 8H8v2H5.5zM10.5 8H13v2h-2.5z' fill='%23231a0b'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="{{base}}/app.css">
+<script src="{{base}}/app.js" defer></script>
+</head>
+<body data-base="{{base}}">
+<noscript>The debug console needs JavaScript.</noscript>
+
+<main id="gate" class="gate" hidden>
+  <form id="login" class="card login" method="post" action="{{base}}/login">
+    <div class="brand"><span class="checker" aria-hidden="true"></span><h1>Cabby debug console</h1></div>
+    <p class="muted">Sign in with the server's <code>--debug_console_secret</code>.</p>
+    <label for="secret">Secret</label>
+    <input id="secret" name="secret" type="password" autocomplete="current-password" required>
+    <p id="login-error" class="error" role="alert" hidden></p>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</main>
+
+<div id="console" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="checker" aria-hidden="true"></span><h1>Cabby</h1><span id="version" class="tag"></span></div>
+    <dl class="facts">
+      <div><dt>Node</dt><dd id="node-id">–</dd></div>
+      <div><dt>Uptime</dt><dd id="uptime">–</dd></div>
+      <div><dt>Broker</dt><dd id="broker">–</dd></div>
+      <div><dt>Protocols</dt><dd id="protocols">–</dd></div>
+    </dl>
+    <div class="actions">
+      <span id="status" class="status" role="status" data-state="connecting">Connecting</span>
+      <button type="button" id="pause" aria-pressed="false">Pause</button>
+      <button type="button" id="clear">Clear view</button>
+      <button type="button" id="theme">Dark</button>
+      <button type="button" id="logout">Sign out</button>
+    </div>
+  </header>
+
+  <section class="metrics" aria-label="Live metrics">
+    <div class="card metric"><span>Clients</span><strong id="m-clients">0</strong><small id="m-clients-note"></small></div>
+    <div class="card metric"><span>Streams</span><strong id="m-streams">0</strong><small>with subscribers</small></div>
+    <div class="card metric"><span>Broadcasts</span><strong id="m-broadcasts">0</strong><small id="m-broadcasts-note"></small></div>
+    <div class="card metric"><span>RPC calls</span><strong id="m-rpc">0</strong><small id="m-rpc-note"></small></div>
+    <div class="card metric"><span>Webhooks sent</span><strong id="m-webhooks">0</strong><small id="m-webhooks-note"></small></div>
+  </section>
+
+  <main class="workspace">
+    <div class="pane">
+      <section class="card" aria-labelledby="streams-title">
+        <div class="card-head"><h2 id="streams-title">Active streams</h2><span id="streams-count" class="muted"></span></div>
+        <input id="prefix" type="search" placeholder="Filter by prefix" aria-label="Filter streams by prefix" autocomplete="off">
+        <ul id="streams" class="streams"></ul>
+        <p id="streams-empty" class="empty">No stream has subscribers yet.</p>
+      </section>
+      <section class="card" aria-labelledby="presence-title">
+        <div class="card-head"><h2 id="presence-title">Presence</h2><button type="button" id="presence-refresh" hidden>Refresh</button></div>
+        <p id="presence-note" class="empty">Choose a stream to see who is present.</p>
+        <ul id="presence" class="presence"></ul>
+      </section>
+    </div>
+
+    <div class="pane">
+      <details class="card composer">
+        <summary>Send a test event</summary>
+        <form id="composer">
+          <div class="row">
+            <label>Mode
+              <select id="mode">
+                <option value="stream">Stream (Action Cable)</option>
+                <option value="pusher">Pusher</option>
+              </select>
+            </label>
+            <label class="grow"><span id="target-label">Stream</span><input id="target" required autocomplete="off"></label>
+            <label class="grow" id="event-field" hidden>Event<input id="event" autocomplete="off"></label>
+          </div>
+          <label>Data (JSON)<textarea id="data" rows="4" spellcheck="false">{"message": "Hello from the debug console"}</textarea></label>
+          <div class="row">
+            <button type="submit" class="primary">Send</button>
+            <p id="composer-note" role="status"></p>
+          </div>
+        </form>
+      </details>
+
+      <section class="card tape" aria-labelledby="tape-title">
+        <div class="card-head"><h2 id="tape-title">Live events</h2><span id="tape-count" class="muted"></span></div>
+        <div class="row filters">
+          <select id="filter-kind" aria-label="Kind">
+            <option value="">All kinds</option>
+            <option value="broadcast">Broadcast</option>
+            <option value="subscribe">Subscribe</option>
+            <option value="unsubscribe">Unsubscribe</option>
+            <option value="connect">Connect</option>
+            <option value="disconnect">Disconnect</option>
+            <option value="error">Error</option>
+            <option value="webhook">Webhook</option>
+          </select>
+          <select id="filter-protocol" aria-label="Protocol">
+            <option value="">All protocols</option>
+            <option value="action_cable">Action Cable</option>
+            <option value="pusher">Pusher</option>
+            <option value="sse">SSE</option>
+            <option value="ds">Durable Streams</option>
+            <option value="system">System</option>
+          </select>
+          <input id="filter-text" class="grow" type="search" placeholder="Filter by text" aria-label="Filter events by text" autocomplete="off">
+        </div>
+        <ol id="events" class="events"></ol>
+        <p id="events-empty" class="empty">Nothing yet. Events appear here as they happen.</p>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>

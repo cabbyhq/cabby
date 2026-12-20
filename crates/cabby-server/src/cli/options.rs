@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE, CABBY_GRAPHQL, CABBY_GRAPHQL_PATH, CABBY_GRAPHQL_CHANNEL, CABBY_GRAPHQL_INIT_TIMEOUT, CABBY_GRAPHQL_PING_INTERVAL, CABBY_GRAPHQL_MAX_SUBSCRIPTIONS and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE, CABBY_GRAPHQL, CABBY_GRAPHQL_PATH, CABBY_GRAPHQL_CHANNEL, CABBY_GRAPHQL_INIT_TIMEOUT, CABBY_GRAPHQL_PING_INTERVAL, CABBY_GRAPHQL_MAX_SUBSCRIPTIONS, CABBY_DEBUG_CONSOLE, CABBY_DEBUG_CONSOLE_* and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -97,6 +97,7 @@ const POLL: &str = "HTTP LONG POLLING:";
 const PUSHER: &str = "PUSHER:";
 const DS: &str = "DURABLE STREAMS:";
 const API: &str = "API:";
+const DEBUG_CONSOLE: &str = "DEBUG CONSOLE:";
 const SQLITE: &str = "SQLITE:";
 const REDIS_BROKER: &str = "REDIS BROKER:";
 const POSTGRES: &str = "POSTGRES:";
@@ -782,6 +783,7 @@ pub(super) fn definitions(c: &Config) -> Vec<Flag> {
     flags.extend(pusher_flags(c));
     flags.extend(ds_flags(c));
     flags.extend(api_flags(c));
+    flags.extend(debug_console_flags(c));
     flags.extend(misc_flags());
 
     flags
@@ -1876,6 +1878,42 @@ fn api_flags(c: &Config) -> Vec<Flag> {
     )
 }
 
+fn debug_console_flags(c: &Config) -> Vec<Flag> {
+    let d = &c.debug_console;
+    let flags = vec![
+        bool_flag(
+            "debug_console",
+            d.enabled,
+            "Enable the built-in debug console (requires --debug_console_secret)",
+            |s, v| s.c.debug_console.enabled = v,
+        ),
+        str_flag("debug_console_host", &d.host, "Debug console listener host", |s, v| s.c.debug_console.host = v),
+        int_flag(
+            "debug_console_port",
+            i64::from(d.port),
+            "Debug console listener port (0 = use main server port)",
+            |s, v| s.c.debug_console.port = clamp(v, u16::MAX),
+        ),
+        str_flag("debug_console_path", &d.path, "Debug console base path", |s, v| s.c.debug_console.path = v),
+        str_flag("debug_console_secret", "", "Secret to sign in to the debug console", |s, v| {
+            s.c.debug_console.secret = v
+        }),
+        int_flag(
+            "debug_console_max_events",
+            i64::try_from(d.max_events).unwrap_or(i64::MAX),
+            "Number of recent events the debug console keeps (1 to 10000)",
+            |s, v| s.c.debug_console.max_events = clamp(v, usize::MAX),
+        ),
+        str_flag(
+            "debug_console_allowed_hosts",
+            &d.allowed_hosts,
+            "Host header values the debug console accepts, comma-separated, for use behind a reverse proxy",
+            |s, v| s.c.debug_console.allowed_hosts = v,
+        ),
+    ];
+    with_defaults(DEBUG_CONSOLE, flags.into_iter().map(cabby_only).collect())
+}
+
 fn misc_flags() -> Vec<Flag> {
     with_defaults(
         MISC,
@@ -1974,6 +2012,45 @@ mod tests {
         let config = run_file(&file, &["--strict-config"], &[]).unwrap().0;
         std::fs::remove_file(file).unwrap();
         assert_eq!(config.poll, expected);
+    }
+
+    #[test]
+    fn deviation_d248_debug_console_flags_and_cabby_variables_round_trip() {
+        let settings = [
+            ("", "true"),
+            ("_HOST", "0.0.0.0"),
+            ("_PORT", "0"),
+            ("_PATH", "/debug/live"),
+            ("_SECRET", "console-secret"),
+            ("_MAX_EVENTS", "20"),
+            ("_ALLOWED_HOSTS", "debug.example.com,localhost:9000"),
+        ];
+        let expected = crate::debug_console::Config {
+            enabled: true,
+            host: "0.0.0.0".into(),
+            port: 0,
+            path: "/debug/live".into(),
+            secret: "console-secret".into(),
+            max_events: 20,
+            allowed_hosts: "debug.example.com,localhost:9000".into(),
+        };
+        let env = |prefix: &str| settings.map(|(name, value)| (format!("{prefix}_DEBUG_CONSOLE{name}"), value));
+        let console = |env: &[(String, &str)]| {
+            let env: Vec<_> = env.iter().map(|(name, value)| (name.as_str(), *value)).collect();
+            run(&["--secret=application-secret"], &env).0.unwrap().0.debug_console
+        };
+        assert_eq!(console(&env("ANYCABLE")), crate::debug_console::Config::default());
+        assert_eq!(console(&env("CABBY")), expected);
+        assert!(!format!("{expected:?}").contains("console-secret"), "{expected:?}");
+
+        let mut flags = vec!["--print-config".to_owned()];
+        flags.extend(settings.map(|(name, value)| format!("--debug_console{}={value}", name.to_lowercase())));
+        let (result, printed) = run(&flags.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        assert!(result.unwrap().1);
+        let file = config_file("printed-debug-console", &printed);
+        let config = run_file(&file, &["--strict-config"], &[]).unwrap().0;
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(config.debug_console, expected);
     }
 
     #[test]
@@ -3382,12 +3459,20 @@ mod tests {
             "CABBY_PUSHER_WEBHOOK_ALLOW_PRIVATE_IPS",
             "CABBY_PUSHER_WEBHOOK_MAX_CLIENT_EVENT_SIZE",
             "CABBY_API_HOST",
+            "CABBY_DEBUG_CONSOLE",
+            "CABBY_DEBUG_CONSOLE_HOST",
+            "CABBY_DEBUG_CONSOLE_PORT",
+            "CABBY_DEBUG_CONSOLE_PATH",
+            "CABBY_DEBUG_CONSOLE_SECRET",
+            "CABBY_DEBUG_CONSOLE_MAX_EVENTS",
+            "CABBY_DEBUG_CONSOLE_ALLOWED_HOSTS",
         ])
         .collect();
         assert_eq!(cabby_only, expected);
         for v in &cabby_only {
             let named = ENV_FOOTER.contains(v.as_str())
                 || (v.starts_with("CABBY_PUSHER_WEBHOOK_") && ENV_FOOTER.contains("CABBY_PUSHER_WEBHOOK_*"))
+                || (v.starts_with("CABBY_DEBUG_CONSOLE_") && ENV_FOOTER.contains("CABBY_DEBUG_CONSOLE_*"))
                 || (v.starts_with("CABBY_POSTGRES_") && ENV_FOOTER.contains("CABBY_POSTGRES_*"));
             assert!(named, "{v} is not in the help footer: {ENV_FOOTER}");
         }

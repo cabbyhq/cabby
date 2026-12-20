@@ -15,6 +15,13 @@
 --client_command_rate Int(0)
 --config-path Str("")
 --debug Bool(false) no-form=none
+--debug_console Bool(false) no-form=none
+--debug_console_allowed_hosts Str("")
+--debug_console_host Str("127.0.0.1")
+--debug_console_max_events Int(500)
+--debug_console_path Str("/_debug")
+--debug_console_port Int(8091)
+--debug_console_secret Str("")
 --disable_disconnect Bool(false) deprecated hidden no-form=none
 --disconnect_backlog_size Int(0) deprecated hidden
 --disconnect_mode Str("auto")

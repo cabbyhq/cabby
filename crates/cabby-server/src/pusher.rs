@@ -698,6 +698,11 @@ pub fn channel_to_identifier(channel: &str) -> String {
     gojson::to_string(&Identifier { channel: CHANNEL_NAME, stream: channel })
 }
 
+/// Whether `id` is an identifier [`channel_to_identifier`] writes, for any channel.
+pub(crate) fn is_pusher_identifier(id: &str) -> bool {
+    id.starts_with(IDENTIFIER_PREFIX)
+}
+
 /// Per-stream matcher for the exact identifier emitted by `channel_to_identifier`.
 /// Built once per stream so subscribers on escaped names do not re-encode JSON.
 enum PusherIdentifierMatcher {
@@ -1499,6 +1504,11 @@ struct PusherBroadcast<'a> {
     data: &'a str,
 }
 
+/// The stream message data of a Pusher event, as the REST API publishes it.
+pub(crate) fn broadcast_data(event: &str, data: &str) -> String {
+    gojson::to_string(&PusherBroadcast { event, data })
+}
+
 /// Go's `r.URL.Path` (percent-decoded), as bytes.
 fn request_path(uri: &http::Uri) -> Vec<u8> {
     server::percent_decode(uri.path())
@@ -2134,7 +2144,7 @@ impl RestApi {
             );
         }
 
-        let data = gojson::to_string(&PusherBroadcast { event: &event.name, data: &event.data });
+        let data = broadcast_data(&event.name, &event.data);
 
         for channel in channels {
             let msg = StreamMessage {

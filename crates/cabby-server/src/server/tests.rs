@@ -900,7 +900,7 @@ fn fixture_ssl() -> SslConfig {
 }
 
 /// A TLS client for `localhost` that trusts the fixture certificate.
-fn tls_client(ssl: &SslConfig, alpn: &[&[u8]]) -> rustls::ClientConnection {
+pub(crate) fn tls_client(ssl: &SslConfig, alpn: &[&[u8]]) -> rustls::ClientConnection {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls::pki_types::CertificateDer::pem_file_iter(&ssl.cert_path).unwrap() {
         roots.add(cert.unwrap()).unwrap();

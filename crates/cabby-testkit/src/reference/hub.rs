@@ -239,7 +239,9 @@ impl Hub {
 
     pub fn remove_session(&self, s: &MockSession) {
         match &self.inner {
-            HubImpl::Rust { hub, .. } => hub.remove_session(&s.rust_ref()),
+            HubImpl::Rust { hub, .. } => {
+                hub.remove_session(&s.rust_ref());
+            }
             HubImpl::Go(_) => self.go_session("hub.RemoveSession", s, "", ""),
         }
     }

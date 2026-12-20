@@ -24,7 +24,7 @@ error, and so is an argument after the flags. `cabby doctor --help`, `--version`
 
 | Check | When | What it does | Time limit |
 |---|---|---|---|
-| `config` | always | presets, and what the server refuses before it starts (unknown adapters, Pusher without a secret, shutdown timings, `--broker=sqlite` without a path, log and metrics settings, the TLS certificate and key, Postgres names, the disconnect rate) | |
+| `config` | always | presets, and what the server refuses before it starts (unknown adapters, Pusher without a secret, shutdown timings, `--broker=sqlite` without a path, log and metrics settings, the TLS certificate and key, Postgres names, the disconnect rate, the [debug console](debug-console.md) without a secret) | |
 | `rpc (grpc)` | gRPC RPC | connects to each backend and waits for its HTTP/2 SETTINGS frame, no call | 5 s for all backends |
 | `rpc (http)` | HTTP RPC | sends `HEAD` to the RPC URL and reports the status (a 5xx status fails), no call | the HTTP RPC timeout (3 s) |
 | `redis (...)` | each distinct Redis setting in use | connects as the broker does (Sentinel, Cluster, TLS), `PING` | the Redis connect timeout for each step, then one more |

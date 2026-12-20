@@ -289,6 +289,23 @@ path = "/api"
 # Maximum allowed size of the request body (in bytes)
 max_body_size = 1048576
 
+# Debug console
+[debug_console]
+# Built-in debug console (off by default)
+enabled = false
+# Console listener host
+host = "127.0.0.1"
+# Console listener port (0 = use main server port)
+port = 8091
+# Console base path
+path = "/_debug"
+# Sign-in secret (required when enabled)
+# secret = ""
+# Number of recent events kept in memory (1 to 10000)
+max_events = 500
+# Accepted Host header values, comma-separated (for a reverse proxy)
+allowed_hosts = ""
+
 # Redis configuration
 [redis]
 # Redis instance URL or master name in case of sentinels usage

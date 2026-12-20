@@ -36,6 +36,7 @@ use super::{
     RunnerOption, Shutdownable, Subscriber, SubscriberFactory, SubscriberHandler,
 };
 use crate::config::{Config, EnvMap, StartupNote};
+use crate::debug_console::{self, DebugTape};
 use crate::metrics::{Instrumenter, Metrics, StatsdWriter};
 use crate::node::{DisconnectQueue, Disconnector, Node, NodeOption, NoopDisconnectQueue, NullController};
 use crate::rpc::Context;
@@ -418,6 +419,7 @@ impl Runner {
         }
 
         self.start_api_server(&node, &mut held)?;
+        self.start_debug_console(&node, &ws_server, &mut held)?;
         self.start_metrics(metrics_server, &ws_server)?;
 
         ws_server
@@ -474,14 +476,17 @@ impl Runner {
 
         let controller = self.new_controller(metrics.clone())?;
 
-        let node = Node::new(
-            self.config.app.clone(),
-            vec![
-                NodeOption::Controller(controller.clone()),
-                NodeOption::Instrumenter(metrics.clone() as Arc<dyn Instrumenter>),
-                NodeOption::Id(self.config.id.clone()),
-            ],
-        );
+        let mut options = vec![
+            NodeOption::Controller(controller.clone()),
+            NodeOption::Instrumenter(metrics.clone() as Arc<dyn Instrumenter>),
+            NodeOption::Id(self.config.id.clone()),
+        ];
+        // Only the server mounts the console: an embedded node has no use for a tape.
+        if self.config.debug_console.enabled && hosting == Hosting::Served {
+            let tape = DebugTape::new(self.config.debug_console.max_events, self.config.pusher.enabled());
+            options.push(NodeOption::DebugTape(Arc::new(tape)));
+        }
+        let node = Node::new(self.config.app.clone(), options);
         let mut node_shutdownables: Vec<Arc<dyn Shutdownable>> = {
             let (n, ctx) = (node.clone(), self.shutdown_ctx.clone());
             vec![Arc::new(ShutdownFn(move || n.shutdown(&ctx.get()).map_err(|e| CliError(e.0))))]
@@ -1019,6 +1024,60 @@ impl Runner {
         Ok(())
     }
 
+    /// The debug console (D-248), on a listener of its own or the main server.
+    fn start_debug_console(
+        &mut self,
+        node: &Arc<Node>,
+        main: &Arc<HttpServer>,
+        held: &mut HeldServers,
+    ) -> Result<(), CliError> {
+        let Some(tape) = node.debug_tape().cloned() else { return Ok(()) };
+        let c = &self.config;
+        let d = &c.debug_console;
+        let failed = |e: String| decorate(e, "failed to start the debug console");
+        let srv = if d.port == 0 {
+            main.clone()
+        } else {
+            let srv = ServerDefaults::from(&c.server).new_server(&d.host, &d.port.to_string());
+            srv.map_err(|e| failed(e.0))?
+        };
+        let facts = debug_console::Facts {
+            protocols: [
+                (!c.ws.paths.is_empty(), "action_cable"),
+                (c.sse.enabled, "sse"),
+                (c.poll.enabled, "poll"),
+                (c.graphql.enabled, "graphql"),
+                (c.pusher.enabled(), "pusher"),
+                (c.ds.enabled, "ds"),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect(),
+            broker: c.broker.adapter.clone(),
+            pubsub: c.pubsub_adapter.clone(),
+            broadcast_adapters: c.broadcast_adapters.clone(),
+            pusher: c.pusher.enabled(),
+            webhooks: c.pusher.enabled() && !c.pusher.webhook_url.is_empty(),
+        };
+        let port = if d.port == 0 { u16::try_from(c.server.port).unwrap_or(0) } else { d.port };
+        debug_console::Console::mount(
+            d,
+            (&srv, d.listen_host(&c.server.host), port),
+            (node.clone(), tape, self.metrics.clone()),
+            facts,
+        )
+        .map_err(failed)?;
+        log_info(&format!("Serve the debug console at {}{}", srv.address(), d.path));
+        if d.port != 0 {
+            held.extra.push(srv.clone());
+            srv.start_and_announce("Debug console")
+                .map_err(|e| failed(format!("HTTP server at {} stopped: {e}", srv.address())))?;
+            let step = self.server_shutdown(srv);
+            self.listener_shutdownables.push(step);
+        }
+        Ok(())
+    }
+
     /// The shutdown step of `srv`: it stops accepting connections, then waits
     /// for the open ones within the time left.
     fn server_shutdown(&self, srv: Arc<HttpServer>) -> Arc<dyn Shutdownable> {
@@ -1180,6 +1239,7 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
         out.push(warn("Public streams allow clients to whisper to all subscriptions that take whispers on the stream. Set --no_streams_whisper to turn this off".to_owned()));
     }
     out.extend(crate::node::Limits::warnings(&c.app).into_iter().map(warn));
+    out.extend(c.debug_console.exposure_warning(&c.server.host, c.server.ssl.available()).map(warn));
     if let Some((warning, config_context)) = access_warning(c) {
         out.push(record(Stage::Start, Level::Warn, warning, if config_context { context() } else { Vec::new() }));
     }
@@ -1294,6 +1354,16 @@ pub(super) fn startup_warning_cases() -> Vec<(Config, Preparation, &'static str)
         ),
         (cli(&["--enable_ws_compression"]), none, "WebSocket compression is not supported"),
         (cli(&["--broadcast_adapter=http"]), none, "Accept broadcast requests at http://127.0.0.1:8090/_broadcast (no"),
+        (
+            cli(&["--debug_console", "--debug_console_secret=s", "--debug_console_host=0.0.0.0"]),
+            none,
+            "The debug console listens on 0.0.0.0 without TLS",
+        ),
+        (
+            cli(&["--debug_console", "--debug_console_secret=s", "--debug_console_port=0", "--host=192.0.2.1"]),
+            none,
+            "The debug console listens on 192.0.2.1 without TLS",
+        ),
         (cli(&["--api_port=8091"]), none, "Handle API requests at http://127.0.0.1:8091/api (no authorization)"),
     ]
 }
@@ -1783,6 +1853,49 @@ fn check_http_broadcast_port_conflict(c: &Config) -> Result<(), CliError> {
     )))
 }
 
+/// The routes of the main server, with the name of each in messages: an exact
+/// path, or `prefix/*`. Not `--poll_path`, `--graphql_path`, or the debug
+/// console's path, which are checked against these and each other.
+fn main_server_routes(c: &Config) -> Vec<(String, &'static str)> {
+    let mut routes: Vec<_> = c.ws.paths.iter().map(|path| (path.clone(), "WebSocket")).collect();
+    routes.push((c.server.health_path.clone(), "health"));
+    if c.sse.enabled {
+        routes.push((c.sse.path.clone(), "SSE"));
+    }
+    if c.ds.enabled {
+        routes.push((format!("{}/*", c.ds.path), "Durable Streams"));
+    }
+    if c.pusher.enabled() {
+        routes.push((c.pusher.websocket_path(), "Pusher WebSocket"));
+        if c.pusher.api_port == 0 {
+            routes.push((c.pusher.api_path(), "Pusher API"));
+        }
+    }
+    if api_enabled(c) && api_on_main_server(c) && (c.api.port == 0 || i64::from(c.api.port) == c.server.port) {
+        routes.push((format!("{}/*", c.api.path), "API"));
+    }
+    if let Some(ep) = metrics_endpoint(c)
+        && ep.dedicated_host.is_none()
+        && ep.port == c.server.port
+    {
+        routes.push((ep.path, "metrics"));
+    }
+    if c.broadcasts("http")
+        && c.http_broadcast.port == c.server.port
+        && matches!(http_broadcast_listener(c, shared_metrics_port(c)), BroadcastListener::Shared(_))
+    {
+        routes.push((c.http_broadcast.path.clone(), "HTTP broadcast"));
+    }
+    routes
+}
+
+/// Whether `path` is `base` or under it.
+fn is_under(path: &str, base: &str) -> bool {
+    path.strip_prefix(base).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Refuse `--poll_path` when it would replace or be shadowed by another route
+/// mounted on the main listener.
 fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
     if c.poll.enabled {
         check_endpoint_path(c, "--poll_path", &c.poll.path)?;
@@ -1792,83 +1905,54 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
 
 /// Exact routes must be distinct from other routes on the main listener.
 fn check_endpoint_path(c: &Config, flag: &str, path: &str) -> Result<(), CliError> {
-    let conflicts = |pattern: &str| -> bool {
-        if let Some(prefix) = pattern.strip_suffix("/*") {
-            path == prefix || path.starts_with(&format!("{prefix}/"))
-        } else {
-            path == pattern
+    let conflicts = |route: &str| route.strip_suffix("/*").map_or(path == route, |prefix| is_under(path, prefix));
+    match main_server_routes(c).into_iter().find(|(route, _)| conflicts(route)) {
+        Some((route, name)) => {
+            Err(CliError(format!("{flag} ({path}) conflicts with the {name} path ({route}): choose a distinct {flag}")))
         }
-    };
-    for ws_path in &c.ws.paths {
-        if conflicts(ws_path) {
-            return Err(CliError(format!(
-                "{flag} ({path}) conflicts with the WebSocket path ({ws_path}): choose a distinct {flag}"
-            )));
+        None => Ok(()),
+    }
+}
+
+/// Refuse a debug console that would share a port with another endpoint, or,
+/// on the main server (`--debug_console_port=0`), a path.
+fn check_debug_console_conflict(c: &Config) -> Result<(), CliError> {
+    let d = &c.debug_console;
+    if !d.enabled {
+        return Ok(());
+    }
+    if d.port == 0 {
+        let base = &d.path;
+        let mut routes = main_server_routes(c);
+        if c.poll.enabled {
+            routes.push((c.poll.path.clone(), "HTTP long-polling"));
         }
-    }
-    if conflicts(&c.server.health_path) {
-        return Err(CliError(format!(
-            "{flag} ({path}) conflicts with the health path ({}): choose a distinct {flag}",
-            c.server.health_path
-        )));
-    }
-    if c.sse.enabled && conflicts(&c.sse.path) {
-        return Err(CliError(format!(
-            "{flag} ({path}) conflicts with the SSE path ({}): choose a distinct {flag}",
-            c.sse.path
-        )));
-    }
-    if c.ds.enabled && conflicts(&format!("{}/*", c.ds.path)) {
-        return Err(CliError(format!(
-            "{flag} ({path}) conflicts with the Durable Streams path ({}/*): choose a distinct {flag}",
-            c.ds.path
-        )));
-    }
-    if c.pusher.enabled() {
-        let pws = c.pusher.websocket_path();
-        if conflicts(&pws) {
-            return Err(CliError(format!(
-                "{flag} ({path}) conflicts with the Pusher WebSocket path ({pws}): choose a distinct {flag}"
-            )));
+        if c.graphql.enabled {
+            routes.push((c.graphql.path.clone(), "GraphQL"));
         }
-        if c.pusher.api_port == 0 {
-            let papi = c.pusher.api_path();
-            if conflicts(&papi) {
-                return Err(CliError(format!(
-                    "{flag} ({path}) conflicts with the Pusher API path ({papi}): choose a distinct {flag}"
-                )));
-            }
-        }
+        let conflicts = |route: &str| {
+            let prefix = route.strip_suffix("/*");
+            is_under(prefix.unwrap_or(route), base) || prefix.is_some_and(|prefix| is_under(base, prefix))
+        };
+        return match routes.into_iter().find(|(route, _)| conflicts(route)) {
+            Some((route, name)) => Err(CliError(format!(
+                "--debug_console_path ({base}) conflicts with the {name} path ({route}): choose a distinct \
+                 --debug_console_path"
+            ))),
+            None => Ok(()),
+        };
     }
-    if api_enabled(c) && api_on_main_server(c) && (c.api.port == 0 || i64::from(c.api.port) == c.server.port) {
-        let api_pat = format!("{}/*", c.api.path);
-        if conflicts(&api_pat) {
-            return Err(CliError(format!(
-                "{flag} ({path}) conflicts with the API path ({api_pat}): choose a distinct {flag}"
-            )));
-        }
+    let port = i64::from(d.port);
+    let mut used = port_servers(c, metrics_endpoint(c).map(|ep| ep.port)).to_vec();
+    used.push((api_enabled(c), i64::from(c.api.port), "the API"));
+    used.push((c.broadcasts("http"), c.http_broadcast.port, "the HTTP broadcast endpoint"));
+    match used.into_iter().find(|&(on, p, _)| on && p == port) {
+        Some((_, _, endpoint)) => Err(CliError(format!(
+            "The debug console cannot share port {port} with {endpoint}: use a different --debug_console_port, or 0 \
+             to use the main server"
+        ))),
+        None => Ok(()),
     }
-    if let Some(ep) = metrics_endpoint(c)
-        && ep.dedicated_host.is_none()
-        && ep.port == c.server.port
-        && conflicts(&ep.path)
-    {
-        return Err(CliError(format!(
-            "{flag} ({path}) conflicts with the metrics path ({}): choose a distinct {flag}",
-            ep.path
-        )));
-    }
-    if c.broadcasts("http")
-        && c.http_broadcast.port == c.server.port
-        && matches!(http_broadcast_listener(c, shared_metrics_port(c)), BroadcastListener::Shared(_))
-        && conflicts(&c.http_broadcast.path)
-    {
-        return Err(CliError(format!(
-            "{flag} ({path}) conflicts with the HTTP broadcast path ({}): choose a distinct {flag}",
-            c.http_broadcast.path
-        )));
-    }
-    Ok(())
 }
 
 /// The startup warning about who may connect, with whether it carries
@@ -2028,6 +2112,8 @@ pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(),
     crate::pusher::webhooks::validate(&c.pusher).map_err(CliError)?;
     check_api_port_conflict(c)?;
     check_http_broadcast_port_conflict(c)?;
+    c.debug_console.validate().map_err(CliError)?;
+    check_debug_console_conflict(c)?;
     drain::validate(c.app.shutdown_delay, c.app.shutdown_drain_window, c.app.shutdown_timeout)?;
     if c.server.ssl.available() {
         server::check_tls(&c.server.ssl).map_err(|e| decorate(e, &ws_server_failed(c)))?;

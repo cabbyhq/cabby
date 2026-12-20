@@ -30,6 +30,14 @@ broker.history_limit integer
 broker.history_ttl integer
 broker.presence_ttl integer
 broker.sessions_ttl integer
+debug_console table
+debug_console.allowed_hosts string
+debug_console.enabled boolean
+debug_console.host string
+debug_console.max_events integer
+debug_console.path string
+debug_console.port integer
+debug_console.secret string
 disconnector table
 disconnector.max_backlog integer
 disconnector.rate integer

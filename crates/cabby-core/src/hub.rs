@@ -41,7 +41,7 @@
 //! concrete type); the default is `dyn HubSession`.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -255,9 +255,29 @@ pub enum Transition {
 
 type Observer = Arc<dyn Fn(&str, &str, Transition) + Send + Sync>;
 
+#[derive(Default)]
 struct ObservedCounts {
     counts: HashMap<String, HashMap<Arc<str>, usize>>,
-    observer: Observer,
+    /// Called in the order they were installed.
+    observers: Vec<Observer>,
+}
+
+impl ObservedCounts {
+    fn notify(&self, stream: &str, identifier: &str, transition: Transition) {
+        for observer in &self.observers {
+            observer(stream, identifier, transition);
+        }
+    }
+}
+
+/// A stream with subscribers, as [`Hub::active_streams`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveStream {
+    pub stream: String,
+    /// Sessions subscribed to the stream, each counted once.
+    pub sessions: usize,
+    /// Whether one of its subscriptions has an identifier the caller asked for.
+    pub identifier_matches: bool,
 }
 
 struct StreamSubscribers<S: ?Sized> {
@@ -452,7 +472,7 @@ impl<S: ?Sized + HubSession> Gate<S> {
                 let count = entry.entry(id.clone()).or_default();
                 *count += 1;
                 if *count == 1 {
-                    (observed.observer)(stream, &id, Transition::Occupied);
+                    observed.notify(stream, &id, Transition::Occupied);
                 }
             }
             sub.identifiers.push(id);
@@ -484,7 +504,7 @@ impl<S: ?Sized + HubSession> Gate<S> {
                 if entry.is_empty() {
                     observed.counts.remove(stream);
                 }
-                (observed.observer)(stream, identifier, Transition::Vacated);
+                observed.notify(stream, identifier, Transition::Vacated);
             }
         }
         let stream_entry = if subs.sessions.is_empty() { streams.remove(stream) } else { None };
@@ -528,6 +548,36 @@ impl<S: ?Sized + HubSession> Gate<S> {
             }
         }
         counts
+    }
+
+    /// Adds the gate's streams that start with `prefix` to `first`, which
+    /// keeps the first `limit` by name; returns how many there are.
+    fn active_streams(
+        &self,
+        prefix: &str,
+        limit: usize,
+        identifier_matches: &impl Fn(&str) -> bool,
+        first: &mut BTreeMap<String, ActiveStream>,
+    ) -> usize {
+        let state = read(&self.shared.state);
+        let mut total = 0;
+        for (stream, subs) in state.streams.iter().filter(|(stream, _)| stream.starts_with(prefix)) {
+            total += 1;
+            if first.len() >= limit && first.last_key_value().is_none_or(|(last, _)| stream >= last) {
+                continue;
+            }
+            let matches = match state.counts.as_ref().and_then(|observed| observed.counts.get(stream)) {
+                Some(counts) => counts.keys().any(|id| identifier_matches(id)),
+                None => subs.sessions.values().flat_map(|sub| &sub.identifiers).any(|id| identifier_matches(id)),
+            };
+            let active =
+                ActiveStream { stream: stream.clone(), sessions: subs.sessions.len(), identifier_matches: matches };
+            first.insert(stream.clone(), active);
+            if first.len() > limit {
+                first.pop_last();
+            }
+        }
+        total
     }
 
     /// Number of sessions with at least one subscription in this gate (upstream
@@ -709,7 +759,6 @@ impl Disconnects {
 }
 
 struct HubInner<S: ?Sized> {
-    observer: OnceLock<Observer>,
     gates: Box<[Gate<S>]>,
     /// Upstream `l.With("component", "hub")`.
     log: Logger,
@@ -817,7 +866,6 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
         let gates = (0..pool_size.max(1)).map(|i| Gate::with_logger(&ctx, log.with("gate", i))).collect();
         Self {
             inner: Arc::new(HubInner {
-                observer: OnceLock::new(),
                 gates,
                 log,
                 ctx,
@@ -940,16 +988,17 @@ impl<S: ?Sized + HubSession> Hub<S> {
         read(&self.inner.state).identifiers.len()
     }
 
-    /// Install once before accepting subscriptions. Calls run while the
-    /// stream's gate write lock is held so transitions for a stream stay in
-    /// order; the observer must not block or call back into the hub.
+    /// Adds an observer of subscription transitions; install every observer
+    /// before accepting subscriptions. Each transition reaches all of them, in
+    /// the order they were installed. Calls run while the stream's gate write
+    /// lock is held so transitions for a stream stay in order; an observer
+    /// must not block or call back into the hub.
     pub fn observe_subscriptions(&self, observer: impl Fn(&str, &str, Transition) + Send + Sync + 'static) {
         let observer: Observer = Arc::new(observer);
-        assert!(self.inner.observer.set(Arc::clone(&observer)).is_ok(), "observer already installed");
         for gate in &self.inner.gates {
             let mut state = write(&gate.shared.state);
             assert!(state.streams.is_empty(), "install observer before subscribing");
-            state.counts = Some(ObservedCounts { counts: HashMap::new(), observer: Arc::clone(&observer) });
+            state.counts.get_or_insert_default().observers.push(Arc::clone(&observer));
         }
     }
 
@@ -980,6 +1029,22 @@ impl<S: ?Sized + HubSession> Hub<S> {
             counts.extend(gate.matching_stream_counts(&mut stream_matches, &mut matcher_for));
         }
         counts
+    }
+
+    /// The first `limit` streams by name that start with `prefix` and have
+    /// subscribers, and how many such streams there are. Reads one gate at a
+    /// time; `identifier_matches` runs under its read lock and must not
+    /// re-enter the hub.
+    pub fn active_streams(
+        &self,
+        prefix: &str,
+        limit: usize,
+        identifier_matches: impl Fn(&str) -> bool,
+    ) -> (Vec<ActiveStream>, usize) {
+        let mut first = BTreeMap::new();
+        let total =
+            self.inner.gates.iter().map(|g| g.active_streams(prefix, limit, &identifier_matches, &mut first)).sum();
+        (first.into_values().collect(), total)
     }
 
     /// Registers a session. A session registered again keeps its
@@ -1017,8 +1082,9 @@ impl<S: ?Sized + HubSession> Hub<S> {
         log_debug!(self.inner.log, "registered", "sid" => uid, "ids" => &*identifiers);
     }
 
-    /// Unsubscribes the session from all its streams and unregisters it.
-    pub fn remove_session(&self, session: &Arc<S>) {
+    /// Unsubscribes the session from all its streams and unregisters it;
+    /// returns whether it was registered.
+    pub fn remove_session(&self, session: &Arc<S>) -> bool {
         let uid = session.get_id();
         let removed = {
             let mut state = write(&self.inner.state);
@@ -1031,7 +1097,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
         self.inner.retry_queued();
         let Some(info) = removed else {
             log_warn!(self.inner.log, "session hasn't been registered", "sid" => uid);
-            return;
+            return false;
         };
 
         let streams = {
@@ -1044,6 +1110,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
         }
 
         log_debug!(self.inner.log, "unregistered", "sid" => uid);
+        true
     }
 
     /// Runs `f` on the stream list of the session's registered entry, under
@@ -1385,6 +1452,74 @@ mod tests {
             assert_eq!(expected, t, "out-of-order transition at index {i}");
         }
         hub.shutdown();
+    }
+
+    /// D-248: every installed observer gets every transition, in order.
+    #[test]
+    fn deviation_d248_subscription_observers_compose() {
+        let (hub, session) = hub_with_a_session();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for observer in ["first", "second"] {
+            let tx = tx.clone();
+            hub.observe_subscriptions(move |stream, id, change| {
+                tx.send((observer, stream.to_owned(), id.to_owned(), change)).unwrap();
+            });
+        }
+        hub.subscribe_session(&session, "room", "chat");
+        hub.remove_session(&session);
+        let event = |observer, change| (observer, "room".to_owned(), "chat".to_owned(), change);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                event("first", Transition::Occupied),
+                event("second", Transition::Occupied),
+                event("first", Transition::Vacated),
+                event("second", Transition::Vacated),
+            ]
+        );
+        hub.shutdown();
+    }
+
+    /// D-248: active streams are listed by name across gates, within the
+    /// limit, with and without observers.
+    #[test]
+    fn deviation_d248_active_streams_are_sorted_bounded_and_counted() {
+        for observed in [false, true] {
+            let hub: Hub = Hub::new(4);
+            if observed {
+                hub.observe_subscriptions(|_, _, _| {});
+            }
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let sessions: Vec<SessionRef> = (0..2)
+                .map(|i| {
+                    let s: SessionRef = Arc::new(Recorder { sid: i.to_string(), frames: tx.clone() });
+                    hub.add_session(Arc::clone(&s));
+                    s
+                })
+                .collect();
+            for i in (0..10).rev() {
+                hub.subscribe_session(&sessions[0], &format!("room-{i}"), "chat");
+            }
+            hub.subscribe_session(&sessions[0], "room-1", "other");
+            hub.subscribe_session(&sessions[1], "room-1", "chat");
+            hub.subscribe_session(&sessions[1], "elsewhere", "chat");
+
+            let (streams, total) = hub.active_streams("room-", 3, |id| id == "other");
+            let expected: Vec<_> = [("room-0", 1, false), ("room-1", 2, true), ("room-2", 1, false)]
+                .map(|(stream, sessions, identifier_matches)| ActiveStream {
+                    stream: stream.to_owned(),
+                    sessions,
+                    identifier_matches,
+                })
+                .into();
+            assert_eq!((expected, 10), (streams, total));
+            assert_eq!((11, 11), {
+                let (streams, total) = hub.active_streams("", 100, |_| false);
+                (streams.len(), total)
+            });
+            assert_eq!((Vec::new(), 0), hub.active_streams("none", 100, |_| true));
+            hub.shutdown();
+        }
     }
 
     #[test]
@@ -2010,7 +2145,9 @@ mod tests {
         type Trigger = fn(&Hub, &mut Vec<SessionRef>, &dyn Fn(&str) -> SessionRef);
         let triggers: [(&str, Trigger); 3] = [
             ("a registration", |hub, _, stalled| hub.add_session(stalled("user-3"))),
-            ("a removal", |hub, spare, _| hub.remove_session(&spare.pop().expect("a spare session"))),
+            ("a removal", |hub, spare, _| {
+                hub.remove_session(&spare.pop().expect("a spare session"));
+            }),
             ("a remote disconnect", |hub, _, _| {
                 hub.remote_disconnect(RemoteDisconnectMessage { identifier: "nobody".into(), reconnect: true })
             }),

@@ -141,8 +141,9 @@ in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_su
 [Per-connection limits](#per-connection-limits)), and for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
 [Pusher public channels](#pusher-public-channels)).
-The [GraphQL](#graphql-subscriptions), [HTTP long polling](#http-long-polling) and [Pusher webhook](#pusher-webhooks) settings
-also use only their `CABBY_*` names.
+The [GraphQL](#graphql-subscriptions), [HTTP long polling](#http-long-polling),
+[Pusher webhook](#pusher-webhooks) and [debug console](#debug-console) settings also use only
+their `CABBY_*` names.
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
 [`postgres.md`](postgres.md)). In a configuration file, their keys work under any of the four file names.
@@ -180,6 +181,7 @@ ordinary value. The value is compared exactly: `None` or `NONE` is a secret like
 | `--turbo_streams_secret` | Turbo Streams names are rejected: Cabby still handles `Turbo::StreamsChannel` (with `--turbo_streams`), with no fallback to `--streams_secret` or `--secret` |
 | `--cable_ready_secret` | CableReady names are rejected in the same way (with `--cable_ready`) |
 | `--api_secret` | Refused: the server stops at startup with `--api_secret is "none": the API would take requests without authorization. Set a secret for it (or --secret), or remove the setting`, since an API without a key takes every request |
+| `--debug_console_secret` | Refused when the [debug console](#debug-console) is enabled: it always requires a secret (D-248) |
 | `--secret` | Treated as not set, with a warning (below) |
 
 The application secret itself (`--secret`, `CABBY_SECRET`, `ANYCABLE_SECRET`, `secret` in the
@@ -683,6 +685,21 @@ the event fields and signature verification.
 | `--pusher_webhook_max_rate` | `CABBY_PUSHER_WEBHOOK_MAX_RATE` | `webhook_max_rate` | `100` | Requests per second including retries, with a burst of up to one second's allowance. Zero is unlimited. |
 | `--pusher_webhook_allow_private_ips` | `CABBY_PUSHER_WEBHOOK_ALLOW_PRIVATE_IPS` | `webhook_allow_private_ips` | `false` | Allow private, loopback and link-local destinations for local development. |
 | `--pusher_webhook_max_client_event_size` | `CABBY_PUSHER_WEBHOOK_MAX_CLIENT_EVENT_SIZE` | `webhook_max_client_event_size` | `10240` | Positive limit in bytes for forwarded client event data. Larger events are skipped. |
+
+## Debug console
+
+`--debug_console` (`CABBY_DEBUG_CONSOLE`, `enabled` in `[debug_console]`) serves a page with the
+node's counters, active streams, presence and recent events, at `http://127.0.0.1:8091/_debug` by
+default. It is off by default (deviation D-248) and requires `--debug_console_secret`
+(`CABBY_DEBUG_CONSOLE_SECRET`): it does not use `--secret`, and `--public` and `--noauth` do not
+turn its sign-in off. See [The debug console](debug-console.md) for every setting, how to reach it
+from another machine and its HTTP API.
+
+```toml
+[debug_console]
+enabled = true
+secret = "a-long-random-value"
+```
 
 ## Whispers
 

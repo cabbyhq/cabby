@@ -8,6 +8,7 @@ pub mod broker;
 pub mod cli;
 mod client_tls;
 pub mod config;
+pub mod debug_console;
 pub mod ds;
 pub mod enats;
 #[cfg(unix)]

@@ -26,6 +26,9 @@ pub use crate::sse::Config as SseConfig;
 /// HTTP long polling.
 pub use crate::poll::Config as PollConfig;
 
+/// `[debug_console]` (Cabby only, D-248).
+pub use crate::debug_console::Config as DebugConsoleConfig;
+
 /// `[ds]` (upstream `ds.Config`).
 pub use crate::ds::Config as DsConfig;
 
@@ -212,6 +215,7 @@ pub struct Config {
     pub pusher: crate::pusher::Config,
     pub ds: DsConfig,
     pub api: crate::api::Config,
+    pub debug_console: DebugConsoleConfig,
     pub config_file_path: Option<PathBuf>,
     /// Configuration file keys that match no setting (dotted paths).
     pub unknown_config_keys: Vec<String>,
@@ -228,7 +232,7 @@ cabby_core::redacted_debug!(
         log, server, app, ws, rpc, broker, sqlite, redis_broker, postgres, redis,
         legacy_redis_broadcast, redis_broadcast, nats_broadcast, http_broadcast, redis_pubsub,
         nats_pubsub, nats, disconnector_disabled, disconnect_queue, metrics, jwt, embedded_nats, sse, poll, graphql,
-        streams, pusher, ds, api, config_file_path, unknown_config_keys, startup_notes
+        streams, pusher, ds, api, debug_console, config_file_path, unknown_config_keys, startup_notes
     ],
     hide [secret, broadcast_key]
 );
@@ -290,6 +294,7 @@ cabby_core::toml_section!(Config, "config.Config" {
     "pusher" => pusher,
     "ds" => ds,
     "api" => api,
+    "debug_console" => debug_console,
     "ConfigFilePath" => config_file_path,
 });
 
@@ -459,6 +464,7 @@ impl Config {
             ("# Pusher compatibility configuration\n[pusher]\n", self.pusher.to_toml()),
             ("# Durable Streams configuration\n[ds]\n", self.ds.to_toml()),
             ("# API configuration\n[api]\n", self.api.to_toml()),
+            ("# Debug console\n[debug_console]\n", self.debug_console.to_toml()),
             ("# Redis configuration\n[redis]\n", self.redis.to_toml()),
             ("# NATS configuration\n[nats]\n", self.nats.to_toml()),
         ];
@@ -928,7 +934,8 @@ mod tests {
         /// (D-135), with `[redis]` `tls_verify` on (D-138) and no limit on NATS
         /// reconnect attempts (`-1`, D-151). The `[rpc]` section
         /// includes the dynamic concurrency settings. The `[poll]` section
-        /// configures HTTP long polling (D-245).
+        /// configures HTTP long polling (D-245), and the `[debug_console]`
+        /// section the debug console (D-248).
         #[test]
         fn the_default_configuration_prints_as_before() {
             assert_eq!(Config::new().to_toml(), fixture("default.expected.toml"));
@@ -947,7 +954,8 @@ mod tests {
         /// Cabby's header (D-135), with `[redis]` `tls_verify` on (D-138) and no
         /// limit on NATS reconnect attempts (`-1`, D-151). The `[rpc]` section
         /// includes the dynamic concurrency settings. The `[poll]` section
-        /// configures HTTP long polling (D-245).
+        /// configures HTTP long polling (D-245), and the `[debug_console]`
+        /// section the debug console (D-248).
         #[test]
         fn plain_values_print_as_before() {
             let mut c = Config::new();
@@ -1292,6 +1300,7 @@ mod tests {
                 ("pusher", crate::pusher::Config::FIELDS),
                 ("ds", DsConfig::FIELDS),
                 ("api", crate::api::Config::FIELDS),
+                ("debug_console", DebugConsoleConfig::FIELDS),
             ]
         }
 
