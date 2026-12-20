@@ -38,21 +38,8 @@ pub(crate) fn api_handler_within(server: Arc<api::Server>, max_body_size: i64, b
         let server = Arc::clone(&server);
         async move {
             let (parts, body) = req.into_parts();
-            let request = api::HttpRequest {
-                method: parts.method.as_str().to_owned(),
-                path: parts
-                    .uri
-                    .path_and_query()
-                    .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned()),
-                headers: parts
-                    .headers
-                    .iter()
-                    .map(|(k, v)| (k.as_str().to_owned(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
-                    .collect(),
-                body: Vec::new(),
-            };
             let mut failed_read = false;
-            let resp = match server.check(&request) {
+            let resp = match server.check_http(&parts) {
                 api::Check::Done(resp) => resp,
                 api::Check::ReadBody(resp) => match read_body_within(body, limit, body_timeout).await {
                     Ok(body) => server.finish_publish(resp, api::PublishBody::Read(&body)),
@@ -65,16 +52,10 @@ pub(crate) fn api_handler_within(server: Arc<api::Server>, max_body_size: i64, b
                 },
             };
             let mut out = status_response(resp.status);
+            *out.headers_mut() = resp.headers;
             if failed_read {
                 // Go closes a connection whose request body failed.
                 out.headers_mut().insert(http::header::CONNECTION, http::HeaderValue::from_static("close"));
-            }
-            for (name, value) in resp.headers {
-                if let (Ok(name), Ok(value)) =
-                    (http::HeaderName::from_bytes(name.as_bytes()), http::HeaderValue::from_str(&value))
-                {
-                    out.headers_mut().append(name, value);
-                }
             }
             *out.body_mut() = full(resp.body);
             out

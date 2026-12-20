@@ -12,8 +12,8 @@ use crate::{Backend, backend, bridge};
 
 fn env_json(env: &SessionEnv) -> Value {
     json!({
-        "url": env.url,
-        "headers": env.headers,
+        "url": env.url.as_ref(),
+        "headers": env.headers.as_deref(),
         "identifiers": env.identifiers,
         "connection_state": env.connection_state,
         "channel_states": env.channel_states,
@@ -60,7 +60,7 @@ pub fn new_disconnect_message(
 
 pub fn parse_connect_response(response: &protos::ConnectionResponse) -> Parsed<ConnectResult> {
     match backend() {
-        Backend::Rust => rs::parse_connect_response(response),
+        Backend::Rust => rs::parse_connect_response(response.clone()),
         Backend::Go => {
             let p: GoParsed<GoConnectResult> = bridge::call("protocol.ParseConnectResponse", response);
             Parsed { result: p.result.expect("result").into(), error: p.error.map(go_error) }
@@ -70,7 +70,7 @@ pub fn parse_connect_response(response: &protos::ConnectionResponse) -> Parsed<C
 
 pub fn parse_command_response(response: &protos::CommandResponse) -> Parsed<CommandResult> {
     match backend() {
-        Backend::Rust => rs::parse_command_response(response),
+        Backend::Rust => rs::parse_command_response(response.clone()),
         Backend::Go => {
             let p: GoParsed<GoCommandResult> = bridge::call("protocol.ParseCommandResponse", response);
             Parsed { result: p.result.expect("result").into(), error: p.error.map(go_error) }
@@ -80,7 +80,7 @@ pub fn parse_command_response(response: &protos::CommandResponse) -> Parsed<Comm
 
 pub fn parse_disconnect_response(response: &protos::DisconnectResponse) -> Result<(), ApplicationError> {
     match backend() {
-        Backend::Rust => rs::parse_disconnect_response(response),
+        Backend::Rust => rs::parse_disconnect_response(response.clone()),
         Backend::Go => {
             let p: GoParsed<Value> = bridge::call("protocol.ParseDisconnectResponse", response);
             p.error.map_or(Ok(()), |e| Err(go_error(e)))

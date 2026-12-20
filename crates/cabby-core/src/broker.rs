@@ -236,12 +236,14 @@ pub trait Presenter: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PresenceInfoOptions {
     pub return_records: bool,
+    /// Include each record’s user info when reading records.
+    pub include_info: bool,
 }
 
 impl PresenceInfoOptions {
     /// Upstream `NewPresenceInfoOptions()`.
     pub fn new() -> Self {
-        Self { return_records: true }
+        Self { return_records: true, include_info: true }
     }
 }
 
@@ -1512,15 +1514,19 @@ impl Broker for Memory {
     }
 
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
-        let return_records = opts.map_or_else(|| PresenceInfoOptions::new().return_records, |o| o.return_records);
+        let options = opts.cloned().unwrap_or_else(PresenceInfoOptions::new);
         let st = lock(&self.inner.presence);
         let mut info = PresenceInfo { kind: PRESENCE_INFO_TYPE.into(), ..Default::default() };
         if let Some(stream_presence) = st.streams.get(stream) {
             info.total = stream_presence.len();
-            if return_records {
+            if options.return_records {
                 info.records = stream_presence
                     .values()
-                    .map(|e| PresenceEvent { kind: String::new(), id: e.id.clone(), info: event_info(&e.info) })
+                    .map(|e| PresenceEvent {
+                        kind: String::new(),
+                        id: e.id.clone(),
+                        info: if options.include_info { event_info(&e.info) } else { None },
+                    })
                     .collect();
             }
         }
@@ -2178,7 +2184,12 @@ mod tests {
         assert_eq!("presence info not found", broker.presence_remove("a", "s2").unwrap_err().message);
         assert_eq!("presence record not found", broker.presence_remove("a", "s3").unwrap_err().message);
 
-        let info = broker.presence_info("a", Some(&PresenceInfoOptions { return_records: false })).unwrap();
+        let ids = broker
+            .presence_info("a", Some(&PresenceInfoOptions { return_records: true, include_info: false }))
+            .unwrap();
+        assert_eq!(ids.records.len(), 1);
+        assert!(ids.records[0].info.is_none());
+        let info = broker.presence_info("a", Some(&PresenceInfoOptions::default())).unwrap();
         assert_eq!((PRESENCE_INFO_TYPE, 1, 0), (info.kind.as_str(), info.total, info.records.len()));
     }
 

@@ -11,6 +11,7 @@
 //!   server ([`RestApi::into_handler`]) or, with `api_port`, served by its own
 //!   [`Server`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub(crate) mod webhooks;
 pub const DEFAULT_MAX_BODY_SIZE: i64 = 1_048_576;
 
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
+    if !crate::metrics::log_enabled(level) {
+        return;
+    }
     let mut all = Vec::with_capacity(attrs.len() + 1);
     all.push(Attr::new("context", LogValue::String("pusher".into())));
     all.extend_from_slice(attrs);
@@ -236,7 +240,16 @@ pub fn generate_socket_id() -> String {
 
 // --- Verifier (verifier.go) ---
 
+use bytes::Bytes;
+#[cfg(test)]
 use cabby_core::utils::hex;
+use hmac::{Hmac, KeyInit, Mac};
+
+fn hex_digest<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut out = [0; N];
+    data_encoding::HEXLOWER.encode_mut(bytes, &mut out);
+    out
+}
 
 /// HMAC-SHA256 signatures for channel auth and the REST API (upstream `Verifier`).
 /// `app_id` is the prefix of channel auth strings (the application key, as the
@@ -244,14 +257,26 @@ use cabby_core::utils::hex;
 #[derive(Clone)]
 pub struct Verifier {
     app_id: String,
-    key: String,
+    key: Hmac<sha2::Sha256>,
+    enabled: bool,
 }
 
-cabby_core::redacted_debug!(Verifier, show[app_id], hide[key]);
+impl std::fmt::Debug for Verifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Verifier")
+            .field("app_id", &self.app_id)
+            .field("key", &if self.enabled { "***" } else { "" })
+            .finish()
+    }
+}
 
 impl Verifier {
     pub fn new(app_id: &str, key: &str) -> Self {
-        Self { app_id: app_id.to_owned(), key: key.to_owned() }
+        Self {
+            app_id: app_id.to_owned(),
+            key: Hmac::new_from_slice(key.as_bytes()).expect("HMAC accepts any key length"),
+            enabled: !key.is_empty(),
+        }
     }
 
     /// `<socket>:<channel>` signed as `<app_id>:<hex hmac>`.
@@ -270,7 +295,7 @@ impl Verifier {
     }
 
     fn verify_string(&self, input: &str, signature: &str) -> bool {
-        if self.key.is_empty() {
+        if !self.enabled {
             return false;
         }
         let calculated = format!("{}:{}", self.app_id, self.sign(input));
@@ -286,10 +311,12 @@ impl Verifier {
     /// UTF-8 (the decoded path and query values of a REST request, as Go
     /// reads them).
     pub fn verify_bytes(&self, input: &[u8], signature: &[u8]) -> bool {
-        if self.key.is_empty() {
+        if !self.enabled {
             return false;
         }
-        cabby_core::utils::constant_time_eq(self.sign_bytes(input).as_bytes(), signature)
+        let mut mac = self.key.clone();
+        mac.update(input);
+        cabby_core::utils::constant_time_eq(&hex_digest::<64>(&mac.finalize().into_bytes()), signature)
     }
 
     /// The hex HMAC-SHA256 of `input`.
@@ -299,11 +326,9 @@ impl Verifier {
 
     /// [`Verifier::sign`] of bytes.
     pub fn sign_bytes(&self, input: &[u8]) -> String {
-        use hmac::{Hmac, KeyInit, Mac};
-
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(self.key.as_bytes()).expect("HMAC accepts any key length");
+        let mut mac = self.key.clone();
         mac.update(input);
-        hex(&mac.finalize().into_bytes())
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
     }
 }
 
@@ -542,6 +567,36 @@ fn go_field<'a>(obj: &'a Map<String, Value>, name: &'static str) -> Option<&'a V
         }
     }
     found
+}
+
+/// Move matching fields out of an owned JSON object in the same order as
+/// `go_field`, including case-folded matches and last-key wins.
+fn take_fields<const N: usize>(value: Value, ty: &str, names: [&str; N]) -> Result<[Value; N], EncodeError> {
+    let mut fields = std::array::from_fn(|_| Value::Null);
+    match value {
+        Value::Null => {}
+        Value::Object(obj) => {
+            for (key, val) in obj {
+                if let Some(i) = gojson::field_index(&key, &names) {
+                    fields[i] = val;
+                }
+            }
+        }
+        other => {
+            return Err(encode_error(format!(
+                "json: cannot unmarshal {} into Go value of type {ty}",
+                json_kind(&other)
+            )));
+        }
+    }
+    Ok(fields)
+}
+
+fn take_string(value: Value, name: &'static str, ty: &str) -> Result<String, EncodeError> {
+    match value {
+        Value::String(s) => Ok(s),
+        other => go_string_value(Some(&other), name, ty),
+    }
 }
 
 /// A `string` struct field: absent or `null` is `""`, another type an error.
@@ -783,6 +838,9 @@ impl Encoder {
 
     /// Upstream `EncodeTransmission`: the raw reply decoded as `common.Reply`.
     pub fn encode_raw_transmission(&self, raw: &str) -> Result<Option<SentFrame>, EncodeError> {
+        if let Some(result) = presence_frame(raw) {
+            return result.map(Some);
+        }
         let value = parse_json(raw.as_bytes())?;
         let reply = match go_struct(&value, "common.Reply")? {
             Some(obj) => ReplyFields::from_object(obj, true)?,
@@ -880,41 +938,37 @@ impl Encoder {
         static LOG_FORMATTER: std::sync::Once = std::sync::Once::new();
         LOG_FORMATTER.call_once(|| cabby_core::common::register_typed_data_formatter(typed_data_log_text));
 
-        let value = parse_json(raw)?;
-        let empty = Map::new();
-        let obj = go_struct(&value, TY)?.unwrap_or(&empty);
-        let event = go_string_field(obj, "event", TY)?;
-        // Upstream decodes these too (their type errors fail the message).
-        go_string_field(obj, "channel", TY)?;
-        go_interface_field(obj, "data")?;
+        let [event, channel, mut data] = take_fields(parse_json(raw)?, TY, ["event", "channel", "data"])?;
+        let event = take_string(event, "event", TY)?;
+        let channel = take_string(channel, "channel", TY)?;
+        gojson::to_go_interface(&mut data).map_err(encode_error)?;
 
         let mut msg = Message::default();
 
         if event == SUBSCRIBE_TYPE || event == UNSUBSCRIBE_TYPE {
             const SUB: &str = "pusher.PusherSubscriptionData";
             // A message without data is a decode error (D-029).
-            let data = go_field(obj, "data").unwrap_or(&Value::Null);
-            let data = go_struct(data, SUB)?.ok_or_else(|| encode_error("missing subscription data"))?;
+            if data.is_null() {
+                return Err(encode_error("missing subscription data"));
+            }
+            let [channel, auth, channel_data] = take_fields(data, SUB, ["channel", "auth", "channel_data"])?;
             let sub = PusherSubscriptionData {
-                channel: go_string_field(data, "channel", SUB)?,
-                auth: go_string_field(data, "auth", SUB)?,
-                channel_data: go_string_field(data, "channel_data", SUB)?,
+                channel: take_string(channel, "channel", SUB)?,
+                auth: take_string(auth, "auth", SUB)?,
+                channel_data: take_string(channel_data, "channel_data", SUB)?,
             };
             msg.identifier = channel_to_identifier(&sub.channel);
             msg.command = if event == SUBSCRIBE_TYPE { "subscribe" } else { "unsubscribe" }.to_owned();
             msg.data = Some(MessageData::Typed(Arc::new(sub)));
+            return Ok(msg);
         }
 
         if event.starts_with(CLIENT_TYPE_PREFIX) {
-            const CLIENT: &str = "pusher.PusherClientEvent";
-            let client = PusherClientEvent {
-                event: event.clone(),
-                channel: go_string_field(obj, "channel", CLIENT)?,
-                data: go_interface_field(obj, "data")?,
-            };
+            let client = PusherClientEvent { event, channel, data: (!data.is_null()).then_some(data) };
             msg.identifier = channel_to_identifier(&client.channel);
             msg.command = "whisper".to_owned();
             msg.data = Some(MessageData::Typed(Arc::new(client)));
+            return Ok(msg);
         }
 
         if event == PING_TYPE {
@@ -967,15 +1021,83 @@ impl NodeEncoder for Encoder {
 
 /// Upstream `PresenceInfo` (the Pusher presence payload, struct field order).
 #[derive(Serialize)]
-struct PusherPresenceInfo {
+struct PusherPresenceInfo<'a> {
     count: usize,
-    ids: Vec<String>,
-    hash: std::collections::BTreeMap<String, Option<Value>>,
+    ids: Vec<&'a str>,
+    hash: BTreeMap<&'a str, Option<&'a Value>>,
 }
 
 #[derive(Serialize)]
-struct PresenceConfirmation {
-    presence: PusherPresenceInfo,
+struct PresenceConfirmation<'a> {
+    presence: PusherPresenceInfo<'a>,
+}
+
+/// Append the presence object to a confirmation as a JSON string, without
+/// allocating or serializing an intermediate message. The inner Go formatter
+/// already escapes control characters, HTML and Unicode line separators.
+fn with_presence(mut confirmation: String, presence: &PresenceConfirmation<'_>) -> String {
+    struct Quoted<'a>(&'a mut Vec<u8>);
+    impl std::io::Write for Quoted<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut start = 0;
+            for (i, &b) in bytes.iter().enumerate() {
+                if matches!(b, b'"' | b'\\') {
+                    self.0.extend_from_slice(&bytes[start..i]);
+                    self.0.push(b'\\');
+                    start = i;
+                }
+            }
+            self.0.extend_from_slice(&bytes[start..]);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    confirmation.pop(); // closing brace
+    let mut out = confirmation.into_bytes();
+    out.extend_from_slice(br#","message":""#);
+    let mut ser = serde_json::Serializer::with_formatter(Quoted(&mut out), gojson::GoFormatter);
+    presence.serialize(&mut ser).expect("serialize presence");
+    out.extend_from_slice(br#""}"#);
+    String::from_utf8(out).expect("Go JSON is UTF-8")
+}
+
+/// A presence confirmation carries JSON *as a string*. Copy the already
+/// escaped string directly into the Pusher envelope. Other transmissions,
+/// including equivalent but non-canonical escapes, use the general decoder.
+fn presence_frame(raw: &str) -> Option<Result<SentFrame, EncodeError>> {
+    if !raw.starts_with(r#"{"type":"confirm_subscription","#) {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Confirmation<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        identifier: String,
+        #[serde(borrow)]
+        message: &'a serde_json::value::RawValue,
+    }
+    let c: Confirmation<'_> = serde_json::from_str(raw).ok()?;
+    let data = c.message.get();
+    if c.kind != common::CONFIRMED_TYPE || !data.starts_with(r#""{\"presence\":"#) {
+        return None;
+    }
+    // The inner Go JSON already escaped controls, HTML, U+2028 and U+2029.
+    // Only quotes and backslashes can need escaping in the outer string.
+    let mut bytes = data.bytes();
+    while let Some(b) = bytes.next() {
+        match b {
+            b'\\' if !matches!(bytes.next(), Some(b'\\' | b'"')) => return None,
+            b'<' | b'>' | b'&' | 0xe2 => return None,
+            _ => {}
+        }
+    }
+    Some(
+        identifier_to_channel(&c.identifier)
+            .map(|channel| frame(SUBSCRIPTION_SUCCEEDED_TYPE, Some(c.message), &channel)),
+    )
 }
 
 /// Go's `%v` of a decoded JSON value in an `interface{}` (`<nil>` when missing).
@@ -1003,10 +1125,10 @@ pub(crate) fn decode_user_presence(raw: &str) -> Result<PresenceEvent, Controlle
     let decorate = |e: EncodeError| ControllerError::new(format!("failed to unmarshal presence data, cause: {}", e.0));
 
     let value = parse_json(raw.as_bytes()).map_err(decorate)?;
-    let empty = Map::new();
-    let obj = go_struct(&value, TY).map_err(decorate)?.unwrap_or(&empty);
-    let id = presence_user_id(obj, TY).map_err(decorate)?;
-    let info = go_interface_field(obj, "user_info").map_err(decorate)?;
+    let [id, mut info] = take_fields(value, TY, ["user_id", "user_info"]).map_err(decorate)?;
+    let id = presence_user_id(id, TY).map_err(decorate)?;
+    gojson::to_go_interface(&mut info).map_err(encode_error).map_err(decorate)?;
+    let info = (!info.is_null()).then_some(info);
     if id.is_empty() {
         return Err(ControllerError::new("presence data must contain user_id"));
     }
@@ -1020,10 +1142,10 @@ pub(crate) fn decode_user_presence(raw: &str) -> Result<PresenceEvent, Controlle
 /// With that feature, `serde_json` also reads its private number and raw
 /// value forms (`{"$serde_json::private::Number":"10"}`) as numbers; the
 /// data carries the application's signature all the same.
-fn presence_user_id(obj: &Map<String, Value>, ty: &str) -> Result<String, EncodeError> {
-    match go_field(obj, "user_id") {
-        Some(Value::Number(n)) => Ok(n.to_string()),
-        other => go_string_value(other, "user_id", ty),
+fn presence_user_id(value: Value, ty: &str) -> Result<String, EncodeError> {
+    match value {
+        Value::Number(n) => Ok(n.to_string()),
+        other => take_string(other, "user_id", ty),
     }
 }
 
@@ -1106,16 +1228,16 @@ impl NodeController for Controller {
 
         // The executor verified the signature of a private or presence channel
         // (AnyCable 1.6.23).
+        let channel_state = env.and_then(|e| e.channel_states.as_ref()?.get(identifier));
         if requires_authorization(&stream)
-            && env.map(|e| e.get_channel_state_field(identifier, VERIFIED_STATE_FIELD)).as_deref() != Some("1")
+            && channel_state.and_then(|state| state.get(VERIFIED_STATE_FIELD)).map(String::as_str) != Some("1")
         {
             return Outcome { result: Some(rejection()), error: None };
         }
 
         let mut state: Option<StringMap> = None;
         let mut presence_event = None;
-        let mut confirmation =
-            Reply { kind: common::CONFIRMED_TYPE.to_owned(), identifier: identifier.to_owned(), ..Default::default() };
+        let mut confirmation = common::confirmation_message(identifier);
 
         if requires_authorization(&stream) {
             state.get_or_insert_with(StringMap::new).insert(common::WHISPER_STREAM_STATE.to_owned(), stream.clone());
@@ -1125,9 +1247,10 @@ impl NodeController for Controller {
             state.get_or_insert_with(StringMap::new).insert(common::PRESENCE_STREAM_STATE.to_owned(), stream.clone());
 
             // The join event comes from the channel state set by the executor.
-            let presence_data = env.map(|e| e.get_channel_state_field(identifier, "channel_data")).unwrap_or_default();
+            let presence_data =
+                channel_state.and_then(|state| state.get("channel_data")).map(String::as_str).unwrap_or_default();
             if !presence_data.is_empty() {
-                match decode_user_presence(&presence_data) {
+                match decode_user_presence(presence_data) {
                     Ok(event) => presence_event = Some(event),
                     Err(e) => return error_outcome(e.message),
                 }
@@ -1139,38 +1262,34 @@ impl NodeController for Controller {
                     Err(e) => return error_outcome(format!("failed to load presence info, cause: {}", e.message)),
                 };
 
-                let mut pusher_info = PusherPresenceInfo {
-                    count: info.total,
-                    ids: vec![String::new(); info.total],
-                    hash: Default::default(),
-                };
+                let mut pusher_info =
+                    PusherPresenceInfo { count: info.total, ids: vec![""; info.total], hash: Default::default() };
                 for (i, r) in info.records.iter().enumerate() {
                     // Records beyond the total are appended.
                     match pusher_info.ids.get_mut(i) {
-                        Some(slot) => slot.clone_from(&r.id),
-                        None => pusher_info.ids.push(r.id.clone()),
+                        Some(slot) => *slot = &r.id,
+                        None => pusher_info.ids.push(&r.id),
                     }
-                    pusher_info.hash.insert(r.id.clone(), r.info.clone());
+                    pusher_info.hash.insert(&r.id, r.info.as_ref());
                 }
 
                 // Add the current presence if missing
                 if let Some(event) = &presence_event
-                    && !pusher_info.hash.contains_key(&event.id)
+                    && !pusher_info.hash.contains_key(event.id.as_str())
                 {
-                    pusher_info.ids.push(event.id.clone());
-                    pusher_info.hash.insert(event.id.clone(), event.info.clone());
+                    pusher_info.ids.push(&event.id);
+                    pusher_info.hash.insert(&event.id, event.info.as_ref());
                     pusher_info.count += 1;
                 }
 
-                confirmation.message =
-                    Some(Value::String(gojson::to_string(&PresenceConfirmation { presence: pusher_info })));
+                confirmation = with_presence(confirmation, &PresenceConfirmation { presence: pusher_info });
             }
         }
 
         Outcome {
             result: Some(CommandResult {
                 status: Status::Success,
-                transmissions: vec![gojson::to_string(&confirmation)],
+                transmissions: vec![confirmation],
                 streams: vec![stream],
                 disconnect_interest: -1,
                 istate: state,
@@ -1325,10 +1444,11 @@ pub fn session_handler(
         Arc::new(Executor::new(node.weak() as Arc<dyn NodeExecutor>, Verifier::new(&conf.app_key, &conf.secret)));
     let presence_interval = Duration::from_millis(u64::try_from(presence_ttl.saturating_mul(500)).unwrap_or(0));
     let ws_config = ws_config.clone();
+    static ENCODER: std::sync::LazyLock<Arc<Encoder>> = std::sync::LazyLock::new(|| Arc::new(Encoder::new()));
 
     Arc::new(move |conn: ws::WsConnection, info: server::RequestInfo, callback: ws::SessionCallback| {
         let mut opts = vec![
-            SessionOption::Encoder(Arc::new(Encoder::new())),
+            SessionOption::Encoder(ENCODER.clone()),
             SessionOption::Executor(executor.clone()),
             // Pusher uses client-to-server pings
             SessionOption::PingInterval(Duration::ZERO),
@@ -1395,6 +1515,7 @@ const AUTH_VERSION: &str = "1.0";
 /// The decoded key and value pairs of a REST query, as bytes, which need
 /// not be UTF-8; `None` when a pair has a `;` or an invalid escape, since
 /// every pair is signed (D-205).
+#[cfg(test)]
 fn query_pairs(query: &str) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     match cabby_core::gourl::parse_query(query) {
         (pairs, None) => Some(pairs),
@@ -1402,25 +1523,77 @@ fn query_pairs(query: &str) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     }
 }
 
-/// The string a REST request's signature covers: the method, the decoded
-/// path and every query parameter but `auth_signature`, keys lowercased and
-/// sorted, as `key=value` joined by `&`, unescaped (D-205).
-pub(crate) fn string_to_sign(method: &http::Method, path: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
-    let mut params: Vec<(Vec<u8>, &[u8])> = pairs
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_slice()))
-        .filter(|(k, _)| k != b"auth_signature")
-        .collect();
-    params.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = [method.as_str().as_bytes(), b"\n", path, b"\n"].concat();
-    for (i, (k, v)) in params.iter().enumerate() {
-        if i > 0 {
-            out.push(b'&');
-        }
-        out.extend_from_slice(k);
-        out.push(b'=');
-        out.extend_from_slice(v);
+// Borrow the usual unescaped parameters. The signed representation uses
+// decoded bytes, even for values that aren't UTF-8.
+type Pair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+
+fn query_bytes(raw: &str) -> Result<Cow<'_, [u8]>, u16> {
+    if raw.contains(['%', '+']) {
+        cabby_core::gourl::query_unescape(raw).map(Cow::Owned).map_err(|_| 401)
+    } else {
+        Ok(Cow::Borrowed(raw.as_bytes()))
     }
+}
+
+// D-246 applies to the parameters interpreted by this particular endpoint.
+// Unknown keys may repeat and must retain their relative order in the MAC.
+fn signed_pairs<'a>(query: &'a str, endpoint: &Endpoint) -> Result<Vec<Pair<'a>>, u16> {
+    let mut params = Vec::with_capacity(8);
+    for item in query.split('&').filter(|s| !s.is_empty()) {
+        if item.contains(';') {
+            return Err(401);
+        }
+        let (key, value) = item.split_once('=').unwrap_or((item, ""));
+        let mut key = query_bytes(key)?;
+        if key.iter().any(u8::is_ascii_uppercase) {
+            key.to_mut().make_ascii_lowercase();
+            if recognized(&key, endpoint) {
+                return Err(401);
+            }
+        }
+        params.push((key, query_bytes(value)?));
+    }
+    params.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(params)
+}
+
+fn recognized(key: &[u8], endpoint: &Endpoint) -> bool {
+    match key {
+        b"auth_key" | b"auth_timestamp" | b"auth_version" | b"auth_signature" | b"body_md5" => true,
+        b"info" => matches!(endpoint, Endpoint::Channels | Endpoint::Channel(_)),
+        b"filter_by_prefix" => matches!(endpoint, Endpoint::Channels),
+        _ => false,
+    }
+}
+
+/// Writes the canonical string to the MAC without assembling a second buffer.
+fn write_signed(method: &http::Method, path: &[u8], params: &[Pair<'_>], mut write: impl FnMut(&[u8])) {
+    write(method.as_str().as_bytes());
+    write(b"\n");
+    write(path);
+    write(b"\n");
+    let mut first = true;
+    for (k, v) in params {
+        if k.as_ref() == b"auth_signature" {
+            continue;
+        }
+        if !first {
+            write(b"&");
+        }
+        first = false;
+        write(k);
+        write(b"=");
+        write(v);
+    }
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn string_to_sign(method: &http::Method, path: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut params: Vec<Pair<'_>> =
+        pairs.iter().map(|(k, v)| (Cow::Owned(k.to_ascii_lowercase()), Cow::Borrowed(v.as_slice()))).collect();
+    params.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    write_signed(method, path, &params, |bytes| out.extend_from_slice(bytes));
     out
 }
 
@@ -1441,37 +1614,35 @@ pub(crate) struct PusherEvent {
 
 impl PusherEvent {
     pub(crate) fn decode(body: &[u8]) -> Result<Self, EncodeError> {
+        Self::from_value(parse_json(body)?)
+    }
+
+    fn from_value(value: Value) -> Result<Self, EncodeError> {
         const TY: &str = "pusher.PusherEvent";
-        let value = parse_json(body)?;
-        // `null` is a decode error (D-030).
-        let obj = go_struct(&value, TY)?.ok_or_else(|| encode_error("event is null"))?;
-        let channels = match go_field(obj, "channels") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => Ok(s.clone()),
-                    Value::Null => Ok(String::new()),
-                    other => Err(encode_error(format!(
-                        "json: cannot unmarshal {} into Go struct field {TY}.channels of type string",
-                        json_kind(other)
-                    ))),
-                })
-                .collect::<Result<_, _>>()?,
-            Some(other) => {
+        if value.is_null() {
+            return Err(encode_error("event is null"));
+        }
+        let [name, data, channels, channel, socket_id, info] =
+            take_fields(value, TY, ["name", "data", "channels", "channel", "socket_id", "info"])?;
+        let channels = match channels {
+            Value::Null => Vec::new(),
+            Value::Array(items) => {
+                items.into_iter().map(|v| take_string(v, "channels", TY)).collect::<Result<_, _>>()?
+            }
+            other => {
                 return Err(encode_error(format!(
                     "json: cannot unmarshal {} into Go struct field {TY}.channels of type []string",
-                    json_kind(other)
+                    json_kind(&other)
                 )));
             }
         };
         Ok(PusherEvent {
-            name: go_string_field(obj, "name", TY)?,
-            data: go_string_field(obj, "data", TY)?,
+            name: take_string(name, "name", TY)?,
+            data: take_string(data, "data", TY)?,
             channels,
-            channel: go_string_field(obj, "channel", TY)?,
-            socket_id: go_string_field(obj, "socket_id", TY)?,
-            info: go_string_field(obj, "info", TY)?,
+            channel: take_string(channel, "channel", TY)?,
+            socket_id: take_string(socket_id, "socket_id", TY)?,
+            info: take_string(info, "info", TY)?,
         })
     }
 
@@ -1627,7 +1798,7 @@ struct Authorized {
 }
 
 /// A request body as read: the bytes, or the status a failed read answers.
-type BodyResult = Result<Vec<u8>, u16>;
+type BodyResult = Result<Bytes, u16>;
 
 /// A REST API response.
 struct ApiResponse {
@@ -1734,61 +1905,55 @@ impl RestApi {
             return Err(401);
         }
 
-        // The decoded keys and values, as bytes.
-        let Some(pairs) = query_pairs(uri.query().unwrap_or_default()) else {
-            log(Level::Debug, "invalid query", &[]);
-            return Err(401);
-        };
-        // Every recognized parameter must appear at most once and in exact
-        // lowercase so the signed string and handler cannot disagree.
-        let single_param = |key: &str| -> Result<Vec<u8>, u16> {
-            let mut matches = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key.as_bytes()));
-            match (matches.next(), matches.next()) {
-                (None, _) => Ok(Vec::new()),
-                (Some((k, v)), None) if k == key.as_bytes() => Ok(v.clone()),
-                _ => {
-                    log(
-                        Level::Debug,
-                        "invalid or duplicate query parameter",
-                        &[Attr::new("key", LogValue::String(key.to_owned()))],
-                    );
-                    Err(401)
-                }
+        let pairs = signed_pairs(uri.query().unwrap_or_default(), &endpoint)?;
+        let mut key: &[u8] = &[];
+        let mut auth_timestamp: &[u8] = &[];
+        let mut auth_version: &[u8] = &[];
+        let mut signature: &[u8] = &[];
+        let mut body_md5: &[u8] = &[];
+        let mut filter_by_prefix: &[u8] = &[];
+        let mut info: &[u8] = &[];
+        let mut previous = None;
+        for (name, value) in &pairs {
+            let name = name.as_ref();
+            if !recognized(name, &endpoint) {
+                continue;
             }
-        };
-        let key = single_param("auth_key")?;
-        let auth_timestamp = single_param("auth_timestamp")?;
-        let auth_version = single_param("auth_version")?;
-        // D-205: exactly one `auth_signature`, as the only key `string_to_sign`
-        // leaves out whatever its case.
-        let mut signatures = pairs.iter().filter(|(k, _)| k.eq_ignore_ascii_case(b"auth_signature"));
-        let signature = match (signatures.next(), signatures.next()) {
-            (Some((k, v)), None) if k == b"auth_signature" => v.clone(),
-            _ => {
-                log(Level::Debug, "not exactly one auth_signature", &[]);
+            if previous == Some(name) {
                 return Err(401);
             }
-        };
+            previous = Some(name);
+            match name {
+                b"auth_key" => key = value,
+                b"auth_timestamp" => auth_timestamp = value,
+                b"auth_version" => auth_version = value,
+                b"auth_signature" => signature = value,
+                b"body_md5" => body_md5 = value,
+                b"filter_by_prefix" => filter_by_prefix = value,
+                b"info" => info = value,
+                _ => unreachable!(),
+            }
+        }
 
         // D-205: the application's key, and the one version Pusher defines.
         if key != self.conf.app_key.as_bytes() {
-            log(Level::Debug, "invalid auth_key", &[Attr::new("key", LogValue::String(text(&key)))]);
+            log(Level::Debug, "invalid auth_key", &[Attr::new("key", LogValue::String(text(key)))]);
             return Err(401);
         }
         if auth_version != AUTH_VERSION.as_bytes() {
             log(
                 Level::Debug,
                 "unsupported auth_version",
-                &[Attr::new("version", LogValue::String(text(&auth_version)))],
+                &[Attr::new("version", LogValue::String(text(auth_version)))],
             );
             return Err(401);
         }
 
-        let Some(ts) = std::str::from_utf8(&auth_timestamp).ok().and_then(|t| t.parse::<i64>().ok()) else {
+        let Some(ts) = std::str::from_utf8(auth_timestamp).ok().and_then(|t| t.parse::<i64>().ok()) else {
             log(
                 Level::Debug,
                 "invalid auth_timestamp",
-                &[Attr::new("timestamp", LogValue::String(text(&auth_timestamp)))],
+                &[Attr::new("timestamp", LogValue::String(text(auth_timestamp)))],
             );
             return Err(401);
         };
@@ -1803,7 +1968,7 @@ impl RestApi {
                 Level::Debug,
                 "auth_timestamp out of range",
                 &[
-                    Attr::new("timestamp", LogValue::String(text(&auth_timestamp))),
+                    Attr::new("timestamp", LogValue::String(text(auth_timestamp))),
                     Attr::new("delta", LogValue::Int(delta)),
                 ],
             );
@@ -1812,23 +1977,24 @@ impl RestApi {
 
         // Verify the signature before reading the body: body_md5 is a part of the signed
         // string, so the request is authenticated without materializing the body.
-        if !self.verifier.verify_bytes(&string_to_sign(method, &path, &pairs), &signature) {
+        let mut mac = self.verifier.key.clone();
+        write_signed(method, &path, &pairs, |bytes| mac.update(bytes));
+        if !cabby_core::utils::constant_time_eq(&hex_digest::<64>(&mac.finalize().into_bytes()), signature) {
             return Err(401);
         }
 
         // D-205: a body is read only when the signature covers its digest.
-        let body_md5 = single_param("body_md5")?;
         if endpoint.has_body() && body_md5.is_empty() {
             log(Level::Debug, "body_md5 is missing", &[]);
             return Err(401);
         }
 
-        let (filter_by_prefix, info) = match endpoint {
-            Endpoint::Channels => (single_param("filter_by_prefix")?, single_param("info")?),
-            Endpoint::Channel(_) => (Vec::new(), single_param("info")?),
-            _ => (Vec::new(), Vec::new()),
-        };
-        Ok(Authorized { endpoint, body_md5, filter_by_prefix, info })
+        Ok(Authorized {
+            endpoint,
+            body_md5: body_md5.to_vec(),
+            filter_by_prefix: filter_by_prefix.to_vec(),
+            info: info.to_vec(),
+        })
     }
 
     /// The endpoint `method` and the decoded `path` name (D-205).
@@ -1878,7 +2044,7 @@ impl RestApi {
         }
     }
 
-    fn verify_post_body(&self, body_md5: &[u8], read: BodyResult) -> Result<Vec<u8>, ApiResponse> {
+    fn verify_post_body(&self, body_md5: &[u8], read: BodyResult) -> Result<Bytes, ApiResponse> {
         let body = match read {
             Ok(body) => body,
             Err(status) => {
@@ -1896,14 +2062,14 @@ impl RestApi {
         };
 
         use md5::Digest as _;
-        let actual_md5 = hex(&md5::Md5::digest(&body));
-        if actual_md5.as_bytes() != body_md5 {
+        let actual_md5 = hex_digest::<32>(&md5::Md5::digest(&body));
+        if actual_md5 != body_md5 {
             log(
                 Level::Debug,
                 "body_md5 mismatch",
                 &[
                     Attr::new("expected", LogValue::String(text(body_md5))),
-                    Attr::new("actual", LogValue::String(actual_md5)),
+                    Attr::new("actual", LogValue::String(text(&actual_md5))),
                 ],
             );
             return Err(ApiResponse::status(401));
@@ -1941,7 +2107,7 @@ impl RestApi {
         let subscription_count =
             info.subscription_count.then(|| count.unwrap_or_else(|| self.subscription_count(channel)));
         let user_count = if info.user_count && channel.starts_with("presence-") {
-            let options = PresenceInfoOptions { return_records: false };
+            let options = PresenceInfoOptions::default();
             match self.broker.presence_info(channel, Some(&options)) {
                 Ok(presence) => Some(presence.total),
                 Err(err) => {
@@ -2068,8 +2234,8 @@ impl RestApi {
             return Err(ApiResponse::bad_request(format!("Batch too large ({} > {MAX_BATCH_EVENTS})", events.len())));
         }
         let mut decoded = Vec::with_capacity(events.len());
-        for item in &events {
-            match PusherEvent::decode(&serde_json::to_vec(item).unwrap_or_default()) {
+        for item in events {
+            match PusherEvent::from_value(item) {
                 Ok(event) => decoded.push(event),
                 Err(_) => {
                     log(Level::Error, "failed to parse Pusher event", &[]);
@@ -2188,7 +2354,8 @@ impl RestApi {
             return ApiResponse::status(400);
         };
 
-        let info = match self.broker.presence_info(channel, None) {
+        let options = PresenceInfoOptions { return_records: true, include_info: false };
+        let info = match self.broker.presence_info(channel, Some(&options)) {
             Ok(info) => info,
             Err(e) => {
                 log(
@@ -2229,7 +2396,7 @@ impl RestApi {
                     let mut buf = Vec::new();
                     match (&mut body).take(limit.saturating_add(1)).read_to_end(&mut buf) {
                         Ok(_) if buf.len() as u64 > limit => Err(413),
-                        Ok(_) => Ok(buf),
+                        Ok(_) => Ok(buf.into()),
                         Err(_) => Err(422),
                     }
                 },
@@ -2317,7 +2484,7 @@ impl RestApi {
             Err(status) => ApiResponse::status(status),
             Ok(auth) if auth.endpoint.has_body() => {
                 let read = match server::read_body_within(body, Some(self.body_limit()), self.body_timeout).await {
-                    Ok(bytes) => Ok(bytes.to_vec()),
+                    Ok(bytes) => Ok(bytes),
                     Err(server::BodyError::TooLarge(_)) => Err(413),
                     Err(server::BodyError::Read(_)) => {
                         // Go closes a connection whose request body failed.
@@ -2329,7 +2496,7 @@ impl RestApi {
             }
             Ok(auth) => {
                 // Channel and presence queries may scan local state or wait for the broker.
-                self.run_blocking(move |api| api.complete(auth, |_| Ok(Vec::new()), closed.as_ref())).await
+                self.run_blocking(move |api| api.complete(auth, |_| Ok(Bytes::new()), closed.as_ref())).await
             }
         };
         build_response(res, headers, server::full)

@@ -418,7 +418,7 @@ impl Client {
         let auth = payload["Authorization"].as_str().or_else(|| payload["authorization"].as_str()).filter(valid);
         let token = payload["token"].as_str().filter(valid);
         self.session.update_env(&mut |env| {
-            let headers = env.headers.get_or_insert_default();
+            let headers = Arc::make_mut(env.headers.get_or_insert_default());
             if let Some(value) = auth {
                 headers.entry("authorization".into()).or_insert_with(|| value.into());
             }

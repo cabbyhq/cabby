@@ -37,7 +37,7 @@ fn reply(kind: &str, identifier: &str) -> String {
 fn cookie_env() -> SessionEnv {
     SessionEnv {
         url: "ws://demo.anycable.io/cable".into(),
-        headers: Some([("cookie".to_owned(), "val=1;".to_owned())].into()),
+        headers: Some(StringMap::from([("cookie".to_owned(), "val=1;".to_owned())]).into()),
         connection_state: Some(StringMap::new()),
         channel_states: Some(Default::default()),
         ..Default::default()

@@ -27,6 +27,7 @@
 //! queued by the session's writer on the producer's thread without waiting for
 //! the client, as over a WebSocket ([`Connection`], D-141).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -178,6 +179,9 @@ cabby_core::toml_section!(Config, "sse.Config" {
 });
 
 fn log(level: Level, msg: &str, ids: &LogIds, attrs: &[Attr]) {
+    if !crate::metrics::log_enabled(level) {
+        return;
+    }
     let mut all = Vec::with_capacity(attrs.len() + 3);
     all.push(Attr::new("sid", LogValue::String(ids.sid.clone())));
     if !ids.request_id.is_empty() {
@@ -202,7 +206,7 @@ fn error_attr(e: impl std::fmt::Display) -> Attr {
 /// Encodes server messages as SSE events (upstream `sse.Encoder`). Decoding client
 /// messages is unsupported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Encoder {
+pub struct EventEncoder<const TERMINATED: bool> {
     /// Send only data messages, no protocol events.
     pub raw_data: bool,
     /// Send only the `message` field of replies as data.
@@ -211,20 +215,19 @@ pub struct Encoder {
     pub comment_pings: bool,
 }
 
-/// Formats a payload as one or more SSE `data:` fields: every line terminator
-/// (CRLF, CR or LF) starts a new field (upstream `encodeSSEData`).
-fn encode_sse_data(payload: &str) -> String {
-    let mut out = Vec::with_capacity(payload.len() + 8);
-    out.extend_from_slice(b"data: ");
-    write_sse_data(&mut out, payload.as_bytes());
-    // Only whole lines of the payload were copied, so it is still UTF-8.
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
+/// Standalone frames omit the blank line. The endpoint appends it during
+/// encoding, once for the whole broadcast.
+pub type Encoder = EventEncoder<false>;
 
 /// Appends the value of a `data:` field: every line terminator (CRLF, CR or LF)
 /// in `data` starts a new `data: ` field, so an SSE client joins the lines with
 /// LF and gets the data back with its terminators as LF.
 pub(crate) fn write_sse_data(out: &mut Vec<u8>, data: &[u8]) {
+    // Slice membership scans long single-line payloads a word at a time.
+    if !data.contains(&b'\n') && !data.contains(&b'\r') {
+        out.extend_from_slice(data);
+        return;
+    }
     let mut rest = data;
     while let Some(pos) = rest.iter().position(|b| matches!(b, b'\r' | b'\n')) {
         out.extend_from_slice(&rest[..pos]);
@@ -241,49 +244,41 @@ fn single_line(value: &str) -> bool {
     !value.contains(['\r', '\n'])
 }
 
-fn text_frame(payload: String) -> SentFrame {
-    SentFrame::text(payload.into_bytes())
-}
+impl<const TERMINATED: bool> EventEncoder<TERMINATED> {
+    fn index(&self) -> usize {
+        usize::from(self.unwrap_data) | (usize::from(self.raw_data) << 1) | (usize::from(self.comment_pings) << 2)
+    }
 
-impl Encoder {
     /// Upstream `Encode`: `Ok(None)` is a nil frame (protocol events in raw mode).
     fn encode_message(&self, msg: &dyn EncodedMessageJson) -> Option<SentFrame> {
+        use std::io::Write as _;
         let msg_type = msg.get_type();
-
-        // Raw mode doesn't expose protocol events, so comments are used for keepalive.
         if msg_type == PING_TYPE && (self.raw_data || self.comment_pings) {
-            return Some(text_frame(COMMENT_PING.to_owned()));
+            return Some(SentFrame::text(Bytes::from_static(if TERMINATED {
+                b": ping\n\n"
+            } else {
+                COMMENT_PING.as_bytes()
+            })));
         }
-
+        if self.raw_data && !msg_type.is_empty() {
+            return None;
+        }
         let reply = msg.as_reply();
-
-        let mut payload = match reply {
-            Some(r) if r.kind.is_empty() && self.unwrap_data => {
-                let data = match &r.message {
-                    Some(serde_json::Value::String(s)) => s.clone(),
-                    other => cabby_core::gojson::to_string(other),
-                };
-                encode_sse_data(&data)
-            }
-            _ => {
-                let mut json = Vec::with_capacity(128);
-                msg.write_json(&mut json);
-                encode_sse_data(&String::from_utf8_lossy(&json))
-            }
-        };
-
-        if !msg_type.is_empty() {
-            if self.raw_data {
-                return None;
-            }
-            // A type with a line terminator cannot be an event name: the event is
-            // sent without one (D-098).
-            if single_line(&msg_type) {
-                payload = format!("event: {msg_type}\n{payload}");
-            }
+        let size = reply.and_then(|r| r.message.as_ref()?.as_str()).map_or(0, str::len);
+        let mut payload = Vec::with_capacity(128 + size);
+        // D-098: only a single line can name an event or set its id.
+        if !msg_type.is_empty() && single_line(&msg_type) {
+            writeln!(payload, "event: {msg_type}").unwrap();
         }
-
-        // Neither can such an id; the client keeps its last one (D-098).
+        payload.extend_from_slice(b"data: ");
+        match reply {
+            Some(r) if r.kind.is_empty() && self.unwrap_data => match &r.message {
+                Some(serde_json::Value::String(s)) => write_sse_data(&mut payload, s.as_bytes()),
+                other => cabby_core::gojson::write(&mut payload, other),
+            },
+            // Compact JSON escapes line terminators in every string.
+            _ => msg.write_json(&mut payload),
+        }
         if let Some(r) = reply
             && r.offset > 0
             && !r.epoch.is_empty()
@@ -291,41 +286,35 @@ impl Encoder {
             && single_line(&r.epoch)
             && single_line(&r.stream_id)
         {
-            payload.push_str(&format!(
-                "\nid: {}{LAST_ID_DELIMITER}{}{LAST_ID_DELIMITER}{}",
-                r.offset, r.epoch, r.stream_id
-            ));
+            write!(payload, "\nid: {}{LAST_ID_DELIMITER}{}{LAST_ID_DELIMITER}{}", r.offset, r.epoch, r.stream_id)
+                .unwrap();
         }
-
         if msg_type == "disconnect"
             && let Some(d) = msg.as_disconnect()
             && !d.reconnect
         {
-            payload.push_str(&format!("\nretry: {RETRY_NO_RECONNECT}"));
+            write!(payload, "\nretry: {RETRY_NO_RECONNECT}").unwrap();
         }
-
-        Some(text_frame(payload))
+        if TERMINATED {
+            payload.extend_from_slice(b"\n\n");
+        }
+        Some(SentFrame::text(payload))
     }
 }
 
-impl NodeEncoder for Encoder {
+impl<const TERMINATED: bool> NodeEncoder for EventEncoder<TERMINATED> {
     fn id(&self) -> String {
         self.id_str().into_owned()
     }
 
     #[inline]
     fn id_str(&self) -> std::borrow::Cow<'_, str> {
-        let s = match (self.unwrap_data, self.raw_data, self.comment_pings) {
-            (false, false, false) => SSE_ENCODER_ID,
-            (true, false, false) => "sse:u",
-            (false, true, false) => "sse:r",
-            (false, false, true) => "sse:c",
-            (true, true, false) => "sse:u:r",
-            (true, false, true) => "sse:u:c",
-            (false, true, true) => "sse:r:c",
-            (true, true, true) => "sse:u:r:c",
-        };
-        std::borrow::Cow::Borrowed(s)
+        // Framed and standalone encoders cannot share a cached payload.
+        const IDS: [[&str; 8]; 2] = [
+            [SSE_ENCODER_ID, "sse:u", "sse:r", "sse:u:r", "sse:c", "sse:u:c", "sse:r:c", "sse:u:r:c"],
+            ["sse:w", "sse:u:w", "sse:r:w", "sse:u:r:w", "sse:c:w", "sse:u:c:w", "sse:r:c:w", "sse:u:r:c:w"],
+        ];
+        std::borrow::Cow::Borrowed(IDS[usize::from(TERMINATED)][self.index()])
     }
 
     fn encode(&self, msg: &dyn EncodedMessageJson) -> Result<SentFrame, EncodeError> {
@@ -356,7 +345,6 @@ impl NodeEncoder for Encoder {
 
 #[derive(Default)]
 struct ConnState {
-    done: bool,
     established: bool,
     /// Messages written before the response started.
     backlog: Vec<u8>,
@@ -400,6 +388,9 @@ struct ConnState {
 pub struct Connection {
     writer: SharedResponseWriter,
     state: Mutex<ConnState>,
+    done: AtomicBool,
+    /// Paired with the endpoint's `EventEncoder<true>`.
+    terminated: bool,
     /// Notified when the connection is closed.
     closed: Condvar,
     ctx: CancellationToken,
@@ -423,11 +414,17 @@ impl Connection {
         Self {
             writer,
             state: Mutex::new(ConnState::default()),
+            done: AtomicBool::new(false),
+            terminated: false,
             closed: Condvar::new(),
             ctx: CancellationToken::new(),
             stop_waits,
             nonblocking,
         }
+    }
+
+    pub(crate) fn streaming(writer: SharedResponseWriter) -> Self {
+        Self { terminated: true, ..Self::with_writer(writer) }
     }
 
     fn state(&self) -> MutexGuard<'_, ConnState> {
@@ -451,19 +448,30 @@ impl Connection {
     /// handler runs once it can). A writer that is not non-blocking is written
     /// as by [`Connection::write`].
     pub fn try_write(&self, parts: &[Bytes]) -> Result<bool, ConnectionError> {
-        if self.nonblocking { self.send_parts(parts) } else { self.send(&parts.concat()) }
+        const END: Bytes = Bytes::from_static(b"\n\n");
+        match parts {
+            [] => self.send_parts(&[END]),
+            [one] => self.send_parts(&[one.clone(), END]),
+            [one, two] => self.send_parts(&[one.clone(), two.clone(), END]),
+            _ => {
+                let mut chunks = Vec::with_capacity(parts.len() + 1);
+                chunks.extend_from_slice(parts);
+                chunks.push(END);
+                self.send_parts(&chunks)
+            }
+        }
     }
 
     /// The connection's state before a write: `Some` result when the write is
     /// done with (failed before, dropped once closed, or kept until the
     /// response is established; a non-blocking one is refused while the
     /// backlog holds [`server::MAX_BUFFERED`] bytes or more).
-    fn before_write(&self, parts: &[&[u8]], nonblocking: bool) -> Option<Result<bool, ConnectionError>> {
+    fn before_write(&self, parts: &[Bytes], nonblocking: bool) -> Option<Result<bool, ConnectionError>> {
         let mut state = self.state();
         if let Some(err) = &state.failed {
             return Some(Err(err.clone()));
         }
-        if state.done {
+        if self.is_done() {
             return Some(Ok(true));
         }
         if !state.established {
@@ -474,7 +482,6 @@ impl Connection {
             for part in parts {
                 state.backlog.extend_from_slice(part);
             }
-            state.backlog.extend_from_slice(b"\n\n");
             return Some(Ok(true));
         }
         None
@@ -491,7 +498,7 @@ impl Connection {
             Err(e) => {
                 let mut state = self.state();
                 // Closed while this write waited for the client: dropped, as after the close.
-                if state.done {
+                if self.is_done() {
                     return Ok(true);
                 }
                 let err = ConnectionError(e.to_string());
@@ -501,41 +508,42 @@ impl Connection {
         }
     }
 
-    /// A non-blocking write of one event: its parts and the blank line, as
-    /// they are.
-    fn send_parts(&self, parts: &[Bytes]) -> Result<bool, ConnectionError> {
-        const END: Bytes = Bytes::from_static(b"\n\n");
-        let slices: Vec<&[u8]> = parts.iter().map(|p| &p[..]).collect();
-        if let Some(res) = self.before_write(&slices, true) {
+    /// One complete event, including its final blank line. The endpoint
+    /// shares these chunks with all subscribers and queues them atomically.
+    pub(crate) fn send_parts(&self, parts: &[Bytes]) -> Result<bool, ConnectionError> {
+        if let Some(res) = self.before_write(parts, self.nonblocking) {
             return res;
         }
-        let mut chunks = Vec::with_capacity(parts.len() + 1);
-        chunks.extend_from_slice(parts);
-        chunks.push(END);
         let mut w = lock_writer(&self.writer);
-        // Closed while this write waited for the writer.
-        if self.state().done {
+        if self.is_done() {
             return Ok(true);
         }
-        let res = w.try_write(&chunks);
+        let res = if self.nonblocking {
+            w.try_write(parts)
+        } else {
+            match parts {
+                [one] => w.write(one),
+                _ => w.write(&parts.concat()),
+            }
+            .map(|_| true)
+        };
         self.after_write(&mut *w, res)
     }
 
-    /// A write of one event that waits for room in the response (at most the
-    /// write timeout).
+    /// A synchronous write waits for room even on a channel response.
     fn send(&self, msg: &[u8]) -> Result<bool, ConnectionError> {
-        if let Some(res) = self.before_write(&[msg], false) {
-            return res;
-        }
         let mut event = Vec::with_capacity(msg.len() + 2);
         event.extend_from_slice(msg);
         event.extend_from_slice(b"\n\n");
+        let event = Bytes::from(event);
+        if let Some(res) = self.before_write(std::slice::from_ref(&event), false) {
+            return res;
+        }
         let mut w = lock_writer(&self.writer);
-        // Closed while this write waited for the writer.
-        if self.state().done {
+        if self.is_done() {
             return Ok(true);
         }
-        let res = w.write(&event).map(|_| true);
+        let res = w.write_bytes(event).map(|_| true);
         self.after_write(&mut *w, res)
     }
 
@@ -558,11 +566,10 @@ impl Connection {
     /// waits for the client ends without its event. Does not wait for a write.
     pub fn close(&self, _code: i32, _reason: &str) {
         {
-            let mut state = self.state();
-            if state.done {
+            let _state = self.state();
+            if self.done.swap(true, Ordering::Release) {
                 return;
             }
-            state.done = true;
         }
         self.closed.notify_all();
         if let Some(stop) = &self.stop_waits {
@@ -584,7 +591,11 @@ impl Connection {
             {
                 state.waiting += 1;
             }
-            state = self.closed.wait_timeout_while(state, limit, |s| !s.done).unwrap_or_else(PoisonError::into_inner).0;
+            state = self
+                .closed
+                .wait_timeout_while(state, limit, |_| !self.is_done())
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
             #[cfg(test)]
             {
                 state.waiting -= 1;
@@ -595,7 +606,7 @@ impl Connection {
 
     /// Whether the connection was closed (upstream unexported `done` field).
     pub fn is_done(&self) -> bool {
-        self.state().done
+        self.done.load(Ordering::Acquire)
     }
 
     /// Whether the response failed with a write stall: data waited while the
@@ -620,7 +631,7 @@ impl Connection {
             // Upstream ignores this error too: the next write reports a broken
             // response. The queue is empty here and the backlog holds what it
             // takes: this write does not wait.
-            let _ = w.write(&backlog);
+            let _ = w.write_bytes(backlog.into());
             w.flush();
         }
         drop(w);
@@ -662,6 +673,21 @@ impl node::Connection for Connection {
         }
     }
 
+    fn write_frame(&self, frame: &Arc<SentFrame>, deadline: Instant) -> Result<(), ConnectionError> {
+        match frame.frame_type {
+            FrameType::Text if self.terminated => {
+                let msg = frame.payload.strip_suffix(b"\n\n").unwrap_or(&frame.payload);
+                self.write(msg, deadline)
+            }
+            FrameType::Text => self.write(&frame.payload, deadline),
+            FrameType::Binary => self.write_binary(&frame.payload, deadline),
+            FrameType::Close => {
+                self.close(frame.close_code, &frame.close_reason);
+                Ok(())
+            }
+        }
+    }
+
     fn nonblocking(&self) -> bool {
         self.nonblocking
     }
@@ -670,6 +696,7 @@ impl node::Connection for Connection {
     /// response's queue is full). The response's own write timeout applies.
     fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
         match frame.frame_type {
+            FrameType::Text if self.terminated => self.send_parts(std::slice::from_ref(&frame.payload)),
             FrameType::Text => self.try_write(std::slice::from_ref(&frame.payload)),
             FrameType::Binary => Connection::write_binary(self, &frame.payload, Instant::now()).map(|()| true),
             FrameType::Close => {
@@ -891,7 +918,7 @@ fn new_sse_session(
     req: &Request,
     info: &RequestInfo,
 ) -> Result<Option<SseSession>, Error> {
-    let conn = Arc::new(Connection::with_writer(writer.clone()));
+    let conn = Arc::new(Connection::streaming(writer.clone()));
 
     let unwrap_data = req.method() == http::Method::GET;
     let raw_param = param(req, RAW_PARAM).to_lowercase();
@@ -899,9 +926,11 @@ fn new_sse_session(
 
     let comment_pings = raw_data || c.comment_pings;
 
-    let enc = Encoder { unwrap_data, raw_data, comment_pings: c.comment_pings };
+    static ENCODERS: [std::sync::OnceLock<Arc<EventEncoder<true>>>; 8] = [const { std::sync::OnceLock::new() }; 8];
+    let encoder = EventEncoder { unwrap_data, raw_data, comment_pings: c.comment_pings };
+    let enc = ENCODERS[encoder.index()].get_or_init(|| Arc::new(encoder));
 
-    let mut opts = vec![SessionOption::Encoder(Arc::new(enc)), SessionOption::MaxPendingSize(c.max_pending_size)];
+    let mut opts = vec![SessionOption::Encoder(enc.clone()), SessionOption::MaxPendingSize(c.max_pending_size)];
 
     if comment_pings && c.ping_interval > 0 {
         opts.push(SessionOption::PingInterval(crate::node::ping_interval_from_seconds(c.ping_interval)));
@@ -1480,6 +1509,23 @@ mod tests {
         fn flush(&mut self) {}
     }
 
+    #[tokio::test]
+    async fn the_endpoint_queues_one_chunk_per_event() {
+        use crate::node::Connection as _;
+        use http_body_util::BodyExt;
+        let (mut w, _gone, response) = server::channel_response();
+        w.flush();
+        let conn = Connection::streaming(shared_writer(Box::new(w)));
+        conn.established();
+        let reply = cabby_core::common::Reply { message: Some("one\r\ntwo".into()), ..Default::default() };
+        let encoder = EventEncoder::<true> { unwrap_data: true, ..Default::default() };
+        let frame = Arc::new(encoder.encode(&reply).unwrap());
+        assert!(conn.try_write_frame(&frame, Duration::ZERO).unwrap());
+        let chunk = response.await.into_body().frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(chunk, "data: one\ndata: two\n\n");
+        assert_eq!(frame.payload.as_ptr(), chunk.as_ptr());
+    }
+
     /// Pins D-213: a session closed from another thread (the hub's) while
     /// it was authenticated has not sent its remote disconnect yet when the
     /// handler sees it closed. The response waits for the session's close,
@@ -1573,9 +1619,14 @@ mod tests {
 
     #[test]
     fn data_lines_split_on_every_terminator() {
-        assert_eq!("data: a\ndata: b\ndata: c\ndata: d", encode_sse_data("a\r\nb\rc\nd"));
-        assert_eq!("data: ", encode_sse_data(""));
-        assert_eq!("data: x\ndata: ", encode_sse_data("x\r"));
+        let enc = Encoder { unwrap_data: true, ..Default::default() };
+        let encode = |s: &str| {
+            let reply = cabby_core::common::Reply { message: Some(s.into()), ..Default::default() };
+            enc.encode(&reply).unwrap().payload
+        };
+        assert_eq!(encode("a\r\nb\rc\nd"), "data: a\ndata: b\ndata: c\ndata: d");
+        assert_eq!(encode(""), "data: ");
+        assert_eq!(encode("x\r"), "data: x\ndata: ");
     }
 
     #[test]

@@ -161,8 +161,8 @@ impl From<GoCommandResult> for CommandResult {
 
 fn env_json(env: &SessionEnv) -> Value {
     json!({
-        "url": env.url,
-        "headers": env.headers,
+        "url": env.url.as_ref(),
+        "headers": env.headers.as_deref(),
         "identifiers": env.identifiers,
         "connection_state": env.connection_state,
         "channel_states": env.channel_states,

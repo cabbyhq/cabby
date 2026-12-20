@@ -134,15 +134,19 @@ impl Context {
     pub async fn bound<T>(&self, call: impl Future<Output = Result<T, ClientError>>) -> Result<T, ClientError> {
         tokio::select! {
             biased;
-            r = call => match r {
-                Err(ClientError::Status(s))
-                    if s.code != Code::DeadlineExceeded && !self.cancel.is_cancelled() && self.err().is_some() =>
-                {
-                    Err(ClientError::DeadlineExceeded.into_status())
-                }
-                r => r,
-            },
+            r = call => self.check_deadline(r),
             e = self.done() => Err(e.into_status()),
+        }
+    }
+
+    fn check_deadline<T>(&self, result: Result<T, ClientError>) -> Result<T, ClientError> {
+        match result {
+            Err(ClientError::Status(s))
+                if s.code != Code::DeadlineExceeded && matches!(self.err(), Some(ClientError::DeadlineExceeded)) =>
+            {
+                Err(ClientError::DeadlineExceeded.into_status())
+            }
+            r => r,
         }
     }
 }
@@ -315,10 +319,21 @@ impl Drop for Pending<'_> {
 }
 
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
+    if !crate::metrics::log_enabled(level) {
+        return;
+    }
     let mut all = Vec::with_capacity(attrs.len() + 1);
     all.push(Attr::new("context", LogValue::String("rpc".into())));
     all.extend_from_slice(attrs);
     crate::metrics::log(level, msg, &all);
+}
+
+/// Built-in transports enforce their own deadlines. A custom dialer may
+/// ignore the context, so its calls are bounded here.
+enum Transport {
+    Http(Arc<http::HttpService>),
+    Grpc(Arc<dyn RpcClient>),
+    Custom(Arc<dyn RpcClient>),
 }
 
 /// The RPC controller (upstream `rpc.Controller`).
@@ -326,7 +341,7 @@ pub struct Controller {
     config: Config,
     metrics: Arc<dyn Instrumenter>,
     barrier: Arc<dyn Barrier>,
-    dialed: OnceLock<Dialed>,
+    dialed: OnceLock<(Transport, Arc<dyn ClientHelper>)>,
     /// Timeout of a single request (zero: none).
     request_timeout: Duration,
     /// Timeout of a command including retries (zero: none).
@@ -437,22 +452,27 @@ impl Controller {
         let implementation = self.config.implementation();
         let mut config = self.config.clone();
 
-        let dialer: Dialer = match &config.dial_fun {
-            Some(DialFun(d)) => Arc::clone(d),
+        let (client, helper): (Transport, Arc<dyn ClientHelper>) = match &config.dial_fun {
+            Some(DialFun(d)) => {
+                let (client, helper) = d(&config)?;
+                (Transport::Custom(client), helper)
+            }
             None => match implementation.as_str() {
                 "http" => {
                     if config.secret.is_empty() && !config.secret_base.is_empty() {
                         config.secret = MessageVerifier::new(&config.secret_base).sign(SECRET_KEY_PHRASE.as_bytes());
                         log(Level::Info, "auto-generated authorization secret from the application secret", &[]);
                     }
-                    http::new_http_dialer(&config)?
+                    let service = Arc::new(http::HttpService::new(&config)?);
+                    (Transport::Http(service.clone()), Arc::new(http::HttpClientHelper::new(service)))
                 }
-                "grpc" => Arc::new(grpc::default_dialer),
+                "grpc" => {
+                    let (client, helper) = grpc::default_dialer(&config)?;
+                    (Transport::Grpc(client), helper)
+                }
                 other => return Err(RpcError::Other(format!("unknown RPC implementation: {other}"))),
             },
         };
-
-        let (client, helper) = dialer(&config)?;
 
         let join = |items: &[String], empty: &str| {
             if items.is_empty() { empty.to_owned() } else { items.join(",") }
@@ -538,7 +558,7 @@ impl Controller {
         result
     }
 
-    fn dialed(&self) -> Result<&Dialed, RpcError> {
+    fn dialed(&self) -> Result<&(Transport, Arc<dyn ClientHelper>), RpcError> {
         self.dialed.get().ok_or_else(|| RpcError::Other("RPC controller is not started".into()))
     }
 
@@ -573,25 +593,41 @@ impl Controller {
     }
 
     fn request_context(&self, parent: &Context, sid: &str) -> Context {
-        let mut ctx = if self.request_timeout.is_zero() {
-            Context { cancel: parent.cancel.clone(), deadline: parent.deadline, metadata: Vec::new() }
+        let deadline = if self.request_timeout.is_zero() {
+            parent.deadline
         } else {
-            let mut c = parent.with_timeout(self.request_timeout);
-            c.metadata = Vec::new();
-            c
+            let deadline = Instant::now() + self.request_timeout;
+            Some(parent.deadline.map_or(deadline, |d| d.min(deadline)))
         };
-        // Outgoing metadata replaces whatever the session context carried.
-        ctx.metadata = vec![("sid".to_owned(), sid.to_owned()), ("protov".to_owned(), PROTO_VERSIONS.to_owned())];
-        ctx
+        Context {
+            cancel: parent.cancel.clone(),
+            deadline,
+            metadata: vec![("sid".into(), sid.into()), ("protov".into(), PROTO_VERSIONS.into())],
+        }
     }
 
     /// Upstream `retry`: runs `op` until it succeeds, fails with a non-retriable
     /// error, or the command timeout / session ends.
-    async fn retry<T, F>(&self, ctx: &Context, sid: &str, mut op: F) -> Result<T, CallError>
+    async fn retry<T, R, F>(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        path: &str,
+        build: impl Fn() -> R,
+        mut op: F,
+    ) -> Result<T, CallError>
     where
-        F: for<'c> FnMut(&'c dyn RpcClient, &'c Context) -> BoxFuture<'c, Result<T, ClientError>>,
+        R: serde::Serialize,
+        T: serde::de::DeserializeOwned,
+        F: for<'c> FnMut(&'c dyn RpcClient, &'c Context, R) -> BoxFuture<'c, Result<T, ClientError>>,
     {
         let (client, helper) = self.dialed().map_err(CallError::Failed)?;
+        // HTTP can replay the identical bytes. A protobuf client consumes the
+        // request, so build it from borrowed inputs only on an actual attempt.
+        let body = match client {
+            Transport::Http(_) => bytes::Bytes::from(cabby_core::gojson::to_vec(&build())),
+            _ => bytes::Bytes::new(),
+        };
         let command_ctx;
         let ctx = if self.command_timeout.is_zero() {
             ctx
@@ -609,7 +645,15 @@ impl Controller {
 
             let request_ctx = self.request_context(ctx, sid);
             let started = Instant::now();
-            let result = request_ctx.bound(op(client.as_ref(), &request_ctx)).await;
+            let result = match client {
+                // The exchange already waits on ctx.done(). Only the status
+                // check at completion is needed here.
+                Transport::Http(service) => {
+                    request_ctx.check_deadline(service.perform(&request_ctx, path, body.clone()).await)
+                }
+                Transport::Grpc(client) => op(client.as_ref(), &request_ctx, build()).await,
+                Transport::Custom(client) => request_ctx.bound(op(client.as_ref(), &request_ctx, build())).await,
+            };
             let elapsed = started.elapsed();
             let err = match result {
                 Ok(res) => {
@@ -710,10 +754,10 @@ impl Controller {
             Err(e) => return RpcOutcome::failed(e),
         };
 
-        let request = protocol::new_connect_message(env);
+        let request = || protocol::new_connect_message(env);
         self.metrics.counter_increment(RPC_CALLS);
 
-        match self.retry(ctx, sid, |client, c| client.connect(c, request.clone())).await {
+        match self.retry(ctx, sid, "connect", request, |client, c, req| client.connect(c, req)).await {
             Err(CallError::Canceled) => {
                 self.metrics.counter_increment(RPC_CANCELED);
                 RpcOutcome::none()
@@ -723,20 +767,25 @@ impl Controller {
                 RpcOutcome::failed(e)
             }
             Ok(response) => {
-                let parsed = protocol::parse_connect_response(&response);
+                let parsed = protocol::parse_connect_response(response);
                 RpcOutcome { result: Some(parsed.result), error: parsed.error.map(RpcError::Application) }
             }
         }
     }
 
-    async fn command(&self, ctx: &Context, sid: &str, request: protos::CommandMessage) -> RpcOutcome<CommandResult> {
+    async fn command(
+        &self,
+        ctx: &Context,
+        sid: &str,
+        request: impl Fn() -> protos::CommandMessage,
+    ) -> RpcOutcome<CommandResult> {
         let _slot = match self.acquire(ctx).await {
             Ok(Some(slot)) => slot,
             Ok(None) => return RpcOutcome::none(),
             Err(e) => return RpcOutcome::failed(e),
         };
 
-        let response = self.retry(ctx, sid, |client, c| client.command(c, request.clone())).await;
+        let response = self.retry(ctx, sid, "command", request, |client, c, req| client.command(c, req)).await;
 
         // Upstream `parseCommandResponse`: cancelled calls are not counted as calls.
         if let Err(CallError::Canceled) = response {
@@ -751,7 +800,7 @@ impl Controller {
             }
             Err(CallError::Canceled) => RpcOutcome::none(),
             Ok(response) => {
-                let parsed = protocol::parse_command_response(&response);
+                let parsed = protocol::parse_command_response(response);
                 RpcOutcome { result: Some(parsed.result), error: parsed.error.map(RpcError::Application) }
             }
         }
@@ -766,7 +815,7 @@ impl Controller {
         id: &str,
         channel: &str,
     ) -> RpcOutcome<CommandResult> {
-        self.command(ctx, sid, protocol::new_command_message(env, "subscribe", channel, id, "")).await
+        self.command(ctx, sid, || protocol::new_command_message(env, "subscribe", channel, id, "")).await
     }
 
     /// Command RPC with `unsubscribe`.
@@ -778,7 +827,7 @@ impl Controller {
         id: &str,
         channel: &str,
     ) -> RpcOutcome<CommandResult> {
-        self.command(ctx, sid, protocol::new_command_message(env, "unsubscribe", channel, id, "")).await
+        self.command(ctx, sid, || protocol::new_command_message(env, "unsubscribe", channel, id, "")).await
     }
 
     /// Command RPC with `message`.
@@ -791,7 +840,7 @@ impl Controller {
         channel: &str,
         data: &str,
     ) -> RpcOutcome<CommandResult> {
-        self.command(ctx, sid, protocol::new_command_message(env, "message", channel, id, data)).await
+        self.command(ctx, sid, || protocol::new_command_message(env, "message", channel, id, data)).await
     }
 
     /// Disconnect RPC. Waits for a slot without the wait timeout (disconnect
@@ -819,10 +868,10 @@ impl Controller {
             return Ok(());
         }
 
-        let request = protocol::new_disconnect_message(env, id, subscriptions);
+        let request = || protocol::new_disconnect_message(env, id, subscriptions);
         self.metrics.counter_increment(RPC_CALLS);
 
-        match self.retry(ctx, sid, |client, c| client.disconnect(c, request.clone())).await {
+        match self.retry(ctx, sid, "disconnect", request, |client, c, req| client.disconnect(c, req)).await {
             Err(CallError::Canceled) => {
                 self.metrics.counter_increment(RPC_CANCELED);
                 Ok(())
@@ -831,7 +880,7 @@ impl Controller {
                 self.metrics.counter_increment(RPC_FAILURES);
                 Err(e)
             }
-            Ok(response) => protocol::parse_disconnect_response(&response).map_err(|e| {
+            Ok(response) => protocol::parse_disconnect_response(response).map_err(|e| {
                 self.metrics.counter_increment(RPC_FAILURES);
                 RpcError::Application(e)
             }),
@@ -934,6 +983,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_retries_reuse_the_encoded_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            host: format!("http://{}/rpc", listener.local_addr().unwrap()),
+            dynamic_concurrency: true,
+            ..Config::new()
+        };
+        let backend = tokio::spawn(async move {
+            for status in ["429 Too Many Requests", "200 OK"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n{}") {
+                    assert!(socket.read_buf(&mut request).await.unwrap() > 0);
+                }
+                assert!(request.starts_with(b"POST /rpc/command HTTP/1.1\r\n"));
+                let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{{}}");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let controller = Controller::new(Arc::new(Metrics::new(Vec::new(), 0)), config).unwrap();
+        controller.start().unwrap();
+        let builds = std::cell::Cell::new(0);
+        let response = controller
+            .retry(
+                &Context::default(),
+                "42",
+                "command",
+                || {
+                    builds.set(builds.get() + 1);
+                    protos::CommandMessage::default()
+                },
+                |client, ctx, req| client.command(ctx, req),
+            )
+            .await;
+        assert!(response.is_ok());
+        backend.await.unwrap();
+        assert_eq!(builds.get(), 1);
+        controller.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn http_rate_limiting_backs_off_and_refreshes_only_dynamic_capacity() {
         let addr = crate::http_client::dial_error_tests::serve_forever(
             b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".to_vec(),
@@ -988,13 +1079,19 @@ mod tests {
             let _slot = controller.acquire(&ctx).await.unwrap().unwrap();
             let mut first = true;
             let res = controller
-                .retry(&ctx, "42", |_, _| {
-                    let fail = std::mem::take(&mut first);
-                    Box::pin(async move {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        if fail { Err(ClientError::status(Code::Unavailable, "retry")) } else { Ok(()) }
-                    })
-                })
+                .retry(
+                    &ctx,
+                    "42",
+                    "command",
+                    || (),
+                    |_, _, ()| {
+                        let fail = std::mem::take(&mut first);
+                        Box::pin(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            if fail { Err(ClientError::status(Code::Unavailable, "retry")) } else { Ok(()) }
+                        })
+                    },
+                )
                 .await;
             assert!(res.is_ok());
         }
@@ -1010,13 +1107,19 @@ mod tests {
             let ctx = Context::default();
             let _slot = controller.acquire(&ctx).await.unwrap().unwrap();
             let res = controller
-                .retry::<(), _>(&ctx, "42", |_, req_ctx| {
-                    req_ctx.cancel.cancel();
-                    Box::pin(async {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        Err(ClientError::status(Code::Cancelled, "session closed"))
-                    })
-                })
+                .retry::<(), _, _>(
+                    &ctx,
+                    "42",
+                    "command",
+                    || (),
+                    |_, req_ctx, ()| {
+                        req_ctx.cancel.cancel();
+                        Box::pin(async {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            Err(ClientError::status(Code::Cancelled, "session closed"))
+                        })
+                    },
+                )
                 .await;
             assert!(matches!(res, Err(CallError::Canceled)));
         }
@@ -1028,12 +1131,18 @@ mod tests {
             for _ in 0..4 {
                 let _slot = controller.acquire(&ctx).await.unwrap().unwrap();
                 let res = controller
-                    .retry::<(), _>(&ctx, "42", |_, _| {
-                        Box::pin(async move {
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                            Err(ClientError::status(code, "client error"))
-                        })
-                    })
+                    .retry::<(), _, _>(
+                        &ctx,
+                        "42",
+                        "command",
+                        || (),
+                        |_, _, ()| {
+                            Box::pin(async move {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                Err(ClientError::status(code, "client error"))
+                            })
+                        },
+                    )
                     .await;
                 assert!(matches!(res, Err(CallError::Failed(RpcError::Status(s))) if s.code == code));
             }
@@ -1041,9 +1150,12 @@ mod tests {
         assert_eq!(controller.barrier.capacity(), 8);
 
         // HTTP 403 and 404 responses in dynamic mode also stay excluded from overload backoff.
-        for response in [
-            &b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"[..],
-            &b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..],
+        // Let real loopback I/O finish before advancing the sample clock.
+        // A paused runtime can otherwise jump to the RPC deadline during a read.
+        tokio::time::resume();
+        for (response, expected) in [
+            (&b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"[..], Code::PermissionDenied),
+            (&b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..], Code::NotFound),
         ] {
             let addr = crate::http_client::dial_error_tests::serve_forever(response.to_vec()).await;
             let metrics = Arc::new(Metrics::new(Vec::new(), 0));
@@ -1055,8 +1167,10 @@ mod tests {
             http.start().unwrap();
             for _ in 0..10 {
                 let res = http.authenticate(&Context::default(), "42", &SessionEnv::default()).await;
-                assert!(res.error.is_some());
+                assert!(matches!(res.error, Some(RpcError::Status(s)) if s.code == expected));
+                tokio::time::pause();
                 tokio::time::advance(Duration::from_millis(150)).await;
+                tokio::time::resume();
             }
             assert_eq!(http.barrier.capacity(), 8);
             http.shutdown().await.unwrap();
@@ -1101,15 +1215,21 @@ mod tests {
         let (controller, metrics) = controller(true);
         let mut first = true;
         let res = controller
-            .retry::<(), _>(&Context::default(), "42", |_, ctx| {
-                let err = if std::mem::take(&mut first) {
-                    ClientError::status(Code::Unavailable, "first")
-                } else {
-                    ctx.cancel.cancel();
-                    ClientError::status(Code::DeadlineExceeded, "request timeout")
-                };
-                Box::pin(async { Err(err) })
-            })
+            .retry::<(), _, _>(
+                &Context::default(),
+                "42",
+                "command",
+                || (),
+                |_, ctx, ()| {
+                    let err = if std::mem::take(&mut first) {
+                        ClientError::status(Code::Unavailable, "first")
+                    } else {
+                        ctx.cancel.cancel();
+                        ClientError::status(Code::DeadlineExceeded, "request timeout")
+                    };
+                    Box::pin(async { Err(err) })
+                },
+            )
             .await;
         assert!(matches!(res, Err(CallError::Failed(RpcError::Status(RpcStatus { code: Code::Unavailable, .. })))));
         assert_eq!(1, metrics.counter(RPC_RETRIES).unwrap().value());

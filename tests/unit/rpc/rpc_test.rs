@@ -51,7 +51,7 @@ fn env(url: &str, headers: &[(&str, &str)]) -> protos::Env {
 }
 
 fn session(url: &str, headers: &[(&str, &str)]) -> SessionEnv {
-    SessionEnv { url: url.into(), headers: Some(map(headers)), ..Default::default() }
+    SessionEnv { url: url.into(), headers: Some(map(headers).into()), ..Default::default() }
 }
 
 fn calls_with(fake: &FakeRpc, request: impl Into<Request>) -> usize {

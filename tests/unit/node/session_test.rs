@@ -94,7 +94,7 @@ fn test_merge_env() {
     // comparison is with itself and the assertions below read `origEnv`. The
     // parts MergeEnv must not touch are still those of `origEnv`.
     let orig_env = session.get_env();
-    assert_eq!("", orig_env.url);
+    assert_eq!("", orig_env.url.as_ref());
     assert_eq!(None, orig_env.headers);
     assert_eq!("", orig_env.identifiers);
 

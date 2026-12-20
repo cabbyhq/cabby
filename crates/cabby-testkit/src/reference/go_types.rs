@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 /// Mirrors the bridge's `sessionEnv` (pointer fields: `null` is nil).
 pub(crate) fn env_to_go(env: &SessionEnv) -> Value {
     json!({
-        "url": env.url,
-        "headers": env.headers,
+        "url": env.url.as_ref(),
+        "headers": env.headers.as_deref(),
         "identifiers": env.identifiers,
         "connection_state": env.connection_state,
         "channel_states": env.channel_states,
@@ -41,8 +41,8 @@ pub(crate) fn opt_env_from_go(v: &Value) -> Option<SessionEnv> {
     }
     let g: GoEnv = serde_json::from_value(v.clone()).expect("session env shape");
     Some(SessionEnv {
-        url: g.url,
-        headers: g.headers,
+        url: g.url.into(),
+        headers: g.headers.map(Into::into),
         identifiers: g.identifiers,
         connection_state: g.connection_state,
         channel_states: g.channel_states,

@@ -29,9 +29,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // lists and maps, 0, false, nil messages) are left out of the JSON. Listed per
     // message, because a package-wide path would also match the enum variants.
     for message in MESSAGES {
+        // EnvResponse consists entirely of string maps. Their individual
+        // entries can also be null and are then omitted by HTTP RPC.
+        let decode = if *message == "EnvResponse" { "state_map" } else { "null_as_default" };
         config = config.field_attribute(
             format!(".anycable.{message}"),
-            "#[serde(skip_serializing_if = \"crate::gojson::is_zero\")]",
+            format!(r#"#[serde(skip_serializing_if = "crate::gojson::is_zero", deserialize_with = "crate::protos::{decode}")]"#),
         );
     }
     // Go's encoding/json writes map keys sorted.

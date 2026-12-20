@@ -28,7 +28,7 @@
 //! pings as nothing, so they would never reach the client.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -206,6 +206,9 @@ impl Config {
 
 /// Records of the handler before a session exists (upstream `l.With("transport", "ds")`).
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
+    if !crate::metrics::log_enabled(level) {
+        return;
+    }
     let mut all = Vec::with_capacity(attrs.len() + 1);
     all.push(Attr::new("transport", LogValue::String("ds".into())));
     all.extend_from_slice(attrs);
@@ -255,8 +258,7 @@ pub fn decode_offset(offset: &str) -> Result<(u64, String), DsError> {
 
 /// The messages' data as a JSON array (raw bytes, in order).
 pub fn encode_json_batch(batch: &[StreamMessage]) -> Vec<u8> {
-    let len = batch.iter().map(|m| m.data.len() + 1).sum::<usize>() + 2;
-    let mut buf = Vec::with_capacity(len);
+    let mut buf = Vec::with_capacity(batch_size(batch));
     buf.push(b'[');
     for (i, msg) in batch.iter().enumerate() {
         if i > 0 {
@@ -272,11 +274,35 @@ pub fn encode_json_batch(batch: &[StreamMessage]) -> Vec<u8> {
 /// starts another `data:` field, so the client gets the batch with its line
 /// terminators as LF (D-099).
 pub fn encode_sse_data_event(messages: &[StreamMessage]) -> Vec<u8> {
-    let batch = encode_json_batch(messages);
-    let mut buf = Vec::with_capacity(batch.len() + 17);
-    buf.extend_from_slice(b"event: data\ndata:");
-    sse::write_sse_data(&mut buf, &batch);
-    buf
+    let mut out = Vec::with_capacity(batch_size(messages) + 17);
+    write_data_batch(&mut out, messages);
+    out
+}
+
+fn batch_size(messages: &[StreamMessage]) -> usize {
+    messages.iter().map(|m| m.data.len() + 1).sum::<usize>() + 2
+}
+
+fn write_data_batch(out: &mut Vec<u8>, messages: &[StreamMessage]) {
+    out.extend_from_slice(b"event: data\ndata:[");
+    for (i, m) in messages.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        sse::write_sse_data(out, m.data.as_bytes());
+    }
+    out.push(b']');
+}
+
+/// Reserve both events up front. Appending even a small control event to
+/// a full history buffer would otherwise double its capacity.
+pub(crate) fn history_events(messages: &[StreamMessage], offset: &str, cursor: &str) -> Bytes {
+    let mut out = Vec::with_capacity(batch_size(messages) + offset.len() + cursor.len() + 128);
+    write_data_batch(&mut out, messages);
+    out.extend_from_slice(b"\n\n");
+    write_control_event(&mut out, offset, cursor, true);
+    out.extend_from_slice(b"\n\n");
+    out.into()
 }
 
 /// Appends the `control` event payload. Go marshals a `map[string]interface{}`,
@@ -561,6 +587,15 @@ fn data_reply(msg: &dyn EncodedMessageJson) -> Option<&cabby_core::common::Reply
     (reply.offset != 0 && !reply.epoch.is_empty()).then_some(reply)
 }
 
+/// Prefix shared by both live modes. A data reply always has an epoch.
+fn live_payload(reply: &cabby_core::common::Reply) -> Vec<u8> {
+    use std::io::Write as _;
+    let size = reply.message.as_ref().and_then(|m| m.as_str()).map_or(0, str::len);
+    let mut payload = Vec::with_capacity(128 + reply.epoch.len() + size);
+    writeln!(payload, "{}{OFFSET_SEPARATOR}{}", reply.offset, reply.epoch).unwrap();
+    payload
+}
+
 /// Encoder of one-shot (catch-up) sessions: encodes nothing (upstream `NoopEncoder`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NoopEncoder;
@@ -624,8 +659,7 @@ impl NodeEncoder for PollEncoder {
 
     fn encode_optional(&self, msg: &dyn EncodedMessageJson) -> Result<Option<SentFrame>, EncodeError> {
         let Some(reply) = data_reply(msg) else { return Ok(None) };
-        let mut payload = encode_offset(reply.offset, &reply.epoch).into_bytes();
-        payload.push(b'\n');
+        let mut payload = live_payload(reply);
         cabby_core::gojson::write(&mut payload, &reply.message);
         Ok(Some(SentFrame::text(payload)))
     }
@@ -723,9 +757,9 @@ impl NodeEncoder for SseDataEncoder {
 
         let Some(reply) = data_reply(msg) else { return Ok(None) };
 
-        let mut payload = encode_offset(reply.offset, &reply.epoch).into_bytes();
-        payload.push(b'\n');
+        let mut payload = live_payload(reply);
         write_data_event(&mut payload, reply);
+        payload.extend_from_slice(b"\n\n");
         Ok(Some(SentFrame::text(payload)))
     }
 
@@ -875,9 +909,56 @@ struct SseGate {
     live: LiveGate,
     /// Events taken but not yet accepted by the response, in order, each as
     /// the parts [`sse::Connection::try_write`] writes.
-    ready: VecDeque<Vec<Bytes>>,
+    ready: VecDeque<LiveEvent>,
     /// A frame was refused while held: the session is woken at release.
     refused: bool,
+}
+
+#[derive(Debug)]
+enum LiveEvent {
+    Ping(Bytes),
+    Data([Bytes; 2]),
+}
+
+impl LiveEvent {
+    fn parts(&self) -> &[Bytes] {
+        match self {
+            Self::Ping(ping) => std::slice::from_ref(ping),
+            Self::Data(chunks) => chunks,
+        }
+    }
+}
+
+/// The hub delivers a broadcast to its subscribers on the same thread.
+/// Most have the same 20-second cursor. Keep just the last control event,
+/// keyed by every field, never a reference to the (possibly large) data.
+fn live_control(offset: &str, cursor: &str, up_to_date: bool) -> Bytes {
+    #[derive(Default)]
+    struct Control {
+        offset: String,
+        cursor: String,
+        up_to_date: bool,
+        bytes: Bytes,
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Control> = std::cell::RefCell::default();
+    }
+    LAST.with_borrow_mut(|last| {
+        if last.offset == offset && last.cursor == cursor && last.up_to_date == up_to_date && !last.bytes.is_empty() {
+            return last.bytes.clone();
+        }
+        let mut out = Vec::with_capacity(offset.len() + cursor.len() + 96);
+        write_control_event(&mut out, offset, cursor, up_to_date);
+        out.extend_from_slice(b"\n\n");
+        let bytes = Bytes::from(out);
+        if bytes.len() <= 512 {
+            offset.clone_into(&mut last.offset);
+            cursor.clone_into(&mut last.cursor);
+            last.up_to_date = up_to_date;
+            last.bytes = bytes.clone();
+        }
+        bytes
+    })
 }
 
 impl SseStream {
@@ -930,8 +1011,15 @@ impl SseStream {
     /// sessions of the stream) and this session's control event, or the frame
     /// as it is (pings); `None` when the client has it or the response ends
     /// here.
-    fn event(&self, live: &mut LiveGate, frame: Bytes) -> Option<Vec<Bytes>> {
-        let Some((offset, data)) = split_frame(&frame) else { return Some(vec![frame]) };
+    fn event(&self, live: &mut LiveGate, frame: Bytes) -> Option<LiveEvent> {
+        let Some((offset, data)) = split_frame(&frame) else {
+            let ping = if frame == sse::COMMENT_PING {
+                Bytes::from_static(b": ping\n\n")
+            } else {
+                Bytes::from([&frame[..], b"\n\n"].concat())
+            };
+            return Some(LiveEvent::Ping(ping));
+        };
         match live.admit(offset) {
             Admit::Deliver => {}
             Admit::Skip => return None,
@@ -941,17 +1029,14 @@ impl SseStream {
                 return None;
             }
         }
-        let mut control = Vec::with_capacity(96);
-        control.extend_from_slice(b"\n\n");
-        write_control_event(&mut control, offset, &self.cursor, self.up_to_date);
-        let data = frame.slice_ref(data);
-        Some(vec![data, Bytes::from(control)])
+        let control = live_control(offset, &self.cursor, self.up_to_date);
+        Some(LiveEvent::Data([frame.slice_ref(data), control]))
     }
 
     /// Writes the kept events: `Ok(false)` while the response refuses one.
     fn flush(&self, gate: &mut SseGate) -> Result<bool, ConnectionError> {
         while let Some(event) = gate.ready.front() {
-            if !self.conn.try_write(event)? {
+            if !self.conn.send_parts(event.parts())? {
                 return Ok(false);
             }
             gate.ready.pop_front();
@@ -975,7 +1060,7 @@ impl SseStream {
             return Ok(false);
         }
         let Some(event) = self.event(&mut gate.live, frame) else { return Ok(true) };
-        if !self.conn.try_write(&event)? {
+        if !self.conn.send_parts(event.parts())? {
             gate.ready.push_back(event);
         }
         Ok(true)
@@ -1231,7 +1316,7 @@ impl PollConnection {
         if let Some(etag) = etag {
             set_header(h, "etag", &etag(&data.offset));
         }
-        w.write(&data.body).map_err(|e| ConnectionError(e.to_string()))?;
+        w.write_bytes(data.body.into()).map_err(|e| ConnectionError(e.to_string()))?;
         w.flush();
         Ok(())
     }
@@ -1271,17 +1356,15 @@ impl PollConnection {
     }
 }
 
-impl Connection for PollConnection {
-    /// Writes `[<body>]` with the offset headers of an encoded `<offset>\n<body>`
-    /// message (see [`PollEncoder`]); only the first write or close counts.
-    fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+impl PollConnection {
+    fn deliver(&self, msg: &[u8], shared: Option<&Bytes>) -> Result<(), ConnectionError> {
         let data = {
             let mut st = lock(&self.state);
             if st.done {
                 return Ok(());
             }
             if st.gate.is_held() {
-                st.gate.hold(Bytes::copy_from_slice(msg));
+                st.gate.hold(shared.cloned().unwrap_or_else(|| Bytes::copy_from_slice(msg)));
                 if st.hold_limit > 0 && st.gate.held_bytes > st.hold_limit {
                     // As when the poll interval elapses: the client polls again.
                     st.gate = LiveGate::default();
@@ -1292,6 +1375,29 @@ impl Connection for PollConnection {
             self.respond(&mut st, msg)?
         };
         data.map_or(Ok(()), |data| self.send(data))
+    }
+}
+
+impl Connection for PollConnection {
+    /// Writes `[<body>]` with the offset headers of an encoded `<offset>\n<body>`
+    /// message (see [`PollEncoder`]); only the first write or close counts.
+    fn write(&self, msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
+        self.deliver(msg, None)
+    }
+
+    // The poll decides at most one body. The response queue is empty
+    // until that write, so it cannot have to wait for the client to read.
+    fn nonblocking(&self) -> bool {
+        true
+    }
+
+    fn try_write_frame(&self, frame: &Arc<SentFrame>, _timeout: Duration) -> Result<bool, ConnectionError> {
+        match frame.frame_type {
+            FrameType::Text => self.deliver(&frame.payload, Some(&frame.payload))?,
+            FrameType::Binary => return Err(ConnectionError("unsupported".into())),
+            FrameType::Close => self.close(frame.close_code, &frame.close_reason),
+        }
+        Ok(true)
     }
 
     fn write_binary(&self, _msg: &[u8], _deadline: Instant) -> Result<(), ConnectionError> {
@@ -1430,7 +1536,6 @@ struct Active {
 /// A session and its connections (upstream `NewDSSession`'s results).
 struct DsSession {
     stream: Stream,
-    session: Arc<Session>,
     poll: Arc<PollConnection>,
     sse: Option<(Arc<sse::Connection>, Arc<SseStream>)>,
 }
@@ -1487,13 +1592,16 @@ impl Handler {
         let mut conn: Arc<dyn Connection> = poll.clone();
         let mut sse_conn = None;
 
+        static NOOP: LazyLock<Arc<NoopEncoder>> = LazyLock::new(|| Arc::new(NoopEncoder));
+        static POLL: LazyLock<Arc<PollEncoder>> = LazyLock::new(|| Arc::new(PollEncoder));
+        static SSE: LazyLock<Arc<SseDataEncoder>> = LazyLock::new(|| Arc::new(SseDataEncoder));
         let mut opts = match stream.params.live_mode.as_str() {
             // A one-off session that is not registered for broadcasts; it gives all
             // modes a common interface.
-            "" => vec![SessionOption::Encoder(Arc::new(NoopEncoder)), SessionOption::Inactive],
+            "" => vec![SessionOption::Encoder(NOOP.clone()), SessionOption::Inactive],
             // Long-poll pings would be encoded as nothing (see the module docs).
             LONG_POLL_MODE => {
-                vec![SessionOption::Encoder(Arc::new(PollEncoder)), SessionOption::PingInterval(Duration::ZERO)]
+                vec![SessionOption::Encoder(POLL.clone()), SessionOption::PingInterval(Duration::ZERO)]
             }
             SSE_MODE => {
                 let c = Arc::new(sse::Connection::with_writer(w.clone()));
@@ -1502,7 +1610,7 @@ impl Handler {
                 let live = SseStream::new(c.clone(), stream.next_cursor());
                 conn = live.clone();
                 sse_conn = Some((c, live));
-                let mut opts = vec![SessionOption::Encoder(Arc::new(SseDataEncoder))];
+                let mut opts = vec![SessionOption::Encoder(SSE.clone())];
                 if self.config.sse_ping_interval > 0 {
                     opts.push(SessionOption::PingInterval(crate::node::ping_interval_from_seconds(
                         self.config.sse_ping_interval,
@@ -1538,9 +1646,9 @@ impl Handler {
         }
 
         let mut stream = stream;
-        stream.session = Some(session.clone());
+        stream.session = Some(session);
         stream.conn = Some(conn);
-        (poll.clone(), Ok(DsSession { stream, session, poll, sse: sse_conn }))
+        (poll.clone(), Ok(DsSession { stream, poll, sse: sse_conn }))
     }
 
     /// Subscribes the session to its stream through the streams channel. A
@@ -1604,27 +1712,33 @@ impl Handler {
             return None;
         }
 
-        let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
-        let Ok(info) = RequestInfo::for_session(req, extractor, self.config.request_id_as_session_id) else {
-            status(400);
-            return None;
-        };
-
-        // Authenticate and init the stream.
-        let (poll, ds) = self.new_ds_session(w, &info, params);
-        let ds = match ds {
-            Ok(ds) => ds,
-            Err(e) => {
-                // Upstream logs through the handler's logger here, without `transport`.
-                log_debug!(Logger::default(), "unauthenticated", "err" => e.to_string());
-                poll.close(401, "Auth Failed");
+        // No authentication or live subscription needs a node session for
+        // these reads. They still pass the origin and signed-stream checks.
+        let (ds, slog) = if self.config.skip_auth && (params.live_mode.is_empty() || req.method == "HEAD") {
+            let poll = Arc::new(PollConnection::with_writer(w.clone()));
+            let slog = session_logger("", server::fetch_request_id(req), &params.path);
+            (DsSession { stream: Stream::new(params), poll, sse: None }, slog)
+        } else {
+            let extractor = self.extractor.as_deref().map(|e| e as &dyn HeadersExtractor);
+            let Ok(info) = RequestInfo::for_session(req, extractor, self.config.request_id_as_session_id) else {
+                status(400);
                 return None;
+            };
+            let (poll, ds) = self.new_ds_session(w, &info, params);
+            match ds {
+                Ok(ds) => {
+                    let slog = session_logger(&info.uid, &info.request_id, &ds.stream.params.path);
+                    (ds, slog)
+                }
+                Err(e) => {
+                    log_debug!(Logger::default(), "unauthenticated", "err" => e.to_string());
+                    poll.close(401, "Auth Failed");
+                    return None;
+                }
             }
         };
-        let DsSession { stream, session, poll, sse: sse_conn } = ds;
+        let DsSession { stream, poll, sse: sse_conn } = ds;
         let sp = &stream.params;
-        let sid = session.get_id();
-        let slog = session_logger(&sid, &info.request_id, &sp.path);
 
         // Stream access check: the verified stream (e.g. of a signed stream name)
         // must be the requested one, since the data is read by the URL's name.
@@ -1638,12 +1752,20 @@ impl Handler {
             log_debug!(slog, "unauthorized", "err" => e);
             poll.close(401, "unauthorized");
             // Make sure it is removed from the node.
-            session.disconnect_for(DisconnectReason::AuthFailed, "unauthorized", 401);
+            if let Some(session) = &stream.session {
+                session.disconnect_for(DisconnectReason::AuthFailed, "unauthorized", 401);
+            } else {
+                DisconnectReason::AuthFailed.count(self.node.instrumenter().as_ref());
+            }
             return None;
         }
 
         log_debug!(slog, "session established", "mode" => &sp.live_mode, "offset" => &sp.raw_offset);
-        let mut guard = StreamGuard { session: session.clone(), gauge: None, log: slog.clone() };
+        let mut guard = stream.session.as_ref().map(|session| StreamGuard {
+            session: session.clone(),
+            gauge: None,
+            log: slog.clone(),
+        });
 
         let tail = match self.broker.peak(&sp.name) {
             Ok(tail) => tail.unwrap_or_default(),
@@ -1668,23 +1790,25 @@ impl Handler {
         }
 
         let live = match sse_conn {
-            None => self.prepare_http(req, w, &stream, &poll, tail, &mut guard)?,
-            Some((conn, live)) => self.prepare_sse(w, &stream, &session, &poll, (conn, live), tail, &mut guard)?,
+            None => self.prepare_http(req, &stream, &poll, tail, &slog, guard.as_mut())?,
+            Some((conn, live)) => {
+                self.prepare_sse(w, &stream, stream.session.as_ref()?, &poll, (conn, live), tail, guard.as_mut()?)?
+            }
         };
-        Some(Active { live, guard })
+        Some(Active { live, guard: guard? })
     }
 
     /// Catch-up and long-poll reads (upstream unexported `handleHTTP` up to its wait).
     fn prepare_http(
         &self,
         req: &HttpRequest,
-        w: &SharedResponseWriter,
         s: &Stream,
         poll: &Arc<PollConnection>,
         tail: StreamMessage,
-        guard: &mut StreamGuard,
+        slog: &Logger,
+        guard: Option<&mut StreamGuard>,
     ) -> Option<Live> {
-        let slog = guard.log.clone();
+        let w = &poll.writer;
         {
             let mut w = lock_writer(w);
             let h = w.headers_mut();
@@ -1707,10 +1831,11 @@ impl Handler {
         let cache_control = read_cache_control(&self.config, req, &s.params);
 
         if !backlog.is_empty() || s.params.live_mode != LONG_POLL_MODE {
-            self.write_history(req, w, s, poll, &tail, &backlog, &cache_control, &slog);
+            self.write_history(req, w, s, poll, &tail, &backlog, &cache_control, slog);
             return None;
         }
 
+        let guard = guard?;
         if let Some(m) = &self.metrics {
             m.counter_increment(METRICS_POLL_TOTAL);
             m.gauge_increment(METRICS_POLL_NUM);
@@ -1745,7 +1870,7 @@ impl Handler {
             }
         };
         if !backlog.is_empty() {
-            self.write_history(req, w, s, poll, &tail, &backlog, &cache_control, &slog);
+            self.write_history(req, w, s, poll, &tail, &backlog, &cache_control, slog);
             return None;
         }
 
@@ -1802,7 +1927,7 @@ impl Handler {
         self.count_history(&s.params, Some(backlog.len()));
         if poll.answer(200, headers) {
             // Upstream ignores this error too.
-            let _ = lock_writer(w).write(&encode_json_batch(backlog));
+            let _ = lock_writer(w).write_bytes(encode_json_batch(backlog).into());
         }
     }
 
@@ -1907,12 +2032,7 @@ impl Handler {
         if !backlog.is_empty() {
             log_debug!(slog, "write history", "len" => backlog.len());
             let mut w = lock_writer(w);
-            let mut out = encode_sse_data_event(&backlog);
-            out.extend_from_slice(b"\n\n");
-            out.extend_from_slice(&encode_sse_control_event(&offset, &cursor, true));
-            out.extend_from_slice(b"\n\n");
-            // Upstream ignores these errors too.
-            let _ = w.write(&out);
+            let _ = w.write_bytes(history_events(&backlog, &offset, &cursor));
             w.flush();
         }
 
@@ -3291,6 +3411,28 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         }
     }
 
+    #[tokio::test]
+    async fn live_data_and_control_are_two_complete_shared_chunks() {
+        use http_body_util::BodyExt;
+        let (mut w, _gone, response) = server::channel_response();
+        w.flush();
+        let conn = Arc::new(sse::Connection::new(Box::new(w)));
+        conn.established();
+        let stream = SseStream::new(conn, "123".into());
+        stream.release(Watermark::default());
+        let data = Arc::new(SentFrame::text(reply_frame(SseDataEncoder, 3, "ep")));
+        assert!(stream.try_write_frame(&data, Duration::ZERO).unwrap());
+        let mut body = response.await.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(first.ends_with(b"\n\n"));
+        assert!(second.ends_with(b"\n\n"));
+        assert_eq!(second.as_ptr(), live_control("3::ep", "123", false).as_ptr());
+        assert_ne!(second, live_control("3::ep", "124", false));
+        assert_ne!(second, live_control("4::ep", "123", false));
+        assert_ne!(second, live_control("3::ep", "123", true));
+    }
+
     /// D-090: the endpoint's live SSE sessions share one encoded frame per message
     /// (whichever session fetches it first), and each writes its own cursor.
     #[test]
@@ -4023,7 +4165,7 @@ data:{"streamCursor":"c","streamNextOffset":"1::e","upToDate":true}"#,
         let stream = SseStream::new(conn.clone(), "c".to_owned());
         conn.established();
         stream.release(Watermark::default());
-        lock(&stream.gate).ready.push_back(vec![Bytes::from_static(b"data: kept")]);
+        lock(&stream.gate).ready.push_back(LiveEvent::Ping(Bytes::from_static(b"data: kept\n\n")));
         stream.on_writable();
         assert!(conn.is_done(), "the response ends");
     }

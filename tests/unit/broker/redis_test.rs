@@ -1514,7 +1514,7 @@ mod presence {
             "the latest info is listed: {:?}",
             info.records
         );
-        let counted = broker.presence_info("a", Some(&PresenceInfoOptions { return_records: false })).expect("info");
+        let counted = broker.presence_info("a", Some(&PresenceInfoOptions::default())).expect("info");
         assert_eq!((2, 0), (counted.total, counted.records.len()));
 
         assert_eq!(Ok(None), broker.presence_remove("a", "s1"));

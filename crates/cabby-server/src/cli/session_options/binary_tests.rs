@@ -41,7 +41,7 @@ impl Controller for App {
 
     fn authenticate(&self, sid: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
         if let Some(env) = env {
-            self.urls.lock().unwrap().push(env.url.clone());
+            self.urls.lock().unwrap().push(env.url.to_string());
         }
         Outcome {
             result: Some(ConnectResult {

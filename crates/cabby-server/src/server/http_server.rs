@@ -1857,8 +1857,9 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
         }
         let before = buf.filled().len();
         // A read that may hold the start of a head takes at most
-        // `HEAD_READ_BYTES`; a `Content-Length` body over 64 KiB and an
-        // upgraded stream are read in full-size reads.
+        // `HEAD_READ_BYTES`. For larger POST bodies, stay below hyper's
+        // 64 KiB adaptive growth threshold so a keep-alive connection
+        // doesn't retain a header-limit-sized buffer. Upgrades are uncapped.
         let short = match phase {
             PHASE_HEAD | PHASE_IDLE => true,
             PHASE_REQUEST => this.conn.short_reads.load(Ordering::Relaxed),
@@ -1866,6 +1867,8 @@ impl<I: AsyncRead + Unpin> AsyncRead for HeaderTimeout<I> {
         };
         let r = if short {
             Pin::new(&mut (&mut this.io).take(HEAD_READ_BYTES)).poll_read(cx, buf)
+        } else if phase == PHASE_REQUEST {
+            Pin::new(&mut (&mut this.io).take(64 * 1024 - 1)).poll_read(cx, buf)
         } else {
             Pin::new(&mut this.io).poll_read(cx, buf)
         };

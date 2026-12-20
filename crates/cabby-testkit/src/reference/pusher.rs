@@ -456,7 +456,7 @@ fn go_presence_info(p: &PresenceInfo) -> Value {
 
 pub(crate) fn env_json(env: &SessionEnv) -> Value {
     json!({
-        "url": env.url, "headers": env.headers, "identifiers": env.identifiers,
+        "url": env.url.as_ref(), "headers": env.headers.as_deref(), "identifiers": env.identifiers,
         "connection_state": env.connection_state, "channel_states": env.channel_states,
     })
 }

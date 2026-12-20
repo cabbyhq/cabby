@@ -11,7 +11,11 @@ fn map(pairs: &[(&str, &str)]) -> StringMap {
 }
 
 fn build_session_env() -> SessionEnv {
-    SessionEnv { url: "/cable-test".into(), headers: Some(map(&[("cookie", "token=secret;")])), ..Default::default() }
+    SessionEnv {
+        url: "/cable-test".into(),
+        headers: Some(map(&[("cookie", "token=secret;")]).into()),
+        ..Default::default()
+    }
 }
 
 /// upstream: protocol/protocol_test.go#TestNewConnectMessage

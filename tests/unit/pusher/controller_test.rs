@@ -21,7 +21,7 @@ fn build_env() -> SessionEnv {
     // common.NewSessionEnv(url, &headers): empty connection and channel states
     SessionEnv {
         url: "ws://demo.anycable.io/pusher/app-id".into(),
-        headers: Some(HashMap::from([("cookie".to_owned(), "val=1;".to_owned())])),
+        headers: Some(HashMap::from([("cookie".to_owned(), "val=1;".to_owned())]).into()),
         connection_state: Some(HashMap::new()),
         channel_states: Some(HashMap::new()),
         ..Default::default()

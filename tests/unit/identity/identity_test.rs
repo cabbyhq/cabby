@@ -16,7 +16,7 @@ use cabby_testkit::reference::identity::*;
 fn new_session_env(url: &str, headers: Option<StringMap>) -> SessionEnv {
     SessionEnv {
         url: url.into(),
-        headers,
+        headers: headers.map(Into::into),
         connection_state: Some(StringMap::new()),
         channel_states: Some(Default::default()),
         ..Default::default()

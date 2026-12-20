@@ -47,7 +47,7 @@ impl Controller for App {
     }
     fn authenticate(&self, _: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
         let headers = env.unwrap().headers.clone().unwrap_or_default();
-        self.calls.lock().unwrap().push(json!(["connect", headers]));
+        self.calls.lock().unwrap().push(json!(["connect", headers.as_ref()]));
         let status = match headers.get("authorization").map(String::as_str) {
             Some("deny") => Status::Failure,
             Some("fail") => return Outcome { result: None, error: Some(ControllerError::new("offline")) },

@@ -5,6 +5,7 @@
 //! difference.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::logger::{self, Attr, CompactValue, LogValue, LogValuer};
 
@@ -35,8 +36,8 @@ impl Status {
 /// Underlying HTTP connection data plus connection/channel state for RPC calls.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionEnv {
-    pub url: String,
-    pub headers: Option<StringMap>,
+    pub url: Arc<str>,
+    pub headers: Option<Arc<StringMap>>,
     pub identifiers: String,
     pub connection_state: Option<StringMap>,
     /// Per-channel state keyed by channel identifier.
@@ -241,11 +242,24 @@ impl SessionEnv {
     /// Upstream `NewSessionEnv`: empty connection and channel state maps.
     pub fn new(url: &str, headers: Option<StringMap>) -> Self {
         SessionEnv {
-            url: url.to_owned(),
-            headers,
+            url: url.into(),
+            headers: headers.map(Arc::new),
             identifiers: String::new(),
             connection_state: Some(StringMap::new()),
             channel_states: Some(HashMap::new()),
+        }
+    }
+
+    /// Snapshot for one command. Only Disconnect needs every channel's state.
+    pub fn for_channel(&self, id: &str) -> Self {
+        Self {
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            identifiers: self.identifiers.clone(),
+            connection_state: self.connection_state.clone(),
+            channel_states: self.channel_states.as_ref().map(|states| {
+                states.get(id).map(|state| HashMap::from([(id.to_owned(), state.clone())])).unwrap_or_default()
+            }),
         }
     }
 
@@ -289,7 +303,7 @@ impl SessionEnv {
 
     /// Adds a header, creating the headers map if needed (upstream `SetHeader`).
     pub fn set_header(&mut self, key: &str, val: &str) {
-        self.headers.get_or_insert_with(StringMap::new).insert(key.to_owned(), val.to_owned());
+        Arc::make_mut(self.headers.get_or_insert_default()).insert(key.to_owned(), val.to_owned());
     }
 }
 

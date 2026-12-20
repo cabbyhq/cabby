@@ -31,8 +31,8 @@ pub(crate) struct GoSessionEnv {
 impl From<&SessionEnv> for GoSessionEnv {
     fn from(e: &SessionEnv) -> Self {
         GoSessionEnv {
-            url: e.url.clone(),
-            headers: e.headers.clone(),
+            url: e.url.to_string(),
+            headers: e.headers.as_deref().cloned(),
             identifiers: e.identifiers.clone(),
             connection_state: e.connection_state.clone(),
             channel_states: e.channel_states.clone(),
@@ -43,8 +43,8 @@ impl From<&SessionEnv> for GoSessionEnv {
 impl From<GoSessionEnv> for SessionEnv {
     fn from(g: GoSessionEnv) -> Self {
         SessionEnv {
-            url: g.url,
-            headers: g.headers,
+            url: g.url.into(),
+            headers: g.headers.map(Into::into),
             identifiers: g.identifiers,
             connection_state: g.connection_state,
             channel_states: g.channel_states,

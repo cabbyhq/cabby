@@ -136,11 +136,19 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
+/// The only parts needed for routing, CORS and authentication.
+struct RequestView<'a> {
+    method: &'a str,
+    path: &'a str,
+    authorization: Option<&'a str>,
+    origin: &'a str,
+}
+
 /// An HTTP response produced by a handler.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HttpResponse {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    pub headers: http::HeaderMap,
     pub body: Vec<u8>,
 }
 
@@ -170,10 +178,14 @@ impl Authenticator {
     /// Accepts `Authorization: Bearer <secret>` (constant-time comparison), or
     /// anything when no secret is configured.
     pub fn authenticate(&self, req: &HttpRequest) -> bool {
+        self.accepts(req.header("Authorization"))
+    }
+
+    fn accepts(&self, authorization: Option<&str>) -> bool {
         if self.secret.is_empty() {
             return true;
         }
-        let Some(token) = req.header("Authorization").and_then(|h| h.strip_prefix("Bearer ")) else {
+        let Some(token) = authorization.and_then(|h| h.strip_prefix("Bearer ")) else {
             return false;
         };
         cabby_core::utils::constant_time_eq(token.as_bytes(), self.secret.as_bytes())
@@ -190,12 +202,6 @@ impl HttpRequest {
 impl HttpResponse {
     fn with_status(status: u16) -> Self {
         Self { status, ..Default::default() }
-    }
-
-    /// Go `w.Header().Set(name, value)`.
-    fn set_header(&mut self, name: &str, value: &str) {
-        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-        self.headers.push((name.to_owned(), value.to_owned()));
     }
 }
 
@@ -295,6 +301,25 @@ impl Server {
     /// CORS, method and authorization), as upstream, so an unauthorized client
     /// cannot make the server read its body.
     pub fn check(&self, req: &HttpRequest) -> Check {
+        self.check_view(&RequestView {
+            method: &req.method,
+            path: &req.path,
+            authorization: req.header("Authorization"),
+            origin: req.header("Origin").unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn check_http(&self, parts: &http::request::Parts) -> Check {
+        let header = |name| parts.headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()));
+        self.check_view(&RequestView {
+            method: parts.method.as_str(),
+            path: parts.uri.path(),
+            authorization: header(http::header::AUTHORIZATION).as_deref(),
+            origin: header(http::header::ORIGIN).as_deref().unwrap_or_default(),
+        })
+    }
+
+    fn check_view(&self, req: &RequestView<'_>) -> Check {
         if !self.started.load(Ordering::SeqCst) {
             return Check::Done(not_found());
         }
@@ -312,17 +337,17 @@ impl Server {
     }
 
     /// Upstream `PublishHandler` up to reading the body.
-    fn publish_check(&self, req: &HttpRequest) -> Check {
+    fn publish_check(&self, req: &RequestView<'_>) -> Check {
         let mut resp = HttpResponse::default();
         if self.cors(req, &mut resp, &Cors::DEFAULT) {
             return Check::Done(resp);
         }
         if req.method != "POST" {
-            log_debug!(self.log, "invalid request method", "method" => &req.method);
+            log_debug!(self.log, "invalid request method", "method" => req.method);
             resp.status = 422;
             return Check::Done(resp);
         }
-        if !self.authenticator.authenticate(req) {
+        if !self.authenticator.accepts(req.authorization) {
             resp.status = 401;
             return Check::Done(resp);
         }
@@ -355,15 +380,9 @@ impl Server {
 
     /// With `cors_headers`, adds the CORS headers of `cors` to `resp`; `true`
     /// when the request is a preflight, which `resp` then answers (200).
-    fn cors(&self, req: &HttpRequest, resp: &mut HttpResponse, cors: &Cors) -> bool {
+    fn cors(&self, req: &RequestView<'_>, resp: &mut HttpResponse, cors: &Cors) -> bool {
         let Some(hosts) = &self.cors_hosts else { return false };
-        let mut headers = http::HeaderMap::new();
-        write_cors_headers_with(&mut headers, req.header("Origin").unwrap_or_default(), hosts, cors);
-        resp.headers.extend(
-            headers.iter().map(|(name, value)| {
-                (name.as_str().to_owned(), String::from_utf8_lossy(value.as_bytes()).into_owned())
-            }),
-        );
+        write_cors_headers_with(&mut resp.headers, req.origin, hosts, cors);
         if req.method != "OPTIONS" {
             return false;
         }
@@ -373,7 +392,7 @@ impl Server {
 
     /// [`Server::presence_users`] with the CORS headers of `GET` requests, and
     /// preflights answered, with `cors_headers` (D-208).
-    fn presence(&self, req: &HttpRequest, path: &str) -> HttpResponse {
+    fn presence(&self, req: &RequestView<'_>, path: &str) -> HttpResponse {
         const CORS: Cors = Cors { allow_methods: "GET, OPTIONS", ..Cors::DEFAULT };
         let mut cors = HttpResponse::default();
         if self.cors(req, &mut cors, &CORS) {
@@ -385,12 +404,12 @@ impl Server {
     }
 
     /// Upstream `PresenceHandler`: `GET <path>/presence/<stream>/users`.
-    fn presence_users(&self, req: &HttpRequest, path: &str) -> HttpResponse {
+    fn presence_users(&self, req: &RequestView<'_>, path: &str) -> HttpResponse {
         if req.method != "GET" {
-            log_debug!(self.log, "invalid request method", "method" => &req.method);
+            log_debug!(self.log, "invalid request method", "method" => req.method);
             return HttpResponse::with_status(422);
         }
-        if !self.authenticator.authenticate(req) {
+        if !self.authenticator.accepts(req.authorization) {
             return HttpResponse::with_status(401);
         }
         let decoded = percent_decode(path);
@@ -415,7 +434,7 @@ impl Server {
             }
             Ok(info) => {
                 let mut resp = HttpResponse::with_status(200);
-                resp.set_header("Content-Type", "application/json");
+                resp.headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/json"));
                 resp.body = cabby_core::gojson::to_vec(&info);
                 resp
             }
@@ -448,10 +467,10 @@ pub enum PublishBody<'a> {
 fn not_found() -> HttpResponse {
     HttpResponse {
         status: 404,
-        headers: vec![
-            ("Content-Type".to_owned(), "text/plain; charset=utf-8".to_owned()),
-            ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
-        ],
+        headers: http::HeaderMap::from_iter([
+            (http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain; charset=utf-8")),
+            (http::header::X_CONTENT_TYPE_OPTIONS, http::HeaderValue::from_static("nosniff")),
+        ]),
         body: b"404 page not found\n".to_vec(),
     }
 }

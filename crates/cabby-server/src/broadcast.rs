@@ -3,8 +3,9 @@
 //!
 //! Status: implemented: HTTP, Redis Streams (redisx), legacy Redis and legacy NATS broadcasters.
 
+use arc_swap::ArcSwap;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cabby_core::broadcast::{BroadcastError, Broadcaster, Handler};
@@ -167,11 +168,12 @@ impl HttpResponse {
 struct Prepared {
     /// `Bearer <secret>`, or empty when requests are not authenticated.
     auth_header: String,
+    max_body_size: Option<u64>,
     /// `Some(origins)` when CORS is enabled.
     cors_hosts: Option<http_server::AllowedOrigins>,
 }
 
-cabby_core::redacted_debug!(Prepared, show[cors_hosts], hide[auth_header]);
+cabby_core::redacted_debug!(Prepared, show[cors_hosts, max_body_size], hide[auth_header]);
 
 impl Prepared {
     /// Derives the authorization token (from `secret_base` when there is no
@@ -184,7 +186,8 @@ impl Prepared {
         }
         let auth_header = if conf.secret.is_empty() { String::new() } else { format!("Bearer {}", conf.secret) };
         let cors_hosts = conf.add_cors_headers.then(|| http_server::AllowedOrigins::new(&conf.cors_hosts));
-        (Prepared { auth_header, cors_hosts }, generated)
+        let max_body_size = u64::try_from(conf.max_body_size).ok().filter(|m| *m > 0);
+        (Prepared { auth_header, cors_hosts, max_body_size }, generated)
     }
 }
 
@@ -205,6 +208,9 @@ fn listens_on_loopback(server: &HttpServer) -> bool {
 }
 
 fn log(level: Level, msg: &str, attrs: &[Attr]) {
+    if !crate::metrics::log_enabled(level) {
+        return;
+    }
     let mut all = Vec::with_capacity(attrs.len() + 2);
     all.push(Attr::new("context", LogValue::String("broadcast".into())));
     all.push(Attr::new("provider", LogValue::String("http".into())));
@@ -215,7 +221,7 @@ fn log(level: Level, msg: &str, attrs: &[Attr]) {
 struct HttpInner {
     node: Arc<dyn Handler>,
     conf: Mutex<HttpConfig>,
-    prepared: RwLock<Prepared>,
+    prepared: ArcSwap<Prepared>,
     /// How long reading a request body may take
     /// ([`http_server::BODY_READ_TIMEOUT`]; shorter in tests).
     body_timeout: std::time::Duration,
@@ -239,7 +245,7 @@ impl HttpBroadcaster {
             inner: Arc::new(HttpInner {
                 node,
                 conf: Mutex::new(config.clone()),
-                prepared: RwLock::new(prepared),
+                prepared: ArcSwap::from_pointee(prepared),
                 body_timeout: http_server::BODY_READ_TIMEOUT,
             }),
             server: Mutex::new(None),
@@ -254,7 +260,7 @@ impl HttpBroadcaster {
         if generated {
             log(Level::Info, "auto-generated authorization secret from the application secret", &[]);
         }
-        *self.inner.prepared.write().unwrap_or_else(|e| e.into_inner()) = prepared;
+        self.inner.prepared.store(Arc::new(prepared));
         Ok(())
     }
 
@@ -268,8 +274,7 @@ impl HttpBroadcaster {
         let inner = &self.inner;
         match inner.check(&request.method, |name| request.header(name).as_bytes()) {
             Err(resp) => resp,
-            Ok(headers) => {
-                let max = inner.max_body_size();
+            Ok((headers, max)) => {
                 if let Some(max) = max.filter(|max| request.body.len() as u64 > *max) {
                     log(Level::Debug, "request body is too large", &[Attr::new("limit", LogValue::Uint(max))]);
                     return HttpResponse::status(413, headers);
@@ -293,8 +298,8 @@ impl HttpBroadcaster {
                 let header = |name: &str| parts.headers.get(name).map_or(&b""[..], http::HeaderValue::as_bytes);
                 let resp = match inner.check(parts.method.as_str(), header) {
                     Err(resp) => resp,
-                    Ok(headers) => {
-                        match http_server::read_body_within(body, inner.max_body_size(), inner.body_timeout).await {
+                    Ok((headers, max)) => {
+                        match http_server::read_body_within(body, max, inner.body_timeout).await {
                             Ok(body) => HttpResponse::status(inner.deliver(&body), headers),
                             Err(http_server::BodyError::TooLarge(limit)) => {
                                 log(
@@ -323,15 +328,14 @@ impl HttpBroadcaster {
 }
 
 impl HttpInner {
-    fn max_body_size(&self) -> Option<u64> {
-        let max = self.conf.lock().unwrap_or_else(|e| e.into_inner()).max_body_size;
-        u64::try_from(max).ok().filter(|m| *m > 0)
-    }
-
-    /// CORS, preflight, method and authorization checks: `Ok(headers)` to go on
+    /// CORS, preflight, method and authorization checks: `Ok((headers, limit))` to go on
     /// with the body, or the final response.
-    fn check<'a>(&self, method: &str, header: impl Fn(&str) -> &'a [u8]) -> Result<http::HeaderMap, HttpResponse> {
-        let prepared = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+    fn check<'a>(
+        &self,
+        method: &str,
+        header: impl Fn(&str) -> &'a [u8],
+    ) -> Result<(http::HeaderMap, Option<u64>), HttpResponse> {
+        let prepared = self.prepared.load();
         let mut headers = http::HeaderMap::new();
         if let Some(hosts) = &prepared.cors_hosts {
             http_server::write_cors_headers(&mut headers, &String::from_utf8_lossy(header("Origin")), hosts);
@@ -348,7 +352,7 @@ impl HttpInner {
         {
             return Err(HttpResponse::status(401, headers));
         }
-        Ok(headers)
+        Ok((headers, prepared.max_body_size))
     }
 
     /// Hands the payload to the node: 201; 501 when it fails; 503 when a

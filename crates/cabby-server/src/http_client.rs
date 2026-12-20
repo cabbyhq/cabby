@@ -101,6 +101,8 @@ pub(crate) struct Origin {
     pub port: u16,
     /// `host[:port]` as written (the `Host` header).
     authority: String,
+    host_header: Option<HeaderValue>,
+    rpc_targets: [Option<Uri>; 3],
     /// The base path without a trailing slash (may be empty).
     base_path: String,
     query: Option<String>,
@@ -109,7 +111,7 @@ pub(crate) struct Origin {
     /// (D-093).
     shown_query: Option<String>,
     /// `Basic ...` from URL credentials (Go sends them when no Authorization is set).
-    basic_auth: Option<String>,
+    basic_auth: Option<HeaderValue>,
     /// The URL as given (for error texts).
     raw: String,
     /// The URL may hold part of a password after its authority (a `/`, `?` or
@@ -179,18 +181,22 @@ impl Origin {
         let masked = query_values_masked(raw);
         let shown_query = if masked { query.as_deref().map(masked_query_values) } else { query.clone() };
         let safe = if masked { with_masked_query(&safe) } else { safe };
-        Ok(Self {
+        let mut origin = Self {
             https,
             host,
             port,
             authority: host_port.to_owned(),
+            host_header: HeaderValue::from_str(host_port).ok(),
+            rpc_targets: Default::default(),
             base_path,
             query,
             shown_query,
-            basic_auth,
+            basic_auth: basic_auth.and_then(|v| HeaderValue::from_str(&v).ok()),
             raw: if hidden { refused } else { safe },
             hidden,
-        })
+        };
+        origin.rpc_targets = ["connect", "command", "disconnect"].map(|p| origin.target(p).parse().ok());
+        Ok(origin)
     }
 
     /// The request target for `path` under the base path (Go `URL.JoinPath`).
@@ -349,18 +355,28 @@ impl HttpClient {
         headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
     ) -> Result<Request<Full<Bytes>>, HttpError> {
-        let mut builder = Request::builder().method(method.clone()).uri(self.origin.target(path));
+        let cached = match path {
+            "connect" => &self.origin.rpc_targets[0],
+            "command" => &self.origin.rpc_targets[1],
+            "disconnect" => &self.origin.rpc_targets[2],
+            _ => &None,
+        };
+        let builder = Request::builder().method(method.clone());
+        let mut builder = match cached {
+            Some(uri) => builder.uri(uri.clone()),
+            None => builder.uri(self.origin.target(path)),
+        };
         let h = builder.headers_mut().expect("a valid request builder");
-        if let Ok(v) = HeaderValue::from_str(&self.origin.authority) {
-            h.insert(HOST, v);
+        if let Some(v) = &self.origin.host_header {
+            h.insert(HOST, v.clone());
         }
         for (k, v) in headers {
             h.insert(k.clone(), v.clone());
         }
         if !h.contains_key(AUTHORIZATION)
-            && let Some(auth) = self.origin.basic_auth.as_deref().and_then(|a| HeaderValue::from_str(a).ok())
+            && let Some(auth) = &self.origin.basic_auth
         {
-            h.insert(AUTHORIZATION, auth);
+            h.insert(AUTHORIZATION, auth.clone());
         }
         builder.body(Full::new(body)).map_err(|e| self.error(path, &e.to_string(), false))
     }
@@ -638,7 +654,10 @@ pub(crate) mod dial_error_tests {
             assert_no_credentials(&format!("the error for {raw:?}"), &err);
         }
         let origin = super::Origin::parse("http://user:s3cr3t@127.0.0.1:8080/rpc").unwrap();
-        assert_eq!(Some(format!("Basic {}", super::base64_encode(b"user:s3cr3t"))), origin.basic_auth);
+        assert_eq!(
+            Some(format!("Basic {}", super::base64_encode(b"user:s3cr3t"))),
+            origin.basic_auth.as_ref().map(|value| value.to_str().unwrap().to_owned())
+        );
         assert_no_credentials("Debug", &format!("{origin:?}"));
         assert_no_credentials("Debug", &format!("{origin:#?}"));
         assert_eq!("http://127.0.0.1:8080/rpc", origin.raw());

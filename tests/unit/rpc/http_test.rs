@@ -15,7 +15,7 @@ use super::helpers::{DEADLINE, map, strings};
 
 /// `common.NewSessionEnv(url, &headers)`
 fn new_session_env(url: &str, headers: &[(&str, &str)]) -> SessionEnv {
-    SessionEnv { url: url.into(), headers: Some(map(headers)), ..Default::default() }
+    SessionEnv { url: url.into(), headers: Some(map(headers).into()), ..Default::default() }
 }
 
 fn status_code(err: &RpcError) -> Code {
@@ -359,7 +359,7 @@ mod http_rpc_wire_format {
 
         let env = SessionEnv {
             url: "ws://example.com/cable".into(),
-            headers: Some(map(&[("cookie", "a=b")])),
+            headers: Some(map(&[("cookie", "a=b")]).into()),
             connection_state: Some(map(&[("_s_", "x")])),
             ..Default::default()
         };

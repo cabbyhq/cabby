@@ -25,10 +25,7 @@ use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    BoxFuture, ClientError, ClientHelper, Code, Config, Context, Dialer, RpcError, RpcService,
-    new_inprocess_service_dialer,
-};
+use super::{BoxFuture, ClientError, ClientHelper, Code, Config, Context, RpcError, RpcService};
 use crate::http_client::{HttpClient, Origin};
 
 /// Idle keep-alive connections are dropped before typical server keep-alive
@@ -211,13 +208,6 @@ impl std::fmt::Debug for HttpService {
     }
 }
 
-/// Upstream `NewHTTPDialer`: the HTTP service behind an in-process dialer.
-pub(crate) fn new_http_dialer(config: &Config) -> Result<Dialer, RpcError> {
-    let service = Arc::new(HttpService::new(config)?);
-    let helper = Arc::new(HttpClientHelper::new(Arc::clone(&service)));
-    Ok(new_inprocess_service_dialer(service, helper))
-}
-
 impl HttpService {
     pub fn new(config: &Config) -> Result<Self, RpcError> {
         let origin = Origin::parse(&config.host).map_err(RpcError::Other)?;
@@ -271,11 +261,11 @@ impl HttpService {
         lock(&self.breaker).current(Instant::now()) == CbState::Open
     }
 
-    async fn perform<T: DeserializeOwned>(
+    pub(super) async fn perform<T: DeserializeOwned>(
         &self,
         ctx: &Context,
         path: &str,
-        payload: Vec<u8>,
+        payload: Bytes,
     ) -> Result<T, ClientError> {
         let generation = lock(&self.breaker).allow().map_err(|e| ClientError::Other(e.to_owned()))?;
         let mut cb = CbGuard { breaker: &self.breaker, cancel: &ctx.cancel, generation, success: false };
@@ -290,18 +280,23 @@ impl HttpService {
             if ctx.metadata[..i].iter().any(|(prev, _)| prev == k) {
                 continue;
             }
-            if let (Ok(name), Ok(value)) =
-                (HeaderName::try_from(format!("x-anycable-meta-{k}")), HeaderValue::from_str(v))
-            {
-                headers.push((name, value.clone()));
-                // And as `x-cabby-meta-<key>` (D-132).
-                if let Ok(cabby) = HeaderName::try_from(format!("x-cabby-meta-{k}")) {
-                    headers.push((cabby, value));
+            let Ok(value) = HeaderValue::from_str(v) else { continue };
+            let (name, cabby) = match k.as_str() {
+                "sid" => (HeaderName::from_static("x-anycable-meta-sid"), HeaderName::from_static("x-cabby-meta-sid")),
+                "protov" => {
+                    (HeaderName::from_static("x-anycable-meta-protov"), HeaderName::from_static("x-cabby-meta-protov"))
                 }
-            }
+                _ => {
+                    let Ok(name) = HeaderName::try_from(format!("x-anycable-meta-{k}")) else { continue };
+                    let Ok(cabby) = HeaderName::try_from(format!("x-cabby-meta-{k}")) else { continue };
+                    (name, cabby)
+                }
+            };
+            headers.push((name, value.clone()));
+            headers.push((cabby, value));
         }
 
-        let exchange = self.client.post(path, &headers, Bytes::from(payload));
+        let exchange = self.client.post(path, &headers, payload);
         // The request is abandoned (its connection dropped) when the context ends.
         let result = tokio::select! {
             biased;
@@ -348,6 +343,9 @@ impl HttpService {
 /// Decodes a JSON response the way Go's `json.Unmarshal` into the generated
 /// struct treats it: unknown fields are ignored and `null` leaves a field unset.
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, ClientError> {
+    // Ordinary null fields are handled directly by the generated bindings.
+    // Preserve last-key wins for duplicate fields and the existing diagnostic
+    // on malformed responses.
     fn strip_nulls(v: &mut serde_json::Value) {
         match v {
             serde_json::Value::Object(map) => {
@@ -375,21 +373,21 @@ impl RpcService for HttpService {
         ctx: &'a Context,
         request: protos::ConnectionRequest,
     ) -> BoxFuture<'a, Result<protos::ConnectionResponse, ClientError>> {
-        Box::pin(async move { self.perform(ctx, "connect", gojson::to_vec(&request)).await })
+        Box::pin(async move { self.perform(ctx, "connect", gojson::to_vec(&request).into()).await })
     }
     fn command<'a>(
         &'a self,
         ctx: &'a Context,
         request: protos::CommandMessage,
     ) -> BoxFuture<'a, Result<protos::CommandResponse, ClientError>> {
-        Box::pin(async move { self.perform(ctx, "command", gojson::to_vec(&request)).await })
+        Box::pin(async move { self.perform(ctx, "command", gojson::to_vec(&request).into()).await })
     }
     fn disconnect<'a>(
         &'a self,
         ctx: &'a Context,
         request: protos::DisconnectRequest,
     ) -> BoxFuture<'a, Result<protos::DisconnectResponse, ClientError>> {
-        Box::pin(async move { self.perform(ctx, "disconnect", gojson::to_vec(&request)).await })
+        Box::pin(async move { self.perform(ctx, "disconnect", gojson::to_vec(&request).into()).await })
     }
 }
 
@@ -468,6 +466,32 @@ mod tests {
     }
 
     #[test]
+    fn null_response_fields_decode_without_a_value_tree() {
+        let raw = br#"{"status":null,"disconnect":null,"stop_streams":null,"streams":null,
+          "transmissions":null,"stopped_streams":null,"error_msg":null,
+          "env":{"cstate":{"keep":"x","omit":null},"istate":null},
+          "presence":{"type":null,"id":null,"info":null,"ttl":null}}"#;
+        let response: protos::CommandResponse = serde_json::from_slice(raw).unwrap();
+        assert_eq!(
+            response,
+            protos::CommandResponse {
+                env: Some(protos::EnvResponse { cstate: map(&[("keep", "x")]), ..Default::default() }),
+                presence: Some(Default::default()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(decode::<protos::CommandResponse>(raw).unwrap(), response);
+        let connect: protos::ConnectionResponse =
+            serde_json::from_str(r#"{"identifiers":null,"transmissions":null,"env":null}"#).unwrap();
+        assert_eq!(connect, protos::ConnectionResponse::default());
+        let disconnect: protos::DisconnectResponse =
+            serde_json::from_str(r#"{"status":null,"error_msg":null}"#).unwrap();
+        assert_eq!(disconnect, protos::DisconnectResponse::default());
+        assert!(decode::<protos::CommandResponse>(br#"{"streams":[null]}"#).is_err());
+        assert_eq!(decode::<protos::CommandResponse>(br#"{"status":2,"status":1}"#).unwrap().status, 1);
+    }
+
+    #[test]
     fn breaker_opens_at_ten_requests_with_eighty_percent_failures() {
         let mut b = Breaker::new();
         for i in 0..9 {
@@ -497,18 +521,22 @@ mod tests {
 
         let body = br#"{"status":1}    "#; // 16 bytes
         let addr = serve_forever(with_length(body)).await;
-        let ok: protos::CommandResponse =
-            service(addr, 16).perform(&Context::default(), "command", b"{}".to_vec()).await.expect("at the limit");
+        let ok: protos::CommandResponse = service(addr, 16)
+            .perform(&Context::default(), "command", Bytes::from_static(b"{}"))
+            .await
+            .expect("at the limit");
         assert_eq!(1, ok.status);
 
         let err = service(addr, 15)
-            .perform::<protos::CommandResponse>(&Context::default(), "command", b"{}".to_vec())
+            .perform::<protos::CommandResponse>(&Context::default(), "command", Bytes::from_static(b"{}"))
             .await
             .expect_err("over the limit");
         assert!(err.to_string().contains("response body exceeds limit of 15 bytes"), "{err}");
 
-        let default: protos::CommandResponse =
-            service(addr, 0).perform(&Context::default(), "command", b"{}".to_vec()).await.expect("16 MiB by default");
+        let default: protos::CommandResponse = service(addr, 0)
+            .perform(&Context::default(), "command", Bytes::from_static(b"{}"))
+            .await
+            .expect("16 MiB by default");
         assert_eq!(1, default.status);
     }
 
@@ -592,7 +620,11 @@ mod tests {
             config.host = format!("https://localhost:{}", addr.port());
             config.tls_verify = tls_verify;
             let service = HttpService::new(&config).expect("a service");
-            async move { service.perform::<protos::CommandResponse>(&Context::default(), "command", b"{}".to_vec()).await }
+            async move {
+                service
+                    .perform::<protos::CommandResponse>(&Context::default(), "command", Bytes::from_static(b"{}"))
+                    .await
+            }
         };
         let unverified = call(false).await.expect("tls_verify = false calls a server that is not trusted");
         assert_eq!(1, unverified.status);
@@ -610,7 +642,8 @@ mod tests {
         let service = HttpService::new(&config).expect("a service");
         let probed = service.probe(Duration::from_secs(5)).await.expect_err("an untrusted certificate");
         assert!(probed.starts_with("tls: the handshake failed (if the URL's password"), "{probed}");
-        let err = service.perform::<protos::CommandResponse>(&Context::default(), "command", b"{}".to_vec()).await;
+        let err =
+            service.perform::<protos::CommandResponse>(&Context::default(), "command", Bytes::from_static(b"{}")).await;
         let err = err.expect_err("an untrusted certificate").to_string();
         assert!(err.contains("tls: the handshake failed"), "{err}");
         assert!(!err.contains("localhost") && !err.contains(&addr.port().to_string()), "{err}");
@@ -656,7 +689,7 @@ mod tests {
         let metadata = vec![("sid".into(), "s1".into()), ("protov".into(), "v1".into()), ("sid".into(), "s2".into())];
         let ctx = Context { metadata, ..Context::default() };
         let _: protos::CommandResponse =
-            service(addr, 0).perform(&ctx, "command", b"{}".to_vec()).await.expect("reply");
+            service(addr, 0).perform(&ctx, "command", Bytes::from_static(b"{}")).await.expect("reply");
 
         let head = head.await.expect("the head").to_ascii_lowercase();
         let mut meta: Vec<&str> = head.split("\r\n").filter(|l| l.contains("-meta-")).collect();
@@ -684,7 +717,10 @@ mod tests {
         let addr = serve_forever(with_length(&[b' '; 64])).await;
         let service = service(addr, 16);
         for _ in 0..20 {
-            match service.perform::<protos::CommandResponse>(&Context::default(), "command", b"{}".to_vec()).await {
+            match service
+                .perform::<protos::CommandResponse>(&Context::default(), "command", Bytes::from_static(b"{}"))
+                .await
+            {
                 Err(ClientError::Status(status)) => assert_eq!(Code::Unknown, status.code, "{}", status.message),
                 other => panic!("expected a status error, got {other:?}"),
             }
@@ -710,7 +746,8 @@ mod tests {
     #[tokio::test]
     async fn deviation_d075_cancelled_requests_do_not_count_for_the_breaker() {
         async fn call(service: &HttpService, ctx: &Context) {
-            let res = ctx.bound(service.perform::<protos::CommandResponse>(ctx, "command", b"{}".to_vec())).await;
+            let res =
+                ctx.bound(service.perform::<protos::CommandResponse>(ctx, "command", Bytes::from_static(b"{}"))).await;
             assert!(res.is_err());
         }
 

@@ -39,3 +39,6 @@ pub mod ws;
 
 #[cfg(test)]
 mod url_redaction_tests;
+
+#[cfg(test)]
+mod hot_paths;

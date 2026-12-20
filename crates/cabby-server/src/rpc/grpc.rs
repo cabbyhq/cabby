@@ -170,7 +170,8 @@ impl Default for Reconnect {
 struct State {
     active: AtomicI64,
     closed: AtomicBool,
-    recovering: Mutex<bool>,
+    recovering: AtomicBool,
+    recovery_lock: Mutex<()>,
     /// A connection attempt failed or an open connection was lost: the name
     /// resolver should re-resolve (grpc-go `cc.resolveNow`, a one-slot queue).
     resolve_now: Notify,
@@ -738,12 +739,16 @@ async fn watch_dns(inner: Weak<Inner>, stop: CancellationToken, mut resolved: bo
 fn request<T>(ctx: &Context, message: T) -> tonic::Request<T> {
     let mut req = tonic::Request::new(message);
     for (k, v) in &ctx.metadata {
-        if let (Ok(k), Ok(v)) = (
-            k.parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>(),
-            v.parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>(),
-        ) {
-            req.metadata_mut().append(k, v);
-        }
+        use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
+        let Ok(value) = v.parse::<MetadataValue<Ascii>>() else { continue };
+        match k.as_str() {
+            "sid" => req.metadata_mut().append("sid", value),
+            "protov" => req.metadata_mut().append("protov", value),
+            _ => {
+                let Ok(key) = k.parse::<MetadataKey<Ascii>>() else { continue };
+                req.metadata_mut().append(key, value)
+            }
+        };
     }
     if let Some(deadline) = ctx.deadline {
         req.set_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()).max(Duration::from_millis(1)));
@@ -799,17 +804,22 @@ impl ClientHelper for GrpcClient {
         if self.inner.state.closed.load(Ordering::Relaxed) {
             return Err(RpcError::Other("grpc connection is closed".into()));
         }
-        let mut recovering = self.inner.state.recovering.lock().unwrap_or_else(|e| e.into_inner());
+        let recovering = &self.inner.state.recovering;
+        if !recovering.load(Ordering::Acquire) && !self.inner.transient_failure() {
+            return Ok(());
+        }
+        // Recheck under the lock so only one caller starts a recovery.
+        let _guard = self.inner.state.recovery_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.inner.transient_failure() {
-            if *recovering {
+            if recovering.load(Ordering::Relaxed) {
                 return Err(RpcError::Other("grpc connection is not ready".into()));
             }
-            *recovering = true;
+            recovering.store(true, Ordering::Release);
             log(Level::Warn, "connection is lost, trying to reconnect immediately");
             return Ok(());
         }
-        if *recovering {
-            *recovering = false;
+        if recovering.load(Ordering::Relaxed) {
+            recovering.store(false, Ordering::Release);
             log(Level::Info, "connection is restored");
         }
         Ok(())

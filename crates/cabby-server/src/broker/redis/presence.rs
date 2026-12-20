@@ -996,15 +996,35 @@ impl Presence {
         stream: &str,
         opts: Option<&PresenceInfoOptions>,
     ) -> Result<PresenceInfo, BrokerError> {
-        let return_records = opts.map_or_else(|| PresenceInfoOptions::new().return_records, |o| o.return_records);
+        let PresenceInfoOptions { return_records, include_info } =
+            opts.cloned().unwrap_or_else(PresenceInfoOptions::new);
         let key = inner.keys.presence(stream).swap_remove(0);
-        let call = Call::keyed(if return_records { "HGETALL" } else { "HLEN" }, key);
+        let call = Call::keyed(
+            if !return_records {
+                "HLEN"
+            } else if include_info {
+                "HGETALL"
+            } else {
+                "HKEYS"
+            },
+            key,
+        );
         let what = || format!("failed to read presence from Redis: stream={stream}");
         inner.op(what, vec![call.into()], Mode::RETRY, |v| {
             let mut info = PresenceInfo { kind: PRESENCE_INFO_TYPE.into(), ..Default::default() };
             if !return_records {
                 info.total =
                     int(&v[0]).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| unexpected("HLEN", &v[0]))?;
+                return Ok(info);
+            }
+            if !include_info {
+                let ids = items(&v[0]).ok_or_else(|| unexpected("HKEYS", &v[0]))?;
+                info.total = ids.len();
+                info.records.reserve(ids.len());
+                for id in ids {
+                    let id = text(id).ok_or_else(|| unexpected("HKEYS", &v[0]))?;
+                    info.records.push(PresenceEvent { kind: String::new(), id, info: None });
+                }
                 return Ok(info);
             }
             let pairs: Vec<(&Value, &Value)> = match &v[0] {
@@ -1017,7 +1037,8 @@ impl Presence {
                     return Err(unexpected("HGETALL", &v[0]));
                 };
                 let stored = String::from_utf8_lossy(stored);
-                info.records.push(PresenceEvent { kind: String::new(), id, info: event_info(&parse_info(&stored)) });
+                let value = parse_info(&stored);
+                info.records.push(PresenceEvent { kind: String::new(), id, info: (!value.is_null()).then_some(value) });
             }
             info.total = info.records.len();
             Ok(info)

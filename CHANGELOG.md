@@ -14,6 +14,8 @@ Differences from the AnyCable Go server are listed by ID in
 ### Changed
 
 - Release builds now enable full link-time optimization (`lto = "fat"`) and strip debug info (`strip = "debuginfo"`), reducing Linux binary size by ~8% and baseline RSS by ~1.2 MB while preserving panic unwinding.
+- Reduce allocations in RPC calls, Pusher events and presence subscriptions, SSE and
+  Durable Streams delivery, and HTTP broadcast and API requests.
 
 ## [1.1.0] - 2026-12-20
 

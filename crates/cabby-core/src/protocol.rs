@@ -71,57 +71,54 @@ pub fn new_disconnect_message(
     }
 }
 
-pub fn parse_connect_response(response: &protos::ConnectionResponse) -> Parsed<ConnectResult> {
+pub fn parse_connect_response(response: protos::ConnectionResponse) -> Parsed<ConnectResult> {
     let mut result = ConnectResult {
-        transmissions: response.transmissions.clone(),
-        cstate: response.env.as_ref().and_then(|env| state(&env.cstate)),
+        transmissions: response.transmissions,
+        cstate: response.env.and_then(|env| state(env.cstate)),
         ..ConnectResult::default()
     };
 
     let error = match status(response.status) {
         Status::Success => {
-            result.identifier.clone_from(&response.identifiers);
+            result.identifier = response.identifiers;
             None
         }
         Status::Failure => None,
-        Status::Error => Some(ApplicationError { message: response.error_msg.clone() }),
+        Status::Error => Some(ApplicationError { message: response.error_msg }),
     };
     result.status = status(response.status);
 
     Parsed { result, error }
 }
 
-pub fn parse_command_response(response: &protos::CommandResponse) -> Parsed<CommandResult> {
+pub fn parse_command_response(response: protos::CommandResponse) -> Parsed<CommandResult> {
     let mut result = CommandResult {
         disconnect: response.disconnect,
         stop_all_streams: response.stop_streams,
-        streams: response.streams.clone(),
-        stopped_streams: response.stopped_streams.clone(),
-        transmissions: response.transmissions.clone(),
+        streams: response.streams,
+        stopped_streams: response.stopped_streams,
+        transmissions: response.transmissions,
         status: status(response.status),
         ..CommandResult::default()
     };
 
-    if let Some(env) = &response.env {
-        result.cstate = state(&env.cstate);
-        result.istate = state(&env.istate);
+    if let Some(env) = response.env {
+        result.cstate = state(env.cstate);
+        result.istate = state(env.istate);
     }
 
-    if let Some(presence) = &response.presence {
-        result.presence = Some(PresenceEvent {
-            kind: presence.r#type.clone(),
-            id: presence.id.clone(),
-            info: presence_info(&presence.info),
-        });
+    if let Some(presence) = response.presence {
+        result.presence =
+            Some(PresenceEvent { kind: presence.r#type, id: presence.id, info: presence_info(presence.info) });
     }
 
-    let error = (result.status == Status::Error).then(|| ApplicationError { message: response.error_msg.clone() });
+    let error = (result.status == Status::Error).then_some(ApplicationError { message: response.error_msg });
     Parsed { result, error }
 }
 
-pub fn parse_disconnect_response(response: &protos::DisconnectResponse) -> Result<(), ApplicationError> {
+pub fn parse_disconnect_response(response: protos::DisconnectResponse) -> Result<(), ApplicationError> {
     match status(response.status) {
-        Status::Error => Err(ApplicationError { message: response.error_msg.clone() }),
+        Status::Error => Err(ApplicationError { message: response.error_msg }),
         _ => Ok(()),
     }
 }
@@ -137,31 +134,31 @@ fn status(code: i32) -> Status {
 }
 
 /// A protobuf map field as Go sees it after decoding: an absent (empty) map is nil.
-fn state(map: &HashMap<String, String>) -> Option<StringMap> {
-    (!map.is_empty()).then(|| map.clone())
+fn state(map: StringMap) -> Option<StringMap> {
+    (!map.is_empty()).then_some(map)
 }
 
 /// Upstream decodes presence info as JSON (`interface{}`, numbers as `float64`) and
 /// falls back to the raw text when it is not valid JSON.
-fn presence_info(info: &str) -> Option<serde_json::Value> {
+fn presence_info(info: String) -> Option<serde_json::Value> {
     if info.is_empty() {
         return None;
     }
-    match serde_json::from_str::<serde_json::Value>(info) {
+    match serde_json::from_str::<serde_json::Value>(&info) {
         Ok(mut value) => match gojson::to_go_interface(&mut value) {
             Ok(()) if value.is_null() => None,
             Ok(()) => Some(value),
-            Err(_) => Some(serde_json::Value::String(info.to_owned())),
+            Err(_) => Some(serde_json::Value::String(info)),
         },
-        Err(_) => Some(serde_json::Value::String(info.to_owned())),
+        Err(_) => Some(serde_json::Value::String(info)),
     }
 }
 
 /// Upstream `buildEnv`: URL, headers and connection state.
 fn build_env(env: &SessionEnv) -> protos::Env {
     protos::Env {
-        url: env.url.clone(),
-        headers: env.headers.clone().unwrap_or_default(),
+        url: env.url.to_string(),
+        headers: env.headers.as_deref().cloned().unwrap_or_default(),
         cstate: env.connection_state.clone().unwrap_or_default(),
         istate: HashMap::new(),
     }

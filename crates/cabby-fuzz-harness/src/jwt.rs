@@ -129,12 +129,12 @@ fn check(token: &str, secret: &[u8]) -> Result<Map<String, Value>, JwtRefusal> {
 fn identify(token: &str, secret: &str) {
     let identifier = JwtIdentifier::new(&JwtConfig::new(secret));
     let in_query = SessionEnv {
-        url: format!("ws://example.com/cable?jid={}", percent_encode(token.as_bytes())),
+        url: format!("ws://example.com/cable?jid={}", percent_encode(token.as_bytes())).into(),
         ..Default::default()
     };
     let in_header = SessionEnv {
-        url: "ws://example.com/cable".to_owned(),
-        headers: Some(HashMap::from([("x-jid".to_owned(), token.to_owned())])),
+        url: "ws://example.com/cable".into(),
+        headers: Some(HashMap::from([("x-jid".to_owned(), token.to_owned())]).into()),
         ..Default::default()
     };
     for env in [in_query, in_header] {

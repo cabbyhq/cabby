@@ -19,7 +19,7 @@ fn run_grpc_server() -> FakeRpc {
 fn session() -> SessionEnv {
     SessionEnv {
         url: "http://test.cable".into(),
-        headers: Some(map(&[("cookie", "token=secret;")])),
+        headers: Some(map(&[("cookie", "token=secret;")]).into()),
         ..Default::default()
     }
 }

@@ -1332,6 +1332,10 @@ impl Session {
         lock(&self.env).clone()
     }
 
+    pub(crate) fn channel_env(&self, id: &str) -> SessionEnv {
+        lock(&self.env).for_channel(id)
+    }
+
     /// Replaces the session env (upstream `SetEnv`).
     pub fn set_env(&self, env: SessionEnv) {
         *lock(&self.env) = env;

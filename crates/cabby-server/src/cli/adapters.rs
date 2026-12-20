@@ -5,7 +5,7 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -450,8 +450,9 @@ fn outcome<T>(o: rpc::RpcOutcome<T>) -> Outcome<T> {
     Outcome { result: o.result, error: o.error.map(controller_error) }
 }
 
-fn env_or_default(env: Option<&SessionEnv>) -> SessionEnv {
-    env.cloned().unwrap_or_default()
+fn env_or_default(env: Option<&SessionEnv>) -> &SessionEnv {
+    static EMPTY: OnceLock<SessionEnv> = OnceLock::new();
+    env.unwrap_or_else(|| EMPTY.get_or_init(SessionEnv::default))
 }
 
 /// The context of a session call: cancelled when the session closes.
@@ -482,17 +483,17 @@ impl Controller for RpcController {
 
     fn authenticate(&self, sid: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
         let env = env_or_default(env);
-        outcome(self.call(self.inner.authenticate(&session_context(), sid, &env)))
+        outcome(self.call(self.inner.authenticate(&session_context(), sid, env)))
     }
 
     fn subscribe(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
         let env = env_or_default(env);
-        outcome(self.call(self.inner.subscribe(&session_context(), sid, &env, ids, channel)))
+        outcome(self.call(self.inner.subscribe(&session_context(), sid, env, ids, channel)))
     }
 
     fn unsubscribe(&self, sid: &str, env: Option<&SessionEnv>, ids: &str, channel: &str) -> Outcome<CommandResult> {
         let env = env_or_default(env);
-        outcome(self.call(self.inner.unsubscribe(&session_context(), sid, &env, ids, channel)))
+        outcome(self.call(self.inner.unsubscribe(&session_context(), sid, env, ids, channel)))
     }
 
     fn perform(
@@ -504,7 +505,7 @@ impl Controller for RpcController {
         data: &str,
     ) -> Outcome<CommandResult> {
         let env = env_or_default(env);
-        outcome(self.call(self.inner.perform(&session_context(), sid, &env, ids, channel, data)))
+        outcome(self.call(self.inner.perform(&session_context(), sid, env, ids, channel, data)))
     }
 
     fn disconnect(
@@ -517,7 +518,7 @@ impl Controller for RpcController {
         let env = env_or_default(env);
         let cancel = crate::node::call_context::disconnect_context().unwrap_or_default();
         let ctx = Context { cancel, ..Context::default() };
-        self.call(self.inner.disconnect(&ctx, sid, &env, ids, subscriptions)).map_err(controller_error)
+        self.call(self.inner.disconnect(&ctx, sid, env, ids, subscriptions)).map_err(controller_error)
     }
 }
 
@@ -772,4 +773,54 @@ mod tests {
         release.add_permits(1);
         drop(node);
     }
+}
+
+#[test]
+fn command_snapshots_share_immutable_fields_and_isolate_mutations() {
+    use cabby_core::common::StringMap;
+    let mut env = SessionEnv::new("https://localhost/cable", None);
+    env.set_header("cookie", "original");
+    for id in ["one", "two"] {
+        env.merge_channel_state(id, &StringMap::from([("id".into(), id.into())]));
+    }
+    let mut first = env.for_channel("one");
+    assert!(std::ptr::eq(env_or_default(Some(&first)), &first));
+    assert!(std::ptr::eq(env_or_default(None), env_or_default(None)));
+    assert!(Arc::ptr_eq(&first.url, &env.url));
+    assert!(Arc::ptr_eq(first.headers.as_ref().unwrap(), env.headers.as_ref().unwrap()));
+    assert_eq!(first.channel_states.as_ref().unwrap().len(), 1);
+    assert_eq!(first.get_channel_state_field("one", "id"), "one");
+    assert!(env.for_channel("new").channel_states.unwrap().is_empty());
+    assert!(SessionEnv::default().for_channel("new").channel_states.is_none());
+    first.set_header("cookie", "changed");
+    assert_eq!(env.headers.unwrap()["cookie"], "original");
+    assert_eq!(env.channel_states.unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "manual timing"]
+fn hot_path_rpc() {
+    use cabby_core::{common::StringMap, protocol, protos};
+    use std::hint::black_box;
+    let mut env = SessionEnv::new("https://localhost/cable", None);
+    env.set_header("cookie", &"x".repeat(8192));
+    let state = StringMap::from([("key".into(), "v".repeat(128))]);
+    for n in 0..100 {
+        env.merge_channel_state(&n.to_string(), &state);
+    }
+    crate::hot_paths::measure("RPC snapshot + adapter + command", 2000, || {
+        let snapshot = black_box(&env).for_channel("50");
+        let arg = env_or_default(Some(&snapshot));
+        protocol::new_command_message(arg, "message", "50", "id", "{}")
+    });
+    let response = protos::CommandResponse {
+        status: 1,
+        transmissions: vec!["x".repeat(1024); 32],
+        env: Some(protos::EnvResponse { cstate: state.clone(), istate: state }),
+        ..Default::default()
+    };
+    crate::hot_paths::measure("RPC create + parse command response", 5000, || {
+        let owned = black_box(&response).clone();
+        protocol::parse_command_response(owned)
+    });
 }

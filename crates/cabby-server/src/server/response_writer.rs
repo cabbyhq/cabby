@@ -98,6 +98,10 @@ pub trait ResponseWriter: Send {
     fn write_header(&mut self, status: u16);
     /// Writes body bytes (implicitly `write_header(200)` first).
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize>;
+    /// Transfers an owned buffer to the response queue when supported.
+    fn write_bytes(&mut self, data: Bytes) -> std::io::Result<usize> {
+        self.write(&data)
+    }
     /// Sends buffered data to the client (implicitly `write_header(200)` first).
     fn flush(&mut self);
     /// The handler returned: complete the response (Go's server does this after
@@ -179,6 +183,10 @@ impl<W: ResponseWriter + ?Sized> ResponseWriter for Box<W> {
 
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         (**self).write(data)
+    }
+
+    fn write_bytes(&mut self, data: Bytes) -> std::io::Result<usize> {
+        (**self).write_bytes(data)
     }
 
     fn flush(&mut self) {
@@ -412,19 +420,14 @@ impl ChannelResponseWriter {
         let _ = tx.send(parts);
     }
 
-    /// Queues `data` before the head while the total stays within
-    /// [`BUFFER_BEFORE_CHUNKING`]; `false` when the head must go out first.
-    fn buffer_before_head(&mut self, data: &[u8]) -> bool {
-        if self.head.is_none() || self.pending + data.len() > BUFFER_BEFORE_CHUNKING {
-            return false;
-        }
+    /// Queues `data` before the head, within [`BUFFER_BEFORE_CHUNKING`].
+    fn buffer_before_head(&mut self, data: Bytes) {
+        self.pending += data.len();
         let mut s = self.shared.state();
         if !s.gone {
             s.buffered += data.len();
-            s.chunks.push_back(Bytes::copy_from_slice(data));
+            s.chunks.push_back(data);
         }
-        self.pending += data.len();
-        true
     }
 }
 
@@ -499,17 +502,23 @@ impl ResponseWriter for ChannelResponseWriter {
     }
 
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.write_bytes(Bytes::copy_from_slice(data))
+    }
+
+    fn write_bytes(&mut self, data: Bytes) -> std::io::Result<usize> {
         if self.finished {
             return Err(std::io::Error::other("http: response already finished"));
         }
         if data.is_empty() {
             return Ok(0);
         }
-        if self.buffer_before_head(data) {
-            return Ok(data.len());
+        let len = data.len();
+        if self.head.is_some() && self.pending + len <= BUFFER_BEFORE_CHUNKING {
+            self.buffer_before_head(data);
+            return Ok(len);
         }
-        self.send_head(data);
-        self.push(&[Bytes::copy_from_slice(data)], true).map(|_| data.len())
+        self.send_head(&data);
+        self.push(&[data], true).map(|_| len)
     }
 
     fn flush(&mut self) {
@@ -536,7 +545,8 @@ impl ResponseWriter for ChannelResponseWriter {
         if self.head.is_some() {
             // Before the head (not a session's write): as one write.
             let data = chunks.concat();
-            if self.buffer_before_head(&data) {
+            if self.pending + data.len() <= BUFFER_BEFORE_CHUNKING {
+                self.buffer_before_head(data.into());
                 return Ok(true);
             }
             self.send_head(&data);
@@ -864,6 +874,22 @@ mod tests {
             writer.join().unwrap();
             assert!(gone.is_cancelled(), "the body was dropped after being read");
         });
+    }
+
+    #[tokio::test]
+    async fn owned_writes_reach_the_body_without_copying() {
+        for len in [32, MAX_BUFFERED + 1] {
+            let (w, _gone, resp) = channel_response();
+            let mut writer = Box::new(w) as Box<dyn ResponseWriter>;
+            let bytes = Bytes::from(vec![42; len]);
+            assert_eq!(writer.write_bytes(bytes.clone()).unwrap(), len);
+            writer.finish();
+            let mut body = resp.await.into_body();
+            let chunk = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(chunk.len(), len);
+            assert_eq!(bytes.as_ptr(), chunk.as_ptr());
+            assert!(body.frame().await.is_none());
+        }
     }
 
     #[test]

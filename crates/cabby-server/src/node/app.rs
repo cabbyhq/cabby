@@ -1822,7 +1822,6 @@ impl Node {
             return Err(NodeError(format!("already subscribed to {}", filtered(id))));
         }
 
-        let env = s.get_env();
         let Outcome { result, error } = if self.refuses_pusher_channel(s, id) {
             // The `$pusher` channel only accepts subscriptions from the Pusher endpoint.
             log_debug!(s.logger(), "the Pusher channel is only available at the Pusher endpoint",
@@ -1839,6 +1838,7 @@ impl Node {
             }
         } else {
             with_close_context(s.close_context(), || {
+                let env = s.channel_env(id);
                 self.controller().subscribe(&s.get_id(), Some(&env), &env.identifiers, id)
             })
         };
@@ -1996,7 +1996,7 @@ impl Node {
             return Err(NodeError(format!("unknown subscription: {}", filtered(id))));
         }
 
-        let env = s.get_env();
+        let env = s.channel_env(id);
         let Outcome { mut result, error } = with_close_context(s.close_context(), || {
             self.controller().unsubscribe(&s.get_id(), Some(&env), &env.identifiers, id)
         });
@@ -2085,7 +2085,7 @@ impl Node {
             other => return Err(NodeError(format!("perform data must be a string, got {}", data_text(other)))),
         };
 
-        let env = s.get_env();
+        let env = s.channel_env(id);
         let Outcome { result, error } = with_close_context(s.close_context(), || {
             self.controller().perform(&s.get_id(), Some(&env), &env.identifiers, id, data)
         });

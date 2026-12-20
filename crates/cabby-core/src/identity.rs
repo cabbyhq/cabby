@@ -759,7 +759,7 @@ mod tests {
         let identifier = JwtIdentifier::new(&JwtConfig::new("s"));
         let token = signed(HS256, &claims_of(MAX_TOKEN_BYTES), b"s");
         let headers = std::collections::HashMap::from([("x-jid".to_owned(), token)]);
-        let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers), ..Default::default() });
+        let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers.into()), ..Default::default() });
         assert_eq!(None, outcome.error);
         let result = outcome.result.unwrap();
         assert_eq!(Status::Failure, result.status);
@@ -894,7 +894,7 @@ mod tests {
             (r#"{"ext":"x"}"#, None),
         ] {
             let headers = std::collections::HashMap::from([("x-jid".to_owned(), hs256(claims))]);
-            let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers), ..Default::default() });
+            let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers.into()), ..Default::default() });
             let result = outcome.result.unwrap();
             assert_eq!(Status::Success, result.status);
             assert_eq!(expiration, result.expires_at);
@@ -909,7 +909,7 @@ mod tests {
         for claims in [r#"{}"#, r#"{"ext":null}"#, r#"{"ext":15}"#, r#"{"ext":{"user_id":"15"}}"#, r#"{"ext":["15"]}"#]
         {
             let headers = std::collections::HashMap::from([("x-jid".to_owned(), hs256(claims))]);
-            let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers), ..Default::default() });
+            let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers.into()), ..Default::default() });
             assert_eq!(None, outcome.result, "{claims}");
             assert_eq!(
                 Some("JWT token doesn't contain identifiers: ext claim is missing".to_owned()),
@@ -918,7 +918,7 @@ mod tests {
             );
         }
         let headers = std::collections::HashMap::from([("x-jid".to_owned(), hs256(r#"{"ext":""}"#))]);
-        let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers), ..Default::default() });
+        let outcome = identifier.identify("1", &SessionEnv { headers: Some(headers.into()), ..Default::default() });
         assert_eq!(None, outcome.error);
         assert_eq!(Status::Success, outcome.result.unwrap().status);
     }

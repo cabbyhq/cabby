@@ -232,14 +232,14 @@ impl Controller for MockController {
     /// `x-session-test` header as connection state `_s_`.
     fn authenticate(&self, _sid: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
         let env = env.expect("mocks.MockController dereferences env");
-        if env.url == "/failure" {
+        if env.url.as_ref() == "/failure" {
             return ok(ConnectResult {
                 status: Status::Failure,
                 transmissions: vec!["unauthorized".into()],
                 ..Default::default()
             });
         }
-        if env.url == "/error" {
+        if env.url.as_ref() == "/error" {
             return Outcome {
                 result: Some(ConnectResult { status: Status::Error, ..Default::default() }),
                 error: Some(ControllerError::new("Unknown")),

@@ -1848,3 +1848,51 @@ fn deviation_d246_live_channels() {
 }
 
 mod webhook_tests;
+
+#[test]
+fn presence_confirmation_reuses_only_canonical_json_strings() {
+    let id = channel_to_identifier("presence-<room>");
+    let user = json!({"html":"<>&", "lines":"\r\n\u{2028}\u{2029}", "nested":["\\", "\"", "日本語"]});
+    let presence = PresenceConfirmation {
+        presence: PusherPresenceInfo { count: 1, ids: vec!["a\"b"], hash: BTreeMap::from([("a\"b", Some(&user))]) },
+    };
+    let transmission = with_presence(common::confirmation_message(&id), &presence);
+    let reply = Reply {
+        identifier: id,
+        kind: common::CONFIRMED_TYPE.into(),
+        message: Some(gojson::to_string(&presence).into()),
+        ..Default::default()
+    };
+    assert_eq!(transmission, gojson::to_string(&reply));
+    let expected = Encoder::new().encode_message(&reply).unwrap().unwrap();
+    assert_eq!(presence_frame(&transmission).unwrap().unwrap(), expected);
+    // A non-canonical escape in a backend transmission must be re-encoded.
+    let alternate = transmission.replace("nested", r"\u006eested");
+    assert!(presence_frame(&alternate).is_none());
+    assert_eq!(Encoder::new().encode_raw_transmission(&alternate).unwrap().unwrap(), expected);
+}
+
+#[test]
+#[ignore = "manual timing"]
+fn hot_path_pusher() {
+    let (conf, api, _) = rest_api(|_| {});
+    let batch = vec![json!({"name":"event", "channel":"room", "data":"x".repeat(1024)}); 10];
+    let body = serde_json::to_vec(&json!({"batch":batch})).unwrap();
+    crate::hot_paths::measure("Pusher batch decode 10 x 1 KiB", 2000, || {
+        api.decode_batch_events(std::hint::black_box(&body)).ok().unwrap()
+    });
+    for i in 0..100 {
+        let id = i.to_string();
+        api.broker.presence_add("presence-room", &id, &id, json!({"bio":"x".repeat(256)})).unwrap();
+    }
+    let ctrl = Controller::new(Some(api.broker.clone()), conf);
+    let id = channel_to_identifier("presence-room");
+    let mut env = SessionEnv::default();
+    env.merge_channel_state(&id, &StringMap::from([(VERIFIED_STATE_FIELD.into(), "1".into())]));
+    let enc = Encoder::new();
+    crate::hot_paths::measure("Pusher presence subscribe + encode 100 members", 300, || {
+        let res = ctrl.subscribe("1.1", Some(&env), "", &id).result.unwrap();
+        assert_eq!(res.status, Status::Success);
+        enc.encode_raw_transmission(&res.transmissions[0]).unwrap().unwrap()
+    });
+}

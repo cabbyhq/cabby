@@ -545,7 +545,15 @@ impl Server {
                 if let Some(e) = r.error {
                     panic!("Go api server failed to start: {e}");
                 }
-                HttpResponse { status: r.status, headers: r.headers, body: r.body.into_bytes() }
+                HttpResponse {
+                    status: r.status,
+                    headers: r
+                        .headers
+                        .into_iter()
+                        .map(|(k, v)| (http::HeaderName::try_from(k).unwrap(), http::HeaderValue::try_from(v).unwrap()))
+                        .collect(),
+                    body: r.body.into_bytes(),
+                }
             }
         }
     }
@@ -629,7 +637,7 @@ impl Drop for ShutdownOnDrop {
 
 /// `rr.Header().Get(name)`: first value, case-insensitive name.
 pub fn header<'a>(resp: &'a HttpResponse, name: &str) -> Option<&'a str> {
-    resp.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    resp.headers.get(name).and_then(|v| v.to_str().ok())
 }
 
 /// Builds a request (`http.NewRequest(method, path, body)` plus headers).

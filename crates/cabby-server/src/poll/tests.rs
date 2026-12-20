@@ -204,7 +204,7 @@ fn deviation_d245_lifecycle_and_signed_restore() {
     let sid = welcome["sid"].as_str().unwrap();
     assert_ne!(sid.split_once("--").unwrap().0, id);
     let env = app.auth.lock().unwrap()[0].clone();
-    assert_eq!("http://localhost/lp?pi=1&keep=yes", env.url);
+    assert_eq!("http://localhost/lp?pi=1&keep=yes", env.url.as_ref());
     assert!(env.headers.unwrap().values().any(|v| v == "user=123"));
     assert!(s.client(id).session.ping_interval().is_zero());
     assert_eq!(lines(&s.poll(id, SUBSCRIBE)), [json!({"type":"confirm_subscription","identifier":"chat"})]);

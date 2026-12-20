@@ -796,7 +796,7 @@ impl Controller for Failing {
         Ok(())
     }
     fn authenticate(&self, _: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
-        let url = env.map_or("", |env| env.url.as_str());
+        let url = env.map_or("", |env| env.url.as_ref());
         if url.contains("token=error") {
             return Outcome { result: None, error: Some(ControllerError::new("the application is down")) };
         }
