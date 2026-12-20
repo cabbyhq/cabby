@@ -4,10 +4,12 @@
   const base = document.body.dataset.base;
   const $ = (id) => document.getElementById(id);
   const MAX_ROWS = 500;
-  const PROTOCOLS = { action_cable: "Action Cable", pusher: "Pusher", sse: "SSE", ds: "Durable Streams", poll: "Long polling", system: "System" };
+  const PROTOCOLS = { action_cable: "Action Cable", pusher: "Pusher", sse: "SSE", ds: "Durable Streams", poll: "Long polling", stream: "Stream" };
 
   let source = null;
+  let runId = null;
   let lastId = 0;
+  let retryDelay = 0;
   let paused = false;
   let signedIn = false;
   let events = [];
@@ -16,6 +18,7 @@
   let stream = null;
   let hasPresence = false;
   let totals = null;
+  let dropped = 0;
   let streamsTimer = 0;
 
   // Every value is added as text: nothing a client sent is read as markup.
@@ -117,6 +120,11 @@
   };
 
   const showSnapshot = (s) => {
+    useRun(s.run_id);
+    if (dropped !== s.events.dropped) {
+      dropped = s.events.dropped;
+      count();
+    }
     const counter = (name) => s.counters[name] || 0;
     const now = { at: Date.now(), broadcasts: counter("broadcast_msg_total") };
     $("version").textContent = s.version;
@@ -257,10 +265,15 @@
 
   const count = () => {
     const shown = $("events").childElementCount;
-    $("tape-count").textContent = paused && waiting.length
-      ? `${number(shown)} shown, ${number(waiting.length)} waiting`
-      : `${number(shown)} shown`;
+    $("tape-count").textContent = [
+      `${number(shown)} shown`,
+      paused && waiting.length ? `${number(waiting.length)} waiting` : "",
+      dropped ? `${number(dropped)} not recorded` : "",
+    ].filter(Boolean).join(", ");
     $("events-empty").hidden = shown > 0;
+    $("events-empty").textContent = events.length
+      ? "No events match the current filter."
+      : "Nothing yet. Events appear here as they happen.";
   };
 
   const redraw = () => {
@@ -279,6 +292,20 @@
     list.prepend(...added.slice(-MAX_ROWS).filter(matches).reverse().map(row));
     while (list.childElementCount > MAX_ROWS) list.lastElementChild.remove();
     count();
+  };
+
+  // Event numbers start at one again in every process, which the run tells apart.
+  const reset = () => {
+    lastId = 0;
+    events = [];
+    waiting = [];
+    totals = null;
+    redraw();
+  };
+  const useRun = (id) => {
+    if (id === runId) return;
+    runId = id;
+    reset();
   };
 
   const add = (event) => {
@@ -309,6 +336,8 @@
 
   // --- Live feed -----------------------------------------------------------
 
+  const RETRY_MS = [3000, 60000];
+
   const setStatus = (state, text) => {
     const status = $("status");
     status.dataset.state = state === "live" && paused ? "paused" : state;
@@ -318,22 +347,34 @@
   const connect = () => {
     if (source) source.close();
     setStatus("connecting");
-    const feed = new EventSource(`${base}/api/stream?after=${lastId}`);
+    const feed = new EventSource(`${base}/api/stream?after=${encodeURIComponent(`${runId}:${lastId}`)}`);
     source = feed;
-    feed.addEventListener("open", () => setStatus("live"));
-    feed.addEventListener("debug", (e) => add(JSON.parse(e.data)));
+    feed.addEventListener("open", () => {
+      retryDelay = 0;
+      setStatus("live");
+    });
+    feed.addEventListener("debug", (e) => {
+      useRun(e.lastEventId.slice(0, e.lastEventId.lastIndexOf(":")));
+      add(JSON.parse(e.data));
+    });
     feed.addEventListener("snapshot", (e) => showSnapshot(JSON.parse(e.data)));
     feed.addEventListener("error", async () => {
       if (feed !== source) return;
       // The browser reconnects by itself unless the server refused.
       if (feed.readyState !== EventSource.CLOSED) return setStatus("connecting", "Reconnecting");
       setStatus("offline");
-      setTimeout(async () => {
-        if (feed !== source) return;
-        // Shows the sign-in form when the session has ended.
-        await api("/api/snapshot").catch(() => {});
+      // Says why: shows the sign-in form when the session has ended, and the
+      // open feeds when the limit is reached.
+      const snapshot = await api("/api/snapshot").catch(() => null);
+      if (!signedIn || feed !== source) return;
+      if (snapshot) {
+        showSnapshot(snapshot);
+        if (snapshot.live_feeds >= snapshot.max_live_feeds) setStatus("offline", "Feed busy (limit reached)");
+      }
+      retryDelay = Math.min(Math.max(retryDelay * 2, RETRY_MS[0]), RETRY_MS[1]);
+      setTimeout(() => {
         if (signedIn && feed === source) connect();
-      }, 3000);
+      }, retryDelay);
     });
   };
 
@@ -373,18 +414,14 @@
   // --- Start ---------------------------------------------------------------
 
   const start = async () => {
-    showSnapshot(await api("/api/snapshot"));
+    const snapshot = await api("/api/snapshot");
+    reset();
+    showSnapshot(snapshot);
     signedIn = true;
     $("gate").hidden = true;
     $("console").hidden = false;
     const recent = await api(`/api/events?limit=${MAX_ROWS}`);
-    // A restarted server numbers its events from one again.
-    if (recent.last_id < lastId) {
-      lastId = 0;
-      events = [];
-      waiting = [];
-      redraw();
-    }
+    useRun(recent.run_id);
     recent.events.forEach(add);
     connect();
     loadStreams();

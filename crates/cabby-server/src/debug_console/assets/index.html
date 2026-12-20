@@ -71,7 +71,7 @@
           <div class="row">
             <label>Mode
               <select id="mode">
-                <option value="stream">Stream (Action Cable)</option>
+                <option value="stream">Stream</option>
                 <option value="pusher">Pusher</option>
               </select>
             </label>
@@ -101,11 +101,11 @@
           </select>
           <select id="filter-protocol" aria-label="Protocol">
             <option value="">All protocols</option>
+            <option value="stream">Stream</option>
             <option value="action_cable">Action Cable</option>
             <option value="pusher">Pusher</option>
             <option value="sse">SSE</option>
             <option value="ds">Durable Streams</option>
-            <option value="system">System</option>
           </select>
           <input id="filter-text" class="grow" type="search" placeholder="Filter by text" aria-label="Filter events by text" autocomplete="off">
         </div>

@@ -2,11 +2,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use cabby_bench::ports::{self, Port};
-use cabby_core::common::{CommandResult, ConnectResult, Controller, ControllerError, Outcome, SessionEnv, Status};
+use cabby_core::common::{
+    CommandResult, ConnectResult, Controller, ControllerError, Outcome, SessionEnv, Status, StreamMessage,
+};
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket};
 
@@ -91,6 +93,17 @@ impl Served {
         support::request(self.console(), &head, body.as_bytes())
     }
 
+    fn cookie_name(&self) -> String {
+        format!("cabby_debug_session_{}", self.console.get())
+    }
+
+    /// Signs in; returns the `Cookie` header of the session.
+    fn login(&self) -> String {
+        let resp = self.request("POST /login", &[], &json!({ "secret": SECRET }).to_string());
+        assert_eq!(200, resp.status);
+        format!("Cookie: {}", resp.header("set-cookie").unwrap().split(';').next().unwrap())
+    }
+
     fn get(&self, path: &str) -> Value {
         json_body(&self.request(&format!("GET {path}"), &[BEARER], ""))
     }
@@ -111,10 +124,14 @@ impl Served {
     }
 
     fn feed(&self, headers: &[&str]) -> Feed {
+        self.feed_as(BEARER, headers)
+    }
+
+    fn feed_as(&self, who: &str, headers: &[&str]) -> Feed {
         let mut socket = connect(self.console());
         let headers: String = headers.iter().map(|h| format!("{h}\r\n")).collect();
         let host = self.console();
-        write!(socket, "GET /_debug/api/stream HTTP/1.1\r\nHost: {host}\r\n{BEARER}\r\n{headers}\r\n").unwrap();
+        write!(socket, "GET /_debug/api/stream HTTP/1.1\r\nHost: {host}\r\n{who}\r\n{headers}\r\n").unwrap();
         let mut reader = BufReader::new(socket);
         let mut head = Vec::new();
         loop {
@@ -212,7 +229,7 @@ impl Feed {
                 return None;
             }
             if let Some(v) = line.strip_prefix("id: ") {
-                id = Some(v.trim().parse().unwrap());
+                id = v.trim().rsplit_once(':').map(|(_, id)| id.parse().unwrap());
             } else if let Some(v) = line.strip_prefix("event: ") {
                 name = v.trim().to_owned();
             } else if let Some(v) = line.strip_prefix("data: ") {
@@ -278,8 +295,8 @@ fn deviation_d248_signing_in_and_out() {
     let served = Served::new(&[]);
     for path in ["snapshot", "streams", "streams/presence?stream=s", "events", "stream", "unknown"] {
         assert_eq!(401, served.request(&format!("GET /api/{path}"), &[], "").status, "{path}");
-        let wrong = ["Cookie: cabby_debug_session=99999999999.00"];
-        assert_eq!(401, served.request(&format!("GET /api/{path}"), &wrong, "").status, "{path}");
+        let wrong = format!("Cookie: {}=99999999999.0.00", served.cookie_name());
+        assert_eq!(401, served.request(&format!("GET /api/{path}"), &[&wrong], "").status, "{path}");
     }
     assert_eq!(401, served.request("POST /api/publish", &[], r#"{"mode":"stream","stream":"s","data":1}"#).status);
 
@@ -290,25 +307,26 @@ fn deviation_d248_signing_in_and_out() {
         let cookie = resp.header("set-cookie").expect("a cookie").to_owned();
         let (pair, attributes) = cookie.split_once("; ").unwrap();
         assert_eq!("Path=/_debug; Max-Age=43200; HttpOnly; SameSite=Strict", attributes);
-        assert!(pair.starts_with("cabby_debug_session=") && !cookie.contains(SECRET), "{cookie}");
+        assert!(pair.starts_with(&format!("{}=", served.cookie_name())) && !cookie.contains(SECRET), "{cookie}");
         assert_eq!(200, served.request("GET /api/snapshot", &[&format!("Cookie: a=b; {pair}")], "").status);
         assert_eq!(401, served.request("GET /api/snapshot", &[&format!("Cookie: {pair}0")], "").status);
     }
+    // Opened without a port (behind a proxy), the cookie has the plain name.
+    let resp = served.request("POST /login", &["Host: localhost"], &json!({ "secret": SECRET }).to_string());
+    assert!(resp.header("set-cookie").unwrap().starts_with("cabby_debug_session="), "{resp:?}");
     assert_eq!(200, served.request("GET /api/snapshot", &[BEARER], "").status);
 
     let resp = served.request("POST /logout", &[], "");
     assert_eq!(200, resp.status);
-    assert_eq!(
-        Some("cabby_debug_session=; Path=/_debug; Max-Age=0; HttpOnly; SameSite=Strict"),
-        resp.header("set-cookie")
-    );
+    let cleared = format!("{}=; Path=/_debug; Max-Age=0; HttpOnly; SameSite=Strict", served.cookie_name());
+    assert_eq!(Some(cleared.as_str()), resp.header("set-cookie"));
 
     for body in ["", "{}", r#"{"secret":1}"#, "secret=x"] {
         assert_eq!(400, served.request("POST /login", &[], body).status, "{body}");
     }
     assert_eq!(413, served.request("POST /login", &[], &"x".repeat(4097)).status);
-    let tls = session_cookie("/_debug", "v", 1, true);
-    assert_eq!("cabby_debug_session=v; Path=/_debug; Max-Age=1; HttpOnly; SameSite=Strict; Secure", tls);
+    let tls = session_cookie("name", "/_debug", "v", 1, true);
+    assert_eq!("name=v; Path=/_debug; Max-Age=1; HttpOnly; SameSite=Strict; Secure", tls);
 }
 
 /// On a TLS listener the session cookie is `Secure`. The console is mounted on
@@ -349,12 +367,74 @@ fn deviation_d248_the_cookie_of_a_tls_listener_is_secure() {
     assert!(resp.header("set-cookie").unwrap().ends_with("; Secure"), "{resp:?}");
 }
 
+/// A cookie that signed out is refused, wherever a copy of it is used, and
+/// other sessions go on.
+#[test]
+fn deviation_d248_signing_out_ends_the_session() {
+    let served = Served::new(&[]);
+    let (cookie, other) = (served.login(), served.login());
+    let status = |cookie: &str| served.request("GET /api/snapshot", &[cookie], "").status;
+    assert_eq!((200, 200), (status(&cookie), status(&other)));
+    let mut feed = served.feed_as(&cookie, &[]);
+    assert!(feed.next().is_some());
+    assert_eq!(200, served.request("POST /logout", &[&cookie], "").status);
+    assert_eq!((401, 200), (status(&cookie), status(&other)));
+    assert_eq!(401, served.request("GET /api/stream", &[&cookie], "").status);
+    while feed.next().is_some() {}
+}
+
+/// A browser sends the cookies of `localhost` to every port of it: a console
+/// on each of two ports keeps its own session.
+#[test]
+fn deviation_d248_consoles_on_two_ports_keep_their_sessions() {
+    let consoles = [Served::new(&[]), Served::new(&[])];
+    let [one, two] = consoles.each_ref().map(Served::login);
+    let both = format!("{one}; {}", two.trim_start_matches("Cookie: "));
+    let status = |served: &Served| served.request("GET /api/snapshot", &[&both], "").status;
+    assert_eq!([200, 200], consoles.each_ref().map(status));
+    assert_eq!(200, consoles[0].request("POST /logout", &[&both], "").status);
+    assert_eq!([401, 200], consoles.each_ref().map(status));
+}
+
+/// The hub reports subscriptions under a lock of its own, so recording them
+/// must not wait for the tape.
+#[test]
+fn deviation_d248_a_stalled_tape_reader_holds_up_nothing() {
+    let served = Served::new(&[]);
+    let node = served.node();
+    // A reader that keeps the tape until told, or for IO_DEADLINE: whatever
+    // waits for the tape then goes on, and the test fails instead of hanging.
+    let tape = node.debug_tape().unwrap().clone();
+    let (held, holds) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _stalled = tape.ring();
+        held.send(()).unwrap();
+        let _ = released.recv_timeout(IO_DEADLINE);
+    });
+    holds.recv().unwrap();
+    let mut ws = served.cable("room");
+    let sent = StreamMessage { stream: "room".into(), data: r#""hi""#.into(), ..Default::default() };
+    node.handle_stream_message(sent).unwrap();
+    assert_eq!("hi", next(&mut ws)["message"]);
+    let identifier = json!({ "channel": "$pubsub", "stream_name": "room" }).to_string();
+    ws.send(Message::text(json!({ "command": "unsubscribe", "identifier": identifier }).to_string())).unwrap();
+    wait_until("the subscription to end", || node.hub().streams_size() == 0);
+    assert!(!reader.is_finished(), "all of it happened while the reader had the tape");
+    release.send(()).unwrap();
+    reader.join().unwrap();
+    let kinds = || {
+        let events = served.get("/api/events");
+        events["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    wait_until("the events, in order", || kinds() == ["connect", "subscribe", "broadcast", "unsubscribe"]);
+}
+
 #[test]
 fn deviation_d248_repeated_failures_are_answered_429() {
     let served = Served::new(&[]);
     let wrong = json!({ "secret": "wrong" }).to_string();
-    let cookie = served.request("POST /login", &[], &json!({ "secret": SECRET }).to_string());
-    let cookie = format!("Cookie: {}", cookie.header("set-cookie").unwrap().split(';').next().unwrap());
+    let cookie = served.login();
     for _ in 0..5 {
         assert_eq!(401, served.request("POST /login", &[], &wrong).status);
         assert_eq!(401, served.request("GET /api/snapshot", &["Authorization: Bearer wrong"], "").status);
@@ -377,7 +457,7 @@ fn deviation_d248_other_hosts_are_refused_on_every_path() {
     let served = Served::new(&[]);
     let port = served.console.get();
     for path in ["", "/", "/app.js", "/api/snapshot"] {
-        for host in ["evil.com", &format!("evil.com:{port}"), "localhost:1"] {
+        for host in ["other.example", &format!("other.example:{port}"), "localhost:1"] {
             let resp = served.request(&format!("GET {path}"), &[&format!("Host: {host}"), BEARER], "");
             assert_eq!(403, resp.status, "{host} {path}");
             assert_secured(&resp, "403");
@@ -404,7 +484,7 @@ fn deviation_d248_cross_origin_posts_and_feeds_are_refused() {
     let login = json!({ "secret": SECRET }).to_string();
     for (line, body) in [("POST /login", &login), ("POST /logout", &String::new()), ("POST /api/publish", &event)] {
         for other in
-            ["Origin: http://evil.com", "Origin: null", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site"]
+            ["Origin: http://other.example", "Origin: null", "Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site"]
         {
             let resp = served.request(line, &[BEARER, other], body);
             assert_eq!(403, resp.status, "{line} {other}");
@@ -412,7 +492,7 @@ fn deviation_d248_cross_origin_posts_and_feeds_are_refused() {
         }
         assert_eq!(200, served.request(line, &[BEARER, &own, "Sec-Fetch-Site: same-origin"], body).status, "{line}");
     }
-    for other in ["Origin: http://evil.com", "Sec-Fetch-Site: cross-site"] {
+    for other in ["Origin: http://other.example", "Sec-Fetch-Site: cross-site"] {
         assert_eq!(403, served.request("GET /api/stream", &[BEARER, other], "").status, "{other}");
     }
     assert_eq!("http/1.1 200 ok", served.feed(&[&own, "Sec-Fetch-Site: same-origin"]).head[0]);
@@ -476,14 +556,39 @@ fn deviation_d248_the_page_has_nothing_inline_or_external() {
 
 #[test]
 fn deviation_d248_stream_events_reach_subscribers_and_the_tape() {
-    let served = Served::new(&[]);
+    let served = Served::new(&["--sse", "--ds"]);
     let mut ws = served.cable("chat/1");
+    let open = |target: &str| {
+        let mut socket = connect(served.main());
+        write!(socket, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        BufReader::new(socket)
+    };
+    let mut readers = [
+        ("SSE", open("/events?stream=chat/1")),
+        ("Durable Streams, SSE", open("/ds/chat/1?offset=now&live=sse")),
+        ("Durable Streams, long poll", open("/ds/chat/1?offset=now&live=long-poll")),
+    ];
+    wait_until("every subscription", || served.get("/api/streams")["streams"][0]["subscribers"] == 4);
     let resp = served.publish(&json!({ "mode": "stream", "stream": "chat/1", "data": { "text": "hi" } }));
     assert_eq!(200, resp.status);
     assert_eq!(json!({ "text": "hi" }), next(&mut ws)["message"]);
+    for (name, reader) in &mut readers {
+        let (mut event, mut line) = (String::new(), String::new());
+        while !event.contains(r#"{"text":"hi"}"#) || (*name == "SSE" && line != "\n") {
+            if line.trim().is_empty() {
+                event.clear();
+            }
+            line.clear();
+            assert_ne!(0, reader.read_line(&mut line).expect(name), "{name} ended without the message");
+            event.push_str(&line);
+        }
+        assert!(*name != "SSE" || event.contains("id: "), "an SSE client resumes after its ID: {event}");
+    }
+    drop(readers);
+    wait_until("one subscriber left", || served.get("/api/streams")["streams"][0]["subscribers"] == 1);
 
     let sent = served.event("the broadcast", |e| e["kind"] == "broadcast");
-    assert_eq!(("chat/1", "action_cable"), (sent["channel"].as_str().unwrap(), sent["protocol"].as_str().unwrap()));
+    assert_eq!(("chat/1", "stream"), (sent["channel"].as_str().unwrap(), sent["protocol"].as_str().unwrap()));
     assert_eq!((json!(r#"{"text":"hi"}"#), json!(false)), (sent["payload_preview"].clone(), sent["truncated"].clone()));
     let connected = served.event("the connection", |e| e["kind"] == "connect");
     let subscribed = served.event("the subscription", |e| e["kind"] == "subscribe");
@@ -495,10 +600,10 @@ fn deviation_d248_stream_events_reach_subscribers_and_the_tape() {
     assert_eq!(json!({ "streams": [], "total": 0 }), served.get("/api/streams?prefix=other"));
 
     let snapshot = served.get("/api/snapshot");
-    assert_eq!((json!(1), json!(1)), (snapshot["clients"].clone(), snapshot["streams"].clone()));
+    assert_eq!(json!(1), snapshot["streams"]);
     assert_eq!(json!(1), snapshot["counters"]["broadcast_msg_total"]);
     assert_eq!((json!("memory"), json!(false)), (snapshot["broker"].clone(), snapshot["pusher"].clone()));
-    assert_eq!(json!(["action_cable"]), snapshot["protocols"]);
+    assert_eq!(json!(["action_cable", "sse", "ds"]), snapshot["protocols"]);
     assert_eq!(served.node().id(), snapshot["node_id"]);
 
     ws.close(None).unwrap();
@@ -603,6 +708,7 @@ fn deviation_d248_a_feed_catches_up_and_goes_on() {
     for name in ["a", "b", "c", "d"] {
         publish(name);
     }
+    wait_until("the last event", || served.get("/api/snapshot")["events"]["last_id"] == 4);
     let seen = |feed: &mut Feed, n: usize| (0..n).map(|_| feed.debug()).collect::<Vec<_>>();
     let named = |events: &[(u64, &str)]| events.iter().map(|(id, s)| (*id, (*s).to_owned())).collect::<Vec<_>>();
 
@@ -610,11 +716,21 @@ fn deviation_d248_a_feed_catches_up_and_goes_on() {
     assert_eq!(named(&[(3, "c"), (4, "d")]), seen(&mut feed, 2));
     let mut behind = served.feed(&["Last-Event-ID: 0"]);
     assert_eq!(named(&[(2, "b"), (3, "c"), (4, "d")]), seen(&mut behind, 3), "the oldest is no longer kept");
-    let mut restarted = served.feed(&["Last-Event-ID: 900"]);
-    assert_eq!(named(&[(2, "b")]), seen(&mut restarted, 1));
+    let run = served.get("/api/snapshot")["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(run, served.get("/api/events")["run_id"]);
+    let mut resumed = served.feed(&[&format!("Last-Event-ID: {run}:3")]);
+    assert_eq!(named(&[(4, "d")]), seen(&mut resumed, 1));
+    // An ID from before a restart, whichever number this run has reached.
+    for id in ["900", "other-run:3", "other-run:900"] {
+        let mut restarted = served.feed(&[&format!("Last-Event-ID: {id}")]);
+        assert_eq!(named(&[(2, "b"), (3, "c"), (4, "d")]), seen(&mut restarted, 3), "{id}");
+    }
+    let after = |id: &str| served.get(&format!("/api/events?after={id}"))["events"].as_array().unwrap().len();
+    assert_eq!((1, 3), (after(&format!("{run}:3")), after("other-run:3")));
     let mut live = served.feed(&[]);
     publish("e");
     assert_eq!(named(&[(5, "e")]), seen(&mut feed, 1));
+    assert_eq!(named(&[(5, "e")]), seen(&mut resumed, 1));
     assert_eq!(named(&[(5, "e")]), seen(&mut live, 1), "only events from now on");
 
     let events = served.get("/api/events?after=3&limit=1");

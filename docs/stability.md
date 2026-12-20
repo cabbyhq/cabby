@@ -31,3 +31,6 @@ Cabby may add compatible options and features.
 The Rust library APIs of `cabby-core` and `cabby-server` remain unstable. Both crates
 set `publish = false`. Until a stable public facade is available, embedders should pin a
 revision and check Rust API changes before upgrading.
+
+The page of the [debug console](debug-console.md) and its HTTP API (`/_debug/api` by default) are
+not covered either, and can change in any release. Its settings are.

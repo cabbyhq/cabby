@@ -12,8 +12,8 @@ mod tape;
 mod tests;
 
 pub(crate) use http::{Console, Facts};
+pub(crate) use tape::{Cursor, Followed, NewEvent, session_protocol};
 pub use tape::{DebugEvent, DebugTape, Kind, PAYLOAD_PREVIEW_BYTES, Protocol};
-pub(crate) use tape::{NewEvent, session_protocol};
 
 use cabby_core::toml_config::toml_quote;
 

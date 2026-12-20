@@ -1,8 +1,9 @@
 //! Who may use the console: which `Host` and `Origin` a request may name, the
 //! sign-in secret, the session cookie and the limit on failed sign-ins.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use http::HeaderMap;
 use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
 
-pub(super) const COOKIE_NAME: &str = "cabby_debug_session";
+const COOKIE_NAME: &str = "cabby_debug_session";
 /// How long a sign-in lasts.
 pub(super) const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -20,6 +21,8 @@ pub(super) const MAX_FAILURES: u32 = 10;
 pub(super) const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 /// Client addresses counted on their own; further ones share a count.
 const MAX_TRACKED: usize = 1024;
+/// Signed-out sessions remembered until they expire.
+const MAX_SIGNED_OUT: usize = 1024;
 
 // --- Host and Origin ---------------------------------------------------------
 
@@ -55,6 +58,13 @@ impl HostPort {
             _ => return None,
         };
         Some(Self { host, port })
+    }
+
+    /// The session cookie's name for a console opened under this host. A
+    /// browser sends a cookie to every port of its host, so the port is in the
+    /// name: consoles on two ports of `localhost` keep their sessions apart.
+    pub(super) fn cookie_name(&self) -> String {
+        self.port.map_or_else(|| COOKIE_NAME.to_owned(), |port| format!("{COOKIE_NAME}_{port}"))
     }
 
     fn is_ip(&self) -> bool {
@@ -155,12 +165,46 @@ fn origin_matches(origin: &str, host: &HostPort) -> bool {
 
 // --- Secret and session cookie -----------------------------------------------
 
+/// A sign-in by cookie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Session {
+    /// Increases with every sign-in.
+    id: u64,
+    /// When it ends (Unix seconds).
+    pub expires: u64,
+}
+
 /// How a request is signed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SignedIn {
     Bearer,
-    /// By the cookie, until this Unix time (seconds).
-    Cookie(u64),
+    Cookie(Session),
+}
+
+/// The sessions that signed out before they expired. When there are too many
+/// to remember, the oldest is forgotten and every session up to it has ended.
+#[derive(Default)]
+struct SignedOut {
+    /// Expiry by session ID.
+    sessions: BTreeMap<u64, u64>,
+    /// Sessions with a lower ID have ended.
+    first: u64,
+}
+
+impl SignedOut {
+    fn insert(&mut self, session: Session, now: u64) {
+        self.sessions.retain(|_, expires| *expires > now);
+        self.sessions.insert(session.id, session.expires);
+        if self.sessions.len() > MAX_SIGNED_OUT
+            && let Some((id, _)) = self.sessions.pop_first()
+        {
+            self.first = id + 1;
+        }
+    }
+
+    fn contains(&self, session: Session) -> bool {
+        session.id < self.first || self.sessions.contains_key(&session.id)
+    }
 }
 
 pub(super) fn unix_now() -> u64 {
@@ -180,6 +224,8 @@ fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 pub(super) struct Credentials {
     key: [u8; 32],
     secret: [u8; 32],
+    next_id: AtomicU64,
+    signed_out: Mutex<SignedOut>,
 }
 
 impl Credentials {
@@ -187,7 +233,8 @@ impl Credentials {
         let mut nonce = [0; 32];
         getrandom::fill(&mut nonce).map_err(|e| format!("no random data for the debug console: {e}"))?;
         let key = mac(secret.as_bytes(), &[b"cabby debug console", &nonce]);
-        Ok(Self { key, secret: mac(&key, &[b"secret:", secret.as_bytes()]) })
+        let secret = mac(&key, &[b"secret:", secret.as_bytes()]);
+        Ok(Self { key, secret, next_id: AtomicU64::new(0), signed_out: Mutex::default() })
     }
 
     /// Compares digests of the secrets, so the time does not depend on how
@@ -196,30 +243,42 @@ impl Credentials {
         constant_time_eq(&mac(&self.key, &[b"secret:", given]), &self.secret)
     }
 
-    fn signature(&self, expires: u64) -> String {
-        hex(&mac(&self.key, &[b"session:", expires.to_string().as_bytes()]))
+    fn signature(&self, Session { id, expires }: Session) -> String {
+        hex(&mac(&self.key, &[b"session:", format!("{expires}.{id}").as_bytes()]))
     }
 
     /// The value of a cookie for a sign-in at `now` (Unix seconds).
     pub(super) fn cookie(&self, now: u64) -> String {
-        let expires = now + SESSION_TTL.as_secs();
-        format!("{expires}.{}", self.signature(expires))
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let session = Session { id, expires: now + SESSION_TTL.as_secs() };
+        format!("{}.{id}.{}", session.expires, self.signature(session))
     }
 
-    /// When the sign-in of a session cookie ends, if it is valid at `now`.
-    pub(super) fn session(&self, headers: &HeaderMap, now: u64) -> Option<u64> {
+    /// The session of the cookie `name`, if it is valid at `now`.
+    pub(super) fn session(&self, headers: &HeaderMap, name: &str, now: u64) -> Option<Session> {
         headers
             .get_all(COOKIE)
             .iter()
             .filter_map(|line| line.to_str().ok())
             .flat_map(|line| line.split(';'))
-            .filter_map(|pair| pair.trim().strip_prefix(COOKIE_NAME)?.strip_prefix('='))
+            .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
             .filter_map(|value| {
-                let (expires, signature) = value.split_once('.')?;
-                let expires: u64 = expires.parse().ok()?;
-                constant_time_eq(self.signature(expires).as_bytes(), signature.as_bytes()).then_some(expires)
+                let mut parts = value.splitn(3, '.');
+                let (expires, id) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+                let session = Session { id, expires };
+                constant_time_eq(self.signature(session).as_bytes(), parts.next()?.as_bytes()).then_some(session)
             })
-            .find(|expires| *expires > now)
+            .find(|session| self.goes_on(*session, now))
+    }
+
+    /// Whether `session` has neither expired nor signed out.
+    pub(super) fn goes_on(&self, session: Session, now: u64) -> bool {
+        session.expires > now && !self.signed_out.lock().unwrap_or_else(PoisonError::into_inner).contains(session)
+    }
+
+    /// Ends `session`: its cookie is not accepted again.
+    pub(super) fn sign_out(&self, session: Session, now: u64) {
+        self.signed_out.lock().unwrap_or_else(PoisonError::into_inner).insert(session, now);
     }
 }
 
@@ -392,15 +451,62 @@ mod tests {
         let value = credentials.cookie(1000);
         let expires = 1000 + SESSION_TTL.as_secs();
         let cookie = |value: &str| headers(&[("cookie", &format!("a=b; {COOKIE_NAME}={value}; c=d"))]);
-        assert_eq!(Some(expires), credentials.session(&cookie(&value), 1000));
-        assert_eq!(Some(expires), credentials.session(&cookie(&value), expires - 1));
-        assert_eq!(None, credentials.session(&cookie(&value), expires));
-        let (_, signature) = value.split_once('.').unwrap();
-        for forged in [format!("{}.{signature}", expires + 1), format!("{expires}."), signature.to_owned()] {
-            assert_eq!(None, credentials.session(&cookie(&forged), 1000), "{forged}");
+        let session = |credentials: &Credentials, value: &str, now| {
+            credentials.session(&cookie(value), COOKIE_NAME, now).map(|session| session.expires)
+        };
+        assert_eq!(Some(expires), session(&credentials, &value, 1000));
+        assert_eq!(Some(expires), session(&credentials, &value, expires - 1));
+        assert_eq!(None, session(&credentials, &value, expires));
+        let [_, id, signature] = value.split('.').collect::<Vec<_>>()[..] else { panic!("{value}") };
+        for forged in [
+            format!("{}.{id}.{signature}", expires + 1),
+            format!("{expires}.9.{signature}"),
+            format!("{expires}.{id}."),
+            format!("{expires}.{id}"),
+            signature.to_owned(),
+        ] {
+            assert_eq!(None, session(&credentials, &forged, 1000), "{forged}");
         }
         let restarted = Credentials::new("s3cret").unwrap();
-        assert_eq!(None, restarted.session(&cookie(&value), 1000));
+        assert_eq!(None, session(&restarted, &value, 1000));
+    }
+
+    #[test]
+    fn deviation_d248_the_cookie_is_named_for_the_port() {
+        let name = |host| HostPort::parse(host).unwrap().cookie_name();
+        assert_eq!("cabby_debug_session_8091", name("localhost:8091"));
+        assert_eq!("cabby_debug_session_8092", name("localhost:8092"));
+        assert_eq!("cabby_debug_session", name("debug.example.com"));
+    }
+
+    /// The set of signed-out sessions is bounded, and forgetting one never
+    /// lets its cookie be used again.
+    #[test]
+    fn deviation_d248_signed_out_sessions_stay_signed_out() {
+        let credentials = Credentials::new("s3cret").unwrap();
+        let open = |now| {
+            let cookie = format!("{COOKIE_NAME}={}", credentials.cookie(now));
+            credentials.session(&headers(&[("cookie", &cookie)]), COOKIE_NAME, now).unwrap()
+        };
+        // Two sign-ins of one second are two sessions.
+        let (first, second) = (open(1000), open(1000));
+        credentials.sign_out(first, 1000);
+        assert!(!credentials.goes_on(first, 1000) && credentials.goes_on(second, 1000));
+
+        let others: Vec<Session> = (0..MAX_SIGNED_OUT).map(|_| open(1000)).collect();
+        let last = open(1000);
+        for session in &others {
+            credentials.sign_out(*session, 1000);
+        }
+        let remembered = || credentials.signed_out.lock().unwrap().sessions.len();
+        assert_eq!(MAX_SIGNED_OUT, remembered());
+        assert!(!credentials.goes_on(first, 1000), "forgotten, and still ended");
+        assert!(others.iter().all(|session| !credentials.goes_on(*session, 1000)));
+        assert!(credentials.goes_on(last, 1000));
+
+        let later = 1000 + SESSION_TTL.as_secs();
+        credentials.sign_out(open(later), later);
+        assert_eq!(1, remembered(), "expired ones are removed");
     }
 
     #[test]

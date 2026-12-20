@@ -31,6 +31,24 @@
   --focus: #f2b01e;
 }
 
+/* Until the script has set a theme. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --bg: #17130d;
+    --card: #211b13;
+    --ink: #f3ead9;
+    --muted: #b3a488;
+    --line: #3a3022;
+    --code: #2b2419;
+    --green: #7cc796;
+    --red: #f08c7f;
+    --blue: #89bfe6;
+    --purple: #cda2e2;
+    --focus: #f2b01e;
+  }
+}
+
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 
