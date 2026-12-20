@@ -28,11 +28,22 @@ pub(super) struct KeptEnv {
 }
 
 impl KeptEnv {
-    /// Changes the env in place.
+    /// Changes the env in place, restoring it even if `f` unwinds.
     pub(super) fn update(&mut self, f: impl FnOnce(&mut SessionEnv)) {
+        struct Restore<'a> {
+            target: &'a mut KeptEnv,
+            env: Option<SessionEnv>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(env) = self.env.take() {
+                    *self.target = env.into();
+                }
+            }
+        }
         // Moved there and back: no value is copied.
         let kept = std::mem::take(self);
-        let mut env = SessionEnv {
+        let env = SessionEnv {
             url: kept.url,
             headers: kept.headers,
             identifiers: kept.identifiers,
@@ -41,8 +52,8 @@ impl KeptEnv {
                 .channel_states
                 .map(|states| states.into_vec().into_iter().map(|(id, state)| (id, to_map(state))).collect()),
         };
-        f(&mut env);
-        *self = env.into();
+        let mut guard = Restore { target: self, env: Some(env) };
+        f(guard.env.as_mut().expect("env present during update"));
     }
 
     /// The field of a channel's state (`""` when missing).
@@ -149,5 +160,22 @@ mod tests {
     #[test]
     fn is_not_much_larger_than_a_session_env() {
         assert!(size_of::<KeptEnv>() <= size_of::<SessionEnv>() + 48, "{}", size_of::<KeptEnv>());
+    }
+
+    #[test]
+    fn update_keeps_the_env_when_its_callback_panics() {
+        let original = SessionEnv {
+            url: "/cable?token=1".into(),
+            headers: Some(Arc::new(map(&[("cookie", "sid=abc"), ("origin", "https://example.com")]))),
+            identifiers: r#"{"user":"42"}"#.into(),
+            connection_state: Some(map(&[("role", "admin")])),
+            channel_states: Some(HashMap::from([("chat".into(), map(&[("$w", "chat_whisper")]))])),
+        };
+        let mut kept = KeptEnv::from(original.clone());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            kept.update(|_env| panic!("boom"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(original, kept.to_env());
     }
 }

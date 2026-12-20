@@ -635,6 +635,9 @@ struct SessionStreams {
     removed: bool,
     /// Set when the session is registered again: the new entry took the list.
     replaced: bool,
+    /// Set when `unsubscribe_session_from_all_channels` kept `list` after removing
+    /// gate memberships, so re-subscribing does not duplicate retained pairs.
+    detached: bool,
     /// Stream-identifier pairs, in subscription order (upstream
     /// `HubSessionInfo.streams`), each once.
     list: Vec<SharedSubscription>,
@@ -1200,6 +1203,9 @@ impl<S: ?Sized + HubSession> Hub<S> {
                 self.remove_subscription(session, stream, id);
                 channel.is_none()
             });
+            if channel.is_none() && !streams.list.is_empty() {
+                streams.detached = true;
+            }
             streams.shrink();
         });
     }
@@ -1234,7 +1240,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
                     return None;
                 }
                 let (kept, new) = self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
-                if new {
+                if new && (!streams.detached || !streams.list.iter().any(|(s, i)| **s == *kept.0 && **i == *kept.1)) {
                     streams.push(kept.clone());
                 }
                 Some(kept)
@@ -2721,5 +2727,26 @@ mod tests {
         let _ = msg.fetch("other", encode).expect("frame");
         assert_eq!(2, calls.get());
         assert_eq!(b"{\"identifier\":\"c\",\"message\":1}".to_vec(), a.payload);
+    }
+
+    #[test]
+    fn repeated_unsubscribe_all_and_resubscribe_does_not_duplicate_bookkeeping() {
+        let hub: Hub = Hub::new(1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let session: SessionRef = Arc::new(Listener { sid: "s1", whispers: &[], frames: tx });
+        hub.add_session(Arc::clone(&session));
+
+        let stream: Arc<str> = Arc::from("room");
+        let channel: Arc<str> = Arc::from("chat");
+        for _ in 0..4 {
+            assert!(hub.subscribe_session_shared(&session, &stream, &channel).is_some());
+            hub.unsubscribe_session_from_all_channels(&session);
+            assert_eq!(0, hub.streams_size());
+        }
+        let info = hub.inner.info(&session).expect("registered");
+        let streams = lock(&info.streams);
+        assert_eq!(1, streams.list.len(), "retained bookkeeping must not duplicate pairs");
+        drop(streams);
+        hub.shutdown();
     }
 }

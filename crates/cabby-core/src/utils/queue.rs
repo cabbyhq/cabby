@@ -15,12 +15,12 @@
 //! * Slots are `Option`s: a removed item is moved out and its slot cleared, so payloads
 //!   are released as soon as they leave the queue.
 //!
-//! [`Queue::lazy`] is a Cabby variant for queues that are mostly empty (a session's
-//! write queue): it allocates its buffer at the first item, not when created, gives it
-//! back when the last item leaves, and halves the buffer only when at most a quarter
-//! of it is used, so a queue that fills and drains around a power of two keeps its
-//! buffer instead of reallocating it on every few items. [`Queue::new`] keeps
-//! upstream's layout and policy.
+//! [`Queue::lazy`] allocates its buffer at the first item (not when created) and
+//! halves it only when at most a quarter of it is used, so a queue that fills and
+//! drains around a power of two keeps its buffer instead of reallocating on every
+//! few items. [`Queue::reclaiming`] is the same for per-session write queues and
+//! additionally gives its buffer back when the last item leaves. [`Queue::new`]
+//! keeps upstream's layout and policy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,9 +65,11 @@ struct Ring<T> {
     size: u64,
     closed: bool,
     waiters: usize,
-    /// [`Queue::lazy`]: the buffer is allocated at the first item, shrinks with
-    /// hysteresis and is given back with the last item.
+    /// [`Queue::lazy`] / [`Queue::reclaiming`]: allocates lazily and shrinks with
+    /// quarter-capacity hysteresis.
     lazy: bool,
+    /// [`Queue::reclaiming`]: also frees the buffer when the queue becomes empty.
+    reclaim_when_empty: bool,
 }
 
 impl<T> Ring<T> {
@@ -114,7 +116,7 @@ impl<T> Ring<T> {
         self.cnt = 0;
         self.size = 0;
         self.release();
-        if !self.lazy {
+        if !self.reclaim_when_empty {
             self.nodes = Self::slots(init_cap);
         }
     }
@@ -135,18 +137,24 @@ pub struct Queue<T> {
 
 impl<T: Send> Queue<T> {
     pub fn new(initial_capacity: usize) -> Self {
-        Self::with(initial_capacity, false)
+        Self::with(initial_capacity, false, false)
     }
 
-    /// A queue that allocates its buffer of `initial_capacity` at its first item,
-    /// halves it only when at most a quarter of it is used and holds none while it
-    /// is empty (see the module docs). Order, sizes, limits and closing are those
-    /// of [`Queue::new`].
+    /// A queue that allocates its buffer of `initial_capacity` at its first item
+    /// and halves it only when at most a quarter of it is used, keeping
+    /// `initial_capacity` once allocated so low-churn callers do not reallocate on
+    /// every empty-to-one transition.
     pub fn lazy(initial_capacity: usize) -> Self {
-        Self::with(initial_capacity, true)
+        Self::with(initial_capacity, true, false)
     }
 
-    fn with(initial_capacity: usize, lazy: bool) -> Self {
+    /// Like [`Queue::lazy`], and also gives its buffer back when the last item
+    /// leaves (used by per-session write queues so idle connections hold no buffer).
+    pub fn reclaiming(initial_capacity: usize) -> Self {
+        Self::with(initial_capacity, true, true)
+    }
+
+    fn with(initial_capacity: usize, lazy: bool, reclaim_when_empty: bool) -> Self {
         Queue {
             ring: Mutex::new(Ring {
                 nodes: Ring::slots(if lazy { 0 } else { initial_capacity }),
@@ -157,6 +165,7 @@ impl<T: Send> Queue<T> {
                 closed: false,
                 waiters: 0,
                 lazy,
+                reclaim_when_empty,
             }),
             cond: Condvar::new(),
             init_cap: initial_capacity,
@@ -269,7 +278,7 @@ impl<T: Send> Queue<T> {
         ring.size -= item.size;
         self.cnt.store(ring.cnt, Ordering::SeqCst);
 
-        if ring.lazy && ring.cnt == 0 {
+        if ring.reclaim_when_empty && ring.cnt == 0 {
             ring.release();
             return Some(item);
         }
@@ -376,20 +385,28 @@ mod tests {
         assert!(q.add(item(1)));
         assert_eq!(16, q.cap());
         assert_eq!(Some(1), q.remove().map(|i| i.data));
-        assert_eq!((0, 0, 0), (q.cap(), q.head(), q.tail()), "empty, it holds no buffer");
+        assert_eq!(16, q.cap(), "non-reclaiming lazy queue keeps its initial buffer once allocated");
         assert_eq!(None, q.remove());
+
+        let r = Queue::reclaiming(16);
+        assert_eq!(0, r.cap());
+        assert!(r.add(item(1)));
+        assert_eq!(16, r.cap());
+        assert_eq!(Some(1), r.remove().map(|i| i.data));
+        assert_eq!((0, 0, 0), (r.cap(), r.head(), r.tail()), "empty, it holds no buffer");
+        assert_eq!(None, r.remove());
         for i in 0..3 {
-            assert!(q.add(item(i)));
+            assert!(r.add(item(i)));
         }
-        assert_eq!(Some(0), q.remove().map(|i| i.data));
-        assert_eq!(16, q.cap(), "never below the initial capacity while it holds items");
-        q.clear();
-        assert_eq!(0, q.cap(), "cleared, it holds no buffer");
-        assert!(q.add(item(2)));
-        assert_eq!((16, 1), (q.cap(), q.size() as usize));
-        q.close();
-        assert!(!q.add(item(3)));
-        assert_eq!(0, q.cap());
+        assert_eq!(Some(0), r.remove().map(|i| i.data));
+        assert_eq!(16, r.cap(), "never below the initial capacity while it holds items");
+        r.clear();
+        assert_eq!(0, r.cap(), "cleared, it holds no buffer");
+        assert!(r.add(item(2)));
+        assert_eq!((16, 1), (r.cap(), r.size() as usize));
+        r.close();
+        assert!(!r.add(item(3)));
+        assert_eq!(0, r.cap());
     }
 
     /// Filling and draining around a power of two: the eager queue halves as soon
@@ -397,7 +414,7 @@ mod tests {
     /// quarter of it is used.
     #[test]
     fn a_lazy_queue_shrinks_with_hysteresis() {
-        let lazy = Queue::lazy(2);
+        let lazy = Queue::reclaiming(2);
         let eager = Queue::new(2);
         for q in [&lazy, &eager] {
             for i in 0..9 {
@@ -454,7 +471,7 @@ mod tests {
             assert_eq!((next_in - next_out) as usize, q.len());
             assert_eq!(next_in - next_out, q.size());
         }
-        let q = Queue::lazy(4);
+        let q = Queue::reclaiming(4);
         assert_eq!(PushResult::Ok, q.push(item(1), 2));
         assert_eq!(PushResult::Ok, q.push(item(2), 2));
         assert_eq!(PushResult::Overflow, q.push(item(3), 2));

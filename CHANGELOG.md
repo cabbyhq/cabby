@@ -26,7 +26,9 @@ Differences from the AnyCable Go server are listed by ID in
 - An idle WebSocket connection takes about half the memory: 4.9 KiB of heap instead of
   10.2 KiB for an Action Cable client with one subscription (measured on macOS without TLS).
 - A WebSocket connection gives back the memory of a large message once it is read. It kept a
-  read buffer of up to 64 KiB until it was closed.
+  read buffer of up to 64 KiB until it was closed. A fragmented message whose combined size
+  exceeds `ws.max_message_size` now closes with 1009 as soon as the offending fragment's
+  header arrives.
 - For embedders: a `node::SessionReader` is used through an `Arc`, `node::ReadPermit` is a type
   made from any `Box` instead of a `Box<dyn Send>`, and the methods of `ws::InboundHandler` take
   `self: Arc<Self>`.

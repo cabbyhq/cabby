@@ -829,7 +829,7 @@ impl Session {
             registration: Mutex::new(()),
             cache_entry: Mutex::new(EntryState::Held),
             write_lock: Mutex::new(()),
-            write_queue: Queue::lazy(WRITE_QUEUE_CAPACITY),
+            write_queue: Queue::reclaiming(WRITE_QUEUE_CAPACITY),
             writer: AtomicU8::new(WRITER_DETACHED),
             max_pending_size: AtomicU64::new(0),
             timers: Mutex::new(Timers::default()),
@@ -2371,6 +2371,12 @@ impl From<crate::ws::ReadPermit> for ReadPermit {
 
 impl<P: Send + 'static> From<Box<P>> for ReadPermit {
     fn from(permit: Box<P>) -> Self {
+        Self { _held: Held::Other { _permit: permit } }
+    }
+}
+
+impl From<Box<dyn Send>> for ReadPermit {
+    fn from(permit: Box<dyn Send>) -> Self {
         Self { _held: Held::Other { _permit: permit } }
     }
 }

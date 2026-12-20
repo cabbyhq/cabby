@@ -192,6 +192,7 @@ impl FrameReader {
         self.need = header;
         let Some((head, _)) = bytes.split_at_checked(header) else { return Ok(None) };
         let (len, mask) = head[2..].split_at(extended);
+        // Nonminimal extended lengths are accepted, matching gorilla/websocket.
         let len = match extended {
             0 => u64::from(b1 & !MASK),
             _ => len.iter().fold(0, |n, b| n << 8 | u64::from(*b)),
@@ -199,12 +200,21 @@ impl FrameReader {
         let mask = [mask[0], mask[1], mask[2], mask[3]];
 
         let opcode = b0 & 0x0f;
-        let before = match &self.fragments {
-            Some(fragments) if opcode == OP_CONTINUATION => fragments.data.len(),
-            _ => 0,
+        let len = if matches!(opcode, OP_CLOSE | OP_PING | OP_PONG) {
+            // `check_start` already verified `len <= 125` for control frames;
+            // `max_message_size` applies to data and continuation frames only.
+            len as usize
+        } else {
+            let before = match &self.fragments {
+                Some(fragments) if opcode == OP_CONTINUATION => fragments.data.len(),
+                _ => 0,
+            };
+            let Some(len) = usize::try_from(len).ok().filter(|len| *len <= self.limits.max_message_size - before)
+            else {
+                return Err(ReadEnd::TooLong);
+            };
+            len
         };
-        let len = usize::try_from(len).ok().filter(|len| *len <= self.limits.max_message_size - before);
-        let Some(len) = len else { return Err(ReadEnd::TooLong) };
         self.need = header + len;
         if bytes.len() < self.need {
             return Ok(None);
@@ -303,6 +313,11 @@ impl FrameReader {
     /// docs).
     fn make_room(&mut self) {
         let have = self.buf.len() - self.start;
+        // Read into existing spare room before growing: growing on every read
+        // would copy what has arrived of a large frame each time.
+        if self.start == 0 && self.buf.len() < self.buf.capacity() && self.buf.capacity() >= self.limits.buffer_size {
+            return;
+        }
         let size = self.need.min(have.saturating_mul(4)).max(self.limits.buffer_size);
         if self.buf.capacity() - self.start >= size {
             return;
@@ -326,7 +341,8 @@ impl FrameReader {
     }
 }
 
-/// gorilla's checks of a close frame's payload.
+/// gorilla's checks of a close frame's payload (matches gorilla/websocket 1.5.3:
+/// a 1-byte payload is treated as empty and invalid UTF-8 closes with 1002).
 fn check_close(payload: &[u8]) -> ReadEnd {
     // A payload of one byte is read as none.
     let [a, b, reason @ ..] = payload else {
@@ -628,7 +644,12 @@ mod tests {
     #[test]
     fn an_announced_length_reserves_nothing() {
         let limits = ReadLimits { max_message_size: usize::MAX, ..LIMITS };
-        for len in [1 << 20, 1 << 40] {
+        let lengths: &[u64] = &[
+            1 << 20,
+            #[cfg(target_pointer_width = "64")]
+            (1 << 40),
+        ];
+        for &len in lengths {
             let mut reader = FrameReader::new(&[], limits);
             let mut sent = header(FIN | OP_BINARY, len);
             let mut waiting = |bytes: Vec<u8>| {
@@ -645,6 +666,38 @@ mod tests {
         }
     }
 
+    /// Reading a large frame in small TCP segments (or single bytes) grows the
+    /// buffer geometrically instead of reallocating on every read.
+    #[test]
+    fn large_frame_in_small_chunks_reallocates_logarithmically() {
+        let data = payload(64 * 1024);
+        let wire = frame(FIN | OP_BINARY, &data);
+        for chunk_size in [1, 1448] {
+            let mut reader = FrameReader::new(&[], LIMITS);
+            let mut io = Chunks::new(wire.chunks(chunk_size).map(|c| c.to_vec()).collect());
+            let mut last_ptr = reader.buf.as_ptr();
+            let mut reallocs = 0usize;
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                match reader.poll_next(&mut io, &mut cx) {
+                    Poll::Pending => {
+                        let ptr = reader.buf.as_ptr();
+                        if ptr != last_ptr {
+                            reallocs += 1;
+                            last_ptr = ptr;
+                        }
+                    }
+                    Poll::Ready(Ok(Incoming::Binary(got))) => {
+                        assert_eq!(data, got);
+                        break;
+                    }
+                    Poll::Ready(other) => panic!("unexpected result: {other:?}"),
+                }
+            }
+            assert!(reallocs <= 8, "chunk_size={chunk_size} triggered {reallocs} reallocations");
+        }
+    }
+
     /// The limit applies to a frame, and to the fragments of a message together, control
     /// frames between them aside. It is found in the header.
     #[test]
@@ -657,6 +710,9 @@ mod tests {
 
         assert_eq!((vec![(2, full.clone())], "eof".into()), read_with(&frame(FIN | OP_BINARY, &full), limits));
         assert_eq!((vec![(9, b"p".to_vec()), (2, full.clone())], "eof".into()), read_with(&fragments, limits));
+        // Control frames keep their independent 125-byte RFC limit even under a tiny max_message_size.
+        let tiny = ReadLimits { max_message_size: 2, ..LIMITS };
+        assert_eq!((vec![(9, b"ping".to_vec())], "eof".into()), read_with(&frame(FIN | OP_PING, b"ping"), tiny));
         for over in [1001, 65535, 65536, 1 << 32, 1 << 63, u64::MAX] {
             assert_eq!((vec![], too_long.clone()), read_with(&header(FIN | OP_BINARY, over), limits), "{over}");
         }

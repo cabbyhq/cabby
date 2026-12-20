@@ -739,15 +739,40 @@ pub(crate) fn close_without_waiting(conn: &WsConnection, code: i32, reason: &str
     conn.request_close(code, reason);
 }
 
+/// Finalizes [`Shared`] exactly once, including when the io future is cancelled
+/// or dropped before its first poll.
+struct FinishGuard(Option<Arc<Shared>>);
+
+impl FinishGuard {
+    fn shared(&self) -> &Arc<Shared> {
+        self.0.as_ref().expect("finish guard active until loop exits")
+    }
+
+    fn finish(mut self, reason: String) {
+        if let Some(shared) = self.0.take() {
+            shared.finish(reason);
+        }
+    }
+}
+
+impl Drop for FinishGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            shared.finish("connection cancelled".to_owned());
+        }
+    }
+}
+
 /// The io loop. It is most of what an idle connection holds besides its read buffer, so
 /// what is rarely awaited is boxed, and it is a block: an `async fn` would hold its
 /// arguments twice, as passed and as used.
-#[expect(clippy::manual_async_fn, reason = "see above: 136 bytes of each connection")]
 fn run<S>(shared: Arc<Shared>, mut io: S, mut reader: FrameReader) -> impl Future<Output = ()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let guard = FinishGuard(Some(shared));
     async move {
+        let shared = guard.shared();
         if let Some(id) = tokio::task::try_id() {
             let _ = shared.io_task.set(id);
         }
@@ -766,7 +791,7 @@ where
                     && can_read
                     && !close
                     && let Poll::Ready(read) = poll_fn(|cx| Poll::Ready(reader.poll_next(&mut io, cx))).await
-                    && let Some(answer) = handle_inbound(&shared, read)
+                    && let Some(answer) = handle_inbound(shared, read)
                     && let Err(err) = Box::pin(write_answer(&mut io, answer)).await
                 {
                     break err;
@@ -778,7 +803,7 @@ where
                 behind = true;
             }
             if close {
-                Box::pin(write_requested_close(&shared, &mut io)).await;
+                Box::pin(write_requested_close(shared, &mut io)).await;
                 break ERR_CLOSE_SENT.to_owned();
             }
             if writes {
@@ -791,7 +816,7 @@ where
                     behind = false;
                     reader.poll_next(&mut io, cx)
                 }), if can_read => {
-                    if let Some(answer) = handle_inbound(&shared, read)
+                    if let Some(answer) = handle_inbound(shared, read)
                         && let Err(err) = Box::pin(write_answer(&mut io, answer)).await
                     {
                         break err;
@@ -799,7 +824,7 @@ where
                 }
             }
         };
-        shared.finish(reason);
+        guard.finish(reason);
         // Dropping the socket closes it.
     }
 }
@@ -1700,6 +1725,7 @@ mod tests {
         /// Keeps the permits (the messages are being executed).
         busy: std::sync::atomic::AtomicBool,
         permits: Mutex<Vec<ReadPermit>>,
+        ended: Mutex<Option<String>>,
     }
 
     impl Inbox {
@@ -1709,6 +1735,7 @@ mod tests {
                 messages: Mutex::default(),
                 busy: false.into(),
                 permits: Mutex::default(),
+                ended: Mutex::default(),
             });
             conn.set_inbound_handler(inbox.clone());
             inbox
@@ -1716,6 +1743,10 @@ mod tests {
 
         fn messages(&self) -> Vec<(Bytes, Vec<u8>)> {
             self.messages.lock().unwrap().clone()
+        }
+
+        fn end(&self) -> Option<String> {
+            self.ended.lock().unwrap().clone()
         }
     }
 
@@ -1728,7 +1759,9 @@ mod tests {
             }
         }
 
-        fn on_end(self: Arc<Self>, _err: ConnectionError) {}
+        fn on_end(self: Arc<Self>, err: ConnectionError) {
+            *self.ended.lock().unwrap() = Some(err.0);
+        }
     }
 
     /// The bytes of text frames.
@@ -2147,5 +2180,42 @@ mod tests {
         tokio::task::spawn_blocking(move || set_on.set_inbound_handler(set)).await.unwrap();
         until("the end", || handler.events.lock().unwrap().len() == 2).await;
         assert_eq!(vec!["message first".to_owned(), "end".to_owned()], *handler.events.lock().unwrap());
+    }
+
+    /// Dropping or aborting the io future (including before its first poll) closes
+    /// the connection, wakes waiters, fires `on_end` and releases the inbound handler.
+    #[tokio::test]
+    async fn cancelling_the_io_task_closes_the_connection_and_releases_the_handler() {
+        // Case 1: dropped before first poll.
+        let gate = Gate::default();
+        let (conn, io_loop) = gate.connect();
+        let inbox = Inbox::of(&gate, &conn);
+        let weak_handler = Arc::downgrade(&inbox);
+        drop(io_loop);
+        assert!(conn.is_closed());
+        assert_eq!("connection cancelled", ended(&conn).await);
+        assert!(conn.try_write_frame(&text("late"), Duration::from_secs(1)).is_err());
+        assert!(inbox.end().is_some());
+        drop(inbox);
+        assert!(weak_handler.upgrade().is_none(), "handler must be released");
+
+        // Case 2: aborted while running with an active handler.
+        let gate = Gate::default();
+        gate.allow(usize::MAX);
+        let (conn, io_loop) = gate.connect();
+        let handle = tokio::spawn(io_loop);
+        let inbox = Inbox::of(&gate, &conn);
+        let weak_handler = Arc::downgrade(&inbox);
+        gate.client_sends(1, b"hi");
+        until("message delivered", || inbox.messages().len() == 1).await;
+
+        handle.abort();
+        let _ = handle.await;
+        assert!(conn.is_closed());
+        assert_eq!("connection cancelled", ended(&conn).await);
+        assert!(conn.try_write_frame(&text("late"), Duration::from_secs(1)).is_err());
+        assert!(inbox.end().is_some());
+        drop(inbox);
+        assert!(weak_handler.upgrade().is_none(), "handler must be released after abort");
     }
 }

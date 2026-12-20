@@ -16,8 +16,9 @@
 //! (`connection.rs`). Reasons:
 //!
 //! * **Memory per connection.** An idle connection holds `ws.read_buffer_size` (1 KiB by
-//!   default, as upstream) for reading, also after a large message, and nothing for
-//!   writing: `ws.write_buffer_size` is accepted but sizes nothing. tungstenite, whose
+//!   default, as upstream) for reading, retains buffers up to four times that size after
+//!   medium messages, and gives back anything larger once read; writing holds nothing
+//!   (`ws.write_buffer_size` is accepted but sizes nothing). tungstenite, whose
 //!   reader this one replaced, keeps what its largest frame needed, up to 64 KiB, until
 //!   the connection ends.
 //! * **No copies of shared frames.** Payloads are `Bytes`: the hub's `SentFrame`
