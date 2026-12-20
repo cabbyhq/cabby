@@ -67,7 +67,7 @@ docker run -d --name cabby --restart unless-stopped --network app \
   -e CABBY_ALLOWED_ORIGINS=https://app.example.com \
   -e CABBY_HTTP_BROADCAST_PORT=8090 \
   -v cabby_data:/var/lib/cabby \
-  ghcr.io/cabbyhq/cabby:1.0.0 \
+  ghcr.io/cabbyhq/cabby:1.1.0 \
   --broker=sqlite --sqlite_path=/var/lib/cabby/cabby.db
 ```
 
@@ -107,7 +107,7 @@ only:
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 \
-  ghcr.io/cabbyhq/cabby:1.0.0 --norpc --public --http_broadcast_host=0.0.0.0
+  ghcr.io/cabbyhq/cabby:1.1.0 --norpc --public --http_broadcast_host=0.0.0.0
 
 curl -X POST http://127.0.0.1:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'

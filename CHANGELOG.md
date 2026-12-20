@@ -11,6 +11,12 @@ Differences from the AnyCable Go server are listed by ID in
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-20
+
+Cabby 1.1.0 adds two opt-in features: a built-in live debug console (`--debug_console`) and
+GraphQL subscriptions over `graphql-transport-ws` (`--graphql`). Both are off by default and
+keep existing 1.0.0 behavior unchanged.
+
 ### Added
 
 - [GraphQL subscriptions](docs/graphql.md) over `graphql-transport-ws` (D-249). Enable

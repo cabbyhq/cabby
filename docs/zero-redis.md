@@ -31,7 +31,7 @@ Save this as `compose.yaml`:
 # A local trial: the credentials below are public, so replace them for anything real.
 services:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:1.0.0
+    image: ghcr.io/cabbyhq/cabby:1.1.0
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"                  # WebSocket /cable, Pusher /app/..., /health
@@ -200,7 +200,7 @@ env:
 
 accessories:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:1.0.0
+    image: ghcr.io/cabbyhq/cabby:1.1.0
     host: 203.0.113.10                 # the host of your web role
     port: "127.0.0.1:8080:8080"        # WebSocket /cable; terminate TLS in front of it on this host
     env:
@@ -265,7 +265,7 @@ secrets come from your shell or a `.env` file next to the Compose file (generate
 ```yaml
 services:
   cabby:
-    image: ghcr.io/cabbyhq/cabby:1.0.0
+    image: ghcr.io/cabbyhq/cabby:1.1.0
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"          # your TLS proxy sends cable.example.com here
