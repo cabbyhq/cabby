@@ -1514,8 +1514,22 @@ mod presence {
             "the latest info is listed: {:?}",
             info.records
         );
-        let counted = broker.presence_info("a", Some(&PresenceInfoOptions::default())).expect("info");
+        let counted = broker
+            .presence_info("a", Some(&PresenceInfoOptions { return_records: false, include_info: false }))
+            .expect("info");
         assert_eq!((2, 0), (counted.total, counted.records.len()));
+        let ids_only = broker
+            .presence_info("a", Some(&PresenceInfoOptions { return_records: true, include_info: false }))
+            .expect("ids only");
+        assert_eq!((2, 2), (ids_only.total, ids_only.records.len()));
+        assert!(
+            ids_only.records.iter().all(|r| r.info.is_none()),
+            "include_info=false omits info: {:?}",
+            ids_only.records
+        );
+        let mut ids: Vec<&str> = ids_only.records.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(vec!["user_1", "user_2"], ids);
 
         assert_eq!(Ok(None), broker.presence_remove("a", "s1"));
         presenter.assert_number_of_calls(PresenterMethod::HandleLeave, 0);

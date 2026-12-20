@@ -1166,6 +1166,9 @@ struct PollState {
     /// The session is being authenticated, or was and is not accepted yet
     /// ([`PollConnection::accepted`]): a normal close then refuses it.
     authenticating: bool,
+    /// First write failure, returned again if the session retries after
+    /// `try_write_frame` failed.
+    failed: Option<String>,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1277,9 +1280,11 @@ impl PollConnection {
     /// `None` when the message is skipped or the response is a status.
     fn respond(&self, st: &mut PollState, msg: &[u8]) -> Result<Option<DataResponse>, ConnectionError> {
         let Some(pos) = msg.iter().position(|b| *b == b'\n') else {
+            let err = "invalid poll message format: missing newline separator".to_owned();
             st.done = true;
+            st.failed = Some(err.clone());
             self.ctx.cancel();
-            return Err(ConnectionError("invalid poll message format: missing newline separator".to_owned()));
+            return Err(ConnectionError(err));
         };
         let offset = String::from_utf8_lossy(&msg[..pos]).into_owned();
         match st.gate.admit(&offset) {
@@ -1316,7 +1321,11 @@ impl PollConnection {
         if let Some(etag) = etag {
             set_header(h, "etag", &etag(&data.offset));
         }
-        w.write_bytes(data.body.into()).map_err(|e| ConnectionError(e.to_string()))?;
+        if let Err(e) = w.write_bytes(data.body.into()) {
+            let err = e.to_string();
+            lock(&self.state).failed = Some(err.clone());
+            return Err(ConnectionError(err));
+        }
         w.flush();
         Ok(())
     }
@@ -1361,7 +1370,10 @@ impl PollConnection {
         let data = {
             let mut st = lock(&self.state);
             if st.done {
-                return Ok(());
+                return match &st.failed {
+                    Some(err) => Err(ConnectionError(err.clone())),
+                    None => Ok(()),
+                };
             }
             if st.gate.is_held() {
                 st.gate.hold(shared.cloned().unwrap_or_else(|| Bytes::copy_from_slice(msg)));

@@ -1529,7 +1529,10 @@ type Pair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
 
 fn query_bytes(raw: &str) -> Result<Cow<'_, [u8]>, u16> {
     if raw.contains(['%', '+']) {
-        cabby_core::gourl::query_unescape(raw).map(Cow::Owned).map_err(|_| 401)
+        cabby_core::gourl::query_unescape(raw).map(Cow::Owned).map_err(|_| {
+            log(Level::Debug, "invalid query", &[]);
+            401
+        })
     } else {
         Ok(Cow::Borrowed(raw.as_bytes()))
     }
@@ -1541,6 +1544,7 @@ fn signed_pairs<'a>(query: &'a str, endpoint: &Endpoint) -> Result<Vec<Pair<'a>>
     let mut params = Vec::with_capacity(8);
     for item in query.split('&').filter(|s| !s.is_empty()) {
         if item.contains(';') {
+            log(Level::Debug, "invalid query", &[]);
             return Err(401);
         }
         let (key, value) = item.split_once('=').unwrap_or((item, ""));
@@ -1548,6 +1552,11 @@ fn signed_pairs<'a>(query: &'a str, endpoint: &Endpoint) -> Result<Vec<Pair<'a>>
         if key.iter().any(u8::is_ascii_uppercase) {
             key.to_mut().make_ascii_lowercase();
             if recognized(&key, endpoint) {
+                log(
+                    Level::Debug,
+                    "invalid or duplicate query parameter",
+                    &[Attr::new("param", LogValue::String(text(&key)))],
+                );
                 return Err(401);
             }
         }
@@ -1920,6 +1929,15 @@ impl RestApi {
                 continue;
             }
             if previous == Some(name) {
+                if name == b"auth_signature" {
+                    log(Level::Debug, "not exactly one auth_signature", &[]);
+                } else {
+                    log(
+                        Level::Debug,
+                        "invalid or duplicate query parameter",
+                        &[Attr::new("param", LogValue::String(text(name)))],
+                    );
+                }
                 return Err(401);
             }
             previous = Some(name);
@@ -2107,7 +2125,7 @@ impl RestApi {
         let subscription_count =
             info.subscription_count.then(|| count.unwrap_or_else(|| self.subscription_count(channel)));
         let user_count = if info.user_count && channel.starts_with("presence-") {
-            let options = PresenceInfoOptions::default();
+            let options = PresenceInfoOptions { return_records: false, include_info: false };
             match self.broker.presence_info(channel, Some(&options)) {
                 Ok(presence) => Some(presence.total),
                 Err(err) => {
