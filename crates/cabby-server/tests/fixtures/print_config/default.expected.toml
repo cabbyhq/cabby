@@ -216,9 +216,13 @@ max_body_size = 1048576
 [graphql]
 enabled = false
 path = "/graphql"
+# RPC channel class for each operation
 channel = "GraphqlChannel"
+# Wait for connection_init (seconds)
 init_timeout = 10
+# Server ping interval (seconds, 0 disables pings)
 ping_interval = 30
+# Maximum concurrent operations per connection
 max_subscriptions = 100
 
 # Pusher compatibility configuration

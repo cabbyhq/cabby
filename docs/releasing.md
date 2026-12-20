@@ -72,6 +72,7 @@ mruby (D-062), and no artifact contains `nats-server`.
    cargo xtask test --backend rust
    compat/scripts/services.sh stop
    cargo build --release -p cabby-server --bin cabby
+   (cd tests/e2e/graphql && npm ci --ignore-scripts && npm test)  # Node from .nvmrc
    (cd tests/e2e/pusher && npm ci --ignore-scripts && npm test)   # Node from .nvmrc
    compat/scripts/check-deps.sh
    ```

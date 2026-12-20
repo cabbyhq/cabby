@@ -201,10 +201,15 @@ jobs:
         with:
           node-version-file: tests/e2e/pusher/.nvmrc
           cache: npm
-          cache-dependency-path: tests/e2e/pusher/package-lock.json
+          cache-dependency-path: |
+            tests/e2e/pusher/package-lock.json
+            tests/e2e/graphql/package-lock.json
       # pusher-js, Laravel Echo and pusher-http-node against target/release/cabby (tests/e2e/pusher/README.md).
       - name: Pusher JS, Laravel Echo and Node SDK tests
         working-directory: tests/e2e/pusher
         run: |
           npm ci --ignore-scripts
           npm test
+      - name: GraphQL WebSocket client tests
+        working-directory: tests/e2e/graphql
+        run: npm ci --ignore-scripts && npm test

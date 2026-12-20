@@ -380,7 +380,7 @@ connections are enabled without a stream signing secret.
 | `--graphql_path` | `CABBY_GRAPHQL_PATH` | `path` | `"/graphql"` | Exact path starting with `/`, distinct from other routes |
 | `--graphql_channel` | `CABBY_GRAPHQL_CHANNEL` | `channel` | `"GraphqlChannel"` | Backend channel for RPC operations |
 | `--graphql_init_timeout` | `CABBY_GRAPHQL_INIT_TIMEOUT` | `init_timeout` | `10` | Seconds to receive `connection_init`, from 1 to 300 |
-| `--graphql_ping_interval` | `CABBY_GRAPHQL_PING_INTERVAL` | `ping_interval` | `30` | Seconds between server pings, 0 disables them |
+| `--graphql_ping_interval` | `CABBY_GRAPHQL_PING_INTERVAL` | `ping_interval` | `30` | Seconds between server pings, 0 disables them. `--pong_timeout` sets the JSON pong deadline |
 | `--graphql_max_subscriptions` | `CABBY_GRAPHQL_MAX_SUBSCRIPTIONS` | `max_subscriptions` | `100` | Active IDs per connection, from 1 to 10000 |
 
 ## HTTP long polling
@@ -1165,10 +1165,10 @@ reason the server had; one the client closes, or that is lost, does not count.
 |---|---|
 | `origin` | the WebSocket handshake (Action Cable, GraphQL or Pusher), the HTTP poll, the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
 | `max_conn` | the server refuses a WebSocket connection because it is at capacity. No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
-| `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
-| `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
-| `no_pong` | the client stops answering pings. Each native pong clears an outstanding pong deadline until the next ping (`--pong_timeout`) |
-| `invalid_frame` | a poll command exceeds `--max_message_size` or the client sends an invalid WebSocket frame (protocol error, oversized message or invalid UTF-8) |
+| `auth_failed` | the application rejects authentication or returns an error, the RPC call fails, a GraphQL operation arrives before acknowledgement, or Durable Streams denies access to a stream (`401`) |
+| `too_slow` | the client falls `--ws_max_pending_size` behind or does not take a frame within the write timeout. GraphQL closes with code 1013 when the pending byte limit is reached. Action Cable sends the `too_slow` disconnect message |
+| `no_pong` | the client stops answering pings. A native pong or a GraphQL JSON pong clears the corresponding deadline until the next ping (`--pong_timeout`) |
+| `invalid_frame` | the GraphQL client violates the handshake or operation protocol, a poll command exceeds `--max_message_size` or the client sends an invalid WebSocket frame (protocol error, oversized message or invalid UTF-8) |
 | `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
 | `server_restart` | the server shuts down: GraphQL sockets close with code 1001, Action Cable clients, waiting polls and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
 | `remote` | a remote disconnect names the session's identifiers |

@@ -17,8 +17,9 @@ Cabby may add compatible options and features.
   `actioncable-v1-ext-json`, `actioncable-v1-msgpack`, `actioncable-v1-ext-msgpack`,
   `actioncable-v1-protobuf` and `actioncable-v1-ext-protobuf`),
   [HTTP long polling](configuration.md#http-long-polling) (`POST /lp`), Pusher v7, Server-Sent
-  Events (SSE) and Durable Streams. Existing clients can keep using their subprotocols and query
-  parameters.
+  Events (SSE) and Durable Streams. The opt-in [`graphql-transport-ws`](graphql.md) endpoint
+  has the same compatibility guarantees. Existing clients can keep using their subprotocols
+  and query parameters.
 - **Prometheus.** [Metric names](metrics.md) remain stable. An `app` label may be added
   for multi-app deployments. Group by the labels your queries need.
 - **Storage.** PostgreSQL and SQLite keep `schema_version = 1`. Schema changes are

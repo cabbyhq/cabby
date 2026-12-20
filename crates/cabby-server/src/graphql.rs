@@ -1,7 +1,7 @@
 //! GraphQL over WebSocket (D-249). A single task owns the operations on
 //! each socket. Node commands run on the command pool, including cleanup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,10 +10,11 @@ use cabby_core::streams::StreamsController;
 use cabby_core::toml_config::toml_quote;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::session_options::headers_extractor;
-use crate::node::{self, AuthOption, Connection, DisconnectReason, Node, Session, SessionOption};
+use crate::node::{self, AuthOption, DisconnectReason, Node, Session, SessionOption};
 use crate::sse::node_call;
 use crate::{server, ws};
 
@@ -22,6 +23,7 @@ use transport::{Event, Inbox};
 #[cfg(test)]
 mod tests;
 
+const PONG_TIMEOUT: &str = "Pong timeout";
 pub(crate) const PROTOCOL: &str = "graphql-transport-ws";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,7 +78,11 @@ impl Config {
 
     pub(crate) fn to_toml(&self) -> String {
         format!(
-            "enabled = {}\npath = {}\nchannel = {}\ninit_timeout = {}\nping_interval = {}\nmax_subscriptions = {}\n\n",
+            "enabled = {}\npath = {}\n\
+             # RPC channel class for each operation\nchannel = {}\n\
+             # Wait for connection_init (seconds)\ninit_timeout = {}\n\
+             # Server ping interval (seconds, 0 disables pings)\nping_interval = {}\n\
+             # Maximum concurrent operations per connection\nmax_subscriptions = {}\n\n",
             self.enabled,
             toml_quote(&self.path),
             toml_quote(&self.channel),
@@ -91,6 +97,9 @@ struct Endpoint {
     node: Arc<Node>,
     config: Config,
     rpc: bool,
+    pong_timeout: Duration,
+    write_timeout: Duration,
+    rate_limited: bool,
     streams: Option<StreamsController>,
     jwt_header: Option<String>,
     shutdown: CancellationToken,
@@ -102,6 +111,9 @@ pub(crate) fn handler(node: Arc<Node>, shutdown: CancellationToken, c: &crate::c
         node,
         config: c.graphql.clone(),
         rpc: c.rpc.implementation != "none",
+        pong_timeout: Duration::from_secs(c.app.pong_timeout.max(0) as u64),
+        write_timeout: Duration::from_secs(c.ws.write_timeout.max(1) as u64),
+        rate_limited: node::Limits::from_config(&c.app).commands.is_some(),
         streams: (!c.streams.pubsub_channel.is_empty()).then(|| StreamsController::for_config(&c.streams)),
         jwt_header: c.jwt.enabled().then(|| c.jwt.header_key()),
         shutdown,
@@ -116,7 +128,8 @@ pub(crate) fn handler(node: Arc<Node>, shutdown: CancellationToken, c: &crate::c
         metrics,
         Arc::new(move |conn, info, callback| {
             if conn.subprotocol() != PROTOCOL {
-                conn.close(4406, "Subprotocol not acceptable");
+                DisconnectReason::InvalidFrame.count(endpoint.node.instrumenter().as_ref());
+                ws::close_without_waiting(&conn, 4406, "Subprotocol not acceptable");
                 callback();
                 return Ok(());
             }
@@ -129,9 +142,18 @@ pub(crate) fn handler(node: Arc<Node>, shutdown: CancellationToken, c: &crate::c
             let session =
                 Session::new(&endpoint.node, Arc::new(conn.clone()), &info.url, info.headers, &info.uid, opts);
             conn.set_inbound_handler(inbox.clone());
-            let client = Client { endpoint: endpoint.clone(), session, operations: HashMap::new() };
+            let client = Client {
+                endpoint: endpoint.clone(),
+                session,
+                inbox,
+                rx,
+                operations: HashMap::new(),
+                deferred: VecDeque::new(),
+                finishing: VecDeque::new(),
+                pong_deadline: None,
+            };
             runtime.spawn(async move {
-                client.serve(inbox, rx).await;
+                client.serve().await;
                 callback();
             });
             Ok(())
@@ -142,12 +164,18 @@ pub(crate) fn handler(node: Arc<Node>, shutdown: CancellationToken, c: &crate::c
 struct Client {
     endpoint: Arc<Endpoint>,
     session: Arc<Session>,
+    inbox: Arc<Inbox>,
+    rx: mpsc::UnboundedReceiver<Event>,
+    deferred: VecDeque<Event>,
     operations: HashMap<String, Operation>,
+    finishing: VecDeque<(Operation, Option<Value>)>,
+    pong_deadline: Option<Instant>,
 }
 
 struct Operation {
     identifier: String,
     direct: bool,
+    generation: u64,
 }
 
 type Close = (i32, String);
@@ -178,43 +206,63 @@ fn valid_operation(p: &Value) -> bool {
         && object_or_null(&p["extensions"])
 }
 
+fn deadline(interval: Duration) -> Option<Instant> {
+    if interval.is_zero() { None } else { Instant::now().checked_add(interval) }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Client {
-    async fn serve(mut self, inbox: Arc<Inbox>, mut rx: mpsc::Receiver<Event>) {
+    async fn serve(mut self) {
         let session = self.session.clone();
         let closed = session.close_context();
         let shutdown = self.endpoint.shutdown.clone();
-        let outcome = tokio::select! {
+        let inbox = self.inbox.clone();
+        let (code, reason) = tokio::select! {
             biased;
-            _ = closed.cancelled() => return,
+            _ = closed.cancelled() => (1000, String::new()),
             _ = shutdown.cancelled() => (1001, "Server restart".into()),
             _ = inbox.ended.cancelled() => (1000, String::new()),
-            _ = inbox.full.cancelled() => (1013, "Slow client".into()),
-            Err(close) = self.run(&mut rx) => close,
+            Err(close) = self.run() => close,
         };
-        let (code, reason) = outcome;
-        let _ = node_call(move || {
-            if session.is_closed() {
-                return;
-            }
+        if !session.is_closed() {
             let why = match code {
-                4403 => Some(DisconnectReason::AuthFailed),
+                4401 | 4403 => Some(DisconnectReason::AuthFailed),
+                1001 if reason == PONG_TIMEOUT => Some(DisconnectReason::NoPong),
                 1001 => Some(DisconnectReason::ServerRestart),
                 1013 => Some(DisconnectReason::TooSlow),
-                4400 => Some(DisconnectReason::InvalidFrame),
-                1000 => inbox.failure.get().copied(),
-                _ => None,
+                4400 | 4408 | 4409 | 4429 => Some(DisconnectReason::InvalidFrame),
+                _ => inbox.failure.get().copied(),
             };
-            if let Some(why) = why {
-                session.note_disconnect_reason(why);
-            }
-            session.disconnect(&reason, code);
-        })
-        .await;
+            let metrics = self.endpoint.node.instrumenter();
+            let _ = node_call(move || {
+                if session.is_closed() {
+                    return;
+                }
+                if let Some(why) = why {
+                    session.note_disconnect_reason(why);
+                }
+                if code == 1013 {
+                    session.set_max_pending_size(0);
+                    metrics.counter_increment(node::METRICS_DISCONNECTED_SLOW_CLIENTS);
+                }
+                session.disconnect(&reason, code);
+            })
+            .await;
+        }
+        // A writer waiting for the socket to become writable holds a weak
+        // session reference. Keep the session alive through the close frame.
+        let _ = tokio::time::timeout(self.endpoint.write_timeout, inbox.ended.cancelled()).await;
     }
 
-    async fn run(&mut self, rx: &mut mpsc::Receiver<Event>) -> Result<(), Close> {
+    async fn run(&mut self) -> Result<(), Close> {
         let timeout = Duration::from_secs(self.endpoint.config.init_timeout);
-        let init = tokio::time::timeout(timeout, self.wait_init(rx))
+        let init = tokio::time::timeout(timeout, self.wait_init())
             .await
             .map_err(|_| (4408, "Connection initialisation timeout".to_owned()))??;
         self.credentials(&init["payload"]);
@@ -232,31 +280,19 @@ impl Client {
                     return Err((4403, "Forbidden".into()));
                 }
             }
-            another = self.wait_init(rx) => {
+            another = self.wait_init() => {
                 another?;
                 return Err(duplicate_init());
             }
         }
         send(&self.session, json!({"type":"connection_ack"}));
 
-        if self.endpoint.config.ping_interval == 0 {
-            return self.process(rx).await;
-        }
-        let interval = Duration::from_secs(self.endpoint.config.ping_interval);
-        let session = self.session.clone();
-        let process = self.process(rx);
-        tokio::pin!(process);
-        loop {
-            tokio::select! {
-                result = &mut process => return result,
-                _ = tokio::time::sleep(interval) => send(&session, json!({"type":"ping"})),
-            }
-        }
+        self.process().await
     }
 
     /// Read until a non-keepalive message arrives. No operation exists yet.
-    async fn wait_init(&self, rx: &mut mpsc::Receiver<Event>) -> Result<Value, Close> {
-        while let Some(event) = rx.recv().await {
+    async fn wait_init(&mut self) -> Result<Value, Close> {
+        while let Some(event) = self.rx.recv().await {
             if let Event::Input(data, _permit) = event
                 && let Some(frame) = self.decode(&data)?
             {
@@ -269,7 +305,7 @@ impl Client {
         Err((1000, String::new()))
     }
 
-    fn decode(&self, data: &[u8]) -> Result<Option<Value>, Close> {
+    fn decode(&mut self, data: &[u8]) -> Result<Option<Value>, Close> {
         let metrics = self.endpoint.node.instrumenter();
         metrics.counter_add(node::METRICS_DATA_RECEIVED, data.len() as u64);
         metrics.counter_increment(node::METRICS_RECEIVED_MSG);
@@ -287,15 +323,36 @@ impl Client {
                 send(&self.session, pong);
                 Ok(None)
             }
-            Some("pong") if object_or_null(payload) => Ok(None),
+            Some("pong") if object_or_null(payload) => {
+                self.pong_deadline = None;
+                Ok(None)
+            }
             _ => Err(bad_request()),
         }
     }
 
-    async fn process(&mut self, rx: &mut mpsc::Receiver<Event>) -> Result<(), Close> {
-        while let Some(event) = rx.recv().await {
+    async fn process(&mut self) -> Result<(), Close> {
+        let interval = Duration::from_secs(self.endpoint.config.ping_interval);
+        let mut ping = deadline(interval);
+        loop {
+            let event = if let Some(event) = self.deferred.pop_front() {
+                event
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_until(self.pong_deadline) => return Err((1001, PONG_TIMEOUT.into())),
+                    _ = wait_until(ping) => {
+                        send(&self.session, json!({"type":"ping"}));
+                        ping = deadline(interval);
+                        if self.pong_deadline.is_none() {
+                            self.pong_deadline = deadline(self.endpoint.pong_timeout);
+                        }
+                        continue;
+                    }
+                    Some(event) = self.rx.recv() => event,
+                }
+            };
             match event {
-                Event::Broadcast(frame, _budget) => self.broadcast(&frame.payload).await,
                 Event::Input(data, _permit) => {
                     let Some(frame) = self.decode(&data)? else { continue };
                     if frame["type"] == "connection_init" {
@@ -303,9 +360,57 @@ impl Client {
                     }
                     self.operation(&frame).await?;
                 }
+                event => self.deliver(event, None)?,
+            }
+            // Preserve order if another operation ended while this one
+            // opened. Its cleanup can pump newer broadcasts too.
+            if matches!(self.deferred.front(), Some(Event::Broadcast(..))) {
+                continue;
+            }
+            while let Some((op, terminal)) = self.finishing.pop_front() {
+                self.command(None, move |node, session| {
+                    node.finish_operation(&session, &op.identifier, op.direct);
+                })
+                .await?;
+                if let Some(frame) = terminal {
+                    send(&self.session, frame);
+                }
             }
         }
-        Err((1000, String::new()))
+    }
+
+    /// Serialize Node commands per session, but keep delivering other
+    /// operations' results while the controller works. Hold an opening
+    /// operation's broadcasts until after its initial transmissions.
+    async fn command<T: Send + 'static>(
+        &mut self,
+        opening: Option<&str>,
+        work: impl FnOnce(Arc<Node>, Arc<Session>) -> T + Send + 'static,
+    ) -> Result<T, Close> {
+        let node = self.endpoint.node.clone();
+        let session = self.session.clone();
+        let started = Instant::now();
+        // One client subscribe covers the channel subscribe and execute.
+        let prepaid = opening.is_some() && self.endpoint.rate_limited;
+        let call = node_call(move || {
+            if prepaid {
+                session.limits().prepay();
+            }
+            work(node, session)
+        });
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                result = &mut call => {
+                    // The read permit can hold back an incoming pong during RPC.
+                    if let Some(due) = self.pong_deadline {
+                        self.pong_deadline = due.checked_add(started.elapsed());
+                    }
+                    return result.map_err(|_| (1011, "Command failed".into()));
+                },
+                Some(event) = self.rx.recv() => self.deliver(event, opening)?,
+            }
+        }
     }
 
     fn credentials(&self, payload: &Value) {
@@ -330,40 +435,52 @@ impl Client {
     async fn operation(&mut self, frame: &Value) -> Result<(), Close> {
         let id = operation_id(frame)?;
         if frame["type"] == "complete" {
-            self.finish(id).await;
+            self.finish(id, None);
             return Ok(());
         }
+        let duplicate = self.operations.contains_key(id);
+        let admitted =
+            !self.endpoint.rate_limited || self.command(None, |node, session| node.admit_operation(&session)).await?;
         let payload = &frame["payload"];
         if !valid_operation(payload) {
             return Err(bad_request());
         }
-        if self.operations.contains_key(id) {
+        if duplicate {
             return Err((4409, format!("Subscriber for {id} already exists")));
         }
-        if self.operations.len() >= self.endpoint.config.max_subscriptions {
+        if !admitted {
+            self.error(id, "Rate limited");
+            return Ok(());
+        }
+        // Include channels retained for Disconnect after failed cleanup.
+        if self.session.subscriptions().channel_count() >= self.endpoint.config.max_subscriptions {
             self.error(id, "Too many active subscriptions");
             return Ok(());
         }
 
         let ext = &payload["extensions"];
-        if ext.get("signedStream").is_some() || ext.get("stream").is_some() || !self.endpoint.rpc {
+        let direct = ext.get("signedStream").is_some() || ext.get("stream").is_some() || !self.endpoint.rpc;
+        let channel = if direct { "$graphql" } else { &self.endpoint.config.channel };
+        let identifier = json!({"channel":channel,"id":id}).to_string();
+        if self.session.subscriptions().has_channel(&identifier) {
+            self.error(id, "Channel cleanup pending");
+            return Ok(());
+        }
+        let op = Operation { identifier: identifier.clone(), direct, generation: self.inbox.start_operation() };
+        if direct {
             let Some(stream) = self.endpoint.stream(ext) else {
                 self.error(id, "Stream subscription rejected");
                 return Ok(());
             };
-            let identifier = json!({"channel":"$graphql","id":id}).to_string();
-            let op = Operation { identifier: identifier.clone(), direct: true };
-            let node = self.endpoint.node.clone();
-            let session = self.session.clone();
-            if node_call(move || node.subscribe_stream(&session, &identifier, stream)).await.unwrap_or(false) {
+            if self.command(Some(id), move |node, session| node.subscribe_stream(&session, &identifier, stream)).await?
+            {
                 self.operations.insert(id.into(), op);
             } else {
                 self.error(id, "Stream subscription rejected");
             }
             return Ok(());
         }
-        let identifier = json!({"channel":self.endpoint.config.channel,"id":id}).to_string();
-        self.operations.insert(id.into(), Operation { identifier: identifier.clone(), direct: false });
+        self.operations.insert(id.into(), op);
         let mut execute = json!({"action":"execute","query":payload["query"]});
         for key in ["variables", "operationName", "extensions"] {
             if let Some(value) = payload.get(key) {
@@ -371,44 +488,40 @@ impl Client {
             }
         }
         for data in [None, Some(MessageData::Json(Value::String(execute.to_string())))] {
-            let node = self.endpoint.node.clone();
-            let session = self.session.clone();
             let msg = Message {
                 command: if data.is_some() { "message" } else { "subscribe" }.into(),
                 identifier: identifier.clone(),
                 data,
                 ..Default::default()
             };
-            let result = node_call(move || {
-                if msg.data.is_some() { node.perform(&session, &msg) } else { node.subscribe(&session, &msg) }
-            })
-            .await;
-            let Ok(Ok(Some(reply))) = result else {
+            let result = self
+                .command(Some(id), move |node, session| {
+                    if msg.data.is_some() { node.perform(&session, &msg) } else { node.subscribe(&session, &msg) }
+                })
+                .await?;
+            let Ok(Some(reply)) = result else {
                 self.error(id, "Operation failed");
-                self.finish(id).await;
                 break;
             };
-            if !self.transmissions(id, &reply).await {
+            if !self.transmissions(id, &reply) {
                 break;
             }
         }
         Ok(())
     }
 
-    fn error(&self, id: &str, message: &str) {
-        send(&self.session, json!({"id":id,"type":"error","payload":[{"message":message}]}));
+    fn error(&mut self, id: &str, message: &str) {
+        self.finish(id, Some(json!({"id":id,"type":"error","payload":[{"message":message}]})));
     }
 
-    async fn transmissions(&mut self, id: &str, reply: &CommandResult) -> bool {
+    fn transmissions(&mut self, id: &str, reply: &CommandResult) -> bool {
         if reply.status != Status::Success {
             self.error(id, "Operation rejected");
-            self.finish(id).await;
             return false;
         }
         for raw in &reply.transmissions {
             let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
                 self.error(id, "Invalid operation result");
-                self.finish(id).await;
                 return false;
             };
             if let Some(identifier) = value["identifier"].as_str() {
@@ -417,7 +530,6 @@ impl Client {
                 }
                 if value["type"] == "reject_subscription" {
                     self.error(id, "Operation rejected");
-                    self.finish(id).await;
                     return false;
                 }
                 if value.get("message").is_none() {
@@ -425,60 +537,69 @@ impl Client {
                 }
                 value = value["message"].take();
             }
-            if !self.result(id, value).await {
+            if !self.result(id, value) {
                 return false;
             }
         }
         true
     }
 
-    async fn broadcast(&mut self, raw: &[u8]) {
-        let Ok(mut reply) = serde_json::from_slice::<Value>(raw) else { return };
-        let Some(identifier) = reply["identifier"].as_str() else { return };
-        let Ok(key) = serde_json::from_str::<Value>(identifier) else { return };
-        let Some(id) = key["id"].as_str() else { return };
-        let Some(op) = self.operations.get(id).filter(|op| op.identifier == identifier) else { return };
+    fn deliver(&mut self, event: Event, opening: Option<&str>) -> Result<(), Close> {
+        let (frame, generation) = match &event {
+            Event::Input(..) => {
+                self.deferred.push_back(event);
+                return Ok(());
+            }
+            Event::Full => return Err((1013, "Slow client".into())),
+            Event::Broadcast(frame, generation, _budget) => (frame, *generation),
+        };
+        let Ok(mut reply) = serde_json::from_slice::<Value>(&frame.payload) else { return Ok(()) };
+        let Some(identifier) = reply["identifier"].as_str() else { return Ok(()) };
+        let Ok(key) = serde_json::from_str::<Value>(identifier) else { return Ok(()) };
+        let Some(id) = key["id"].as_str() else { return Ok(()) };
+        if opening == Some(id) {
+            self.deferred.push_back(event);
+            return Ok(());
+        }
+        let Some(op) = self.operations.get(id).filter(|op| op.identifier == identifier && generation >= op.generation)
+        else {
+            return Ok(());
+        };
         let data = reply["message"].take();
         if op.direct {
             send(&self.session, json!({"id":id,"type":"next","payload":data}));
         } else {
-            self.result(id, data).await;
+            self.result(id, data);
         }
+        Ok(())
     }
 
-    async fn result(&mut self, id: &str, mut value: Value) -> bool {
+    fn result(&mut self, id: &str, mut value: Value) -> bool {
         let done = value["more"] == false;
         if let Some(fields) = value.as_object_mut() {
             fields.remove("more");
         }
         if value.get("result").is_some() {
             value = value["result"].take();
-        } else if done && value.as_object().is_some_and(|fields| fields.is_empty()) {
-            value = Value::Null;
         }
-        if !value.is_null() {
+        // graphql-anycable acknowledges registration with a null data placeholder.
+        if !value["data"].is_null() || value.get("errors").is_some() {
             send(&self.session, json!({"id":id,"type":"next","payload":value}));
         }
         if done {
-            send(&self.session, json!({"id":id,"type":"complete"}));
-            self.finish(id).await;
+            self.finish(id, Some(json!({"id":id,"type":"complete"})));
         }
         !done
     }
 
-    async fn finish(&mut self, id: &str) {
-        let Some(op) = self.operations.remove(id) else { return };
-        let node = self.endpoint.node.clone();
-        let session = self.session.clone();
-        let _ = node_call(move || {
-            if !op.direct && session.subscriptions().has_channel(&op.identifier) {
-                let msg =
-                    Message { command: "unsubscribe".into(), identifier: op.identifier.clone(), ..Default::default() };
-                let _ = node.unsubscribe(&session, &msg);
-            }
-            node.release_channel(&session, &op.identifier);
-        })
-        .await;
+    // Stop delivery immediately. The command loop drains cleanup before
+    // announcing completion or accepting another operation with this ID.
+    fn finish(&mut self, id: &str, terminal: Option<Value>) {
+        if let Some(op) = self.operations.remove(id) {
+            self.finishing.push_back((op, terminal));
+        } else if let Some(frame) = terminal {
+            send(&self.session, frame);
+        }
     }
 }
 

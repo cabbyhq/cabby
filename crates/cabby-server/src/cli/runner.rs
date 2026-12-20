@@ -1167,7 +1167,10 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
     out.extend(redis_channel_prefix_warning(c).map(|w| warn(w.to_owned())));
     out.extend(stream_stall_timeout_warnings(c).into_iter().map(warn));
     out.extend(c.streams.shared_key_warning().map(warn));
-    if c.graphql.enabled && c.skip_auth && c.streams.secret.is_empty() {
+    if c.graphql.enabled && c.rpc.implementation == "none" && !c.jwt.enabled() && !c.skip_auth {
+        out.push(warn("GraphQL connections without RPC need JWT authentication or --noauth".into()));
+    }
+    if c.graphql.enabled && c.rpc.implementation == "none" && c.skip_auth && c.streams.secret.is_empty() {
         out.push(warn("GraphQL connections allow anonymous clients and no stream signing secret is configured".into()));
     }
     if let Some(message) = c.pusher.public_channel_warning(c.rpc.implementation != "none", &c.streams) {
@@ -2448,6 +2451,21 @@ mod tests {
         assert_eq!(None, warning(&["cabby", "--secret=s3cr3t", "--turbo_streams", "--turbo_streams_secret=t"]));
         assert_eq!(None, warning(&["cabby", "--secret=s3cr3t", "--turbo_streams", "--streams_presence=false"]));
         assert_eq!(None, warning(&["cabby", "--secret=s3cr3t"]));
+    }
+
+    #[test]
+    fn deviation_d249_graphql_startup_warnings() {
+        let warning = |args: &[&str]| {
+            let config = cli_config(&[&["cabby", "--graphql"][..], args].concat());
+            startup_warnings(&config, &Preparation::default())
+                .into_iter()
+                .find(|w| w.message.starts_with("GraphQL connections"))
+                .map(|w| w.message)
+        };
+        assert!(warning(&["--norpc"]).unwrap().contains("JWT authentication or --noauth"));
+        assert!(warning(&["--norpc", "--noauth"]).unwrap().contains("anonymous clients"));
+        assert_eq!(None, warning(&["--norpc", "--jwt_secret=local"]));
+        assert_eq!(None, warning(&["--noauth"]));
     }
 
     #[test]

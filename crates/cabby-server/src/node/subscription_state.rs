@@ -47,6 +47,10 @@ impl SubscriptionState {
         channels.len() < max || channels.contains_key(id)
     }
 
+    pub(crate) fn channel_count(&self) -> usize {
+        self.lock().len()
+    }
+
     /// Channel identifiers in unspecified order.
     pub fn channels(&self) -> Vec<String> {
         self.lock().keys().cloned().collect()

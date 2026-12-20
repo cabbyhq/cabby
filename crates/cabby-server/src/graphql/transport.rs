@@ -1,10 +1,11 @@
 //! Keep socket reads and hub deliveries in one ordered, bounded inbox.
 //! A read permit holds back the next client message while a command runs.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use cabby_core::common::Message;
+use cabby_core::common::{Message, REMOTE_DISCONNECT_REASON, SLOW_CLIENT_REASON};
 use cabby_core::encoders::{
     CachedEncodedMessage, EncodeError, EncodedMessageJson, Encoder, SentFrame, SharedFrame, no_frame,
 };
@@ -15,20 +16,22 @@ use crate::{node, ws};
 
 pub(super) enum Event {
     Input(Bytes, ws::ReadPermit),
-    Broadcast(Arc<SentFrame>, Option<OwnedSemaphorePermit>),
+    Broadcast(Arc<SentFrame>, u64, Option<OwnedSemaphorePermit>),
+    Full,
 }
 
 pub(super) struct Inbox {
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::UnboundedSender<Event>,
     budget: Option<Arc<Semaphore>>,
     pub failure: OnceLock<node::DisconnectReason>,
     pub ended: CancellationToken,
-    pub full: CancellationToken,
+    full: AtomicBool,
+    generation: AtomicU64,
 }
 
 impl Inbox {
-    pub fn new(limit: u64) -> (Arc<Self>, mpsc::Receiver<Event>) {
-        let (tx, rx) = mpsc::channel(256);
+    pub fn new(limit: u64) -> (Arc<Self>, mpsc::UnboundedReceiver<Event>) {
+        let (tx, rx) = mpsc::unbounded_channel();
         let budget = (limit != 0).then(|| Arc::new(Semaphore::new(limit.min(Semaphore::MAX_PERMITS as u64) as usize)));
         (
             Arc::new(Self {
@@ -36,22 +39,33 @@ impl Inbox {
                 budget,
                 failure: OnceLock::new(),
                 ended: CancellationToken::new(),
-                full: CancellationToken::new(),
+                full: AtomicBool::new(false),
+                generation: AtomicU64::new(0),
             }),
             rx,
         )
     }
 
-    fn queue(&self, event: Event) {
-        if self.tx.try_send(event).is_err() {
-            self.full.cancel();
-        }
+    // A client may reuse the same channel identifier. Frames already
+    // queued when the next operation starts belong to the old subscription.
+    pub fn start_operation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+fn disconnect(message: &dyn EncodedMessageJson) -> Option<SentFrame> {
+    let msg = message.as_disconnect()?;
+    match msg.reason.as_str() {
+        // graphql-ws retries a 4403 but treats 4401 as final.
+        REMOTE_DISCONNECT_REASON if !msg.reconnect => Some(SentFrame::close(4401, "Unauthorized")),
+        SLOW_CLIENT_REASON => Some(SentFrame::close(1013, "Slow client")),
+        _ => None,
     }
 }
 
 impl ws::InboundHandler for Inbox {
     fn on_message(&self, msg: Bytes, permit: ws::ReadPermit) {
-        self.queue(Event::Input(msg, permit));
+        let _ = self.tx.send(Event::Input(msg, permit));
     }
     fn on_end(&self, err: node::ConnectionError) {
         if let Some(reason) = err.disconnect_reason() {
@@ -67,20 +81,30 @@ impl Encoder for Inbox {
     }
 
     fn encode_cached(&self, message: &CachedEncodedMessage) -> SharedFrame {
+        if let Some(close) = disconnect(message.target()) {
+            return Ok(Arc::new(close));
+        }
+        let generation = self.generation.load(Ordering::Acquire);
         // Share the hub's JSON until the owning task can check the operation
         // and decide whether this result ends it.
-        if message.target().as_reply().is_some_and(|r| r.message.is_some()) {
+        if !self.full.load(Ordering::Relaxed) && message.target().as_reply().is_some_and(|r| r.message.is_some()) {
             let frame = message.json_frame()?;
             let mut permit = None;
             if let Some(budget) = &self.budget {
-                permit =
-                    u32::try_from(frame.payload.len()).ok().and_then(|n| budget.clone().try_acquire_many_owned(n).ok());
+                // Account for the queue entry and shared frame as well as its payload.
+                const OVERHEAD: usize = 128;
+                permit = u32::try_from(frame.payload.len().saturating_add(OVERHEAD))
+                    .ok()
+                    .and_then(|n| budget.clone().try_acquire_many_owned(n).ok());
                 if permit.is_none() {
-                    self.full.cancel();
+                    if !self.full.swap(true, Ordering::Relaxed) {
+                        // Flush earlier deliveries before the close.
+                        let _ = self.tx.send(Event::Full);
+                    }
                     return Err(no_frame());
                 }
             }
-            self.queue(Event::Broadcast(frame, permit));
+            let _ = self.tx.send(Event::Broadcast(frame, generation, permit));
         }
         Err(no_frame())
     }
@@ -90,8 +114,8 @@ impl Encoder for Inbox {
     fn encode_transmission_optional(&self, _: &str) -> Result<Option<SentFrame>, EncodeError> {
         Ok(None)
     }
-    fn encode_optional(&self, _: &dyn EncodedMessageJson) -> Result<Option<SentFrame>, EncodeError> {
-        Ok(None)
+    fn encode_optional(&self, msg: &dyn EncodedMessageJson) -> Result<Option<SentFrame>, EncodeError> {
+        Ok(disconnect(msg))
     }
     fn encode(&self, _: &dyn EncodedMessageJson) -> Result<SentFrame, EncodeError> {
         Err(no_frame())

@@ -1726,6 +1726,16 @@ impl Node {
         self.limits.commands.is_some() && s.limits().leave(id)
     }
 
+    /// Charge a GraphQL operation before checking its payload or capacity.
+    /// The operation prepays each Node command that implements that request.
+    pub(crate) fn admit_operation(&self, s: &Arc<Session>) -> bool {
+        if self.charge(s, Bucket::Command).is_err() {
+            self.metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+            return false;
+        }
+        true
+    }
+
     /// Register a verified stream without a controller call. Use the same
     /// admission, broker references and activation wait as a channel reply.
     pub(crate) fn subscribe_stream(&self, s: &Arc<Session>, id: &str, stream: String) -> bool {
@@ -1739,9 +1749,13 @@ impl Node {
         !s.is_closed()
     }
 
-    /// Finish a local operation, including when the controller could not
-    /// acknowledge its unsubscribe. Disconnect owns any remaining references.
-    pub(crate) fn release_channel(&self, s: &Arc<Session>, id: &str) {
+    /// Stop local delivery even if the controller failed to unsubscribe. In
+    /// that case retain the channel and its state for Disconnect.
+    pub(crate) fn finish_operation(&self, s: &Arc<Session>, id: &str, direct: bool) {
+        if !direct && s.subscriptions().has_channel(id) {
+            let msg = Message { command: "unsubscribe".into(), identifier: id.into(), ..Default::default() };
+            let _ = self.unsubscribe_inner::<true>(s, &msg);
+        }
         let _reg = s.registration();
         if s.is_closed() || !s.subscriptions().has_channel(id) {
             return;
@@ -1751,9 +1765,13 @@ impl Node {
         for stream in s.subscriptions().remove_channel_streams(id).unwrap_or_default() {
             broker.unsubscribe(&stream);
         }
-        s.subscriptions().remove_channel(id);
-        s.update_env(&mut |env| env.remove_channel_state(id));
-        self.note_leave(s, id);
+        if direct {
+            s.subscriptions().remove_channel(id);
+            s.update_env(&mut |env| env.remove_channel_state(id));
+            self.note_leave(s, id);
+        } else {
+            s.mark_disconnectable(true);
+        }
     }
 
     /// [`Node::subscribe`] with no per-connection limit: for Durable Streams
@@ -1920,9 +1938,17 @@ impl Node {
     }
 
     pub fn unsubscribe(&self, s: &Arc<Session>, msg: &Message) -> Result<Option<CommandResult>, NodeError> {
+        self.unsubscribe_inner::<false>(s, msg)
+    }
+
+    fn unsubscribe_inner<const INTERNAL: bool>(
+        &self,
+        s: &Arc<Session>,
+        msg: &Message,
+    ) -> Result<Option<CommandResult>, NodeError> {
         let id = &msg.identifier;
         let held = s.subscriptions().has_channel(id);
-        if self.refuses_unless_freeing(s, held, msg) {
+        if !INTERNAL && self.refuses_unless_freeing(s, held, msg) {
             return Ok(None);
         }
         if !held {
@@ -1940,6 +1966,10 @@ impl Node {
         }
 
         if result.is_none() && error.is_none() {
+            return Ok(None);
+        }
+
+        if INTERNAL && (error.is_some() || result.as_ref().is_some_and(|r| r.status != Status::Success)) {
             return Ok(None);
         }
 
