@@ -371,8 +371,9 @@ epoch and offset.
 
 [GraphQL subscriptions](graphql.md) use `graphql-transport-ws` on the main listener (D-249).
 The route exists only when enabled. The same origin checks and WebSocket size limits as
-`/cable` apply. Use `cabby doctor` to check the path and limits. It also warns when anonymous
-connections are enabled without a stream signing secret.
+`/cable` apply. Use `cabby doctor` to check the path and limits. With `--norpc`, it also warns
+when neither JWT authentication nor `--noauth` is enabled, or when anonymous connections are
+enabled without a stream signing secret.
 
 | Flag | Environment variable | Key in `[graphql]` | Default | Meaning |
 | --- | --- | --- | --- | --- |

@@ -461,12 +461,14 @@ impl Client {
         let ext = &payload["extensions"];
         let direct = ext.get("signedStream").is_some() || ext.get("stream").is_some() || !self.endpoint.rpc;
         let channel = if direct { "$graphql" } else { &self.endpoint.config.channel };
-        let identifier = json!({"channel":channel,"id":id}).to_string();
+        let generation = self.inbox.start_operation();
+        let identifier = json!({"channel":channel,"id":id,"g":generation}).to_string();
+        // Defensive guard: each generation produces a distinct channel identifier.
         if self.session.subscriptions().has_channel(&identifier) {
             self.error(id, "Channel cleanup pending");
             return Ok(());
         }
-        let op = Operation { identifier: identifier.clone(), direct, generation: self.inbox.start_operation() };
+        let op = Operation { identifier: identifier.clone(), direct, generation };
         if direct {
             let Some(stream) = self.endpoint.stream(ext) else {
                 self.error(id, "Stream subscription rejected");

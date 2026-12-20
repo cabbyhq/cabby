@@ -316,7 +316,7 @@ fn deviation_d249_rpc_lifecycle() {
         json!({"query":"subscription T { value }","operationName":"T","variables":{"x":1},"extensions":{"trace":true}});
     write_json(&mut ws, json!({"type":"subscribe","id":"1","payload":payload}));
     assert_eq!(read_json(&mut ws), json!({"type":"next","id":"1","payload":{"data":0}}));
-    let channel = json!({"channel":"Updates","id":"1"});
+    let channel = json!({"channel":"Updates","g":1,"id":"1"});
     let calls = s.calls();
     assert_eq!(calls[0][1]["authorization"], "Bearer ok");
     assert_ne!(calls[0][1]["cookie"], "other");
@@ -337,7 +337,7 @@ fn deviation_d249_rpc_lifecycle() {
     assert_eq!(read_json(&mut ws)["payload"], json!({"data":2,"errors":[{"message":"partial"}]}));
     write_json(&mut ws, json!({"id":"1","type":"complete"}));
     sync(&mut ws);
-    assert_eq!(s.calls()[6], json!(["unsubscribe", channel]));
+    assert_eq!(s.calls()[6], json!(["unsubscribe", {"channel":"Updates","g":2,"id":"1"}]));
     subscribe(&mut ws, "1", "once", Value::Null);
     assert_eq!(read_json(&mut ws)["payload"], json!({"data":1}));
     assert_eq!(read_json(&mut ws)["type"], "complete");
@@ -591,8 +591,129 @@ fn deviation_d249_failed_unsubscribe_retained_for_disconnect() {
     assert_eq!(s.runner.node().unwrap().hub().streams_size(), 0);
     ws.close(None).unwrap();
     wait_until("disconnect", || s.calls().last().unwrap()[0] == "disconnect");
-    let id = json!({"channel":"GraphqlChannel","id":"offline"}).to_string();
+    let id = json!({"channel":"GraphqlChannel","g":1,"id":"offline"}).to_string();
     assert_eq!(s.calls().last().unwrap(), &json!(["disconnect", [id]]));
+}
+
+#[test]
+fn deviation_d249_reuse_ignores_in_flight_fanout() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use cabby_core::common::Message;
+    use cabby_core::encoders::{
+        CachedEncodedMessage, EncodeError, EncodedMessageJson, Encoder, SentFrame, SharedFrame, no_frame,
+    };
+
+    struct NullConn;
+    impl node::Connection for NullConn {
+        fn write(&self, _msg: &[u8], _deadline: std::time::Instant) -> Result<(), node::ConnectionError> {
+            Ok(())
+        }
+        fn write_binary(&self, _msg: &[u8], _deadline: std::time::Instant) -> Result<(), node::ConnectionError> {
+            Ok(())
+        }
+        fn write_ping(&self, _deadline: std::time::Instant) -> Result<(), node::ConnectionError> {
+            Ok(())
+        }
+        fn read(&self) -> Result<Vec<u8>, node::ConnectionError> {
+            Err(node::ConnectionError("closed".into()))
+        }
+        fn close(&self, _code: i32, _reason: &str) {}
+    }
+
+    struct BlockingEncoder {
+        gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+
+    impl Encoder for BlockingEncoder {
+        fn id(&self) -> String {
+            "blocking-test".into()
+        }
+        fn encode_cached(&self, _message: &CachedEncodedMessage) -> SharedFrame {
+            let (lock, cv) = &*self.gate;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv.wait(state).unwrap();
+            }
+            Err(no_frame())
+        }
+        fn encode(&self, _: &dyn EncodedMessageJson) -> Result<SentFrame, EncodeError> {
+            Err(no_frame())
+        }
+        fn encode_transmission(&self, _: &str) -> Result<SentFrame, EncodeError> {
+            Err(no_frame())
+        }
+        fn decode(&self, _: &[u8]) -> Result<Message, EncodeError> {
+            Err(no_frame())
+        }
+    }
+
+    let s = Served::start(&["--graphql", "--norpc", "--noauth", "--public_streams"]);
+    let node = s.runner.node().unwrap();
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    // Register several blocking sessions under distinct identifiers so fan-out pauses
+    // before reaching the GraphQL session regardless of HashMap iteration order.
+    let mut blockers = Vec::new();
+    for i in 0..8 {
+        let sid = format!("blocker-{i}");
+        let blocker = Session::new(
+            &node,
+            Arc::new(NullConn),
+            "/cable",
+            None,
+            &sid,
+            vec![SessionOption::Encoder(Arc::new(BlockingEncoder { gate: Arc::clone(&gate) }))],
+        );
+        node.authenticated(&blocker, &format!("{{\"blocker\":\"{sid}\"}}"));
+        node.hub().subscribe_session(&blocker, "old", &format!("{{\"channel\":\"$blocker-{i}\"}}"));
+        blockers.push(blocker);
+    }
+
+    let mut ws = s.open();
+    subscribe(&mut ws, "1", "subscription { old }", json!({"stream":"old"}));
+    sync(&mut ws);
+
+    // Start a broadcast on "old" that pauses inside fan-out after copying the subscriber list.
+    node.hub().broadcast("old", "{\"data\":\"OLD STREAM\"}");
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    // Complete operation "1" and immediately reuse ID "1" on stream "other".
+    write_json(&mut ws, json!({"type":"complete","id":"1"}));
+    subscribe(&mut ws, "1", "subscription { other }", json!({"stream":"other"}));
+    // Wait until the reused subscription is active; if fan-out reached this socket
+    // before the blocker paused it, that pre-complete frame arrives ahead of pong.
+    write_json(&mut ws, json!({"type":"ping"}));
+    loop {
+        let msg = read_json(&mut ws);
+        if msg == json!({"type":"pong"}) {
+            break;
+        }
+        assert_eq!(msg, json!({"id":"1","type":"next","payload":{"data":"OLD STREAM"}}));
+    }
+
+    // Release the stalled fan-out on "old", then publish to "other".
+    {
+        let (lock, cv) = &*gate;
+        lock.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    node.hub().broadcast("other", "{\"data\":\"NEW STREAM\"}");
+
+    // Once the reused operation is active, the released in-flight fan-out on "old"
+    // must be dropped and only "NEW STREAM" may arrive.
+    assert_eq!(read_json(&mut ws), json!({"id":"1","type":"next","payload":{"data":"NEW STREAM"}}));
+    sync(&mut ws);
+    for blocker in blockers {
+        node.hub().remove_session(&blocker);
+    }
 }
 
 #[test]

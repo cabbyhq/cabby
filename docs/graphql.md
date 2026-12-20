@@ -43,7 +43,8 @@ upgrade take precedence. Other payload fields cannot supply headers such as cook
 ## Execute through a channel
 
 For each operation Cabby subscribes to an Action Cable channel with an identifier such as
-`{"channel":"GraphqlChannel","id":"7"}`. Override the class with `--graphql_channel`.
+`{"channel":"GraphqlChannel","g":1,"id":"7"}`, where `g` is a per-connection operation counter
+that keeps reused operation IDs distinct. Override the class with `--graphql_channel`.
 After successful subscription Cabby sends a perform command with the query and any supplied
 `variables`, `operationName` and `extensions`.
 
@@ -53,7 +54,8 @@ After successful subscription Cabby sends a perform command with the query and a
 
 The backend owns the schema, authorization and query execution. With Rails, use an
 RPC-compatible subscriptions adapter such as
-[`graphql-anycable`](https://github.com/anycable/graphql-anycable#usage).
+[`graphql-anycable`](https://github.com/anycable/graphql-anycable#usage) 1.2 or later (which
+stores subscription IDs in channel state).
 The stock graphql-ruby Action Cable adapter re-executes subscriptions in the Ruby process
 holding the socket. Cabby runs separately and delivers serialized results. The
 `graphql-anycable` adapter stores subscription state in Redis and executes the query in the
@@ -102,9 +104,9 @@ the following client message.
 A raw GraphQL result with `data` or `errors` also becomes a `next` payload. Send `more: false`
 to end the operation, including for a one-shot query or mutation. Cabby sends any final result
 and finishes cleanup before sending `complete` or a terminal `error`. A client can send
-`{"type":"complete","id":"7"}` to unsubscribe and reuse the ID. If the backend fails to
-unsubscribe, Cabby stops local delivery and retains that channel for RPC Disconnect. The
-channel still counts toward the limit and cannot be reopened on that connection. Other
+`{"type":"complete","id":"7"}` to unsubscribe and reuse the ID. If the backend fails to unsubscribe, Cabby stops local delivery and retains that channel for
+RPC Disconnect. The retained channel still counts toward `--graphql_max_subscriptions`, while
+the client can still reuse the operation ID (which gets a new channel identifier). Other
 active operations continue to receive broadcasts while a channel command runs.
 
 ## Subscribe directly

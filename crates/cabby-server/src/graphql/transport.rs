@@ -46,8 +46,8 @@ impl Inbox {
         )
     }
 
-    // A client may reuse the same channel identifier. Frames already
-    // queued when the next operation starts belong to the old subscription.
+    // A client may reuse an operation ID. Each operation gets a distinct
+    // generation and channel identifier so late frames from an earlier one are ignored.
     pub fn start_operation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
