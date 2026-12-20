@@ -257,7 +257,7 @@ mod tests {
     fn seed(db: &Path, history_ttl: i64, ops: &[WriteOp], meta: &[(&str, &str)]) {
         files::prepare_dir(db).unwrap();
         let mut conn = store::open(db).unwrap();
-        store::write_batch(&mut conn, ops, &StreamMaxima::new(), history_ttl, T0, false).unwrap();
+        store::write_batch(&mut conn, ops, &StreamMaxima::new(), history_ttl, i64::MAX, T0, false).unwrap();
         for (key, value) in meta {
             store::meta_set(&conn, key, value).unwrap();
         }

@@ -1,7 +1,7 @@
 //! Deferred Disconnect callbacks (upstream `node/disconnect_queue.go` and
 //! `node/disconnector.go`).
 
-use std::collections::VecDeque;
+use std::collections::{VecDeque, vec_deque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use cabby_core::common::SessionEnv;
 use cabby_core::logger::Logger;
-use cabby_core::utils::{Item, Queue, go_duration};
+use cabby_core::utils::{go_duration, shrink_drained};
 use cabby_core::{log_debug, log_info};
 
 use super::{
     Clock, DisconnectQueueConfig, MAX_DISCONNECT_RATE, METRICS_DISCONNECT_DISCARDED, Node, NodeError, Session, Ticker,
 };
+use crate::debug_console::{Protocol, session_protocol};
 use crate::metrics::Instrumenter;
 use crate::rpc::Context;
 
@@ -29,6 +31,37 @@ pub trait Disconnector: Send + Sync {
     fn shutdown(&self, ctx: &Context) -> Result<(), NodeError>;
     fn enqueue(&self, session: Arc<Session>) -> Result<(), NodeError>;
     fn size(&self) -> usize;
+}
+
+/// What a session's Disconnect call needs, copied from the session: a call
+/// that waits (for its turn, or for the application) keeps neither the session,
+/// with its connection and buffers, nor its node.
+pub struct DisconnectPayload {
+    pub(super) sid: String,
+    /// The call carries all of it: URL, headers, identifiers and states.
+    pub(super) env: SessionEnv,
+    /// The session's channel identifiers.
+    pub(super) subscriptions: Vec<String>,
+    pub(super) log: Logger,
+    /// The debug console's label of a failed call.
+    pub(super) protocol: Protocol,
+}
+
+impl DisconnectPayload {
+    pub(super) fn of(session: &Session) -> Self {
+        Self {
+            sid: session.get_id(),
+            env: session.get_env(),
+            subscriptions: session.subscriptions().channels(),
+            log: session.logger(),
+            protocol: session_protocol(session),
+        }
+    }
+
+    /// The session's ID, named as [`Session::get_id`].
+    pub fn get_id(&self) -> &str {
+        &self.sid
+    }
 }
 
 /// Does nothing (upstream `NoopDisconnectQueue` / `NewNoopDisconnector`).
@@ -96,13 +129,12 @@ fn bounded(ctx: &Context) -> std::borrow::Cow<'_, Context> {
     }
 }
 
-/// Calls the session's Disconnect, while the node lives. A panic in the call
+/// Makes the Disconnect call, while the node lives. A panic in the call
 /// is caught (the panic hook reports it), so the worker or the shutdown goes
-/// on with the next sessions (D-009).
-fn disconnect_now(node: &Weak<Node>, session: Arc<Session>, stop: &CancellationToken) {
+/// on with the next ones (D-009).
+fn disconnect_now(node: &Weak<Node>, payload: DisconnectPayload, stop: &CancellationToken) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let Some(call) = node.upgrade().map(|n| n.disconnect_call(&session)) else { return };
-        drop(session);
+        let Some(call) = node.upgrade().map(|n| n.disconnect_call(payload)) else { return };
         if !stop.is_cancelled() {
             let _ = super::call_context::with_disconnect_context(stop.clone(), call);
         }
@@ -117,21 +149,39 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Calls in progress, which a shutdown waits for: each [`InFlight::enter`]
 /// counts one until its guard drops (also when the call panics).
 #[derive(Clone, Default)]
-pub(super) struct InFlight(Arc<(Mutex<usize>, Condvar)>);
+pub(super) struct InFlight(Arc<Calls>);
+
+#[derive(Default)]
+struct Calls {
+    count: Mutex<usize>,
+    /// Signalled when the count is back to 0.
+    idle: Condvar,
+    /// Times `idle` was signalled.
+    #[cfg(test)]
+    wakeups: AtomicUsize,
+}
 
 /// One call counted by [`InFlight`].
 pub(super) struct Entered(InFlight);
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        *lock(&self.0.0.0) -= 1;
-        self.0.0.1.notify_all();
+        let calls = &*self.0.0;
+        let mut count = lock(&calls.count);
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        drop(count);
+        #[cfg(test)]
+        calls.wakeups.fetch_add(1, Ordering::SeqCst);
+        calls.idle.notify_all();
     }
 }
 
 impl InFlight {
     pub(super) fn enter(&self) -> Entered {
-        *lock(&self.0.0) += 1;
+        *lock(&self.0.count) += 1;
         Entered(self.clone())
     }
 
@@ -146,7 +196,7 @@ impl InFlight {
     /// a short interval (only while calls are in progress).
     fn wait_until_done(&self, ctx: &Context) -> bool {
         const CONTEXT_CHECK: Duration = Duration::from_millis(20);
-        let (count, idle) = &*self.0;
+        let Calls { count, idle, .. } = &*self.0;
         let mut left = lock(count);
         while *left > 0 && !context_done(ctx) {
             left = idle.wait_timeout(left, CONTEXT_CHECK).unwrap_or_else(PoisonError::into_inner).0;
@@ -157,7 +207,7 @@ impl InFlight {
     /// The calls in progress.
     #[cfg(test)]
     fn count(&self) -> usize {
-        *lock(&self.0.0)
+        *lock(&self.0.count)
     }
 }
 
@@ -165,38 +215,61 @@ impl InFlight {
 /// workers that share one throttle ticker (upstream `node.DisconnectQueue`).
 ///
 /// The ticker comes from the node's [`super::Clock`], so tests drive the rate
-/// with a controlled clock. Enqueueing never blocks: the queue is a growable
-/// ring buffer, and over `max_backlog` new sessions are discarded. The queue
-/// holds its node weakly, as the node holds it: a node shut down and let go
-/// of is dropped.
+/// with a controlled clock. Enqueueing never blocks: the queue grows, and
+/// over `max_backlog` new sessions are discarded. The queue holds what their
+/// calls need ([`DisconnectPayload`]), not the sessions, and it holds its node
+/// weakly, as the node holds it: a node shut down and let go of is dropped.
 pub struct DisconnectQueue {
     node: Weak<Node>,
     clock: Arc<dyn Clock>,
     metrics: Arc<dyn Instrumenter>,
     rate: Duration,
     workers: usize,
-    queue: Queue<Arc<Session>>,
-    /// The session each worker took from the queue and holds while it waits
-    /// for a throttle tick, by worker. A worker takes a session from the
-    /// queue and puts it here, and the shutdown takes the queue and these
-    /// sessions, under this lock: each session is in one place or the other.
-    held: Mutex<Vec<Option<Arc<Session>>>>,
+    state: Mutex<State>,
+    /// Signalled when a call is queued while a worker waits for one, and at
+    /// the shutdown.
+    ready: Condvar,
     /// The workers' calls in progress, counted when a worker takes its
-    /// session back from [`DisconnectQueue::held`] after its tick, under the
-    /// same lock: a session the shutdown does not find there is one this
-    /// count includes. A worker waiting for a tick is not counted.
+    /// call back from [`State::held`] after its tick, under the same lock: a
+    /// call the shutdown does not find there is one this count includes. A
+    /// worker waiting for a tick is not counted.
     in_flight: InFlight,
-    /// The workers' throttle ticker while they run: the shutdown stops it,
-    /// which lets a worker waiting for a tick go.
-    throttle: Mutex<Option<Arc<dyn Ticker>>>,
     /// The workers running ([`Disconnector::run`]), which the shutdown
     /// waits for once it has stopped them.
     running: InFlight,
     limit: usize,
-    stopped: Mutex<bool>,
     cancel_calls: CancellationToken,
     /// Upstream `l.With("context", "disconnector")`.
     log: Logger,
+}
+
+/// The calls waiting. One lock guards them all, so each call is in one
+/// place (queued, held by a worker, or taken by the shutdown), and the stopped
+/// flag and the size an insertion checks hold until it is made.
+struct State {
+    /// Boxed: a slot of the ring buffer is a pointer.
+    queue: VecDeque<Box<DisconnectPayload>>,
+    /// The call each worker took from the queue and holds while it waits for
+    /// a throttle tick, by worker.
+    held: Vec<Option<Box<DisconnectPayload>>>,
+    /// The workers waiting for a call.
+    waiting: usize,
+    /// The workers' throttle ticker while they run: the shutdown stops it,
+    /// which lets a worker waiting for a tick go.
+    throttle: Option<Arc<dyn Ticker>>,
+    /// The shutdown has begun: nothing is queued or taken any more.
+    stopped: bool,
+}
+
+impl State {
+    /// How many calls an empty queue keeps room for.
+    const KEPT_CAPACITY: usize = 512;
+
+    fn pop(&mut self) -> Option<Box<DisconnectPayload>> {
+        let payload = self.queue.pop_front();
+        shrink_drained(&mut self.queue, Self::KEPT_CAPACITY);
+        payload
+    }
 }
 
 impl DisconnectQueue {
@@ -213,7 +286,6 @@ impl DisconnectQueue {
         // builds the queue; other callers get the nearest valid rate.
         let rate = Duration::from_nanos((1_000_000_000 / config.rate.clamp(1, MAX_DISCONNECT_RATE)) as u64);
         let workers = config.workers_num.max(1) as usize;
-        let capacity = (config.max_backlog / 8).max(512) as usize;
 
         let log = Logger::default().with("context", "disconnector");
         log_debug!(log, "calls rate", "rate" => go_duration(rate), "workers" => workers);
@@ -224,26 +296,49 @@ impl DisconnectQueue {
             metrics: node.instrumenter(),
             rate,
             workers,
-            queue: Queue::lazy(capacity),
-            held: Mutex::new(vec![None; workers]),
+            state: Mutex::new(State {
+                queue: VecDeque::new(),
+                held: std::iter::repeat_with(|| None).take(workers).collect(),
+                waiting: 0,
+                throttle: None,
+                stopped: false,
+            }),
+            ready: Condvar::new(),
             in_flight: InFlight::default(),
-            throttle: Mutex::new(None),
             running: InFlight::default(),
             limit: config.max_backlog.max(0) as usize,
-            stopped: Mutex::new(false),
             cancel_calls: CancellationToken::new(),
             log,
         }
     }
 
-    fn stopped(&self) -> MutexGuard<'_, bool> {
-        lock(&self.stopped)
+    /// Removes the front call without making it (upstream tests call the
+    /// unexported `q.disconnect.Remove()`).
+    pub fn remove(&self) -> Option<Box<DisconnectPayload>> {
+        lock(&self.state).pop()
     }
 
-    /// Removes the front session without calling Disconnect (upstream tests call
-    /// the unexported `q.disconnect.Remove()`).
-    pub fn remove(&self) -> Option<Arc<Session>> {
-        self.queue.remove().map(|item| item.data)
+    /// Waits for a call and puts it in `worker`'s hands ([`State::held`]);
+    /// `false` once the queue has stopped.
+    fn hold_next(&self, worker: usize) -> bool {
+        let mut state = lock(&self.state);
+        while !state.stopped {
+            if let Some(payload) = state.pop() {
+                state.held[worker] = Some(payload);
+                return true;
+            }
+            state.waiting += 1;
+            state = self.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state.waiting -= 1;
+        }
+        false
+    }
+
+    /// The call `worker` holds, counted as in progress; `None` when the
+    /// shutdown took it back meanwhile.
+    fn take_held(&self, worker: usize) -> Option<(Box<DisconnectPayload>, Entered)> {
+        let mut state = lock(&self.state);
+        state.held[worker].take().map(|payload| (payload, self.in_flight.enter()))
     }
 
     /// Stops accepting sessions and makes the queued calls one by one, until
@@ -251,23 +346,20 @@ impl DisconnectQueue {
     /// for a tick, then the queue's. Returns when `ctx` ends also while a
     /// call is in progress, which then counts with the calls not made.
     fn call_remaining(&self, ctx: &Context) -> Result<(), NodeError> {
-        let sessions = {
-            let mut stopped = self.stopped();
-            if *stopped {
+        let calls = {
+            let mut state = lock(&self.state);
+            if std::mem::replace(&mut state.stopped, true) {
                 return Ok(());
             }
-            *stopped = true;
-
-            let mut held = lock(&self.held);
-            let mut sessions: VecDeque<_> = held.iter_mut().filter_map(Option::take).collect();
-            while let Some(item) = self.queue.remove() {
-                sessions.push_back(item.data);
+            let mut calls = std::mem::take(&mut state.queue);
+            for held in state.held.iter_mut().rev().filter_map(Option::take) {
+                calls.push_front(held);
             }
-            self.queue.close();
-            sessions
+            calls
         };
+        self.ready.notify_all();
 
-        let left = sessions.len();
+        let left = calls.len();
         if left == 0 {
             return Ok(());
         }
@@ -288,13 +380,13 @@ impl DisconnectQueue {
         // second signal. The calls left then are not made.
         let remaining = Arc::new(Remaining {
             node: self.node.clone(),
-            sessions: Mutex::new(sessions),
+            calls: Mutex::new(calls.into_iter()),
             made: AtomicUsize::new(0),
             stop: self.cancel_calls.clone(),
         });
         if !context_done(ctx) {
-            let calls = InFlight::default();
-            let (entered, calling) = (calls.enter(), remaining.clone());
+            let making = InFlight::default();
+            let (entered, calling) = (making.enter(), remaining.clone());
             // Before each call: the waiter's flag, and the context itself (its
             // deadline on the system clock), so no call starts once it ended.
             let (cancel, deadline) = (ctx.cancel.clone(), ctx.deadline.map(tokio::time::Instant::into_std));
@@ -310,9 +402,11 @@ impl DisconnectQueue {
                 // The count is final once the thread is done (the wait
                 // synchronizes with it); else it is the calls made so far.
                 Ok(_) => {
-                    if !calls.wait_until_done(ctx) {
+                    if !making.wait_until_done(ctx) {
                         remaining.stop.cancel();
-                        lock(&remaining.sessions).clear();
+                        // A call that does not return holds the thread, not
+                        // the calls after it.
+                        *lock(&remaining.calls) = VecDeque::new().into_iter();
                     }
                 }
                 // Without a thread of their own, the calls are made here, as
@@ -331,10 +425,11 @@ impl DisconnectQueue {
     }
 }
 
-/// The Disconnect calls a shutdown makes for the sessions left, in order.
+/// The Disconnect calls a shutdown makes, in order.
 struct Remaining {
     node: Weak<Node>,
-    sessions: Mutex<VecDeque<Arc<Session>>>,
+    /// The calls left, each dropped as it is made.
+    calls: Mutex<vec_deque::IntoIter<Box<DisconnectPayload>>>,
     /// The calls made.
     made: AtomicUsize,
     /// Set when the shutdown stops waiting: no further call is made.
@@ -345,8 +440,8 @@ impl Remaining {
     /// Makes the calls one by one until `stopped` before one of them.
     fn make(&self, stopped: impl Fn() -> bool) {
         while !stopped() {
-            let Some(session) = lock(&self.sessions).pop_front() else { break };
-            disconnect_now(&self.node, session, &self.stop);
+            let Some(payload) = lock(&self.calls).next() else { break };
+            disconnect_now(&self.node, *payload, &self.stop);
             if !self.stop.is_cancelled() {
                 self.made.fetch_add(1, Ordering::Relaxed);
             }
@@ -364,37 +459,25 @@ impl Disconnector for DisconnectQueue {
         {
             // Under the shutdown's lock: either the shutdown finds the
             // ticker to stop, or the workers are not started.
-            let stopped = self.stopped();
-            if *stopped {
+            let mut state = lock(&self.state);
+            if state.stopped {
+                drop(state);
                 throttle.stop();
                 return Ok(());
             }
-            *lock(&self.throttle) = Some(throttle.clone());
+            state.throttle = Some(throttle.clone());
         }
 
         std::thread::scope(|scope| {
             for worker in 0..self.workers {
                 let throttle = throttle.clone();
                 scope.spawn(move || {
-                    loop {
-                        if !self.queue.wait() {
-                            return;
-                        }
-                        {
-                            let mut held = lock(&self.held);
-                            // Another worker took the item, or the queue closed (`wait` reports it next).
-                            let Some(item) = self.queue.remove() else { continue };
-                            held[worker] = Some(item.data);
-                        }
+                    while self.hold_next(worker) {
                         throttle.recv();
-                        // The shutdown took the session back meanwhile (and
-                        // stopped the ticker), and calls it.
-                        let Some((session, _call)) =
-                            lock(&self.held)[worker].take().map(|s| (s, self.in_flight.enter()))
-                        else {
-                            continue;
-                        };
-                        disconnect_now(&self.node, session, &self.cancel_calls);
+                        // The shutdown may have taken the call back meanwhile
+                        // (and stopped the ticker): it makes it.
+                        let Some((payload, _call)) = self.take_held(worker) else { continue };
+                        disconnect_now(&self.node, *payload, &self.cancel_calls);
                     }
                 });
             }
@@ -412,7 +495,8 @@ impl Disconnector for DisconnectQueue {
     /// without a deadline.
     fn shutdown(&self, ctx: &Context) -> Result<(), NodeError> {
         let res = self.call_remaining(ctx);
-        if let Some(throttle) = lock(&self.throttle).take() {
+        let throttle = lock(&self.state).throttle.take();
+        if let Some(throttle) = throttle {
             throttle.stop();
         }
         let finished = self.in_flight.wait(ctx);
@@ -427,31 +511,36 @@ impl Disconnector for DisconnectQueue {
     /// Fails (and counts `disconnect_queue_discarded_total`) when the backlog
     /// limit is reached; silently drops sessions after shutdown.
     ///
-    /// The stopped flag's lock is held from the checks to the insertion, so
-    /// concurrent calls cannot all pass the size check and exceed the limit
-    /// together, and a shutdown cannot start between the checks and the
-    /// insertion. Workers remove sessions without this lock: the size only
-    /// goes down meanwhile.
+    /// The lock is held from the checks to the insertion, so concurrent calls
+    /// cannot all pass the size check and exceed the limit together, and a
+    /// shutdown cannot start between the checks and the insertion. What the
+    /// call needs is copied before: the session is let go on return.
     fn enqueue(&self, session: Arc<Session>) -> Result<(), NodeError> {
-        let stopped = self.stopped();
-        if *stopped {
+        let payload = Box::new(DisconnectPayload::of(&session));
+        let mut state = lock(&self.state);
+        if state.stopped {
             return Ok(());
         }
 
-        if self.limit > 0 && self.size() >= self.limit {
-            drop(stopped);
+        if self.limit > 0 && state.queue.len() >= self.limit {
+            drop(state);
             self.metrics.counter_increment(METRICS_DISCONNECT_DISCARDED);
             return Err(NodeError("disconnect queue is full, discarding Disconnect".into()));
         }
         #[cfg(test)]
         tests::AFTER_BACKLOG_CHECK.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
 
-        self.queue.add(Item { size: 1, data: session });
+        state.queue.push_back(payload);
+        let wake = state.waiting > 0;
+        drop(state);
+        if wake {
+            self.ready.notify_one();
+        }
         Ok(())
     }
 
     fn size(&self) -> usize {
-        self.queue.size() as usize
+        lock(&self.state).queue.len()
     }
 }
 
@@ -636,11 +725,12 @@ mod tests {
         assert_eq!(1, discarded(&metrics));
     }
 
-    /// Its Disconnect panics for the session `faulty` and passes the others'
-    /// ids to the test.
-    struct Faulty(Mutex<mpsc::Sender<String>>);
+    type Callback = dyn Fn(&str, &SessionEnv, &str, &[String]) + Send + Sync;
 
-    impl Controller for Faulty {
+    /// Its Disconnect runs the test's callback; other calls are not used.
+    struct OnDisconnect(Box<Callback>);
+
+    impl Controller for OnDisconnect {
         fn start(&self) -> Result<(), ControllerError> {
             Ok(())
         }
@@ -659,11 +749,39 @@ mod tests {
         fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
             Outcome { result: None, error: Some(ControllerError::new("not used")) }
         }
-        fn disconnect(&self, sid: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
-            assert_ne!("faulty", sid, "disconnect failed");
-            let _ = self.0.lock().unwrap().send(sid.to_owned());
+        fn disconnect(
+            &self,
+            sid: &str,
+            env: Option<&SessionEnv>,
+            ids: &str,
+            subscriptions: &[String],
+        ) -> Result<(), ControllerError> {
+            (self.0)(sid, env.expect("an env"), ids, subscriptions);
             Ok(())
         }
+    }
+
+    fn on_disconnect(f: impl Fn(&str, &SessionEnv, &str, &[String]) + Send + Sync + 'static) -> NodeOption {
+        NodeOption::Controller(Arc::new(OnDisconnect(Box::new(f))))
+    }
+
+    /// Its Disconnect panics for the session `faulty` and passes the others'
+    /// ids to the test.
+    fn faulty(called: mpsc::Sender<String>) -> NodeOption {
+        on_disconnect(move |sid, _, _, _| {
+            assert_ne!("faulty", sid, "disconnect failed");
+            let _ = called.send(sid.to_owned());
+        })
+    }
+
+    /// Its Disconnect tells the test it started, then waits until the test
+    /// lets it finish.
+    fn held(started: mpsc::Sender<()>, release: mpsc::Receiver<()>) -> NodeOption {
+        let release = Mutex::new(release);
+        on_disconnect(move |_, _, _, _| {
+            let _ = started.send(());
+            let _ = release.lock().unwrap().recv();
+        })
     }
 
     /// A queue of one worker over a node with the [`Faulty`] controller, its
@@ -671,7 +789,7 @@ mod tests {
     /// with.
     fn queue_with_a_faulty_session() -> (Arc<Node>, Arc<DisconnectQueue>, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel();
-        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(Faulty(Mutex::new(tx))))]);
+        let node = Node::new(Config::new(), vec![faulty(tx)]);
         let mut config = DisconnectQueueConfig::new();
         config.workers_num = 1;
         config.rate = 1000;
@@ -708,47 +826,13 @@ mod tests {
         assert_eq!(Ok("next".to_owned()), rx.try_recv());
     }
 
-    /// Its Disconnect tells the test it started, then waits until the test
-    /// lets it finish.
-    struct Held {
-        started: Mutex<mpsc::Sender<()>>,
-        release: Mutex<mpsc::Receiver<()>>,
-    }
-
-    impl Controller for Held {
-        fn start(&self) -> Result<(), ControllerError> {
-            Ok(())
-        }
-        fn shutdown(&self) -> Result<(), ControllerError> {
-            Ok(())
-        }
-        fn authenticate(&self, _: &str, _: Option<&SessionEnv>) -> Outcome<ConnectResult> {
-            Outcome { result: None, error: Some(ControllerError::new("not used")) }
-        }
-        fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
-            Outcome { result: None, error: Some(ControllerError::new("not used")) }
-        }
-        fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str) -> Outcome<CommandResult> {
-            Outcome { result: None, error: Some(ControllerError::new("not used")) }
-        }
-        fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &str, _: &str) -> Outcome<CommandResult> {
-            Outcome { result: None, error: Some(ControllerError::new("not used")) }
-        }
-        fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, _: &[String]) -> Result<(), ControllerError> {
-            let _ = self.started.lock().unwrap().send(());
-            let _ = self.release.lock().unwrap().recv();
-            Ok(())
-        }
-    }
-
     /// A running queue of one worker whose Disconnect call for its one
-    /// session has started and is held ([`Held`]); the sender that lets the
+    /// session has started and is held ([`held`]); the sender that lets the
     /// call finish, and the workers' thread.
     fn queue_with_a_call_in_progress()
     -> (Arc<DisconnectQueue>, mpsc::Sender<()>, std::thread::JoinHandle<Result<(), NodeError>>) {
         let ((started_tx, started), (release, release_rx)) = (mpsc::channel(), mpsc::channel());
-        let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
-        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(held))]);
+        let node = Node::new(Config::new(), vec![held(started_tx, release_rx)]);
         let mut config = DisconnectQueueConfig::new();
         config.workers_num = 1;
         config.rate = 1000;
@@ -798,12 +882,11 @@ mod tests {
     }
 
     /// A queue whose workers do not run, over a node whose Disconnect is
-    /// [`Held`], with one session queued per id; the receiver told when a
+    /// [`held`], with one session queued per id; the receiver told when a
     /// call starts and the sender that lets one finish.
     fn queue_with_held_calls(sids: &[&str]) -> (Arc<Node>, Arc<DisconnectQueue>, mpsc::Receiver<()>, mpsc::Sender<()>) {
         let ((started_tx, started), (release, release_rx)) = (mpsc::channel(), mpsc::channel());
-        let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
-        let node = Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(held))]);
+        let node = Node::new(Config::new(), vec![held(started_tx, release_rx)]);
         let queue = Arc::new(DisconnectQueue::new(node.clone(), &DisconnectQueueConfig::new()));
         for sid in sids {
             queue.enqueue(Session::new(&node, Arc::new(Idle), "/cable", None, sid, Vec::new())).expect("queued");
@@ -923,10 +1006,8 @@ mod tests {
     fn the_shutdown_makes_the_call_of_a_worker_waiting_for_its_tick() {
         let (started_tx, started) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
-        let held = Held { started: Mutex::new(started_tx), release: Mutex::new(release_rx) };
         release.send(()).expect("the call returns at once");
-        let node =
-            Node::new(Config::new(), vec![NodeOption::Controller(Arc::new(held)), NodeOption::Clock(Arc::new(Hourly))]);
+        let node = Node::new(Config::new(), vec![held(started_tx, release_rx), NodeOption::Clock(Arc::new(Hourly))]);
         let mut config = DisconnectQueueConfig::new();
         config.workers_num = 1;
         let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
@@ -993,5 +1074,85 @@ mod tests {
         tokio::time::advance(NO_DEADLINE_WAIT).await;
         let expired = Context { deadline: Some(now + NO_DEADLINE_WAIT), ..Context::default() };
         assert!(!in_flight.wait(&expired), "the wait gives up at the deadline");
+    }
+
+    /// The queue keeps what a session's Disconnect call needs, not the
+    /// session: let go of by its transport, it is dropped at once, while the
+    /// call is queued and while a worker holds it for a throttle tick. The
+    /// call gets the session as it was when queued.
+    #[test]
+    fn a_queued_call_does_not_keep_its_session() {
+        let (tx, called) = mpsc::channel();
+        let record = on_disconnect(move |sid, env, ids, subscriptions| {
+            let _ = tx.send((sid.to_owned(), env.clone(), ids.to_owned(), subscriptions.to_vec()));
+        });
+        let node = Node::new(Config::new(), vec![record, NodeOption::Clock(Arc::new(Hourly))]);
+        let mut config = DisconnectQueueConfig::new();
+        config.workers_num = 1;
+        let queue = Arc::new(DisconnectQueue::new(node.clone(), &config));
+        let enqueue = |sid: &str| {
+            let headers = [("cookie".to_owned(), format!("id={sid}"))].into();
+            let session = Session::new(&node, Arc::new(Idle), "/cable?a=1", Some(headers), sid, Vec::new());
+            session.set_identifiers(&format!("user-{sid}"));
+            session.subscriptions().add_channel("chat");
+            session.update_env(&mut |env| env.merge_channel_state("chat", &[("k".to_owned(), "v".to_owned())].into()));
+            let expected = (sid.to_owned(), session.get_env(), format!("user-{sid}"), vec!["chat".to_owned()]);
+            let weak = Arc::downgrade(&session);
+            queue.enqueue(session).expect("queued");
+            assert!(weak.upgrade().is_none(), "{sid}: the session is dropped once queued");
+            expected
+        };
+
+        let first = enqueue("held");
+        let run = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.run())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while queue.size() > 0 {
+            assert!(Instant::now() < deadline, "the worker takes the call");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let expected = [first, enqueue("a"), enqueue("b")];
+        assert_eq!(2, queue.size());
+
+        assert_eq!(Ok(()), queue.shutdown(&Context::default()));
+        assert_eq!(expected.to_vec(), called.try_iter().collect::<Vec<_>>(), "in order, the held one first");
+        assert!(matches!(run.join(), Ok(Ok(()))));
+    }
+
+    /// The waiter is woken once the last call ends, not by each one: a
+    /// shutdown that closes many sessions wakes once.
+    #[test]
+    fn only_the_last_call_to_end_wakes_the_waiter() {
+        let calls = InFlight::default();
+        let mut entered: Vec<_> = (0..1000).map(|_| calls.enter()).collect();
+        let last = entered.pop();
+        let wakeups = || calls.0.wakeups.load(Ordering::SeqCst);
+        drop(entered);
+        assert_eq!((1, 0), (calls.count(), wakeups()), "no wakeup while a call is in progress");
+
+        let (done_tx, done) = mpsc::channel();
+        {
+            let calls = calls.clone();
+            std::thread::spawn(move || done_tx.send(calls.wait(&Context::default())));
+        }
+        drop(last);
+        assert_eq!(Ok(true), done.recv_timeout(Duration::from_secs(5)));
+        assert_eq!((0, 1), (calls.count(), wakeups()));
+    }
+
+    /// The queue gives back the memory of a burst once it has drained.
+    #[test]
+    fn a_drained_queue_keeps_no_room_for_the_burst() {
+        let mut config = DisconnectQueueConfig::new();
+        config.max_backlog = 0;
+        let queue = DisconnectQueue::new(Node::new(Config::new(), Vec::new()), &config);
+        for _ in 0..20_000 {
+            queue.enqueue(session()).expect("queued");
+        }
+        while queue.remove().is_some() {}
+        let capacity = lock(&queue.state).queue.capacity();
+        assert!(capacity <= 4 * State::KEPT_CAPACITY, "{capacity}");
     }
 }

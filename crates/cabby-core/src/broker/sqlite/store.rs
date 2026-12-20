@@ -1,6 +1,7 @@
 //! The database file: connection settings, schema and migrations,
 //! and the `meta` table.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -99,11 +100,21 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// The persister's connection once the file is open: 16 MiB of page cache,
+/// temporary results in memory, reads of the first 64 MiB of the file mapped, and
+/// a WAL that a burst had grown cut back to 64 MiB when it starts again.
+/// None of it is stored in the file. Set last, as the conversion's `VACUUM` would
+/// otherwise make its copy of the database in memory ([`convert_at_open`]).
+const TUNING: &str = "PRAGMA cache_size = -16000;
+PRAGMA temp_store = MEMORY;
+PRAGMA mmap_size = 67108864;
+PRAGMA journal_size_limit = 67108864;";
+
 /// Opens (creating if needed) the database: incremental auto-vacuum for fresh
 /// files, WAL, `synchronous=NORMAL`, a busy timeout, `quick_check`,
 /// migrations up to the current version and the [`ADDITIONS`], then the
 /// one-time auto-vacuum conversion of an older file (only once the file
-/// passed every check).
+/// passed every check) and the [`TUNING`].
 pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
@@ -121,6 +132,7 @@ pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
     migrate(&conn, MIGRATIONS)?;
     conn.execute_batch(ADDITIONS)?;
     convert_at_open(&conn, path);
+    conn.execute_batch(TUNING)?;
     Ok(conn)
 }
 
@@ -129,13 +141,15 @@ pub(super) fn open(path: &Path) -> Result<Connection, StoreError> {
 /// persister's: its writes wait for the persister's transaction
 /// ([`BUSY_TIMEOUT`]). `synchronous=FULL` syncs the WAL at each commit
 /// (the persister's `NORMAL` does not), and `fullfsync` makes that sync
-/// reach the disk on macOS (elsewhere SQLite ignores it).
+/// reach the disk on macOS (elsewhere SQLite ignores it). It writes one
+/// small row at a time: 512 KiB of page cache do.
 pub(super) fn open_side(path: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "fullfsync", "ON")?;
+    conn.pragma_update(None, "cache_size", -512)?;
     Ok(conn)
 }
 
@@ -368,7 +382,8 @@ pub(super) fn mark_running(conn: &mut Connection, epoch: &str, discard_sessions:
     checkpoint(conn)
 }
 
-/// The streams a batch wrote (pruning by limit visits only these).
+/// The streams batches wrote that are past `history_limit`: pruning by limit
+/// visits only these, as the others have nothing beyond it.
 pub(super) type Touched = BTreeSet<String>;
 
 const INSERT_HISTORY: &str = "INSERT INTO history (stream, seq, ts, data) VALUES (?1, ?2, ?3, ?4)
@@ -384,72 +399,126 @@ const UPSERT_STREAM: &str = "INSERT INTO streams (stream, max_seq, deadline) VAL
   ON CONFLICT (stream) DO UPDATE SET
     max_seq = CASE WHEN streams.deadline < ?4 THEN excluded.max_seq
                    ELSE max(streams.max_seq, excluded.max_seq) END,
-    deadline = max(streams.deadline, excluded.deadline)";
+    deadline = max(streams.deadline, excluded.deadline)
+  RETURNING max_seq";
 
-/// Writes `ops` in one transaction, in order, and upserts `streams` for every
-/// stream they wrote and every stream in `dropped` (offsets whose history ops
-/// were dropped from the queue: the stream offset still moves past them). With `clean_shutdown`, marks the shutdown clean in the
-/// same transaction. `now_secs` decides whether a stored stream row
-/// is stale. Nothing is written if any statement fails.
+/// What the ops of a batch leave of a session.
+enum SessionWrite<'a> {
+    Commit { data: &'a [u8], expires_at_ms: i64 },
+    Touch { expires_at_ms: i64 },
+    Delete,
+}
+
+/// The one write per session that leaves the file as all of `ops` would, in
+/// their order: the last commit with the expiry of the last touch after it, or
+/// the delete (a touch after it finds no row).
+fn session_writes(ops: &[WriteOp]) -> BTreeMap<&str, SessionWrite<'_>> {
+    let mut writes = BTreeMap::new();
+    for op in ops {
+        match op {
+            WriteOp::History { .. } => {}
+            WriteOp::SessionCommit { sid, data, expires_at_ms } => {
+                writes.insert(sid.as_str(), SessionWrite::Commit { data, expires_at_ms: *expires_at_ms });
+            }
+            WriteOp::SessionDelete { sid } => {
+                writes.insert(sid, SessionWrite::Delete);
+            }
+            WriteOp::SessionTouch { sid, expires_at_ms: touched } => match writes.entry(sid) {
+                Entry::Vacant(entry) => {
+                    entry.insert(SessionWrite::Touch { expires_at_ms: *touched });
+                }
+                Entry::Occupied(mut entry) => match entry.get_mut() {
+                    SessionWrite::Commit { expires_at_ms, .. } | SessionWrite::Touch { expires_at_ms } => {
+                        *expires_at_ms = *touched;
+                    }
+                    SessionWrite::Delete => {}
+                },
+            },
+        }
+    }
+    writes
+}
+
+/// Writes `ops` in one transaction and upserts `streams` for every stream
+/// they wrote and every stream in `dropped` (offsets whose history ops
+/// were dropped from the queue: the stream offset still moves past them).
+/// The file ends as it would with `ops` written one by one in order, then
+/// pruned by `history_limit`: a session is written once ([`session_writes`]),
+/// and history the batch itself puts beyond the limit is not written. With
+/// `clean_shutdown`, marks the shutdown clean in the same transaction.
+/// `now_secs` decides whether a stored stream row is stale. Returns the
+/// streams past `history_limit`. Nothing is written if any statement fails.
 pub(super) fn write_batch(
     conn: &mut Connection,
     ops: &[WriteOp],
     dropped: &StreamMaxima,
     history_ttl: i64,
+    history_limit: i64,
     now_secs: i64,
     clean_shutdown: bool,
 ) -> Result<Touched, StoreError> {
-    let tx = conn.transaction()?;
     // The newest offset and timestamp of each stream in the batch.
     let mut newest: BTreeMap<&str, (u64, i64)> = dropped.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+    for op in ops {
+        if let WriteOp::History { stream, offset, ts_secs, .. } = op {
+            let entry = newest.entry(stream).or_insert((*offset, *ts_secs));
+            // As `UPSERT_STREAM` across batches: past the deadline of
+            // what came before, the stream starts again here.
+            *entry = if units::stream_deadline(entry.1, history_ttl) < *ts_secs {
+                (*offset, *ts_secs)
+            } else {
+                (entry.0.max(*offset), entry.1.max(*ts_secs))
+            };
+        }
+    }
+    let mut past_limit = Touched::new();
+    let tx = conn.transaction()?;
     {
         let mut history = tx.prepare_cached(INSERT_HISTORY)?;
-        let mut commit = tx.prepare_cached(UPSERT_SESSION)?;
-        let mut touch = tx.prepare_cached(TOUCH_SESSION)?;
-        let mut delete = tx.prepare_cached(DELETE_SESSION)?;
         for op in ops {
-            match op {
-                WriteOp::History { stream, offset, ts_secs, data } => {
-                    history.execute(params![stream, units::offset_to_sql(*offset), ts_secs, data])?;
-                    let entry = newest.entry(stream.as_str()).or_insert((*offset, *ts_secs));
-                    // As `UPSERT_STREAM` across batches: past the deadline of
-                    // what came before, the stream starts again here.
-                    *entry = if units::stream_deadline(entry.1, history_ttl) < *ts_secs {
-                        (*offset, *ts_secs)
-                    } else {
-                        (entry.0.max(*offset), entry.1.max(*ts_secs))
-                    };
-                }
-                WriteOp::SessionCommit { sid, data, expires_at_ms } => {
-                    commit.execute(params![sid, data, expires_at_ms])?;
-                }
-                WriteOp::SessionTouch { sid, expires_at_ms } => {
-                    touch.execute(params![sid, expires_at_ms])?;
-                }
-                WriteOp::SessionDelete { sid } => {
-                    delete.execute(params![sid])?;
+            if let WriteOp::History { stream, offset, ts_secs, data } = op {
+                let seq = units::offset_to_sql(*offset);
+                // As `PRUNE_BY_LIMIT`, whose stored offset is no lower.
+                let beyond = units::offset_to_sql(newest[stream.as_str()].0).saturating_sub(history_limit);
+                if seq > beyond {
+                    history.execute(params![stream, seq, ts_secs, data])?;
                 }
             }
         }
+        let mut commit = tx.prepare_cached(UPSERT_SESSION)?;
+        let mut touch = tx.prepare_cached(TOUCH_SESSION)?;
+        let mut delete = tx.prepare_cached(DELETE_SESSION)?;
+        for (sid, write) in session_writes(ops) {
+            match write {
+                SessionWrite::Commit { data, expires_at_ms } => commit.execute(params![sid, data, expires_at_ms])?,
+                SessionWrite::Touch { expires_at_ms } => touch.execute(params![sid, expires_at_ms])?,
+                SessionWrite::Delete => delete.execute(params![sid])?,
+            };
+        }
         let mut streams = tx.prepare_cached(UPSERT_STREAM)?;
-        for (stream, (offset, ts)) in &newest {
-            streams.execute(params![
-                stream,
-                units::offset_to_sql(*offset),
-                units::stream_deadline(*ts, history_ttl),
-                now_secs
-            ])?;
+        for (stream, (offset, ts)) in newest {
+            let deadline = units::stream_deadline(ts, history_ttl);
+            let max_seq: i64 =
+                streams.query_row(params![stream, units::offset_to_sql(offset), deadline, now_secs], |r| r.get(0))?;
+            if max_seq > history_limit {
+                past_limit.insert(stream.to_owned());
+            }
         }
     }
     if clean_shutdown {
         meta_set(&tx, "clean_shutdown", "1")?;
     }
     tx.commit()?;
-    Ok(newest.into_keys().map(str::to_owned).collect())
+    Ok(past_limit)
 }
 
-/// History older than the TTL (index `history_ts`).
-pub(super) const PRUNE_BY_TTL: &str = "DELETE FROM history WHERE ts < ?1";
+/// The oldest entries of the history older than the TTL, at most `?2` of them
+/// (index `history_ts`).
+pub(super) const PRUNE_BY_TTL: &str =
+    "DELETE FROM history WHERE rowid IN (SELECT rowid FROM history WHERE ts < ?1 ORDER BY ts LIMIT ?2)";
+/// How many expired entries one transaction deletes: many expiring at once
+/// hold the write lock, which [`record_revocation`] waits for, a batch at a time.
+pub(super) const TTL_BATCH_ROWS: usize = 1_000;
 /// One stream's entries beyond `history_limit`, measured from its stored
 /// newest offset (index `history_stream_seq`).
 pub(super) const PRUNE_BY_LIMIT: &str =
@@ -479,14 +548,22 @@ pub(super) struct Prune<'a> {
     /// are dropped.
     pub(super) now_ms: i64,
     pub(super) history_limit: i64,
-    /// Streams written since the last prune.
+    /// Streams past `history_limit` written since the last prune.
     pub(super) streams: &'a Touched,
 }
 
-/// One prune pass, in one transaction.
-pub(super) fn prune(conn: &mut Connection, p: &Prune<'_>) -> Result<(), StoreError> {
+/// Deletes a batch of the history older than `cutoff` (unix seconds), the
+/// oldest first. Returns whether more may be left.
+pub(super) fn prune_expired_history(conn: &Connection, cutoff: i64) -> Result<bool, StoreError> {
+    let limit = i64::try_from(TTL_BATCH_ROWS).unwrap_or(i64::MAX);
+    Ok(conn.prepare_cached(PRUNE_BY_TTL)?.execute([cutoff, limit])? == TTL_BATCH_ROWS)
+}
+
+/// One prune pass, in one transaction, with the first batch of the expired
+/// history; returns whether more of it may be left ([`prune_expired_history`]).
+pub(super) fn prune(conn: &mut Connection, p: &Prune<'_>) -> Result<bool, StoreError> {
     let tx = conn.transaction()?;
-    tx.execute(PRUNE_BY_TTL, [p.history_cutoff])?;
+    let more = prune_expired_history(&tx, p.history_cutoff)?;
     {
         let mut by_limit = tx.prepare_cached(PRUNE_BY_LIMIT)?;
         for stream in p.streams {
@@ -497,7 +574,12 @@ pub(super) fn prune(conn: &mut Connection, p: &Prune<'_>) -> Result<(), StoreErr
     tx.execute(PRUNE_SESSIONS, [p.now_ms])?;
     tx.execute(PRUNE_REVOCATIONS, [p.now_ms])?;
     tx.commit()?;
-    Ok(())
+    Ok(more)
+}
+
+/// The file's free pages.
+pub(super) fn free_pages(conn: &Connection) -> Result<u32, StoreError> {
+    Ok(conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?)
 }
 
 /// Returns free pages to the file system (`PRAGMA incremental_vacuum`): at
@@ -735,7 +817,7 @@ mod tests {
     fn deviation_d224_a_lost_delete_mark_outlasts_every_stored_session() {
         let dir = TempDir::new();
         let mut conn = open(&dir.file("cabby.db")).unwrap();
-        write_batch(&mut conn, &[commit("a", 5_000)], &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &[commit("a", 5_000)], &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
 
         mark_sessions_dropped(&conn, 1_000).unwrap();
         assert_eq!(Some("5000".to_owned()), meta_get(&conn, SESSIONS_DROPPED).unwrap(), "the stored session's expiry");
@@ -803,9 +885,8 @@ mod tests {
             touch("missing", 30),
         ];
 
-        let touched = write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
 
-        assert_eq!(BTreeSet::from(["s".to_owned(), "t".to_owned()]), touched);
         assert_eq!(
             vec![
                 ("s".to_owned(), 1, T0, "m1".to_owned()),
@@ -826,7 +907,7 @@ mod tests {
         let dir = TempDir::new();
         let mut conn = open(&dir.file("cabby.db")).unwrap();
 
-        write_batch(&mut conn, &[history("s", 1)], &StreamMaxima::new(), 300, T0, true).unwrap();
+        write_batch(&mut conn, &[history("s", 1)], &StreamMaxima::new(), 300, i64::MAX, T0, true).unwrap();
 
         assert_eq!(Some("1".to_owned()), meta_get(&conn, "clean_shutdown").unwrap());
         assert_eq!(1, history_rows(&conn).len());
@@ -840,8 +921,16 @@ mod tests {
         let mut read_only = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
 
         assert!(
-            write_batch(&mut read_only, &[history("s", 1), commit("a", 1)], &StreamMaxima::new(), 300, T0, true)
-                .is_err()
+            write_batch(
+                &mut read_only,
+                &[history("s", 1), commit("a", 1)],
+                &StreamMaxima::new(),
+                300,
+                i64::MAX,
+                T0,
+                true
+            )
+            .is_err()
         );
 
         assert!(history_rows(&conn).is_empty());
@@ -854,8 +943,8 @@ mod tests {
         let dir = TempDir::new();
         let mut conn = open(&dir.file("cabby.db")).unwrap();
 
-        write_batch(&mut conn, &[history("s", 5)], &StreamMaxima::new(), 300, T0, false).unwrap();
-        write_batch(&mut conn, &[history("s", 4)], &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &[history("s", 5)], &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
+        write_batch(&mut conn, &[history("s", 4)], &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
 
         assert_eq!(vec![("s".to_owned(), 5, T0 + 3000)], stream_rows(&conn));
     }
@@ -866,9 +955,10 @@ mod tests {
         // the next broadcast starts again at offset 1.
         let dir = TempDir::new();
         let mut conn = open(&dir.file("cabby.db")).unwrap();
-        write_batch(&mut conn, &[history_at("s", 9, T0)], &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &[history_at("s", 9, T0)], &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
 
-        write_batch(&mut conn, &[history_at("s", 1, T0 + 4000)], &StreamMaxima::new(), 300, T0 + 4000, false).unwrap();
+        write_batch(&mut conn, &[history_at("s", 1, T0 + 4000)], &StreamMaxima::new(), 300, i64::MAX, T0 + 4000, false)
+            .unwrap();
 
         assert_eq!(vec![("s".to_owned(), 1, T0 + 7000)], stream_rows(&conn));
     }
@@ -883,7 +973,7 @@ mod tests {
         let mut conn = open(&dir.file("cabby.db")).unwrap();
         let ops = [history_at("s", 9, T0), history_at("s", 1, T0 + 4000), history_at("s", 2, T0 + 4000)];
 
-        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, T0 + 4000, false).unwrap();
+        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0 + 4000, false).unwrap();
 
         assert_eq!(vec![("s".to_owned(), 2, T0 + 7000)], stream_rows(&conn));
     }
@@ -898,8 +988,7 @@ mod tests {
     fn prune_and_load_statements_use_indexes() {
         let dir = TempDir::new();
         let conn = open(&dir.file("cabby.db")).unwrap();
-        let single: [(&str, &str); 7] = [
-            (PRUNE_BY_TTL, "history_ts"),
+        let single: [(&str, &str); 6] = [
             (PRUNE_STREAMS, "streams_deadline"),
             (PRUNE_SESSIONS, "sessions_expires"),
             (PRUNE_REVOCATIONS, "revocations_expires"),
@@ -909,6 +998,7 @@ mod tests {
         ];
         let mut plans: Vec<(&str, &str, String)> =
             single.iter().map(|(sql, index)| (*sql, *index, plan(&conn, sql, [0_i64]))).collect();
+        plans.push((PRUNE_BY_TTL, "history_ts", plan(&conn, PRUNE_BY_TTL, [0_i64, 10])));
         plans.push((PRUNE_BY_LIMIT, "history_stream_seq", plan(&conn, PRUNE_BY_LIMIT, params!["s", 2_i64])));
         plans.push((LOAD_TAIL, "history_stream_seq", plan(&conn, LOAD_TAIL, params!["s", 9_i64, 100_i64])));
 
@@ -925,7 +1015,7 @@ mod tests {
         let mut conn = open(&dir.file("cabby.db")).unwrap();
         let mut ops: Vec<WriteOp> = (1..=5).map(|offset| history("s", offset)).collect();
         ops.extend([history_at("old", 1, T0 - 100), commit("live", (T0 + 1) * 1000), commit("gone", T0 * 1000 - 1)]);
-        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
         conn.execute("INSERT INTO streams (stream, max_seq, deadline) VALUES ('stale', 1, ?1)", [T0 - 1]).unwrap();
 
         let streams = Touched::from(["s".to_owned()]);
@@ -946,7 +1036,7 @@ mod tests {
         let dir = TempDir::new();
         let mut conn = open(&dir.file("cabby.db")).unwrap();
         let ops: Vec<WriteOp> = (1..=5).flat_map(|offset| [history("s", offset), history("t", offset)]).collect();
-        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
 
         let streams = Touched::from(["s".to_owned()]);
         let prune_at =
@@ -965,7 +1055,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.file("cabby.db");
         let mut conn = open(&path).unwrap();
-        write_batch(&mut conn, &[history("s", 1)], &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(&mut conn, &[history("s", 1)], &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
         let wal = dir.file("cabby.db-wal");
         assert!(std::fs::metadata(&wal).unwrap().len() > 0);
 
@@ -980,9 +1070,8 @@ mod tests {
         let mut conn = open(&dir.file("cabby.db")).unwrap();
         let dropped = StreamMaxima::from([("s".to_owned(), (3, T0)), ("q".to_owned(), (2, T0 + 5))]);
 
-        let touched = write_batch(&mut conn, &[history("s", 1)], &dropped, 300, T0, false).unwrap();
+        write_batch(&mut conn, &[history("s", 1)], &dropped, 300, 100, T0, false).unwrap();
 
-        assert_eq!(BTreeSet::from(["q".to_owned(), "s".to_owned()]), touched);
         assert_eq!(vec![("q".to_owned(), 2, T0 + 5 + 3000), ("s".to_owned(), 3, T0 + 3000)], stream_rows(&conn));
         assert_eq!(vec![("s".to_owned(), 1, T0, "m1".to_owned())], history_rows(&conn), "only written ops have rows");
     }
@@ -1028,7 +1117,7 @@ mod tests {
         let ops: Vec<WriteOp> = (1..=n)
             .map(|offset| WriteOp::History { stream: "s".into(), offset, ts_secs: T0 - 1000, data: payload.clone() })
             .collect();
-        write_batch(conn, &ops, &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_batch(conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
     }
 
     #[test]
@@ -1201,5 +1290,139 @@ mod tests {
             drop(conn);
             assert_eq!(bytes_before, std::fs::read(&path).unwrap(), "schema_version {version}: file unchanged");
         }
+    }
+
+    #[test]
+    fn the_connections_are_tuned_for_what_they_do() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        let conn = open(&path).unwrap();
+        let tuned = ["cache_size", "temp_store", "mmap_size", "journal_size_limit"].map(|name| pragma_i64(&conn, name));
+        assert_eq!([-16_000, 2, 64 << 20, 64 << 20], tuned);
+
+        let side = open_side(&path).unwrap();
+        let tuned = ["cache_size", "mmap_size", "synchronous", "fullfsync"].map(|name| pragma_i64(&side, name));
+        assert_eq!([-512, 0, 2, 1], tuned, "a small cache; every commit still synced");
+    }
+
+    fn total_changes(conn: &Connection) -> i64 {
+        conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_batch_writes_each_session_once_and_no_history_beyond_the_limit() {
+        let dir = TempDir::new();
+        let mut conn = open(&dir.file("cabby.db")).unwrap();
+        let delete = |sid: &str| WriteOp::SessionDelete { sid: sid.into() };
+        write_batch(&mut conn, &[commit("gone", 1)], &StreamMaxima::new(), 300, 3, T0, false).unwrap();
+        let mut ops: Vec<WriteOp> = (1..=10).map(|offset| history("s", offset)).collect();
+        ops.extend((1..=10).map(|expiry| commit("a", expiry)));
+        ops.extend((11..=20).map(|expiry| touch("a", expiry)));
+        ops.extend([touch("gone", 5), delete("gone"), touch("gone", 6)]);
+        ops.extend([delete("back"), commit("back", 7)]);
+        let before = total_changes(&conn);
+
+        let past_limit = write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, 3, T0, false).unwrap();
+
+        // The last 3 entries, the stream, and a write for each of `a`, `gone` and `back`.
+        assert_eq!(3 + 1 + 3, total_changes(&conn) - before);
+        let seqs: Vec<i64> = history_rows(&conn).into_iter().map(|(_, seq, ..)| seq).collect();
+        assert_eq!(vec![8, 9, 10], seqs);
+        assert_eq!(vec![("s".to_owned(), 10, T0 + 3000)], stream_rows(&conn));
+        let expected = [("a", 20), ("back", 7)].map(|(sid, at)| (sid.to_owned(), sid.as_bytes().to_vec(), at));
+        assert_eq!(expected.to_vec(), session_rows(&conn));
+        assert_eq!(BTreeSet::from(["s".to_owned()]), past_limit);
+    }
+
+    /// A prune by limit has nothing to do in a stream whose offset is within
+    /// the limit; one past it, by its stored offset, is visited.
+    #[test]
+    fn only_streams_past_the_limit_are_pruned_by_it() {
+        let dir = TempDir::new();
+        let mut conn = open(&dir.file("cabby.db")).unwrap();
+        let mut write = |ops: &[WriteOp]| write_batch(&mut conn, ops, &StreamMaxima::new(), 300, 3, T0, false).unwrap();
+
+        assert_eq!(BTreeSet::new(), write(&[history("s", 3)]), "at the limit");
+        assert_eq!(BTreeSet::from(["s".to_owned()]), write(&[history("s", 4)]));
+        assert_eq!(BTreeSet::from(["s".to_owned()]), write(&[history("s", 2)]), "late, in a stream past it");
+    }
+
+    /// Whatever the ops, a batch leaves the file as writing them one by one
+    /// does, once pruned by the limit.
+    #[test]
+    fn a_batch_leaves_the_file_as_its_ops_one_by_one() {
+        const LIMIT: i64 = 4;
+        // A fixed sequence (a linear congruential generator).
+        let mut state = 7_u64;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let dir = TempDir::new();
+        let mut together = open(&dir.file("together.db")).unwrap();
+        let mut single = open(&dir.file("single.db")).unwrap();
+        let mut offsets = [0_u64; 3];
+        for round in 0..40 {
+            let now = T0 + round;
+            let ops: Vec<WriteOp> = (0..50)
+                .map(|i| {
+                    let sid = format!("sid-{}", next(5));
+                    let expires_at_ms = i64::try_from(next(1_000)).unwrap();
+                    match next(5) {
+                        0 => WriteOp::SessionCommit { sid, data: vec![i; 3], expires_at_ms },
+                        1 => WriteOp::SessionTouch { sid, expires_at_ms },
+                        2 => WriteOp::SessionDelete { sid },
+                        _ => {
+                            let stream = usize::try_from(next(3)).unwrap();
+                            offsets[stream] += 1;
+                            history_at(&format!("s{stream}"), offsets[stream], now)
+                        }
+                    }
+                })
+                .collect();
+
+            let none = StreamMaxima::new();
+            let streams = write_batch(&mut together, &ops, &none, 300, LIMIT, now, false).unwrap();
+            let each = ops.iter().flat_map(|op| {
+                write_batch(&mut single, std::slice::from_ref(op), &none, 300, LIMIT, now, false).unwrap()
+            });
+            let each: Touched = each.collect();
+            for (conn, streams) in [(&mut together, &streams), (&mut single, &each)] {
+                let p = Prune { history_cutoff: 0, now_secs: 0, now_ms: 0, history_limit: LIMIT, streams };
+                prune(conn, &p).unwrap();
+            }
+            assert_eq!(history_rows(&single), history_rows(&together), "round {round}");
+            assert_eq!(stream_rows(&single), stream_rows(&together), "round {round}");
+            assert_eq!(session_rows(&single), session_rows(&together), "round {round}");
+        }
+        assert!(!session_rows(&together).is_empty() && history_rows(&together).len() == 12, "something to compare");
+    }
+
+    #[test]
+    fn expired_history_is_deleted_a_batch_at_a_time_the_oldest_first() {
+        let dir = TempDir::new();
+        let mut conn = open(&dir.file("cabby.db")).unwrap();
+        let batch = u64::try_from(TTL_BATCH_ROWS).unwrap();
+        // Written newest first: the order of the table is not that of the times.
+        let expired = (1..=2 * batch + 10).rev();
+        let mut ops: Vec<_> = expired.map(|i| history_at("s", i, T0 - 100_000 + i64::try_from(i).unwrap())).collect();
+        ops.push(history("live", 1));
+        write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
+        let left = |conn: &Connection| -> (u64, i64) {
+            conn.query_row("SELECT count(*), min(seq) FROM history WHERE stream = 's'", [], |r| {
+                Ok((r.get::<_, i64>(0)?.unsigned_abs(), r.get::<_, Option<i64>>(1)?.unwrap_or(0)))
+            })
+            .unwrap()
+        };
+
+        let streams = Touched::new();
+        let p =
+            Prune { history_cutoff: T0 - 300, now_secs: T0, now_ms: T0 * 1000, history_limit: 9, streams: &streams };
+        assert!(prune(&mut conn, &p).unwrap(), "more is left");
+        assert_eq!((batch + 10, i64::try_from(batch).unwrap() + 1), left(&conn));
+        assert!(prune_expired_history(&conn, p.history_cutoff).unwrap());
+        assert!(!prune_expired_history(&conn, p.history_cutoff).unwrap());
+        assert_eq!((0, 0), left(&conn));
+        assert_eq!(1, history_rows(&conn).len(), "the live entry stays");
     }
 }

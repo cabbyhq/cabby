@@ -22,9 +22,18 @@ use crate::{log_error, log_info, log_warn};
 
 /// A batch is written as soon as this many ops are queued.
 pub(super) const BATCH_SIZE: usize = 1_000;
-/// Free pages returned to the file system after each prune (1 MiB at the
-/// default 4 KiB page size).
-const PRUNE_VACUUM_PAGES: u32 = 256;
+/// How many batches of expired history ([`store::TTL_BATCH_ROWS`]) a tick
+/// deletes while more is left: four ops for each one a full batch writes, so
+/// the deletes outpace the writes.
+const TTL_BATCHES: usize = 4;
+/// The fewest free pages a prune has returned to the file system (1 MiB at the
+/// default 4 KiB page size); with more than twice as many free, it has half of
+/// them returned. The rest takes the next writes, which would grow the
+/// file again.
+const MIN_VACUUM_PAGES: u32 = 256;
+/// How many of those pages a tick returns (8 MiB): a step that holds the write
+/// lock for a few milliseconds.
+const VACUUM_STEP_PAGES: u32 = 2_048;
 /// The end of the shutdown budget the final vacuum leaves to the checkpoint
 /// and the close.
 const CLOSE_MARGIN: Duration = Duration::from_millis(250);
@@ -177,6 +186,16 @@ pub(super) enum PanicAt {
     Finish,
 }
 
+/// What is left to do of the last prune, a step per tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    Done,
+    /// Expired history is left to delete.
+    Expired,
+    /// This many free pages are left to return to the file system.
+    Vacuum(u32),
+}
+
 pub(super) struct Persister {
     db: Database,
     queue: Arc<WriteQueue>,
@@ -186,11 +205,12 @@ pub(super) struct Persister {
     observer: Arc<dyn SqliteObserver>,
     timing: Timing,
     pending: InHand,
-    /// Streams written since the last prune.
+    /// Streams past `history_limit` written since the last prune.
     touched: Touched,
     /// Offsets of dropped history ops not written to `streams` yet.
     dropped: StreamMaxima,
     last_prune: Instant,
+    cleanup: Cleanup,
     errors: ErrorLog,
     sessions_mark: SessionsMark,
     #[cfg(test)]
@@ -218,6 +238,7 @@ impl Persister {
             touched: Touched::new(),
             dropped: StreamMaxima::new(),
             last_prune: Instant::now(),
+            cleanup: Cleanup::Done,
             errors: ErrorLog::new(timing.error_log_interval),
             sessions_mark: SessionsMark { marked: 0, unwritten: 0, sessions_ttl: config.sessions_ttl },
             #[cfg(test)]
@@ -236,7 +257,8 @@ impl Persister {
     }
 
     /// One step: write the next batch (or retry the failed one after a pause),
-    /// report the queue size, and prune when due.
+    /// report the queue size, and prune when due (or take the next step of the
+    /// last prune).
     pub(super) fn tick(&mut self) {
         #[cfg(test)]
         self.panic_if_at(PanicAt::Tick);
@@ -250,9 +272,7 @@ impl Persister {
             self.write(false);
         }
         self.observer.queue_size(self.queue.len() + self.pending.ops.len());
-        if self.last_prune.elapsed() >= self.timing.prune_interval {
-            self.prune();
-        }
+        self.clean_up();
     }
 
     /// Merges the offsets of history ops the queue dropped since the last call.
@@ -279,7 +299,15 @@ impl Persister {
         let ops = &self.pending.ops;
         let now_secs = units::now_secs(self.clock.as_ref());
         let written = self.sessions_mark.record(&self.queue, self.clock.as_ref(), &self.db.conn, ops).and_then(|()| {
-            store::write_batch(&mut self.db.conn, ops, &self.dropped, self.history_ttl, now_secs, clean_shutdown)
+            store::write_batch(
+                &mut self.db.conn,
+                ops,
+                &self.dropped,
+                self.history_ttl,
+                self.history_limit,
+                now_secs,
+                clean_shutdown,
+            )
         });
         match written {
             Ok(touched) => {
@@ -304,7 +332,30 @@ impl Persister {
         }
     }
 
-    fn prune(&mut self) {
+    /// Prunes when due, else goes on with the last prune.
+    fn clean_up(&mut self) {
+        let pruned = if self.last_prune.elapsed() >= self.timing.prune_interval {
+            self.prune()
+        } else if self.cleanup == Cleanup::Expired {
+            self.prune_expired()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = pruned {
+            // The next prune starts over.
+            self.cleanup = Cleanup::Done;
+            log_warn!(log(), "failed to prune the SQLite database", "error" => e.to_string());
+        }
+        // The prune is committed whatever happens here.
+        if let Cleanup::Vacuum(pages) = self.cleanup
+            && let Err(e) = self.vacuum(pages)
+        {
+            self.cleanup = Cleanup::Done;
+            log_warn!(log(), "failed to return free SQLite pages to the file system", "error" => e.to_string());
+        }
+    }
+
+    fn prune(&mut self) -> Result<(), StoreError> {
         self.last_prune = Instant::now();
         let now = self.clock.now();
         let now_secs = units::secs(now);
@@ -315,17 +366,41 @@ impl Persister {
             history_limit: self.history_limit,
             streams: &self.touched,
         };
-        match store::prune(&mut self.db.conn, &prune) {
-            Ok(()) => self.touched.clear(),
-            Err(e) => {
-                log_warn!(log(), "failed to prune the SQLite database", "error" => e.to_string());
-                return;
+        let more = store::prune(&mut self.db.conn, &prune)?;
+        self.touched.clear();
+        self.cleanup = if more { Cleanup::Expired } else { self.vacuum_due()? };
+        Ok(())
+    }
+
+    /// The next batches of expired history.
+    fn prune_expired(&mut self) -> Result<(), StoreError> {
+        let cutoff = units::history_cutoff(units::now_secs(self.clock.as_ref()), self.history_ttl);
+        for _ in 0..TTL_BATCHES {
+            if !store::prune_expired_history(&self.db.conn, cutoff)? {
+                self.cleanup = self.vacuum_due()?;
+                break;
             }
         }
-        // The prune is committed whatever happens here.
-        if let Err(e) = store::incremental_vacuum(&self.db.conn, Some(PRUNE_VACUUM_PAGES), None) {
-            log_warn!(log(), "failed to return free SQLite pages to the file system", "error" => e.to_string());
-        }
+        Ok(())
+    }
+
+    /// What to return to the file system once the prune is done: in
+    /// proportion to what is free, so the file shrinks within a few prunes
+    /// whatever the burst, and the rate of writes.
+    fn vacuum_due(&self) -> Result<Cleanup, StoreError> {
+        Ok(match store::free_pages(&self.db.conn)? {
+            0 => Cleanup::Done,
+            free => Cleanup::Vacuum((free / 2).max(MIN_VACUUM_PAGES)),
+        })
+    }
+
+    /// Returns the next of `pages` free pages to the file system.
+    fn vacuum(&mut self, pages: u32) -> Result<(), StoreError> {
+        let step = pages.min(VACUUM_STEP_PAGES);
+        let freed = store::incremental_vacuum(&self.db.conn, Some(step), None)?;
+        let left = if freed < u64::from(step) { 0 } else { pages - step };
+        self.cleanup = if left == 0 { Cleanup::Done } else { Cleanup::Vacuum(left) };
+        Ok(())
     }
 
     /// Writes everything still queued, marking the shutdown clean only if that
@@ -568,9 +643,10 @@ mod tests {
         t.prune_interval = Duration::ZERO;
         let queue = Arc::new(WriteQueue::new(100, 5));
         let observer = Arc::new(Recording::default());
-        let conn = store::open(&dir.file("cabby.db")).unwrap();
+        let mut conn = store::open(&dir.file("cabby.db")).unwrap();
+        write_unpruned(&mut conn, (1..=3).map(|offset| history("s", offset)));
         let mut p = persister(&dir, conn, &queue, &observer, &config, t);
-        for offset in 1..=5 {
+        for offset in 4..=5 {
             queue.push(history("s", offset));
         }
 
@@ -587,11 +663,17 @@ mod tests {
         queue::WriteOp::History { stream: "s".into(), offset, ts_secs: T0, data: "x".repeat(4096) }
     }
 
+    /// Writes history without a limit: what is beyond the persister's is left
+    /// for its prune.
+    fn write_unpruned(conn: &mut Connection, ops: impl Iterator<Item = WriteOp>) {
+        let ops: Vec<_> = ops.collect();
+        store::write_batch(conn, &ops, &StreamMaxima::new(), 300, i64::MAX, T0, false).unwrap();
+    }
+
     /// A database with free pages: 40 history entries of 4 KiB written, then deleted.
     fn with_free_pages(dir: &TempDir) -> Connection {
         let mut conn = store::open(&dir.file("cabby.db")).unwrap();
-        let ops: Vec<_> = (1..=40).map(big_history).collect();
-        store::write_batch(&mut conn, &ops, &StreamMaxima::new(), 300, T0, false).unwrap();
+        write_unpruned(&mut conn, (1..=40).map(big_history));
         conn.execute("DELETE FROM history", []).unwrap();
         let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap();
         assert!(free > 40, "free={free}");
@@ -607,11 +689,10 @@ mod tests {
         t.prune_interval = Duration::ZERO;
         let queue = Arc::new(WriteQueue::new(100, 30));
         let observer = Arc::new(Recording::default());
-        let conn = store::open(&dir.file("cabby.db")).unwrap();
+        let mut conn = store::open(&dir.file("cabby.db")).unwrap();
+        write_unpruned(&mut conn, (1..=29).map(big_history));
         let mut p = persister(&dir, conn, &queue, &observer, &config, t);
-        for offset in 1..=30 {
-            queue.push(big_history(offset));
-        }
+        queue.push(big_history(30));
 
         p.tick();
 
@@ -658,6 +739,7 @@ mod tests {
         let queue = Arc::new(WriteQueue::new(100, 5));
         let observer = Arc::new(Recording::default());
         let mut conn = store::open(&dir.file("cabby.db")).unwrap();
+        write_unpruned(&mut conn, (1..=3).map(big_history));
         conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Pragma { pragma_name: "incremental_vacuum", .. } => Authorization::Deny,
             _ => Authorization::Allow,
@@ -665,13 +747,14 @@ mod tests {
         .unwrap();
         let mut p = persister(&dir, conn, &queue, &observer, &config, t);
         assert!(store::incremental_vacuum(&p.db.conn, None, None).is_err(), "the vacuum fails");
-        for offset in 1..=5 {
+        for offset in 4..=5 {
             queue.push(history("s", offset));
         }
 
         p.tick();
 
         assert_eq!(vec![4, 5], query_i64s(&dir.file("cabby.db"), "SELECT seq FROM history ORDER BY seq"));
+        assert!(freelist_count(&dir.file("cabby.db")) > 0, "nothing vacuumed");
         assert!(p.touched.is_empty(), "the committed prune clears the touched streams");
     }
 
@@ -835,5 +918,74 @@ mod tests {
         assert_eq!(vec![2], query_i64s(&path, "SELECT max_seq FROM streams"), "the late offset still counts");
         let conn = store::open(&path).unwrap();
         assert_eq!(None, store::meta_get(&conn, "clean_shutdown").unwrap());
+    }
+
+    /// A persister over a file with `rows` expired history entries of `bytes`
+    /// each, whose first tick prunes; the next prune is an hour later.
+    fn with_expired_history(dir: &TempDir, rows: usize, bytes: usize) -> Persister {
+        let mut conn = store::open(&dir.file("cabby.db")).unwrap();
+        let expired =
+            |offset| WriteOp::History { stream: "s".into(), offset, ts_secs: T0 - 1_000, data: "x".repeat(bytes) };
+        write_unpruned(&mut conn, (1..=rows as u64).map(expired));
+        let queue = Arc::new(WriteQueue::new(100, 1));
+        let observer = Arc::new(Recording::default());
+        let mut p = persister(dir, conn, &queue, &observer, &Config::new(), timing(Duration::ZERO));
+        p.timing.prune_interval = Duration::ZERO;
+        p
+    }
+
+    /// Many entries expiring at once are deleted over several ticks: none
+    /// deletes more than its batches, and between two the file takes the writes
+    /// of the other connection.
+    #[test]
+    fn a_large_expiry_is_deleted_over_several_ticks() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        let per_tick = TTL_BATCHES * store::TTL_BATCH_ROWS;
+        let mut p = with_expired_history(&dir, store::TTL_BATCH_ROWS + per_tick + 10, 10);
+        let side = store::open_side(&path).unwrap();
+        side.busy_timeout(Duration::ZERO).unwrap();
+
+        p.tick();
+        p.timing.prune_interval = Duration::from_secs(3600);
+        for (tick, left) in [per_tick + 10, 10, 0].into_iter().enumerate() {
+            assert_eq!(left, usize::try_from(history_count(&dir)).unwrap(), "after tick {tick}");
+            store::record_revocation(&side, "k", 1, 2, 0).expect("no lock is held between ticks");
+            p.tick();
+        }
+        assert_ne!(Cleanup::Expired, p.cleanup);
+    }
+
+    /// The pages a prune returns grow with what is free: half of it, over
+    /// several ticks. Before, each prune returned 256 pages.
+    #[test]
+    fn a_prune_returns_free_pages_in_proportion() {
+        let dir = TempDir::new();
+        let path = dir.file("cabby.db");
+        let mut p = with_expired_history(&dir, 900, 40_000);
+        store::checkpoint(&p.db.conn).unwrap();
+        let pages = || query_i64s(&path, "PRAGMA page_count")[0];
+        let before = pages();
+
+        p.tick();
+        p.timing.prune_interval = Duration::from_secs(3600);
+        let step = i64::from(VACUUM_STEP_PAGES);
+        let free = freelist_count(&path) + step;
+        assert!(before - pages() >= step, "a tick returns a step: {before} -> {}", pages());
+        assert!(free / 2 > 2 * step, "free={free}");
+        while p.cleanup != Cleanup::Done {
+            let was = freelist_count(&path);
+            p.tick();
+            assert!(was - freelist_count(&path) <= step);
+        }
+        assert_eq!(free - free / 2, freelist_count(&path), "half is kept for the next writes");
+        assert!(before - pages() >= free / 2);
+
+        // The next prunes halve the rest, then return all of it.
+        p.timing.prune_interval = Duration::ZERO;
+        for _ in 0..40 {
+            p.tick();
+        }
+        assert_eq!(0, freelist_count(&path));
     }
 }

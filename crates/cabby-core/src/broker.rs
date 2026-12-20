@@ -862,6 +862,16 @@ struct SessionsState {
     expiration: PriorityQueue<String, i64>,
 }
 
+impl SessionsState {
+    /// Extends the session's entry, a moved one's too, to `deadline`; `None`
+    /// when there is none.
+    fn touch(&mut self, sid: &str, deadline: i64) -> Result<Option<i64>, BrokerError> {
+        let Some(entry) = self.entries.get(sid) else { return Ok(None) };
+        self.expiration.update(entry.expiration, deadline);
+        if entry.moved { Err(BrokerError::session_moved()) } else { Ok(Some(deadline)) }
+    }
+}
+
 struct SessionEntry {
     moved: bool,
     data: Vec<u8>,
@@ -1088,14 +1098,15 @@ impl Memory {
     /// `None` when nothing is cached for `sid`.
     pub fn touch_session_deadline(&self, sid: &str) -> Result<Option<i64>, BrokerError> {
         let deadline = self.inner.session_deadline();
-        let mut guard = lock(&self.inner.sessions);
-        let st = &mut *guard;
-        let Some(entry) = st.entries.get(sid) else { return Ok(None) };
-        st.expiration.update(entry.expiration, deadline);
-        if entry.moved {
-            return Err(BrokerError::session_moved());
-        }
-        Ok(Some(deadline))
+        lock(&self.inner.sessions).touch(sid, deadline)
+    }
+
+    /// [`Memory::touch_session_deadline`] for each of `sids`, in order, under
+    /// one lock and with one expiry.
+    pub(crate) fn touch_session_deadlines(&self, sids: &[String]) -> Vec<Result<Option<i64>, BrokerError>> {
+        let deadline = self.inner.session_deadline();
+        let mut sessions = lock(&self.inner.sessions);
+        sids.iter().map(|sid| sessions.touch(sid, deadline)).collect()
     }
 }
 

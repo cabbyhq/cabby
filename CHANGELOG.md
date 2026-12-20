@@ -16,6 +16,16 @@ Differences from the AnyCable Go server are listed by ID in
 - Release builds now enable full link-time optimization (`lto = "fat"`) and strip debug info (`strip = "debuginfo"`), reducing Linux binary size by ~8% and baseline RSS by ~1.2 MB while preserving panic unwinding.
 - Reduce allocations in RPC calls, Pusher events and presence subscriptions, SSE and
   Durable Streams delivery, and HTTP broadcast and API requests.
+- Queued Disconnect calls keep only what the call sends (session ID, request environment,
+  identifiers and channels) instead of the whole session, so many sessions disconnecting at
+  once take less memory. A queued call reports the session as it was when it disconnected.
+- SQLite broker: a large history expiry is deleted in batches, so it no longer holds the
+  database while remote disconnects are written; free pages return to the file system in
+  proportion to their number, so the file shrinks within minutes of a burst; repeated writes
+  of a session, and history beyond `history_limit`, within a batch are written once or not at
+  all; and the write queue gives back its memory after a burst. The writer's connection uses
+  up to 16 MiB of page cache and maps up to 64 MiB of the file. The storage schema is
+  unchanged.
 
 ## [1.1.0] - 2026-12-20
 

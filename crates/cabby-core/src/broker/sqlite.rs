@@ -23,15 +23,15 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use super::{
-    Broadcaster, Broker, BrokerError, Cacheable, Clock, Config, Memory, PresenceInfoOptions, Presenter, lock,
-    revocation_key, revocation_ttl_ms,
+    Broadcaster, Broker, BrokerError, Cacheable, Clock, Config, Memory, PresenceInfoOptions, Presenter, TouchFailures,
+    lock, read, revocation_key, revocation_ttl_ms, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::Logger;
@@ -149,7 +149,7 @@ pub struct SqliteBroker {
     /// The live revocations of the file, which restores read; updated while
     /// `revocations` is held, so it follows the file's order. `None` once
     /// the broker stops.
-    kept_revocations: Mutex<Option<KeptRevocations>>,
+    kept_revocations: RwLock<Option<KeptRevocations>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -193,6 +193,14 @@ impl KeptRevocations {
         self.sweep_if_due(now_ms);
     }
 
+    /// Whether [`Self::sweep_if_due`] has anything to do at `now_ms`.
+    fn sweep_due(&self, now_ms: i64) -> bool {
+        let len = self.by_key.len();
+        let grown = len > 2 * self.swept_len.max(Self::SWEEP_FLOOR);
+        let stale = len > Self::SWEEP_FLOOR && now_ms >= self.swept_at_ms.saturating_add(Self::SWEEP_INTERVAL_MS);
+        now_ms < self.swept_at_ms || ((grown || stale) && now_ms >= self.earliest_expiry_ms)
+    }
+
     /// Sweeps expired ones once their number has doubled since the last
     /// sweep, or [`Self::SWEEP_INTERVAL_MS`] after it, so that a burst does
     /// not stay once expired; then gives back most of the memory they held.
@@ -200,10 +208,7 @@ impl KeptRevocations {
     fn sweep_if_due(&mut self, now_ms: i64) {
         // A clock set back counts the minute from now.
         self.swept_at_ms = self.swept_at_ms.min(now_ms);
-        let len = self.by_key.len();
-        let grown = len > 2 * self.swept_len.max(Self::SWEEP_FLOOR);
-        let stale = len > Self::SWEEP_FLOOR && now_ms >= self.swept_at_ms.saturating_add(Self::SWEEP_INTERVAL_MS);
-        if (!grown && !stale) || now_ms < self.earliest_expiry_ms {
+        if !self.sweep_due(now_ms) {
             return;
         }
         self.by_key.retain(|_, (_, expires_ms)| *expires_ms > now_ms);
@@ -285,7 +290,7 @@ impl SqliteBroker {
             session_writes: Mutex::new(()),
             revocations: Arc::new(Mutex::new(Some(revocations))),
             file_lock: Mutex::new(Some(file_lock)),
-            kept_revocations: Mutex::new(Some(kept_revocations)),
+            kept_revocations: RwLock::new(Some(kept_revocations)),
             clock,
         })
     }
@@ -301,7 +306,7 @@ impl SqliteBroker {
             let now_ms = units::now_millis(self.clock.as_ref());
             let expires_ms = now_ms.saturating_add(revocation_ttl_ms(&self.config));
             let kept = store::record_revocation(conn, &key, at, expires_ms, now_ms)?;
-            lock(&self.kept_revocations).as_mut().ok_or_else(shut_down)?.set(key, kept, expires_ms, now_ms);
+            write(&self.kept_revocations).as_mut().ok_or_else(shut_down)?.set(key, kept, expires_ms, now_ms);
             Ok(())
         })
     }
@@ -328,7 +333,7 @@ impl SqliteBroker {
         let _ = Broker::shutdown(&self.memory);
         // Closed before the persister's last close, which removes the WAL.
         lock(&self.revocations).take();
-        lock(&self.kept_revocations).take();
+        write(&self.kept_revocations).take();
         let deadline = Instant::now() + budget;
         self.queue.close(deadline);
         let path = self.path.display().to_string();
@@ -527,6 +532,21 @@ impl Broker for SqliteBroker {
         Ok(())
     }
 
+    /// In one step: each lock on the way (the order of session changes, the
+    /// memory broker's sessions, the write queue) is taken once.
+    fn touch_sessions(&self, sids: &[String]) -> Result<Vec<String>, TouchFailures> {
+        let _order = lock(&self.session_writes);
+        let touched = self.memory.touch_session_deadlines(sids);
+        let ops: Vec<_> = (sids.iter().zip(&touched))
+            .filter_map(|(sid, touched)| {
+                let expires_at_ms = touched.as_ref().ok().copied().flatten()?;
+                Some(WriteOp::SessionTouch { sid: sid.clone(), expires_at_ms })
+            })
+            .collect();
+        self.queue.push_all(ops, |kind| self.observer.dropped(kind));
+        TouchFailures::of(sids, touched.into_iter().map(|touched| touched.map(drop)))
+    }
+
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
         let _order = lock(&self.session_writes);
         self.memory.delete_session(sid)?;
@@ -541,14 +561,18 @@ impl Broker for SqliteBroker {
             .map_err(|e| BrokerError { message: format!("failed to keep a remote disconnect in SQLite, cause: {e}") })
     }
 
-    /// Read from memory ([`SqliteBroker::kept_revocations`]), under its
-    /// lock, which writes hold only to update it (reads may sweep it).
+    /// Read from memory ([`SqliteBroker::kept_revocations`]), beside other
+    /// reads; alone only to sweep it, when that is due.
     fn revoked_at(&self, identifiers: &str) -> Result<Option<i64>, BrokerError> {
-        match lock(&self.kept_revocations).as_mut() {
+        let now_ms = units::now_millis(self.clock.as_ref());
+        match read(&self.kept_revocations).as_ref() {
             // Without any, the identifiers need no hashing.
-            Some(kept) if kept.by_key.is_empty() => Ok(None),
+            Some(kept) if kept.by_key.is_empty() => return Ok(None),
+            Some(kept) if !kept.sweep_due(now_ms) => return Ok(kept.get(&revocation_key(identifiers), now_ms)),
+            _ => {}
+        }
+        match write(&self.kept_revocations).as_mut() {
             Some(kept) => {
-                let now_ms = units::now_millis(self.clock.as_ref());
                 kept.sweep_if_due(now_ms);
                 Ok(kept.get(&revocation_key(identifiers), now_ms))
             }
@@ -897,9 +921,9 @@ mod tests {
         let now_ms = units::now_millis(clock.as_ref());
         // As loaded at open.
         let burst = (0..2 * KeptRevocations::SWEEP_FLOOR).map(|i| (format!("burst-{i}"), 1, now_ms + 10)).collect();
-        *lock(&broker.kept_revocations) = Some(KeptRevocations::new(burst, now_ms));
+        *write(&broker.kept_revocations) = Some(KeptRevocations::new(burst, now_ms));
         broker.record_revocation("live", AT).unwrap();
-        let kept = || lock(&broker.kept_revocations).as_ref().unwrap().by_key.len();
+        let kept = || read(&broker.kept_revocations).as_ref().unwrap().by_key.len();
         assert_eq!(2 * KeptRevocations::SWEEP_FLOOR + 1, kept());
 
         clock.advance(Duration::from_millis(59_999));
@@ -1041,6 +1065,51 @@ mod tests {
         assert_eq!((T0 + 5) * 1000 + 300_000, expiry);
         let rows: i64 = conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
         assert_eq!(1, rows, "a touch for an unknown session writes nothing");
+    }
+
+    /// A batch of touches is one push to the write queue, and answers as the
+    /// touches one by one: the moved sessions, nothing for an unknown one.
+    #[test]
+    fn a_batch_of_touches_is_queued_in_one_step() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        let sids: Vec<String> = (0..512).map(|i| format!("sid-{i}")).collect();
+        for sid in &sids {
+            broker.commit_session(sid, &Bytes(b"state".to_vec())).unwrap();
+        }
+        assert!(broker.take_session("sid-7", &mut |_| true).unwrap().is_some());
+        broker.queue.take_all();
+        let pushes = broker.queue.pushes();
+
+        clock.advance(Duration::from_secs(5));
+        let batch: Vec<String> = std::iter::once("unknown".to_owned()).chain(sids.iter().cloned()).collect();
+        assert_eq!(Ok(vec!["sid-7".to_owned()]), broker.touch_sessions(&batch));
+
+        assert_eq!(1, broker.queue.pushes() - pushes);
+        let expires_at_ms = (T0 + 5) * 1000 + 300_000;
+        let live = sids.iter().filter(|sid| *sid != "sid-7");
+        let expected: Vec<_> = live.map(|sid| WriteOp::SessionTouch { sid: sid.clone(), expires_at_ms }).collect();
+        assert_eq!(expected, broker.queue.take_all());
+        clock.advance(Duration::from_secs(299));
+        broker.memory.expire();
+        assert!(broker.restore_session("sid-0").unwrap().is_some(), "touched in memory too");
+    }
+
+    /// Restores read the remote disconnects beside each other.
+    #[test]
+    fn reads_of_remote_disconnects_do_not_wait_for_each_other() {
+        let dir = TempDir::new();
+        let broker = open(&dir, &TestClock::new());
+        broker.record_revocation("x", AT).unwrap();
+        let (tx, answer) = mpsc::channel();
+        std::thread::scope(|t| {
+            let reading = read(&broker.kept_revocations);
+            t.spawn(|| tx.send(broker.revoked_at("x")));
+            let answer = answer.recv_timeout(Duration::from_secs(5));
+            drop(reading);
+            assert_eq!(Ok(Ok(Some(AT))), answer);
+        });
     }
 
     #[test]

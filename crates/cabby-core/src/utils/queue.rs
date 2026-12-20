@@ -21,8 +21,21 @@
 //! fills and drains around a power of two keeps its buffer instead of reallocating it
 //! on every few items. [`Queue::new`] keeps upstream's layout and policy.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+
+/// Gives back most of the buffer of a queue that has drained: once at most a
+/// quarter of it is used, down to twice what is used, where room for `floor`
+/// items always counts as used. Called as items leave, each shrink is paid for
+/// by the items that left, and a queue that fills and drains around one size
+/// keeps its buffer.
+pub fn shrink_drained<T>(queue: &mut VecDeque<T>, floor: usize) {
+    let used = queue.len().max(floor);
+    if queue.capacity() > 4 * used {
+        queue.shrink_to(2 * used);
+    }
+}
 
 /// A queued element with its accounted size (upstream `utils.Item`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -291,6 +304,20 @@ mod tests {
 
     fn item(n: u64) -> Item<u64> {
         Item { size: 1, data: n }
+    }
+
+    #[test]
+    fn a_drained_buffer_shrinks_to_its_floor_and_keeps_its_items() {
+        let mut q: VecDeque<usize> = (0..10_000).collect();
+        let full = q.capacity();
+        shrink_drained(&mut q, 16);
+        assert_eq!(full, q.capacity(), "a full buffer stays");
+        for next in 0..10_000 {
+            assert_eq!(Some(next), q.pop_front());
+            shrink_drained(&mut q, 16);
+            assert!(q.capacity() <= 4 * q.len().max(16), "{} for {}", q.capacity(), q.len());
+        }
+        assert!(q.capacity() >= 16, "{}", q.capacity());
     }
 
     #[test]

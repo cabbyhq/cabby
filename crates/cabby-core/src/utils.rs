@@ -25,7 +25,7 @@ pub use localtime::LocalTime;
 pub use message_verifier::{MessageVerifier, VerifierError};
 pub use nanoid::{nanoid, try_nanoid};
 pub use priority_queue::{ItemId, PriorityQueue, PriorityQueueItem};
-pub use queue::{Item, PushResult, Queue};
+pub use queue::{Item, PushResult, Queue, shrink_drained};
 pub use redact::{
     Shown, at_after_authority, at_after_authority_outside_query_values, listed_scheme_len, redact_refused_listed_url,
     redact_refused_url, url_list, userinfo_may_be_cut,

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use crate::broker::lock;
 use crate::log_warn;
+use crate::utils::shrink_drained;
 
 /// One write for the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +90,9 @@ const DROP_ORDER: [OpKind; 3] = [OpKind::History, OpKind::SessionTouch, OpKind::
 
 type Lane = VecDeque<(u64, WriteOp)>;
 
+/// How many ops an empty lane keeps room for.
+const KEPT_CAPACITY: usize = 1_024;
+
 #[derive(Default)]
 struct Lanes {
     history: Lane,
@@ -113,6 +117,9 @@ struct Lanes {
     /// Wakeups sent by `push` (tests check they stay rare).
     #[cfg(test)]
     notifies: u64,
+    /// Times ops were pushed: each takes the lock once.
+    #[cfg(test)]
+    pushes: u64,
 }
 
 impl Lanes {
@@ -168,6 +175,8 @@ impl Lanes {
         Some(op)
     }
 
+    /// Up to `max` ops, oldest first; lanes a burst had grown give their
+    /// memory back as they drain.
     fn take(&mut self, max: usize) -> Vec<WriteOp> {
         let mut out = Vec::with_capacity(max.min(self.len()));
         while out.len() < max {
@@ -176,6 +185,7 @@ impl Lanes {
                 None => break,
             }
         }
+        self.lanes().into_iter().for_each(|lane| shrink_drained(lane, KEPT_CAPACITY));
         out
     }
 }
@@ -217,79 +227,89 @@ impl WriteQueue {
         }
     }
 
-    /// Adds `op` without blocking, calling `on_drop` for every op dropped to
-    /// stay within `capacity` and `max_bytes` (or for `op` itself once closed
-    /// or when a single op exceeds `max_bytes`).
-    pub(crate) fn push_with_drops(&self, op: WriteOp, mut on_drop: impl FnMut(OpKind)) {
+    /// Adds `op` without blocking ([`WriteQueue::push_all`]).
+    pub(crate) fn push_with_drops(&self, op: WriteOp, on_drop: impl FnMut(OpKind)) {
+        self.push_all([op], on_drop);
+    }
+
+    /// Adds `ops` in order without blocking, under one lock, calling `on_drop`
+    /// for every op dropped to stay within `capacity` and `max_bytes` (or for
+    /// an op of `ops` itself once closed or when it alone exceeds
+    /// `max_bytes`).
+    pub(crate) fn push_all(&self, ops: impl IntoIterator<Item = WriteOp>, mut on_drop: impl FnMut(OpKind)) {
         #[cfg(test)]
-        if let Some(hook) = self.before_push.get() {
-            hook(&op);
-        }
-        let op_bytes = op.approx_bytes();
-        let mut dropped = [0usize; 3];
-        let mut late_kind = None;
+        let ops = {
+            let ops: Vec<_> = ops.into_iter().collect();
+            if let Some(hook) = self.before_push.get() {
+                ops.iter().for_each(hook);
+            }
+            ops
+        };
+        let mut dropped = [0usize; DROP_ORDER.len()];
+        let mut first_late = None;
         {
             let mut lanes = lock(&self.lanes);
-            if lanes.closed.is_some() {
-                lanes.record_drop(&op);
-                let first = !std::mem::replace(&mut lanes.late_logged, true);
-                let kind = op.kind();
-                drop(lanes);
-                if first {
-                    log_warn!(super::log(), "a write arrived after the SQLite writer stopped and is not persisted",
-                        "kind" => format!("{kind:?}"));
-                }
-                on_drop(kind);
-                return;
+            #[cfg(test)]
+            {
+                lanes.pushes += 1;
             }
-            if op_bytes > self.max_bytes || self.capacity == 0 {
-                lanes.record_drop(&op);
-                late_kind = Some(op.kind());
-            } else {
-                let before = lanes.len();
-                let seq = lanes.next_seq;
-                lanes.next_seq += 1;
-                lanes.bytes += op_bytes;
-                lanes.lane_of(&op).push_back((seq, op));
-                if lanes.deletes.len() > self.capacity
-                    && let Some((_, op)) = lanes.deletes.pop_front()
-                {
+            let before = lanes.len();
+            for op in ops {
+                if lanes.closed.is_some() {
                     lanes.record_drop(&op);
                     dropped[op.kind() as usize] += 1;
-                }
-                while lanes.bounded_len() > self.capacity || lanes.bytes > self.max_bytes {
-                    let mut evicted = false;
-                    for kind in DROP_ORDER {
-                        if let Some((_, op)) = lanes.lane(kind).pop_front() {
-                            lanes.bytes = lanes.bytes.saturating_sub(op.approx_bytes());
-                            lanes.record_drop(&op);
-                            dropped[kind as usize] += 1;
-                            evicted = true;
-                            break;
-                        }
+                    if !std::mem::replace(&mut lanes.late_logged, true) {
+                        first_late = Some(op.kind());
                     }
-                    if !evicted {
-                        break;
-                    }
-                }
-                // Wake the taker only when this push fills a batch: it rechecks under
-                // the lock, and a partial batch is taken on its tick anyway.
-                if before < self.batch && lanes.len() >= self.batch {
-                    #[cfg(test)]
-                    {
-                        lanes.notifies += 1;
-                    }
-                    self.ready.notify_one();
+                } else {
+                    self.admit(&mut lanes, op, &mut dropped);
                 }
             }
+            // Wake the taker only when these ops fill a batch: it rechecks under
+            // the lock, and a partial batch is taken on its tick anyway.
+            if before < self.batch && lanes.len() >= self.batch {
+                #[cfg(test)]
+                {
+                    lanes.notifies += 1;
+                }
+                self.ready.notify_one();
+            }
         }
-        if let Some(kind) = late_kind {
-            on_drop(kind);
+        if let Some(kind) = first_late {
+            log_warn!(super::log(), "a write arrived after the SQLite writer stopped and is not persisted",
+                "kind" => format!("{kind:?}"));
         }
         for kind in DROP_ORDER {
             for _ in 0..dropped[kind as usize] {
                 on_drop(kind);
             }
+        }
+    }
+
+    /// Queues `op`, then drops what exceeds the bounds (see the module docs),
+    /// counted by kind in `dropped`.
+    fn admit(&self, lanes: &mut Lanes, op: WriteOp, dropped: &mut [usize; DROP_ORDER.len()]) {
+        let mut drop_op = |lanes: &mut Lanes, op: &WriteOp| {
+            lanes.record_drop(op);
+            dropped[op.kind() as usize] += 1;
+        };
+        let op_bytes = op.approx_bytes();
+        if op_bytes > self.max_bytes || self.capacity == 0 {
+            return drop_op(lanes, &op);
+        }
+        let seq = lanes.next_seq;
+        lanes.next_seq += 1;
+        lanes.bytes += op_bytes;
+        lanes.lane_of(&op).push_back((seq, op));
+        if lanes.deletes.len() > self.capacity
+            && let Some((_, op)) = lanes.deletes.pop_front()
+        {
+            drop_op(lanes, &op);
+        }
+        while lanes.bounded_len() > self.capacity || lanes.bytes > self.max_bytes {
+            let Some((_, op)) = DROP_ORDER.into_iter().find_map(|kind| lanes.lane(kind).pop_front()) else { break };
+            lanes.bytes = lanes.bytes.saturating_sub(op.approx_bytes());
+            drop_op(lanes, &op);
         }
     }
 
@@ -320,6 +340,11 @@ impl WriteQueue {
     #[cfg(test)]
     fn bytes(&self) -> usize {
         lock(&self.lanes).bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pushes(&self) -> u64 {
+        lock(&self.lanes).pushes
     }
 
     #[cfg(test)]
@@ -677,5 +702,62 @@ mod tests {
         assert_eq!(8, q.bytes());
         assert!(!q.history_dropped(), "dropping session ops is not dropped history");
         assert_eq!(vec![session_commit("c2", 2), session_commit("c3", 2)], q.take_all());
+    }
+
+    /// Ops pushed together are queued, dropped and reported as ones pushed one
+    /// by one, under one lock and with one wakeup. Pins D-224: session
+    /// deletes stay through the overflow.
+    #[test]
+    fn deviation_d224_ops_pushed_together_are_bounded_as_one_by_one() {
+        let ops = || {
+            let commits = (0..20).map(|i| commit(&format!("c{i}"), 1));
+            let deletes = (0..4).map(|i| delete(&format!("d{i}")));
+            let others = (0..20).flat_map(|i| [history("s", i), touch("t", 1)]);
+            commits.chain(deletes).chain(others)
+        };
+        let (together, single) = (WriteQueue::new(30, 10), WriteQueue::new(30, 10));
+        let (mut dropped, mut expected) = (Vec::new(), Vec::new());
+        together.push_all(ops(), |kind| dropped.push(kind));
+        ops().for_each(|op| single.push_with_drops(op, |kind| expected.push(kind)));
+
+        assert_eq!((1, 1), (together.pushes(), together.notifies()));
+        expected.sort();
+        dropped.sort();
+        assert_eq!(expected, dropped);
+        assert_eq!((30 + 4, 0), (together.len(), together.sessions_dropped()));
+        assert_eq!(single.take_dropped_streams(), together.take_dropped_streams());
+        let left = together.take_all();
+        assert_eq!(single.take_all(), left);
+        assert_eq!(4, left.iter().filter(|op| matches!(op, WriteOp::SessionDelete { .. })).count());
+    }
+
+    /// The memory a burst took in each lane goes back as the ops are taken;
+    /// what is still queued stays, in order.
+    #[test]
+    fn the_lanes_give_back_the_memory_of_a_burst() {
+        let q = WriteQueue::new(100_000, 1_000);
+        let burst = 20_000_u64;
+        for i in 0..burst {
+            let sid = format!("s{i}");
+            q.push_all([history("s", i), touch(&sid, 1), commit(&sid, 1), delete(&sid)], |_| panic!("no drop"));
+        }
+        let capacities = || lock(&q.lanes).lanes().map(|lane| lane.capacity());
+        assert!(capacities().iter().all(|c| *c >= 20_000), "{:?}", capacities());
+
+        let mut taken = Vec::new();
+        loop {
+            let batch = q.take_batch(Duration::ZERO);
+            if batch.is_empty() {
+                break;
+            }
+            taken.extend(batch);
+        }
+        assert!(capacities().iter().all(|c| *c <= 4 * KEPT_CAPACITY), "{:?}", capacities());
+        let offsets = taken.iter().filter_map(|op| match op {
+            WriteOp::History { offset, .. } => Some(*offset),
+            _ => None,
+        });
+        assert!(offsets.eq(0..burst), "in order");
+        assert_eq!(4 * burst, taken.len() as u64);
     }
 }

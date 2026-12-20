@@ -26,13 +26,13 @@ use cabby_core::utils::GoPool;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
 use super::call_context::with_close_context;
-use super::disconnect_queue::{InFlight, context_done};
+use super::disconnect_queue::{DisconnectPayload, InFlight, context_done};
 use super::revocations::{self, Revocations};
 use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text, random_below};
 use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
-use crate::debug_console::{DebugTape, Kind, NewEvent, session_protocol};
+use crate::debug_console::{DebugTape, Kind, NewEvent};
 use crate::metrics::{Instrumenter, NoopMetrics};
 use crate::rpc::Context;
 
@@ -2422,16 +2422,15 @@ impl Node {
 
     /// Calls the controller's Disconnect now (upstream `DisconnectNow`).
     pub fn disconnect_now(&self, s: &Arc<Session>) -> Result<(), NodeError> {
-        self.disconnect_call(s)()
+        self.disconnect_call(DisconnectPayload::of(s))()
     }
 
-    /// Snapshot the callback arguments so a blocked controller need not hold
-    /// the session or its node.
-    pub(super) fn disconnect_call(&self, s: &Session) -> impl FnOnce() -> Result<(), NodeError> + use<> {
-        let subscriptions = s.subscriptions().channels();
-        let (env, sid, log) = (s.get_env(), s.get_id(), s.logger());
+    /// The controller call for `payload`, which holds neither the session
+    /// nor the node, so a blocked controller keeps neither.
+    pub(super) fn disconnect_call(&self, payload: DisconnectPayload) -> impl FnOnce() -> Result<(), NodeError> + use<> {
+        let DisconnectPayload { sid, env, subscriptions, log, protocol } = payload;
         let controller = self.controller();
-        let on_failure = self.debug_tape.clone().map(|tape| (tape, session_protocol(s)));
+        let on_failure = self.debug_tape.clone();
         move || {
             log_debug!(log, "disconnect",
                 "ids" => &env.identifiers,
@@ -2442,7 +2441,7 @@ impl Node {
             let res = controller.disconnect(&sid, Some(&env), &env.identifiers, &subscriptions);
             if let Err(e) = &res {
                 log_error!(log, "controller disconnect failed", "error" => e.to_string());
-                if let Some((tape, protocol)) = on_failure {
+                if let Some(tape) = on_failure {
                     let summary = format!("disconnect failed, cause: {e}");
                     let payload = serde_json::json!({ "sid": sid, "identifiers": env.identifiers }).to_string();
                     tape.record(NewEvent {
