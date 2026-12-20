@@ -31,8 +31,8 @@ const TTL_BATCHES: usize = 4;
 /// them returned. The rest takes the next writes, which would grow the
 /// file again.
 const MIN_VACUUM_PAGES: u32 = 256;
-/// How many of those pages a tick returns (8 MiB): a step that holds the write
-/// lock for a few milliseconds.
+/// How many of those pages a tick returns (8 MiB): a bounded step so the write
+/// lock stays well below the busy timeout.
 const VACUUM_STEP_PAGES: u32 = 2_048;
 /// The end of the shutdown budget the final vacuum leaves to the checkpoint
 /// and the close.
@@ -334,17 +334,27 @@ impl Persister {
 
     /// Prunes when due, else goes on with the last prune.
     fn clean_up(&mut self) {
-        let pruned = if self.last_prune.elapsed() >= self.timing.prune_interval {
+        let ready_to_vacuum = if self.last_prune.elapsed() >= self.timing.prune_interval {
             self.prune()
         } else if self.cleanup == Cleanup::Expired {
             self.prune_expired()
         } else {
-            Ok(())
+            Ok(false)
         };
-        if let Err(e) = pruned {
-            // The next prune starts over.
-            self.cleanup = Cleanup::Done;
-            log_warn!(log(), "failed to prune the SQLite database", "error" => e.to_string());
+        match ready_to_vacuum {
+            Ok(true) => match self.vacuum_due() {
+                Ok(next) => self.cleanup = next,
+                Err(e) => {
+                    self.cleanup = Cleanup::Done;
+                    log_warn!(log(), "failed to return free SQLite pages to the file system", "error" => e.to_string());
+                }
+            },
+            Ok(false) => {}
+            Err(e) => {
+                // The next prune starts over.
+                self.cleanup = Cleanup::Done;
+                log_warn!(log(), "failed to prune the SQLite database", "error" => e.to_string());
+            }
         }
         // The prune is committed whatever happens here.
         if let Cleanup::Vacuum(pages) = self.cleanup
@@ -355,7 +365,8 @@ impl Persister {
         }
     }
 
-    fn prune(&mut self) -> Result<(), StoreError> {
+    /// Returns `true` when expired history is finished and vacuuming is due.
+    fn prune(&mut self) -> Result<bool, StoreError> {
         self.last_prune = Instant::now();
         let now = self.clock.now();
         let now_secs = units::secs(now);
@@ -368,20 +379,23 @@ impl Persister {
         };
         let more = store::prune(&mut self.db.conn, &prune)?;
         self.touched.clear();
-        self.cleanup = if more { Cleanup::Expired } else { self.vacuum_due()? };
-        Ok(())
+        if more {
+            self.cleanup = Cleanup::Expired;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
     }
 
-    /// The next batches of expired history.
-    fn prune_expired(&mut self) -> Result<(), StoreError> {
+    /// The next batches of expired history; returns `true` when finished.
+    fn prune_expired(&mut self) -> Result<bool, StoreError> {
         let cutoff = units::history_cutoff(units::now_secs(self.clock.as_ref()), self.history_ttl);
         for _ in 0..TTL_BATCHES {
             if !store::prune_expired_history(&self.db.conn, cutoff)? {
-                self.cleanup = self.vacuum_due()?;
-                break;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// What to return to the file system once the prune is done: in

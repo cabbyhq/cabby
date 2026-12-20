@@ -100,14 +100,12 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-/// The persister's connection once the file is open: 16 MiB of page cache,
-/// temporary results in memory, reads of the first 64 MiB of the file mapped, and
-/// a WAL that a burst had grown cut back to 64 MiB when it starts again.
-/// None of it is stored in the file. Set last, as the conversion's `VACUUM` would
-/// otherwise make its copy of the database in memory ([`convert_at_open`]).
-const TUNING: &str = "PRAGMA cache_size = -16000;
-PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 67108864;
+/// The persister's connection once the file is open: temporary results in
+/// memory, and a WAL that a burst had grown cut back to 64 MiB when it starts
+/// again. None of it is stored in the file. Set last, as the conversion's
+/// `VACUUM` would otherwise make its copy of the database in memory
+/// ([`convert_at_open`]).
+const TUNING: &str = "PRAGMA temp_store = MEMORY;
 PRAGMA journal_size_limit = 67108864;";
 
 /// Opens (creating if needed) the database: incremental auto-vacuum for fresh
@@ -1297,8 +1295,8 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.file("cabby.db");
         let conn = open(&path).unwrap();
-        let tuned = ["cache_size", "temp_store", "mmap_size", "journal_size_limit"].map(|name| pragma_i64(&conn, name));
-        assert_eq!([-16_000, 2, 64 << 20, 64 << 20], tuned);
+        let tuned = ["temp_store", "mmap_size", "journal_size_limit"].map(|name| pragma_i64(&conn, name));
+        assert_eq!([2, 0, 64 << 20], tuned);
 
         let side = open_side(&path).unwrap();
         let tuned = ["cache_size", "mmap_size", "synchronous", "fullfsync"].map(|name| pragma_i64(&side, name));

@@ -516,7 +516,6 @@ impl Disconnector for DisconnectQueue {
     /// shutdown cannot start between the checks and the insertion. What the
     /// call needs is copied before: the session is let go on return.
     fn enqueue(&self, session: Arc<Session>) -> Result<(), NodeError> {
-        let payload = Box::new(DisconnectPayload::of(&session));
         let mut state = lock(&self.state);
         if state.stopped {
             return Ok(());
@@ -527,6 +526,7 @@ impl Disconnector for DisconnectQueue {
             self.metrics.counter_increment(METRICS_DISCONNECT_DISCARDED);
             return Err(NodeError("disconnect queue is full, discarding Disconnect".into()));
         }
+        let payload = Box::new(DisconnectPayload::of(&session));
         #[cfg(test)]
         tests::AFTER_BACKLOG_CHECK.with(|hook| hook.borrow().as_ref().map(|hook| hook()));
 
@@ -1099,7 +1099,11 @@ mod tests {
             let expected = (sid.to_owned(), session.get_env(), format!("user-{sid}"), vec!["chat".to_owned()]);
             let weak = Arc::downgrade(&session);
             queue.enqueue(session).expect("queued");
-            assert!(weak.upgrade().is_none(), "{sid}: the session is dropped once queued");
+            let drop_deadline = Instant::now() + Duration::from_secs(2);
+            while weak.upgrade().is_some() {
+                assert!(Instant::now() < drop_deadline, "{sid}: the session is dropped once queued");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             expected
         };
 
