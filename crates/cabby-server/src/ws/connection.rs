@@ -18,7 +18,9 @@
 //!   io loop reads the next message only once the permit is dropped (the message
 //!   has been executed), so messages are processed one at a time, in order, and
 //!   the client is pushed back through TCP while its commands run. The end of the
-//!   connection is reported once, after the last message.
+//!   connection is reported once, after the last message. A message executed before
+//!   the handler returns (a client ping) costs no wake-up: the io loop, which called
+//!   the handler, looks at the state again before it waits.
 //!
 //! * **Back-pressure both ways.** A writer blocks (until its deadline) while the
 //!   outgoing queue is full, so slow clients push back on the session's own
@@ -41,22 +43,23 @@
 //!   stream read between batches ends the connection, before the next batch, without
 //!   writing the frames still queued, as in Go.
 //! * **Batching.** The io loop takes every queued frame at once and writes them with
-//!   one vectored write and one flush: a fan-out burst becomes one system call (with
-//!   TLS, one write of records).
-//! * **Pre-framed, zero-copy writes.** Server frames are not masked and
-//!   permessage-deflate is never negotiated, so a frame is a header of 2 to 10 bytes
-//!   and the payload as it is. A queued frame carries its header, and [`write_batch`]
-//!   writes headers and payloads straight to the socket, past tungstenite (see
-//!   below). [`Connection::write_frame`] and `try_write_frame` share the hub's
-//!   `Bytes` payload (`SentFrame::payload`), which is copied only by the kernel (or
-//!   encrypted). The `&[u8]` methods of the node interface must copy once into a
-//!   `Bytes`.
+//!   one write and one flush: a fan-out burst becomes one system call (with TLS, one
+//!   write of records).
+//! * **Pre-framed writes.** Server frames are not masked and permessage-deflate is
+//!   never negotiated, so a frame is a header of 2 to 10 bytes and the payload as it
+//!   is. A queued frame carries its header and shares the hub's `Bytes` payload
+//!   (`SentFrame::payload`; the `&[u8]` methods of the node interface must copy once
+//!   into a `Bytes`). A batch of up to [`SMALL_BATCH`] bytes is put together on the
+//!   stack and written as one buffer, which costs less than the list of a vectored
+//!   write (rustls even allocates one); a larger one is written with a vectored write,
+//!   its payloads copied only by the kernel (or encrypted).
 //! * **Deadlines.** Each frame carries how long its write may take, and a batch
 //!   has one deadline, the earliest of its frames', across its write and flush: the
 //!   connection fails when they take longer, whether or not the client takes some
 //!   bytes. Frames queued by [`Connection::try_write_frame`] carry a timeout that
 //!   starts when the io loop starts writing their batch, as Go sets the deadline when
-//!   it writes: producers do not read the clock, and a batch reads it once. A frame
+//!   it writes: producers do not read the clock, and a batch reads it only if the socket
+//!   does not take it at once (nearly every batch is). A frame
 //!   that waits in the queue does so behind the batch being written (or a pong),
 //!   whose own deadline bounds that wait. Blocking writers, which wait for space in
 //!   the queue, and pings bring a deadline that covers the wait as well. So a ping
@@ -71,56 +74,42 @@
 //!   last handle is dropped before the io loop gets to it; without a close
 //!   requested, dropping the last handle drops the socket.
 //!
-//! # Writing past tungstenite
+//! # One writer
 //!
-//! tungstenite reads, answers pings and writes most close frames; the io loop writes
-//! everything else to the socket itself. Such a write must not land inside a frame
-//! tungstenite has partly written, so whenever the io loop writes, **tungstenite
-//! has nothing to write**: its output buffer is empty, no reply is queued in it, and
-//! what it wrote is flushed. This holds because (tungstenite 0.30
-//! `protocol/mod.rs`, `protocol/frame/mod.rs`):
+//! Everything written to the socket is written by the io loop, one write after the
+//! other: a batch, the pong of a ping it has just read, a close frame. Each write
+//! returns successfully only after its last byte is written and flushed, and one that
+//! fails or takes too long, perhaps in the middle of a frame, ends the connection
+//! (gorilla's ping handler also fails the read then), so no frame ever lands inside
+//! another one.
 //!
-//! * It buffers output only in `write`, `flush` and `close`, and in `read` when a
-//!   reply is queued or was not flushed. The io loop never uses `write` for frames,
-//!   and `close` is the last thing it does with a connection.
-//! * Only `read` queues a reply (`additional_send`), on receiving a ping or a close
-//!   frame, and the same call returns that message. So a poll of the reader that is
-//!   pending (`select!` drops it, or it was the look between two batches) has queued
-//!   nothing and (as nothing was queued before) has written nothing.
-//! * The io loop flushes a pong before it does anything else, so before the next
-//!   batch, outside of `select!`'s reach. A flush that completes has buffered the
-//!   pong (it always fits: the output buffer's size is not limited), written the
-//!   buffer and flushed the socket. One that fails or times out, perhaps in the
-//!   middle of the pong, ends the connection ([`handle_inbound`]).
-//! * Everything else tungstenite could answer ends the connection: the io loop
-//!   answers a close frame itself ([`write_raw_close`], the queued reply is dropped
-//!   with the stream) and closes after read errors.
+//! # Memory
 //!
-//! In the other direction, [`write_batch`] returns successfully only after the last
-//! byte is written and flushed, and its failure ends the connection, so tungstenite
-//! never writes inside one of the io loop's frames.
+//! An idle connection is the task of its io loop (the socket, the [`FrameReader`] with
+//! its buffer, see `reader.rs`) and the shared state, with room for at most
+//! [`KEPT_FRAMES`] queued frames. What is needed now and then only (the timer of a write
+//! that waits, a pong, a close frame) is boxed when it comes to that: in the task it would
+//! take room in every connection.
 //!
 //! Error texts follow gorilla/websocket (e.g. `websocket: close 1000 (normal)`),
 //! so [`is_close_error`] can tell expected closures apart, like upstream
 //! `ws.IsCloseError`.
 
 use std::collections::VecDeque;
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
+use std::mem::MaybeUninit;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
-use tokio_tungstenite::WebSocketStream;
-use tungstenite::error::{CapacityError, Error as WsError, ProtocolError};
-use tungstenite::protocol::CloseFrame;
-use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::{Message, Utf8Bytes};
 
+use super::reader::{FIN, FrameReader, Incoming, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG, OP_TEXT, ReadEnd};
 use super::{FrameType, SentFrame};
 use crate::node::{Connection, ConnectionError, SessionReader, deadline_after};
 
@@ -145,6 +134,13 @@ pub const CLOSE_TRY_AGAIN_LATER: i32 = 1013;
 
 /// Outgoing frames queued before writers block.
 pub const MAX_QUEUED: usize = 8;
+
+/// Outgoing frames an idle connection keeps room for: none until the first one, then
+/// what its usual batch takes, up to this many.
+const KEPT_FRAMES: usize = 4;
+
+/// The largest batch (in bytes) copied into one buffer to be written.
+const SMALL_BATCH: usize = 4096;
 
 /// How long writing a close frame may take (upstream `CloseWithReason`).
 const CLOSE_DEADLINE: Duration = Duration::from_secs(1);
@@ -194,20 +190,20 @@ fn close_error_text(code: u16, reason: &str) -> String {
 pub trait InboundHandler: Send + Sync {
     /// A text or binary message. The io loop reads the next one after `permit`
     /// is dropped. Called on the io loop: hand the work over, do not block.
-    fn on_message(&self, msg: Bytes, permit: ReadPermit);
+    fn on_message(self: Arc<Self>, msg: Bytes, permit: ReadPermit);
     /// The connection ended (the read error, e.g. a close); called once, after
     /// the last message.
-    fn on_end(&self, err: ConnectionError);
+    fn on_end(self: Arc<Self>, err: ConnectionError);
 }
 
 /// A session's push-model reader takes the connection's messages directly: the
 /// Action Cable and Pusher endpoints serve sessions without a reader thread.
 impl InboundHandler for SessionReader {
-    fn on_message(&self, msg: Bytes, permit: ReadPermit) {
-        self.message(msg, Box::new(permit));
+    fn on_message(self: Arc<Self>, msg: Bytes, permit: ReadPermit) {
+        self.message(msg, permit);
     }
 
-    fn on_end(&self, err: ConnectionError) {
+    fn on_end(self: Arc<Self>, err: ConnectionError) {
         self.end(err);
     }
 }
@@ -219,8 +215,14 @@ pub struct ReadPermit(Weak<Shared>);
 impl Drop for ReadPermit {
     fn drop(&mut self) {
         if let Some(shared) = self.0.upgrade() {
-            shared.lock().inflight = false;
-            shared.wake.notify_one();
+            let delivering = {
+                let mut state = shared.lock();
+                state.inflight = false;
+                state.delivering
+            };
+            if !delivering {
+                shared.wake.notify_one();
+            }
         }
     }
 }
@@ -230,15 +232,10 @@ impl Drop for ReadPermit {
 struct FrameHeader([u8; 10]);
 
 impl FrameHeader {
-    const TEXT: u8 = 0x81;
-    const BINARY: u8 = 0x82;
-    /// A ping without a payload.
-    const PING: FrameHeader = FrameHeader([0x89, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-
-    /// The header of a frame with `len` payload bytes; `b0` is FIN and the opcode.
-    fn new(b0: u8, len: usize) -> Self {
+    /// The header of a frame with `len` payload bytes.
+    fn new(opcode: u8, len: usize) -> Self {
         let mut header = [0; 10];
-        header[0] = b0;
+        header[0] = FIN | opcode;
         match len {
             0..=125 => header[1] = len as u8,
             126..=0xffff => {
@@ -283,7 +280,7 @@ impl WriteLimit {
 
 /// The deadline of a batch whose write starts now: the earliest of its frames'
 /// limits. Reads the clock at most once.
-fn batch_deadline(batch: &VecDeque<Outbound>) -> Option<Instant> {
+fn batch_deadline(batch: &[Outbound]) -> Option<Instant> {
     let (mut until, mut within) = (None, None);
     for frame in batch {
         match frame.limit {
@@ -302,13 +299,22 @@ struct Outbound {
 }
 
 impl Outbound {
-    fn data(text: bool, payload: Bytes, limit: WriteLimit) -> Self {
-        let b0 = if text { FrameHeader::TEXT } else { FrameHeader::BINARY };
-        Self { header: FrameHeader::new(b0, payload.len()), payload, limit }
+    fn new(opcode: u8, payload: Bytes, limit: WriteLimit) -> Self {
+        Self { header: FrameHeader::new(opcode, payload.len()), payload, limit }
     }
 
+    fn data(text: bool, payload: Bytes, limit: WriteLimit) -> Self {
+        Self::new(if text { OP_TEXT } else { OP_BINARY }, payload, limit)
+    }
+
+    /// A ping without a payload.
     fn ping(limit: WriteLimit) -> Self {
-        Self { header: FrameHeader::PING, payload: Bytes::new(), limit }
+        Self::new(OP_PING, Bytes::new(), limit)
+    }
+
+    /// How many bytes it has on the wire.
+    fn len(&self) -> usize {
+        self.header.bytes().len() + self.payload.len()
     }
 
     /// The bytes on the wire.
@@ -327,6 +333,9 @@ struct State {
     closing: bool,
     /// Every handle is gone: drop the socket.
     abandoned: bool,
+    /// The io loop is handing a message to the inbound handler, and will look at this
+    /// state again before it waits: a permit dropped meanwhile need not wake it.
+    delivering: bool,
     /// The io loop has ended; the error reads return.
     done: Option<String>,
     /// Synchronous callers parked on `Shared::cond` (avoids waking on every
@@ -347,6 +356,26 @@ struct State {
     want_writable: bool,
 }
 
+impl State {
+    /// Why nothing more can be written, if so.
+    fn refusal(&self) -> Option<ConnectionError> {
+        match &self.done {
+            Some(err) => Some(ConnectionError(err.clone())),
+            None => self.closing.then(|| ConnectionError(ERR_CLOSE_SENT.to_owned())),
+        }
+    }
+
+    /// Queues a frame: whether it is the only one, so that the io loop must be woken.
+    fn enqueue(&mut self, frame: Outbound) -> bool {
+        if self.out.capacity() == 0 {
+            // Most connections never have two frames queued.
+            self.out.reserve_exact(1);
+        }
+        self.out.push_back(frame);
+        self.out.len() == 1
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     /// Synchronous callers: space in the queue, an inbound message, the end.
@@ -355,12 +384,47 @@ struct Shared {
     wake: Notify,
     /// The io loop's task, so a close requested from it does not wait for itself.
     io_task: OnceLock<tokio::task::Id>,
-    subprotocol: String,
+    /// Shared with the endpoint's list; `None`: none was negotiated.
+    subprotocol: Option<Arc<str>>,
+    /// How many [`WsConnection`]s there are: the io loop, which holds this state too,
+    /// is none.
+    handles: AtomicUsize,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes what the io loop does next, in one lock: the queued frames go to `batch`,
+    /// which is empty, and writers waiting for room are told. `None`: the connection was
+    /// abandoned.
+    fn take_work(&self, batch: &mut VecDeque<Outbound>) -> Option<Work> {
+        let mut state = self.lock();
+        state.delivering = false;
+        let close = state.close.is_some();
+        // A close requested before the last handle was dropped is still sent, after the
+        // frames queued before it (the handle that asked for it, as a session that
+        // refuses a client does, may be gone by now).
+        if state.abandoned && !close {
+            return None;
+        }
+        take_frames(&mut state.out, batch);
+        let work = Work { close, can_read: state.inbound.is_none() && !state.inflight };
+        if batch.is_empty() {
+            return Some(work);
+        }
+        let waiters = state.cond_waiters > 0;
+        let refused = std::mem::take(&mut state.want_writable);
+        let writable = state.writable_handler.as_ref().filter(|_| refused).cloned();
+        drop(state);
+        if waiters {
+            self.cond.notify_all();
+        }
+        if let Some(handler) = writable {
+            handler();
+        }
+        Some(work)
     }
 
     fn finish(&self, reason: String) {
@@ -372,7 +436,7 @@ impl Shared {
         let mut state = self.lock();
         let reason = state.done.get_or_insert(reason).clone();
         state.closing = true;
-        state.out.clear();
+        state.out = VecDeque::new();
         let late = state.pong_handler.take();
         let inbound = state.inbound_handler.take();
         let writable = state.writable_handler.take();
@@ -388,66 +452,54 @@ impl Shared {
             handler.on_end(ConnectionError(reason));
         }
     }
+}
 
-    /// Calls the writable handler if a write was refused: the io loop has just
-    /// taken the queued frames.
-    fn signal_writable(&self) {
-        let handler = {
-            let mut state = self.lock();
-            if !std::mem::take(&mut state.want_writable) {
-                return;
-            }
-            state.writable_handler.clone()
-        };
-        if let Some(handler) = handler {
-            handler();
+/// A WebSocket connection (upstream `ws.Connection`); cheap to clone. The socket is
+/// dropped with the last clone (a session that never closed its connection must not
+/// leave the io loop running).
+pub struct WsConnection {
+    shared: Arc<Shared>,
+}
+
+impl Clone for WsConnection {
+    fn clone(&self) -> Self {
+        self.shared.handles.fetch_add(1, Ordering::Relaxed);
+        Self { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl Drop for WsConnection {
+    fn drop(&mut self) {
+        if self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.lock().abandoned = true;
+            self.shared.wake.notify_one();
         }
     }
 }
 
-/// Drops the socket once the last handle is gone (a session that never closed
-/// its connection must not leave the io loop running).
-struct Owner(Arc<Shared>);
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        self.0.lock().abandoned = true;
-        self.0.wake.notify_one();
-    }
-}
-
-/// A WebSocket connection (upstream `ws.Connection`); cheap to clone.
-#[derive(Clone)]
-pub struct WsConnection {
-    owner: Arc<Owner>,
-}
-
 impl std::fmt::Debug for WsConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WsConnection").field("subprotocol", &self.owner.0.subprotocol).finish_non_exhaustive()
+        f.debug_struct("WsConnection").field("subprotocol", &self.subprotocol()).finish_non_exhaustive()
     }
 }
 
 impl WsConnection {
     /// A connection and the shared state its io loop ([`run`]) needs.
-    fn new(subprotocol: String) -> (WsConnection, Arc<Shared>) {
+    fn new(subprotocol: Option<Arc<str>>) -> (WsConnection, Arc<Shared>) {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             cond: Condvar::new(),
             wake: Notify::new(),
             io_task: OnceLock::new(),
             subprotocol,
+            handles: AtomicUsize::new(1),
         });
-        (WsConnection { owner: Arc::new(Owner(Arc::clone(&shared))) }, shared)
-    }
-
-    fn shared(&self) -> &Shared {
-        &self.owner.0
+        (WsConnection { shared: Arc::clone(&shared) }, shared)
     }
 
     /// The negotiated subprotocol (`""`: none; upstream `Conn.Subprotocol`).
     pub fn subprotocol(&self) -> &str {
-        &self.shared().subprotocol
+        self.shared.subprotocol.as_deref().unwrap_or_default()
     }
 
     /// Runs `handler` for every pong received (upstream `SetPongHandler`),
@@ -455,7 +507,7 @@ impl WsConnection {
     /// non-blocking. It is released when the connection ends, so it may hold the
     /// session.
     pub fn set_pong_handler(&self, handler: impl Fn() + Send + Sync + 'static) {
-        let mut state = self.shared().lock();
+        let mut state = self.shared.lock();
         if state.done.is_none() {
             state.pong_handler = Some(Arc::new(handler));
         }
@@ -466,7 +518,7 @@ impl WsConnection {
     /// connection has already ended, `handler` gets the pending message, if any,
     /// and the end right away.
     pub fn set_inbound_handler(&self, handler: Arc<dyn InboundHandler>) {
-        let shared = self.shared();
+        let shared = &self.shared;
         loop {
             let mut state = shared.lock();
             // A message already received goes first. The handler is set only
@@ -475,7 +527,7 @@ impl WsConnection {
             if let Some(msg) = state.inbound.take() {
                 state.inflight = true;
                 drop(state);
-                handler.on_message(msg, ReadPermit(Arc::downgrade(&self.owner.0)));
+                Arc::clone(&handler).on_message(msg, ReadPermit(Arc::downgrade(shared)));
                 continue;
             }
             match state.done.clone() {
@@ -491,25 +543,21 @@ impl WsConnection {
 
     /// Whether the connection has ended (closed by either side or failed).
     pub fn is_closed(&self) -> bool {
-        self.shared().lock().done.is_some()
+        self.shared.lock().done.is_some()
     }
 
     /// Queues a data frame that must be written by `deadline`, waiting until then
     /// for space.
     fn push(&self, text: bool, payload: Bytes, deadline: Instant) -> Result<(), ConnectionError> {
-        let shared = self.shared();
+        let shared = &self.shared;
         let mut state = shared.lock();
-        let was_empty;
+        let wake;
         loop {
-            if let Some(err) = &state.done {
-                return Err(ConnectionError(err.clone()));
-            }
-            if state.closing {
-                return Err(ConnectionError(ERR_CLOSE_SENT.to_owned()));
+            if let Some(refusal) = state.refusal() {
+                return Err(refusal);
             }
             if state.out.len() < MAX_QUEUED {
-                was_empty = state.out.is_empty();
-                state.out.push_back(Outbound::data(text, payload, WriteLimit::Until(deadline)));
+                wake = state.enqueue(Outbound::data(text, payload, WriteLimit::Until(deadline)));
                 break;
             }
             let now = Instant::now();
@@ -521,7 +569,7 @@ impl WsConnection {
             state.cond_waiters -= 1;
         }
         drop(state);
-        if was_empty {
+        if wake {
             shared.wake.notify_one();
         }
         Ok(())
@@ -529,7 +577,7 @@ impl WsConnection {
 
     /// Requests the close frame and returns without waiting for it to be written.
     fn request_close(&self, code: i32, reason: &str) -> bool {
-        let shared = self.shared();
+        let shared = &self.shared;
         let mut state = shared.lock();
         if state.done.is_some() || state.closing {
             return false;
@@ -556,18 +604,14 @@ impl Connection for WsConnection {
     /// Queues a ping control frame (upstream `WritePing`), even when the queue is
     /// full: pings are periodic, and writers must not wait for them.
     fn write_ping(&self, deadline: Instant) -> Result<(), ConnectionError> {
-        let shared = self.shared();
+        let shared = &self.shared;
         let mut state = shared.lock();
-        if let Some(err) = &state.done {
-            return Err(ConnectionError(err.clone()));
+        if let Some(refusal) = state.refusal() {
+            return Err(refusal);
         }
-        if state.closing {
-            return Err(ConnectionError(ERR_CLOSE_SENT.to_owned()));
-        }
-        let was_empty = state.out.is_empty();
-        state.out.push_back(Outbound::ping(WriteLimit::Until(deadline)));
+        let wake = state.enqueue(Outbound::ping(WriteLimit::Until(deadline)));
         drop(state);
-        if was_empty {
+        if wake {
             shared.wake.notify_one();
         }
         Ok(())
@@ -585,30 +629,26 @@ impl Connection for WsConnection {
             self.request_close(frame.close_code, &frame.close_reason);
             return Ok(true);
         }
-        let shared = self.shared();
+        let shared = &self.shared;
         let mut state = shared.lock();
-        if let Some(err) = &state.done {
-            return Err(ConnectionError(err.clone()));
-        }
-        if state.closing {
-            return Err(ConnectionError(ERR_CLOSE_SENT.to_owned()));
+        if let Some(refusal) = state.refusal() {
+            return Err(refusal);
         }
         if state.out.len() >= MAX_QUEUED {
             state.want_writable = true;
             return Ok(false);
         }
-        let was_empty = state.out.is_empty();
         let text = frame.frame_type == FrameType::Text;
-        state.out.push_back(Outbound::data(text, frame.payload.clone(), WriteLimit::within(timeout)));
+        let wake = state.enqueue(Outbound::data(text, frame.payload.clone(), WriteLimit::within(timeout)));
         drop(state);
-        if was_empty {
+        if wake {
             shared.wake.notify_one();
         }
         Ok(true)
     }
 
     fn set_writable_handler(&self, handler: Box<dyn Fn() + Send + Sync>) {
-        let mut state = self.shared().lock();
+        let mut state = self.shared.lock();
         if state.done.is_none() {
             state.writable_handler = Some(Arc::from(handler));
         }
@@ -617,7 +657,7 @@ impl Connection for WsConnection {
     /// The next text or binary message (upstream `Read`); blocks until one arrives
     /// or the connection ends.
     fn read(&self) -> Result<Vec<u8>, ConnectionError> {
-        let shared = self.shared();
+        let shared = &self.shared;
         let mut state = shared.lock();
         loop {
             if let Some(msg) = state.inbound.take() {
@@ -654,7 +694,7 @@ impl Connection for WsConnection {
         if !self.request_close(code, reason) {
             return;
         }
-        let shared = self.shared();
+        let shared = &self.shared;
         if tokio::task::try_id().is_some_and(|id| shared.io_task.get() == Some(&id)) {
             return;
         }
@@ -672,25 +712,25 @@ impl Connection for WsConnection {
     }
 }
 
-/// What the io loop does next, taken from the shared state in one lock.
+/// What the io loop does besides writing the frames it took.
 struct Work {
-    close: Option<(i32, String)>,
-    abandoned: bool,
+    /// A close frame is to be sent after them.
+    close: bool,
     can_read: bool,
-    notify_cond: bool,
 }
 
-/// A connection over an established WebSocket stream: the handle, and the io
+/// A connection over a socket whose handshake is done: the handle, and the io
 /// loop to run (on the current task) until the connection ends.
 pub(crate) fn connect<S>(
-    stream: WebSocketStream<GorillaFrames<S>>,
-    subprotocol: String,
-) -> (WsConnection, impl std::future::Future<Output = ()> + Send)
+    io: S,
+    reader: FrameReader,
+    subprotocol: Option<Arc<str>>,
+) -> (WsConnection, impl Future<Output = ()> + Send)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (conn, shared) = WsConnection::new(subprotocol);
-    (conn, run(shared, stream))
+    (conn, run(shared, io, reader))
 }
 
 /// Closes a connection whose session could not be set up: the close frame is
@@ -699,660 +739,316 @@ pub(crate) fn close_without_waiting(conn: &WsConnection, code: i32, reason: &str
     conn.request_close(code, reason);
 }
 
-async fn run<S>(shared: Arc<Shared>, mut ws: WebSocketStream<GorillaFrames<S>>)
+/// The io loop. It is most of what an idle connection holds besides its read buffer, so
+/// what is rarely awaited is boxed, and it is a block: an `async fn` would hold its
+/// arguments twice, as passed and as used.
+#[expect(clippy::manual_async_fn, reason = "see above: 136 bytes of each connection")]
+fn run<S>(shared: Arc<Shared>, mut io: S, mut reader: FrameReader) -> impl Future<Output = ()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(id) = tokio::task::try_id() {
-        let _ = shared.io_task.set(id);
-    }
-    let mut batch: VecDeque<Outbound> = VecDeque::new();
-    // A batch was written since the reader was last polled.
-    let mut behind = false;
-    let reason = loop {
-        let work = {
-            let mut state = shared.lock();
-            std::mem::swap(&mut state.out, &mut batch);
-            Work {
-                close: state.close.take(),
-                abandoned: state.abandoned,
-                can_read: state.inbound.is_none() && !state.inflight,
-                notify_cond: state.cond_waiters > 0,
-            }
-        };
-        // A close requested before the last handle was dropped is still sent,
-        // after the frames queued before it (the handle that asked for it, as a
-        // session that refuses a client does, may be gone by now).
-        if work.abandoned && work.close.is_none() {
-            break "connection abandoned".to_owned();
+    async move {
+        if let Some(id) = tokio::task::try_id() {
+            let _ = shared.io_task.set(id);
         }
-        let wrote = !batch.is_empty();
-        if wrote {
-            if work.notify_cond {
-                shared.cond.notify_all();
-            }
-            shared.signal_writable();
-            // Frames were queued again before the loop got to wait for a message: one
-            // look at the reader between the batches (see the module docs).
-            if behind
-                && work.can_read
-                && work.close.is_none()
-                && let Poll::Ready(msg) = std::future::poll_fn(|cx| Poll::Ready(ws.poll_next_unpin(cx))).await
-                && let Some(err) = handle_inbound(&shared, &mut ws, msg).await
-            {
-                break err;
-            }
-            if let Err(err) = write_batch(&mut ws.get_mut().io, &mut batch).await {
-                break err;
-            }
-            behind = true;
-        }
-        if let Some((code, reason)) = work.close {
-            let _ = tokio::time::timeout(CLOSE_DEADLINE, ws.close(close_frame(code, &reason))).await;
-            break ERR_CLOSE_SENT.to_owned();
-        }
-        if wrote {
-            continue;
-        }
-        tokio::select! {
-            biased;
-            () = shared.wake.notified() => {}
-            msg = std::future::poll_fn(|cx| {
-                behind = false;
-                ws.poll_next_unpin(cx)
-            }), if work.can_read => {
-                if let Some(err) = handle_inbound(&shared, &mut ws, msg).await {
+        let mut batch: VecDeque<Outbound> = VecDeque::new();
+        // A batch was written since the reader was last polled.
+        let mut behind = false;
+        let reason = loop {
+            let Some(Work { close, can_read }) = shared.take_work(&mut batch) else {
+                break "connection abandoned".to_owned();
+            };
+            let writes = !batch.is_empty();
+            if writes {
+                // Frames were queued again before the loop got to wait for a message: one
+                // look at the reader between the batches (see the module docs).
+                if behind
+                    && can_read
+                    && !close
+                    && let Poll::Ready(read) = poll_fn(|cx| Poll::Ready(reader.poll_next(&mut io, cx))).await
+                    && let Some(answer) = handle_inbound(&shared, read)
+                    && let Err(err) = Box::pin(write_answer(&mut io, answer)).await
+                {
                     break err;
                 }
+                if let Err(err) = write_frames(&mut io, batch.make_contiguous()).await {
+                    break err;
+                }
+                batch.clear();
+                behind = true;
             }
-        }
-    };
-    shared.finish(reason);
-    // Dropping the stream closes the socket.
+            if close {
+                Box::pin(write_requested_close(&shared, &mut io)).await;
+                break ERR_CLOSE_SENT.to_owned();
+            }
+            if writes {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = shared.wake.notified() => {}
+                read = poll_fn(|cx| {
+                    behind = false;
+                    reader.poll_next(&mut io, cx)
+                }), if can_read => {
+                    if let Some(answer) = handle_inbound(&shared, read)
+                        && let Err(err) = Box::pin(write_answer(&mut io, answer)).await
+                    {
+                        break err;
+                    }
+                }
+            }
+        };
+        shared.finish(reason);
+        // Dropping the socket closes it.
+    }
 }
 
-/// Writes the batch to the socket, then flushes it (TLS needs that). One deadline
-/// covers both, the earliest of the frames' limits, so a fan-out burst reads the
-/// clock once and registers one Tokio timer instead of one per frame. Empties the
-/// batch.
-async fn write_batch<W>(io: &mut W, batch: &mut VecDeque<Outbound>) -> Result<(), String>
+/// Moves the queued frames to `batch`, which is empty. The room of the last batch goes
+/// back to the queue, so a connection whose queue is empty whenever its frames are
+/// written has room for frames once, not twice.
+fn take_frames(out: &mut VecDeque<Outbound>, batch: &mut VecDeque<Outbound>) {
+    if batch.capacity() > KEPT_FRAMES {
+        *batch = VecDeque::new();
+    }
+    if !out.is_empty() || out.capacity() == 0 {
+        std::mem::swap(out, batch);
+    } else {
+        *batch = VecDeque::new();
+    }
+}
+
+/// Writes and flushes `frames`. One deadline covers both, the earliest of the frames'
+/// limits. A socket that takes everything at once (nearly always) costs neither a look
+/// at the clock nor a timer; only then are they made, for all frames together.
+async fn write_frames<W>(io: &mut W, frames: &[Outbound]) -> Result<(), String>
 where
     W: AsyncWrite + Unpin,
 {
-    let Some(deadline) = batch_deadline(batch) else {
-        return Ok(());
+    let mut written = 0;
+    let at_once = poll_fn(|cx| Poll::Ready(poll_write_frames(Pin::new(&mut *io), cx, frames, &mut written))).await;
+    let res = match at_once {
+        Poll::Ready(res) => Ok(res),
+        // Boxed: the timer would be a part of every idle connection's task.
+        Poll::Pending => {
+            let Some(deadline) = batch_deadline(frames) else { return Ok(()) };
+            let rest = poll_fn(|cx| poll_write_frames(Pin::new(&mut *io), cx, frames, &mut written));
+            Box::pin(tokio::time::timeout_at(deadline.into(), rest)).await
+        }
     };
-    match tokio::time::timeout_at(deadline.into(), async {
-        write_frames(io, batch).await?;
-        io.flush().await
-    })
-    .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(WsError::Io(e).to_string()),
+    match res {
+        Ok(res) => res.map_err(|e| io_error(&e)),
         Err(_) => Err(ERR_TIMEOUT.to_owned()),
     }
 }
 
-/// Frames written by one vectored write: a full queue and a few pings.
-const MAX_WRITE_FRAMES: usize = MAX_QUEUED + 2;
-
-/// Writes the frames with vectored writes, without copying their payloads.
-async fn write_frames<W>(io: &mut W, batch: &mut VecDeque<Outbound>) -> io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    if !io.is_write_vectored() {
-        // Such a writer takes one slice at a time: one buffer instead of a write
-        // (or a TLS record) per slice.
-        let bytes = batch.iter().flat_map(Outbound::parts).collect::<Vec<_>>().concat();
-        let mut written = 0;
-        std::future::poll_fn(|cx| poll_write_slices(Pin::new(&mut *io), cx, &mut [IoSlice::new(&bytes)], &mut written))
-            .await?;
-        batch.clear();
-    }
-    while !batch.is_empty() {
-        let count = batch.len().min(MAX_WRITE_FRAMES);
-        let mut written = 0;
-        // The slices are gathered on every poll: kept across polls they would be
-        // part of every idle connection's task.
-        std::future::poll_fn(|cx| {
-            let mut slices = [IoSlice::new(&[]); 2 * MAX_WRITE_FRAMES];
-            let mut len = 0;
-            for part in batch.iter().take(count).flat_map(Outbound::parts) {
-                slices[len] = IoSlice::new(part);
-                len += 1;
-            }
-            poll_write_slices(Pin::new(&mut *io), cx, &mut slices[..len], &mut written)
-        })
-        .await?;
-        batch.drain(..count);
-    }
-    Ok(())
+/// A read or write error of the socket.
+fn io_error(e: &io::Error) -> String {
+    format!("IO error: {e}")
 }
 
-/// Writes what follows the first `written` bytes of `slices`, counting in `written`.
-fn poll_write_slices<W>(
+/// Frames written by one write: a full queue and a few pings.
+const MAX_WRITE_FRAMES: usize = MAX_QUEUED + 2;
+
+/// Writes what follows the first `written` bytes of `frames`, counting in `written`,
+/// then flushes the socket.
+fn poll_write_frames<W>(
     mut io: Pin<&mut W>,
     cx: &mut Context<'_>,
-    mut slices: &mut [IoSlice<'_>],
+    frames: &[Outbound],
     written: &mut usize,
 ) -> Poll<io::Result<()>>
 where
     W: AsyncWrite,
 {
-    IoSlice::advance_slices(&mut slices, *written);
-    while !slices.is_empty() {
-        let n = ready!(io.as_mut().poll_write_vectored(cx, slices))?;
+    let len = frames.iter().map(Outbound::len).sum();
+    while *written < len {
+        let n = ready!(poll_write_some(io.as_mut(), cx, frames, *written))?;
         if n == 0 {
-            // As tungstenite reports it.
             let e = io::Error::new(io::ErrorKind::ConnectionReset, "Connection reset while sending");
             return Poll::Ready(Err(e));
         }
         *written += n;
-        IoSlice::advance_slices(&mut slices, n);
     }
-    Poll::Ready(Ok(()))
+    io.poll_flush(cx)
 }
 
-/// Handles one read result; `Some(error)` ends the connection.
-async fn handle_inbound<S>(
-    shared: &Arc<Shared>,
-    ws: &mut WebSocketStream<GorillaFrames<S>>,
-    msg: Option<Result<Message, WsError>>,
-) -> Option<String>
+/// One write of what follows the first `skip` bytes of `frames`.
+fn poll_write_some<W>(
+    io: Pin<&mut W>,
+    cx: &mut Context<'_>,
+    frames: &[Outbound],
+    mut skip: usize,
+) -> Poll<io::Result<usize>>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    W: AsyncWrite,
 {
-    // The frame scanner's error reaches tungstenite as a read error, after
-    // the frames before it: an error tungstenite finds in one of those comes
-    // first and is handled below.
-    if matches!(msg, Some(Err(WsError::Io(_))))
-        && let Some(message) = ws.get_ref().protocol_error.clone()
-    {
-        // gorilla `handleProtocolError`: 1002 with the error text.
-        write_raw_close(ws, CLOSE_PROTOCOL_ERROR, &message).await;
-        return Some(format!("websocket: {message}"));
+    // Gathered on every poll: kept across polls the slices would be part of every idle
+    // connection's task.
+    let mut slices = [IoSlice::new(&[]); 2 * MAX_WRITE_FRAMES];
+    let (mut count, mut len) = (0, 0);
+    let mut room = MAX_WRITE_FRAMES;
+    for frame in frames {
+        if skip >= frame.len() {
+            skip -= frame.len();
+            continue;
+        }
+        if room == 0 {
+            break;
+        }
+        room -= 1;
+        for part in frame.parts() {
+            let (written, rest) = part.split_at(skip.min(part.len()));
+            skip -= written.len();
+            if !rest.is_empty() {
+                slices[count] = IoSlice::new(rest);
+                count += 1;
+                len += rest.len();
+            }
+        }
     }
-    let deliver = |payload: Bytes| {
-        let mut state = shared.lock();
-        if let Some(handler) = state.inbound_handler.clone() {
-            state.inflight = true;
-            drop(state);
-            handler.on_message(payload, ReadPermit(Arc::downgrade(shared)));
-            return;
-        }
-        state.inbound = Some(payload);
-        drop(state);
-        shared.cond.notify_all();
-    };
-    match msg {
-        Some(Ok(Message::Text(text))) => deliver(Bytes::from(text)),
-        Some(Ok(Message::Binary(data))) => deliver(data),
-        Some(Ok(Message::Ping(_))) => {
-            // The pong is queued by tungstenite: send it now. One that is not
-            // written within gorilla's `writeWait` ends the connection: nothing may
-            // be written after a part of it (see the module docs). gorilla's ping
-            // handler also fails the read then. (It only skips a pong that cannot
-            // have the writer within `writeWait`; the io loop never has a ping in
-            // hand while it writes a batch.)
-            return match tokio::time::timeout(PONG_DEADLINE, ws.flush()).await {
-                Ok(res) => res.err().map(|e| e.to_string()),
-                Err(_) => Some(ERR_TIMEOUT.to_owned()),
-            };
-        }
-        Some(Ok(Message::Pong(_))) => {
+    let slices = &slices[..count];
+
+    if let [slice] = slices {
+        return io.poll_write(cx, slice);
+    }
+    if len <= SMALL_BATCH {
+        // `ReadBuf` fills memory that is not initialized first.
+        let mut space = [const { MaybeUninit::uninit() }; SMALL_BATCH];
+        let mut bytes = ReadBuf::uninit(&mut space);
+        slices.iter().for_each(|slice| bytes.put_slice(slice));
+        return io.poll_write(cx, bytes.filled());
+    }
+    if io.is_write_vectored() {
+        return io.poll_write_vectored(cx, slices);
+    }
+    // Such a writer takes one slice at a time: one buffer instead of a write (or a TLS
+    // record) per slice.
+    let mut bytes = Vec::with_capacity(len);
+    slices.iter().for_each(|slice| bytes.extend_from_slice(slice));
+    io.poll_write(cx, &bytes)
+}
+
+/// What the client is sent in answer to what was read.
+enum Answer {
+    Pong(Bytes),
+    End(ReadEnd),
+}
+
+/// Hands on what was read; returns what has to be answered, if anything.
+fn handle_inbound(shared: &Arc<Shared>, read: Result<Incoming, ReadEnd>) -> Option<Answer> {
+    match read {
+        Ok(Incoming::Text(msg) | Incoming::Binary(msg)) => deliver(shared, msg),
+        Ok(Incoming::Ping(payload)) => return Some(Answer::Pong(payload)),
+        Ok(Incoming::Pong(_)) => {
             let handler = shared.lock().pong_handler.clone();
             if let Some(handler) = handler {
                 handler();
             }
         }
-        Some(Ok(Message::Close(frame))) => {
-            // gorilla's default close handler echoes the code without the
-            // reason (tungstenite's queued reply, which echoes both, is not sent).
-            let (code, text) = ws.get_ref().close.clone().unwrap_or_else(|| match frame {
-                Some(f) => (u16::from(f.code), f.reason.to_string()),
-                None => (1005, String::new()),
-            });
-            write_raw_close(ws, i32::from(code), "").await;
-            return Some(close_error_text(code, &text));
-        }
-        Some(Err(WsError::Protocol(ProtocolError::InvalidCloseSequence))) => {
-            // A 1-byte close payload: gorilla reads it as "no status".
-            write_raw_close(ws, CLOSE_NO_STATUS_RECEIVED, "").await;
-            return Some(close_error_text(1005, ""));
-        }
-        Some(Ok(Message::Frame(_))) => {}
-        None | Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => {
-            return Some(close_error_text(1006, "unexpected EOF"));
-        }
-        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
-            return Some(close_error_text(1006, "unexpected EOF"));
-        }
-        Some(Err(WsError::Capacity(CapacityError::MessageTooLong { .. }))) => {
-            // gorilla answers an oversized message with 1009 and no reason.
-            let _ = tokio::time::timeout(CLOSE_DEADLINE, ws.close(close_frame(CLOSE_MESSAGE_TOO_BIG, ""))).await;
-            return Some("websocket: read limit exceeded".to_owned());
-        }
-        Some(Err(WsError::Utf8(e))) => {
-            let _ =
-                tokio::time::timeout(CLOSE_DEADLINE, ws.close(close_frame(CLOSE_INVALID_FRAME_PAYLOAD_DATA, ""))).await;
-            return Some(format!("websocket: invalid UTF-8 in text frame: {e}"));
-        }
-        Some(Err(WsError::Protocol(e))) => {
-            let reason = e.to_string();
-            let _ = tokio::time::timeout(CLOSE_DEADLINE, ws.close(close_frame(CLOSE_PROTOCOL_ERROR, &reason))).await;
-            return Some(format!("websocket: {reason}"));
-        }
-        Some(Err(e)) => return Some(e.to_string()),
+        Err(end) => return Some(Answer::End(end)),
     }
     None
 }
 
-/// Writes a close frame directly to the socket, as gorilla's `WriteControl`
-/// (`FormatCloseMessage`: an empty payload for 1005, the payload cut to 125
-/// bytes), bypassing tungstenite's reply. tungstenite has written nothing else (see
-/// the module docs).
-async fn write_raw_close<S>(ws: &mut WebSocketStream<GorillaFrames<S>>, code: i32, text: &str)
+/// Writes the answer; an error ends the connection.
+async fn write_answer<W>(io: &mut W, answer: Answer) -> Result<(), String>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin,
 {
-    let mut payload = Vec::with_capacity(2 + text.len());
-    if code != CLOSE_NO_STATUS_RECEIVED {
-        payload.extend_from_slice(&u16::try_from(code).unwrap_or(1011).to_be_bytes());
-        payload.extend_from_slice(text.as_bytes());
-        payload.truncate(125);
-    }
-    let mut frame = vec![0x88, payload.len() as u8];
-    frame.extend_from_slice(&payload);
-    let io = &mut ws.get_mut().io;
-    let _ = tokio::time::timeout(CLOSE_DEADLINE, async {
-        io.write_all(&frame).await?;
-        io.flush().await
-    })
-    .await;
-}
-
-/// The frame checks gorilla/websocket makes while reading (`advanceFrame`),
-/// applied to the bytes tungstenite reads, so protocol errors are reported
-/// (and answered with a 1002 close frame) with gorilla's texts: `RSV1 set`,
-/// `bad opcode 3`, `len > 125 for control`, `FIN not set on control`, `data
-/// before FIN`, `continuation after FIN`, `bad MASK` (joined by `, ` when a
-/// header has several), `bad close code N`, `invalid utf8 payload in close
-/// frame`. It also keeps the code and text of a received close frame as gorilla
-/// reads them.
-pub(crate) struct GorillaFrames<S> {
-    io: S,
-    /// The current frame header (at most 2 + 8 + 4 bytes) while it is read.
-    header: [u8; 14],
-    have: usize,
-    /// Header bytes needed; 0 while reading a payload.
-    need: usize,
-    remaining: u64,
-    opcode: u8,
-    mask: [u8; 4],
-    /// The (unmasked) close payload read so far.
-    close_payload: Vec<u8>,
-    /// gorilla `readFinal`: the last data frame ended a message.
-    read_final: bool,
-    /// A protocol error found (reads fail from then on).
-    protocol_error: Option<String>,
-    /// The close frame received: code (1005 without one) and text.
-    close: Option<(u16, String)>,
-}
-
-impl<S> GorillaFrames<S> {
-    pub(crate) fn new(io: S) -> Self {
-        Self {
-            io,
-            header: [0; 14],
-            have: 0,
-            need: 2,
-            remaining: 0,
-            opcode: 0,
-            mask: [0; 4],
-            close_payload: Vec::new(),
-            read_final: true,
-            protocol_error: None,
-            close: None,
+    match answer {
+        Answer::Pong(payload) => {
+            // One that is not written within gorilla's `writeWait` ends the connection.
+            // (gorilla only skips a pong that cannot have the writer within `writeWait`;
+            // the io loop never has a ping in hand while it writes a batch.)
+            let pong = Outbound::new(OP_PONG, payload, WriteLimit::within(PONG_DEADLINE));
+            write_frames(io, std::slice::from_ref(&pong)).await
         }
-    }
-
-    /// gorilla's checks of a frame's first two bytes.
-    fn check_start(&mut self) -> Result<(), String> {
-        let (b0, b1) = (self.header[0], self.header[1]);
-        let opcode = b0 & 0x0f;
-        let fin = b0 & 0x80 != 0;
-        let mut errors = Vec::new();
-        for (bit, name) in [(0x40, "RSV1 set"), (0x20, "RSV2 set"), (0x10, "RSV3 set")] {
-            if b0 & bit != 0 {
-                errors.push(name.to_owned());
-            }
-        }
-        match opcode {
-            8..=10 => {
-                if b1 & 0x7f > 125 {
-                    errors.push("len > 125 for control".to_owned());
-                }
-                if !fin {
-                    errors.push("FIN not set on control".to_owned());
-                }
-            }
-            1 | 2 => {
-                if !self.read_final {
-                    errors.push("data before FIN".to_owned());
-                }
-                self.read_final = fin;
-            }
-            0 => {
-                if self.read_final {
-                    errors.push("continuation after FIN".to_owned());
-                }
-                self.read_final = fin;
-            }
-            _ => errors.push(format!("bad opcode {opcode}")),
-        }
-        if b1 & 0x80 == 0 {
-            errors.push("bad MASK".to_owned());
-        }
-        if errors.is_empty() { Ok(()) } else { Err(errors.join(", ")) }
-    }
-
-    /// gorilla's checks of a complete close frame payload.
-    fn check_close(&mut self) -> Result<(), String> {
-        let payload = std::mem::take(&mut self.close_payload);
-        if payload.len() < 2 {
-            self.close = Some((1005, String::new()));
-            return Ok(());
-        }
-        let code = u16::from_be_bytes([payload[0], payload[1]]);
-        let valid = matches!(code, 1000..=1003 | 1007..=1013 | 3000..=4999);
-        if !valid {
-            return Err(format!("bad close code {code}"));
-        }
-        let Ok(text) = std::str::from_utf8(&payload[2..]) else {
-            return Err("invalid utf8 payload in close frame".to_owned());
-        };
-        self.close = Some((code, text.to_owned()));
-        Ok(())
-    }
-
-    /// Scans bytes read from the socket; on a protocol error, how many of
-    /// them precede the offending frame. Nothing after a close frame is
-    /// looked at: gorilla reads no further.
-    fn scan(&mut self, data: &[u8]) -> Result<(), (usize, String)> {
-        let mut i = 0;
-        // Where the current frame starts in `data` (0 if it started earlier).
-        let mut frame_start = 0;
-        while i < data.len() && self.close.is_none() {
-            if self.need > 0 {
-                if self.have == 0 {
-                    frame_start = i;
-                }
-                let n = (self.need - self.have).min(data.len() - i);
-                self.header[self.have..self.have + n].copy_from_slice(&data[i..i + n]);
-                self.have += n;
-                i += n;
-                if self.have < self.need {
-                    continue;
-                }
-                if self.need == 2 {
-                    self.check_start().map_err(|e| (frame_start, e))?;
-                    self.opcode = self.header[0] & 0x0f;
-                    let ext = match self.header[1] & 0x7f {
-                        126 => 2,
-                        127 => 8,
-                        _ => 0,
-                    };
-                    self.need = 2 + ext + 4;
-                    if self.have < self.need {
-                        continue;
-                    }
-                }
-                let len = match self.header[1] & 0x7f {
-                    126 => u64::from(u16::from_be_bytes([self.header[2], self.header[3]])),
-                    127 => u64::from_be_bytes(self.header[2..10].try_into().unwrap_or([0; 8])),
-                    n => u64::from(n),
-                };
-                self.mask.copy_from_slice(&self.header[self.need - 4..self.need]);
-                self.remaining = len;
-                self.need = 0;
-                self.have = 0;
-                self.close_payload.clear();
-            } else {
-                let n = usize::try_from(self.remaining).unwrap_or(usize::MAX).min(data.len() - i);
-                if self.opcode == 8 {
-                    for &b in &data[i..i + n] {
-                        let k = self.mask[self.close_payload.len() % 4];
-                        self.close_payload.push(b ^ k);
-                    }
-                }
-                self.remaining -= n as u64;
-                i += n;
-            }
-            if self.need == 0 && self.remaining == 0 {
-                if self.opcode == 8 {
-                    self.check_close().map_err(|e| (frame_start, e))?;
-                }
-                self.need = 2;
-            }
-        }
-        Ok(())
+        Answer::End(end) => Err(answer_end(io, end).await),
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for GorillaFrames<S> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        use std::task::Poll;
-        let this = &mut *self;
-        if let Some(e) = &this.protocol_error {
-            return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e.clone())));
+/// Hands a message to the inbound handler, or keeps it for [`Connection::read`].
+fn deliver(shared: &Arc<Shared>, msg: Bytes) {
+    let mut state = shared.lock();
+    if let Some(handler) = state.inbound_handler.clone() {
+        state.inflight = true;
+        state.delivering = true;
+        drop(state);
+        handler.on_message(msg, ReadPermit(Arc::downgrade(shared)));
+        return;
+    }
+    state.inbound = Some(msg);
+    drop(state);
+    shared.cond.notify_all();
+}
+
+/// Writes the close frame the end of the reading calls for, if any; returns the error
+/// the connection ends with.
+async fn answer_end<W>(io: &mut W, end: ReadEnd) -> String
+where
+    W: AsyncWrite + Unpin,
+{
+    let (code, text, error) = match end {
+        // gorilla's default close handler echoes the code without the reason.
+        ReadEnd::Closed { code, reason } => (i32::from(code), String::new(), close_error_text(code, &reason)),
+        // gorilla `handleProtocolError`: 1002 with the error text.
+        ReadEnd::Protocol(e) => {
+            let error = format!("websocket: {e}");
+            (CLOSE_PROTOCOL_ERROR, e, error)
         }
-        let before = buf.filled().len();
-        match std::pin::Pin::new(&mut this.io).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => {}
-            other => return other,
+        // gorilla answers an oversized message with 1009 and no reason.
+        ReadEnd::TooLong => (CLOSE_MESSAGE_TOO_BIG, String::new(), "websocket: read limit exceeded".to_owned()),
+        ReadEnd::InvalidText(e) => {
+            (CLOSE_INVALID_FRAME_PAYLOAD_DATA, String::new(), format!("websocket: invalid UTF-8 in text frame: {e}"))
         }
-        if let Err((keep, e)) = this.scan(&buf.filled()[before..]) {
-            buf.set_filled(before + keep);
-            this.protocol_error = Some(e.clone());
-            if keep == 0 {
-                return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)));
-            }
-        }
-        Poll::Ready(Ok(()))
+        ReadEnd::Eof => return close_error_text(1006, "unexpected EOF"),
+        ReadEnd::Io(e) => return io_error(&e),
+    };
+    write_close(io, code, &text).await;
+    error
+}
+
+/// Writes the close frame the session asked for.
+async fn write_requested_close<W>(shared: &Shared, io: &mut W)
+where
+    W: AsyncWrite + Unpin,
+{
+    let requested = shared.lock().close.take();
+    if let Some((code, reason)) = requested {
+        write_close(io, code, &reason).await;
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for GorillaFrames<S> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
-    }
+/// Writes a close frame; the connection ends whether or not that succeeds.
+async fn write_close<W>(io: &mut W, code: i32, reason: &str)
+where
+    W: AsyncWrite + Unpin,
+{
+    let close = Outbound::new(OP_CLOSE, close_payload(code, reason), WriteLimit::within(CLOSE_DEADLINE));
+    let _ = write_frames(io, std::slice::from_ref(&close)).await;
 }
 
-/// Reading client bytes through [`GorillaFrames`] and tungstenite without a
-/// network, for the fuzz harness.
-#[cfg(any(test, feature = "fuzzing"))]
-pub(crate) mod fuzzing {
-    use std::future::Future;
-
-    use tokio::io::ReadBuf;
-    use tungstenite::protocol::{Role, WebSocketConfig};
-
-    use super::*;
-
-    /// An in-memory socket: reads hand out the input in the given chunks (cut
-    /// further to the reader's buffer), writes take everything.
-    struct Chunks(VecDeque<Vec<u8>>);
-
-    impl Chunks {
-        fn new(chunks: Vec<Vec<u8>>) -> Self {
-            Self(chunks.into_iter().filter(|c| !c.is_empty()).collect())
-        }
-    }
-
-    impl AsyncRead for Chunks {
-        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            if let Some(front) = self.0.front_mut() {
-                let n = front.len().min(buf.remaining());
-                buf.put_slice(&front[..n]);
-                front.drain(..n);
-                if front.is_empty() {
-                    self.0.pop_front();
-                }
-            }
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl AsyncWrite for Chunks {
-        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(buf.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    /// Polls `fut` once: over [`Chunks`] nothing waits.
-    fn ready<F: Future>(fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
-        match fut.as_mut().poll(&mut Context::from_waker(std::task::Waker::noop())) {
-            Poll::Ready(output) => output,
-            Poll::Pending => panic!("a read from memory waited"),
-        }
-    }
-
-    /// What reading bytes through the frame scanner gives: the bytes passed on
-    /// before the error, the protocol error and the close frame received.
-    pub(crate) type Scanned = (usize, Option<String>, Option<(u16, String)>);
-
-    /// Reads `chunks` through [`GorillaFrames`]' `poll_read` into a 4 KiB
-    /// buffer until the end of the input or an error.
-    pub(crate) fn scan_reads(chunks: Vec<Vec<u8>>) -> Scanned {
-        let mut frames = GorillaFrames::new(Chunks::new(chunks));
-        let mut buf = vec![0; 4096];
-        let mut delivered = 0;
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        loop {
-            let mut read = ReadBuf::new(&mut buf);
-            match Pin::new(&mut frames).poll_read(&mut cx, &mut read) {
-                Poll::Ready(Ok(())) if read.filled().is_empty() => break,
-                Poll::Ready(Ok(())) => delivered += read.filled().len(),
-                Poll::Ready(Err(_)) => break,
-                Poll::Pending => panic!("a read from memory waited"),
-            }
-        }
-        (delivered, frames.protocol_error.clone(), frames.close.clone())
-    }
-
-    /// [`GorillaFrames::scan`] in one call: the error with the bytes before
-    /// the offending frame, and the close frame received.
-    pub(crate) type ScannedOnce = (Result<(), (usize, String)>, Option<(u16, String)>);
-
-    /// [`GorillaFrames::scan`] of `data` in one call.
-    pub(crate) fn scan_once(data: &[u8]) -> ScannedOnce {
-        let mut frames = GorillaFrames::new(());
-        let result = frames.scan(data);
-        (result, frames.close)
-    }
-
-    /// A message read: its opcode (1 text, 2 binary, 9 ping, 10 pong) and payload.
-    pub(crate) type ReadMessage = (u8, Vec<u8>);
-
-    /// Reads `chunks` as a server through [`GorillaFrames`] and tungstenite with
-    /// `config`: the messages up to the end, and how reading ended (the close
-    /// frame, the protocol error or tungstenite's error, or `eof`).
-    pub(crate) fn read_messages(chunks: Vec<Vec<u8>>, config: WebSocketConfig) -> (Vec<ReadMessage>, String) {
-        let stream = GorillaFrames::new(Chunks::new(chunks));
-        let mut ws = ready(WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)));
-        let mut messages = Vec::new();
-        let end = loop {
-            match ready(ws.next()) {
-                Some(Ok(Message::Text(text))) => messages.push((1, text.as_bytes().to_vec())),
-                Some(Ok(Message::Binary(data))) => messages.push((2, data.to_vec())),
-                Some(Ok(Message::Ping(data))) => messages.push((9, data.to_vec())),
-                Some(Ok(Message::Pong(data))) => messages.push((10, data.to_vec())),
-                Some(Ok(Message::Frame(_))) => {}
-                Some(Ok(Message::Close(frame))) => {
-                    let close = ws.get_ref().close.clone().unwrap_or_else(|| match frame {
-                        Some(f) => (u16::from(f.code), f.reason.to_string()),
-                        None => (1005, String::new()),
-                    });
-                    break format!("close {} {:?}", close.0, close.1);
-                }
-                Some(Err(WsError::Io(e))) => match ws.get_ref().protocol_error.clone() {
-                    Some(message) => break format!("websocket: {message}"),
-                    None => break format!("io: {e}"),
-                },
-                Some(Err(e)) => break e.to_string(),
-                None => break "eof".to_owned(),
-            }
-        };
-        (messages, end)
-    }
-}
-
-/// The close frame for `code` (none for 1005, which cannot be sent); the reason is
-/// cut to fit a control frame.
-fn close_frame(code: i32, reason: &str) -> Option<CloseFrame> {
+/// The payload of a close frame with `code` (gorilla `FormatCloseMessage`: none for
+/// 1005, which cannot be sent); the reason is cut to fit a control frame.
+fn close_payload(code: i32, reason: &str) -> Bytes {
     if code == CLOSE_NO_STATUS_RECEIVED {
-        return None;
-    }
-    let mut end = reason.len().min(123);
-    while !reason.is_char_boundary(end) {
-        end -= 1;
+        return Bytes::new();
     }
     let code = u16::try_from(code).unwrap_or(1011);
-    Some(CloseFrame { code: CloseCode::from(code), reason: Utf8Bytes::from(&reason[..end]) })
+    let reason = &reason[..reason.floor_char_boundary(123)];
+    [&code.to_be_bytes(), reason.as_bytes()].concat().into()
 }
 
 #[cfg(test)]
 mod tests {
     use std::task::Waker;
 
-    use tokio::io::ReadBuf;
-    use tungstenite::protocol::Role;
+    use tungstenite::protocol::frame::coding::CloseCode;
+    use tungstenite::protocol::{CloseFrame, Role};
+    use tungstenite::{Message, Utf8Bytes};
 
+    use super::super::reader::ReadLimits;
     use super::*;
 
     #[test]
@@ -1373,9 +1069,13 @@ mod tests {
     #[test]
     fn cuts_close_reasons_to_fit() {
         let long = "é".repeat(100);
-        let frame = close_frame(1000, &long).unwrap();
-        assert!(frame.reason.len() <= 123);
-        assert!(close_frame(1005, "x").is_none());
+        let payload = close_payload(1000, &long);
+        assert_eq!([&[3, 232], &long.as_bytes()[..122]].concat(), payload, "whole characters, at most 123 bytes");
+        assert!(close_payload(1005, "x").is_empty());
+    }
+
+    fn reader() -> FrameReader {
+        FrameReader::new(&[], ReadLimits { buffer_size: 1024, max_message_size: 65536 })
     }
 
     /// A socket under the test's control: what the client sends and how many bytes
@@ -1427,14 +1127,12 @@ mod tests {
         }
 
         /// A connection over this socket and its io loop, not running yet.
-        async fn connect(&self) -> (WsConnection, impl Future<Output = ()> + Send + use<>) {
-            let stream = GorillaFrames::new(self.clone());
-            let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
-            connect(ws, String::new())
+        fn connect(&self) -> (WsConnection, impl Future<Output = ()> + Send + use<>) {
+            connect(self.clone(), reader(), None)
         }
 
         async fn connection(&self) -> WsConnection {
-            let (conn, io_loop) = self.connect().await;
+            let (conn, io_loop) = self.connect();
             tokio::spawn(io_loop);
             conn
         }
@@ -1493,6 +1191,16 @@ mod tests {
     async fn ended(conn: &WsConnection) -> String {
         until("the end of the connection", || conn.is_closed()).await;
         conn.read().unwrap_err().0
+    }
+
+    /// Writes a batch as the io loop does.
+    async fn write_batch<W>(io: &mut W, batch: &mut VecDeque<Outbound>) -> Result<(), String>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        write_frames(io, batch.make_contiguous()).await?;
+        batch.clear();
+        Ok(())
     }
 
     fn text(payload: &'static str) -> Arc<SentFrame> {
@@ -1646,7 +1354,7 @@ mod tests {
                 // One split, at every byte of every header and around it.
                 let mut start = 0;
                 for len in lens {
-                    let header = FrameHeader::new(FrameHeader::TEXT, len).bytes().len();
+                    let header = FrameHeader::new(OP_TEXT, len).bytes().len();
                     for first in start..=start + header + 1 {
                         let io = Choppy { first, ..Choppy::new(usize::MAX, vectored) };
                         if (1..=expected.len()).contains(&first) {
@@ -1747,7 +1455,7 @@ mod tests {
     async fn write_timeouts_start_with_the_write() {
         let timeout = Duration::from_millis(200);
         let gate = Gate::default();
-        let (conn, io_loop) = gate.connect().await;
+        let (conn, io_loop) = gate.connect();
         assert_eq!(Ok(true), conn.try_write_frame(&text("data"), timeout));
         tokio::time::sleep(2 * timeout).await;
 
@@ -1886,11 +1594,12 @@ mod tests {
 
     #[tokio::test]
     async fn endless_write_timeouts_do_not_overflow() {
-        let mut batch = [Outbound::data(true, Bytes::new(), WriteLimit::within(Duration::MAX))].into();
-        assert!(batch_deadline(&batch).unwrap() > Instant::now() + Duration::from_secs(3600));
+        let mut batch = VecDeque::from([Outbound::data(true, Bytes::new(), WriteLimit::within(Duration::MAX))]);
+        assert!(batch_deadline(batch.make_contiguous()).unwrap() > Instant::now() + Duration::from_secs(3600));
         // Not ready at first, so that the timer is armed.
         write_batch(&mut Choppy::new(usize::MAX, true), &mut batch).await.unwrap();
-        assert_eq!(None, batch_deadline(&batch));
+        assert!(batch.is_empty());
+        assert_eq!(None, batch_deadline(&[]));
     }
 
     /// A pong that is not written within a second (gorilla's `writeWait`) ends the
@@ -1941,7 +1650,7 @@ mod tests {
     #[tokio::test]
     async fn a_close_requested_before_the_last_handle_is_dropped_is_sent() {
         let gate = Gate::default();
-        let (conn, io_loop) = gate.connect().await;
+        let (conn, io_loop) = gate.connect();
         queue(&conn, "bye");
         close_without_waiting(&conn, CLOSE_TRY_AGAIN_LATER, "Try again later");
         drop(conn);
@@ -1958,7 +1667,7 @@ mod tests {
     #[tokio::test]
     async fn an_abandoned_connection_ends_without_a_close_frame() {
         let gate = Gate::default();
-        let (conn, io_loop) = gate.connect().await;
+        let (conn, io_loop) = gate.connect();
         drop(conn);
         gate.allow(usize::MAX);
 
@@ -2011,7 +1720,7 @@ mod tests {
     }
 
     impl InboundHandler for Inbox {
-        fn on_message(&self, msg: Bytes, permit: ReadPermit) {
+        fn on_message(self: Arc<Self>, msg: Bytes, permit: ReadPermit) {
             let sent = self.gate.out();
             self.messages.lock().unwrap().push((msg, sent));
             if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2019,7 +1728,7 @@ mod tests {
             }
         }
 
-        fn on_end(&self, _err: ConnectionError) {}
+        fn on_end(self: Arc<Self>, _err: ConnectionError) {}
     }
 
     /// The bytes of text frames.
@@ -2042,10 +1751,11 @@ mod tests {
     fn refill_queue(conn: &WsConnection, frames: usize) -> Arc<Mutex<usize>> {
         let left = Arc::new(Mutex::new(frames));
         let refill = {
-            let (owner, left) = (Arc::downgrade(&conn.owner), Arc::clone(&left));
+            let (shared, left) = (Arc::downgrade(&conn.shared), Arc::clone(&left));
             move || {
-                let Some(owner) = owner.upgrade() else { return };
-                let conn = WsConnection { owner };
+                let Some(shared) = shared.upgrade() else { return };
+                shared.handles.fetch_add(1, Ordering::Relaxed);
+                let conn = WsConnection { shared };
                 let mut left = left.lock().unwrap();
                 while *left > 0 && conn.try_write_frame(&text("frame"), Duration::from_secs(10)) == Ok(true) {
                     *left -= 1;
@@ -2136,7 +1846,7 @@ mod tests {
         for _ in 0..2 * FRAMES {
             gate.client_sends(1, b"flood");
         }
-        let (conn, io_loop) = gate.connect().await;
+        let (conn, io_loop) = gate.connect();
         let inbox = Inbox::of(&gate, &conn);
         refill_queue(&conn, FRAMES);
         tokio::spawn(io_loop);
@@ -2243,11 +1953,73 @@ mod tests {
         }
     }
 
+    /// The permit of a message that was handled while it was handed over does not wake the
+    /// loop, which looks for the next message anyway.
+    #[tokio::test]
+    async fn a_message_handled_at_once_does_not_wake_the_loop() {
+        struct Inline {
+            shared: Arc<Shared>,
+            /// Whether the loop was woken by the permit of each message.
+            woken: Mutex<Vec<bool>>,
+        }
+
+        impl InboundHandler for Inline {
+            fn on_message(self: Arc<Self>, _msg: Bytes, permit: ReadPermit) {
+                drop(permit);
+                let woken = std::pin::pin!(self.shared.wake.notified());
+                let woken = woken.poll(&mut Context::from_waker(Waker::noop())).is_ready();
+                self.woken.lock().unwrap().push(woken);
+            }
+
+            fn on_end(self: Arc<Self>, _err: ConnectionError) {}
+        }
+
+        let gate = Gate::default();
+        let conn = gate.connection().await;
+        let handler = Arc::new(Inline { shared: Arc::clone(&conn.shared), woken: Mutex::default() });
+        conn.set_inbound_handler(handler.clone());
+        for i in 1..=3 {
+            gate.client_sends(1, b"ping");
+            until("the message", || handler.woken.lock().unwrap().len() == i).await;
+        }
+        assert_eq!([false; 3], handler.woken.lock().unwrap()[..]);
+    }
+
+    /// A connection that had a backlog does not keep a queue of that size.
+    #[tokio::test]
+    async fn a_backlog_leaves_no_large_queue() {
+        let gate = Gate::default();
+        gate.allow(usize::MAX);
+        let (conn, io_loop) = gate.connect();
+        for _ in 0..MAX_QUEUED {
+            queue(&conn, "frame");
+        }
+        assert!(conn.shared.lock().out.capacity() >= MAX_QUEUED);
+        tokio::spawn(io_loop);
+        // The loop and the connection swap their queues with every batch: both are seen.
+        for frames in MAX_QUEUED..MAX_QUEUED + 3 {
+            let expected = frames * texts(["frame"]).len();
+            until("the frames", || gate.out().len() == expected).await;
+            let kept = conn.shared.lock().out.capacity();
+            assert!(kept <= KEPT_FRAMES, "{kept} after {frames} frames");
+            queue(&conn, "frame");
+        }
+    }
+
+    /// What every connection costs, idle or not (64-bit; the locks are smaller on Linux).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn connections_stay_small() {
+        assert!(size_of::<Shared>() <= 296, "{}", size_of::<Shared>());
+        assert_eq!([8, 8], [size_of::<WsConnection>(), size_of::<ReadPermit>()]);
+        let (_conn, io_loop) = connect(tokio::io::empty(), reader(), None);
+        assert!(size_of_val(&io_loop) <= 232, "{}", size_of_val(&io_loop));
+    }
+
     /// tokio's readiness flag makes a look at a socket without data free of system
     /// calls: this stream reads as `TcpStream` does, counting the calls.
     #[tokio::test]
     async fn looking_at_a_socket_without_data_makes_no_system_call() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::AsyncReadExt;
         use tokio::net::{TcpListener, TcpStream};
 
@@ -2295,8 +2067,7 @@ mod tests {
         let mut client = client.unwrap();
         let counts = Arc::new([const { AtomicUsize::new(0) }; 2]);
         let io = Counted { stream: server.unwrap().0, counts: Arc::clone(&counts) };
-        let ws = WebSocketStream::from_raw_socket(GorillaFrames::new(io), Role::Server, None).await;
-        let (conn, io_loop) = connect(ws, String::new());
+        let (conn, io_loop) = connect(io, reader(), None);
         let left = refill_queue(&conn, FRAMES);
         tokio::spawn(io_loop);
         let expected = texts(std::iter::repeat_n("frame", FRAMES));
@@ -2340,7 +2111,7 @@ mod tests {
     }
 
     impl InboundHandler for EndsOnFirstMessage {
-        fn on_message(&self, msg: Bytes, _permit: ReadPermit) {
+        fn on_message(self: Arc<Self>, msg: Bytes, _permit: ReadPermit) {
             close_without_waiting(&self.conn, 1000, "");
             let started = Instant::now();
             while !self.io_loop_ended.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2350,7 +2121,7 @@ mod tests {
             self.events.lock().unwrap().push(format!("message {}", String::from_utf8_lossy(&msg)));
         }
 
-        fn on_end(&self, _err: ConnectionError) {
+        fn on_end(self: Arc<Self>, _err: ConnectionError) {
             self.events.lock().unwrap().push("end".to_owned());
         }
     }
@@ -2361,7 +2132,7 @@ mod tests {
     async fn the_end_follows_a_message_received_before_the_handler() {
         let gate = Gate::default();
         gate.allow(usize::MAX);
-        let (conn, io_loop) = gate.connect().await;
+        let (conn, io_loop) = gate.connect();
         let io_loop_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ended = Arc::clone(&io_loop_ended);
         tokio::spawn(async move {
@@ -2369,7 +2140,7 @@ mod tests {
             ended.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         gate.client_sends(1, b"first");
-        until("the message in the inbound slot", || conn.shared().lock().inbound.is_some()).await;
+        until("the message in the inbound slot", || conn.shared.lock().inbound.is_some()).await;
 
         let handler = Arc::new(EndsOnFirstMessage { conn: conn.clone(), io_loop_ended, events: Mutex::default() });
         let (set_on, set) = (conn.clone(), Arc::clone(&handler));

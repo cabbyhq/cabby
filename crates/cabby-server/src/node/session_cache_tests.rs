@@ -1484,7 +1484,7 @@ fn a_sessions_next_command_waits_for_its_commit() {
     let rig = rig();
     let (alice, _) = rig.connect("alice-1", Some("alice"), None);
     rig.broker.stall();
-    let reader = alice.session.reader(Box::new(|| {}));
+    let reader = Arc::new(alice.session.reader(Box::new(|| {})));
     for channel in ["a", "b"] {
         let msg = format!(r#"{{"command":"subscribe","identifier":"{channel}"}}"#);
         reader.message(bytes::Bytes::from(msg), Box::new(()));

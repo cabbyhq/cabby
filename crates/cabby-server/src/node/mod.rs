@@ -46,6 +46,7 @@ mod revocations;
 mod session;
 #[cfg(test)]
 pub(crate) mod session_cache_tests;
+mod session_env;
 #[cfg(test)]
 mod slow_client_tests;
 #[cfg(test)]

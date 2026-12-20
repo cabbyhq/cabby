@@ -355,7 +355,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tokio-rustls",
- "tokio-tungstenite",
  "tokio-util",
  "toml",
  "tonic",

@@ -23,6 +23,13 @@ Differences from the AnyCable Go server are listed by ID in
   times; free pages are returned incrementally in proportion to the freelist size; repeated
   writes of a session, and history beyond `history_limit`, within a batch are coalesced; and
   the write queue gives back its memory after a burst. The storage schema is unchanged.
+- An idle WebSocket connection takes about half the memory: 4.9 KiB of heap instead of
+  10.2 KiB for an Action Cable client with one subscription (measured on macOS without TLS).
+- A WebSocket connection gives back the memory of a large message once it is read. It kept a
+  read buffer of up to 64 KiB until it was closed.
+- For embedders: a `node::SessionReader` is used through an `Arc`, `node::ReadPermit` is a type
+  made from any `Box` instead of a `Box<dyn Send>`, and the methods of `ws::InboundHandler` take
+  `self: Arc<Self>`.
 
 ## [1.1.0] - 2026-12-20
 

@@ -64,10 +64,10 @@ fn disconnect(message: &dyn EncodedMessageJson) -> Option<SentFrame> {
 }
 
 impl ws::InboundHandler for Inbox {
-    fn on_message(&self, msg: Bytes, permit: ws::ReadPermit) {
+    fn on_message(self: Arc<Self>, msg: Bytes, permit: ws::ReadPermit) {
         let _ = self.tx.send(Event::Input(msg, permit));
     }
-    fn on_end(&self, err: node::ConnectionError) {
+    fn on_end(self: Arc<Self>, err: node::ConnectionError) {
         if let Some(reason) = err.disconnect_reason() {
             let _ = self.failure.set(reason);
         }

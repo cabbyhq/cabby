@@ -135,6 +135,9 @@ impl LiveHolds {
     /// meanwhile waits for the lock, and comes after them).
     fn end(&self, holds: &mut Vec<Hold>, i: usize, each: impl FnMut(Held)) {
         holds.swap_remove(i).held.into_iter().for_each(each);
+        if holds.is_empty() {
+            *holds = Vec::new();
+        }
         self.active.store(holds.len(), Ordering::Release);
     }
 }

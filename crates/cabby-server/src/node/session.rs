@@ -40,13 +40,26 @@
 //!   hold a weak reference, so timers never keep a session alive.
 //! * **Env and subscriptions** have their own locks; controller calls get a
 //!   snapshot of the env, never a guard.
+//! * **Memory.** Most sessions are idle, so a session holds only what tells it apart.
+//!   Its settings are immutable and shared with the node's sessions that have the same
+//!   ones ([`SettingsCache`]), which also lets every send read them without a lock; a
+//!   change puts other settings in their place. What few sessions need, or need only for
+//!   a while, is made when it is needed: the logger (from the node's, for a record that
+//!   is written), the close token (while a call to the application runs), the token
+//!   buckets, the buffer of the write queue.
+//! * **Memory ordering.** Two pairs of threads each write one value, then read the
+//!   other's, and one of them must see the other's write: a producer (queue, then
+//!   `writer`) and the writer going idle (`writer`, then queue), and a transport that
+//!   becomes writable (`writable`, then `writer`) and the writer parking a frame
+//!   (`writer`, then `writable`). These accesses are `SeqCst`; the others pass ownership
+//!   on at most.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
 use cabby_core::broker::{Broker, BrokerError, Cacheable};
 use cabby_core::common::{
@@ -62,7 +75,9 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use super::call_context::with_close_context;
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
+use super::session_env::KeptEnv;
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, DisconnectReason, METRICS_DATA_RECEIVED,
     METRICS_DATA_SENT, METRICS_DISCONNECTED_SLOW_CLIENTS, METRICS_FAILED_COMMAND_RECEIVED, METRICS_FAILED_SENT,
@@ -291,14 +306,17 @@ fn write<T: ?Sized>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Collaborators and settings: written while the session is set up, read on
-/// every operation (an uncontended read lock).
+/// Collaborators and settings: set while a session is set up, read on every operation.
+/// Never changed in place: sessions share them (see [`SettingsCache`]).
+#[derive(Clone)]
 struct Settings {
-    uid: String,
     encoder: Arc<dyn Encoder + Send + Sync>,
     executor: Option<Arc<dyn Executor>>,
     broker: Option<Arc<dyn Broker>>,
     metrics: Arc<dyn Instrumenter>,
+    /// The counters of every frame sent, looked up in `metrics` once.
+    sent_msg: Option<Arc<Counter>>,
+    data_sent: Option<Arc<Counter>>,
     clock: Arc<dyn Clock>,
     write_timeout: Duration,
     ping_interval: Duration,
@@ -307,13 +325,195 @@ struct Settings {
     pong_timeout: Duration,
     presence_interval: Duration,
     resume_interval: Duration,
-    prev_sid: String,
     inactive: bool,
     /// The node of [`Session::new`]: it decides whether the keepalive may
     /// touch the cache entry (D-083, D-084).
     node: Weak<Node>,
-    /// The session's logger (upstream `Session.Log`: the node's with `sid`).
-    log: Logger,
+    /// The node's logger, to which its sessions add their `sid`.
+    log: Option<Logger>,
+}
+
+impl Settings {
+    /// The settings of [`Session::build`], shared by every session made so.
+    fn bare() -> Arc<Settings> {
+        static BARE: OnceLock<Arc<Settings>> = OnceLock::new();
+        Arc::clone(BARE.get_or_init(|| {
+            Arc::new(Settings {
+                encoder: Arc::new(Json),
+                executor: None,
+                broker: None,
+                metrics: Arc::new(NoopMetrics),
+                sent_msg: None,
+                data_sent: None,
+                clock: Arc::new(SystemClock),
+                write_timeout: DEFAULT_WRITE_TIMEOUT,
+                ping_interval: Duration::ZERO,
+                ping_precision: String::new(),
+                native_ping: false,
+                pong_timeout: Duration::ZERO,
+                presence_interval: Duration::ZERO,
+                resume_interval: Duration::ZERO,
+                inactive: false,
+                node: Weak::new(),
+                log: None,
+            })
+        }))
+    }
+
+    /// The settings of a session of `node` made without options.
+    fn of_node(node: &Arc<Node>) -> Settings {
+        let config = node.config();
+        let mut settings = Settings {
+            executor: Some(node.weak() as Arc<dyn Executor>),
+            broker: Some(node.broker()),
+            clock: node.clock(),
+            ping_interval: ping_interval_from_seconds(config.ping_interval),
+            ping_precision: config.ping_timestamp_precision.clone(),
+            native_ping: config.enable_native_ping,
+            node: Arc::downgrade(node),
+            log: Some(node.logger()),
+            ..Settings::clone(&Settings::bare())
+        };
+        settings.set_metrics(node.instrumenter());
+        settings
+    }
+
+    fn set_metrics(&mut self, metrics: Arc<dyn Instrumenter>) {
+        self.sent_msg = metrics.counter_handle(METRICS_SENT_MSG);
+        self.data_sent = metrics.counter_handle(METRICS_DATA_SENT);
+        self.metrics = metrics;
+    }
+
+    fn set_executor(&mut self, executor: Arc<dyn Executor>) {
+        if let Some(clock) = executor.clock() {
+            self.clock = clock;
+        }
+        self.executor = Some(executor);
+    }
+
+    /// Whether these are the settings `other`, of a session of the same node.
+    fn is_same(&self, other: &Settings) -> bool {
+        // Every field is named, so that none is forgotten.
+        let Settings {
+            encoder,
+            executor,
+            broker,
+            metrics,
+            sent_msg: _,
+            data_sent: _,
+            clock,
+            write_timeout,
+            ping_interval,
+            ping_precision,
+            native_ping,
+            pong_timeout,
+            presence_interval,
+            resume_interval,
+            inactive,
+            node,
+            log: _,
+        } = self;
+        let same_executor = match (executor, &other.executor) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let same_broker = match (broker, &other.broker) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        same_executor
+            && same_broker
+            && Arc::ptr_eq(encoder, &other.encoder)
+            && Arc::ptr_eq(metrics, &other.metrics)
+            && Arc::ptr_eq(clock, &other.clock)
+            && *write_timeout == other.write_timeout
+            && *ping_interval == other.ping_interval
+            && *ping_precision == other.ping_precision
+            && *native_ping == other.native_ping
+            && *pong_timeout == other.pong_timeout
+            && *presence_interval == other.presence_interval
+            && *resume_interval == other.resume_interval
+            && *inactive == other.inactive
+            && Weak::ptr_eq(node, &other.node)
+    }
+
+    #[inline]
+    fn record_sent(&self, bytes: u64) {
+        if let Some(c) = &self.data_sent {
+            c.add(bytes);
+        } else {
+            self.metrics.counter_add(METRICS_DATA_SENT, bytes);
+        }
+        if let Some(c) = &self.sent_msg {
+            c.inc();
+        } else {
+            self.metrics.counter_increment(METRICS_SENT_MSG);
+        }
+    }
+}
+
+/// The settings a node's sessions share: those used lately, so that sessions with the
+/// same ones (nearly all of an endpoint's) hold them once. An entry that is asked for
+/// again is kept over one that is not, such as the settings of a session with an encoder
+/// of its own (a GraphQL session's), which no other session ever has.
+#[derive(Default)]
+pub(super) struct SettingsCache(Mutex<RecentSettings>);
+
+#[derive(Default)]
+struct RecentSettings {
+    entries: Vec<(Weak<Settings>, bool)>,
+    /// The entry to look at for the next replacement.
+    next: usize,
+}
+
+impl SettingsCache {
+    /// How many settings are remembered.
+    const SIZE: usize = 16;
+
+    /// `settings`, shared with the sessions that have the same ones.
+    fn share(&self, settings: Settings) -> Arc<Settings> {
+        let mut recent = lock(&self.0);
+        for (entry, used) in &mut recent.entries {
+            if let Some(shared) = entry.upgrade()
+                && shared.is_same(&settings)
+            {
+                *used = true;
+                return shared;
+            }
+        }
+        let settings = Arc::new(settings);
+        let entry = (Arc::downgrade(&settings), false);
+        if recent.entries.len() < Self::SIZE {
+            recent.entries.push(entry);
+            return settings;
+        }
+        loop {
+            let i = recent.next;
+            recent.next = (i + 1) % Self::SIZE;
+            let (old, used) = &mut recent.entries[i];
+            if !std::mem::take(used) || old.strong_count() == 0 {
+                recent.entries[i] = entry;
+                return settings;
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for SettingsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsCache").field("entries", &lock(&self.0).entries.len()).finish()
+    }
+}
+
+/// What tells a session apart from others with the same settings.
+struct Identity {
+    /// Shared with the hub.
+    uid: Arc<str>,
+    prev_sid: Box<str>,
+    /// The request's `X-Request-ID`, for the session's log records (D-137).
+    request_id: Box<str>,
+    /// Set by [`Session::set_logger`], in place of the one made from the node's.
+    log: Option<Box<Logger>>,
 }
 
 /// Lifecycle state (upstream `mu`).
@@ -337,7 +537,20 @@ struct Lifecycle {
     unrecoverable: bool,
     /// Why the server ends the session, once it has decided to (D-199).
     disconnect_reason: Option<DisconnectReason>,
-    internal_state: Option<HashMap<String, Value>>,
+    #[expect(clippy::box_collection, reason = "few applications keep any: a session holds a pointer, not a table")]
+    internal_state: Option<Box<HashMap<String, Value>>>,
+    /// Cancelled when the session closes, if somebody waits for that.
+    close_token: Option<CloseToken>,
+}
+
+/// The token that tells who waits for it that the session closed.
+#[derive(Default)]
+struct CloseToken {
+    token: CancellationToken,
+    /// The calls to the application that run with it: it goes with the last one.
+    calls: usize,
+    /// Given out by [`Session::close_context`]: it stays until the session closes.
+    kept: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,57 +611,21 @@ impl Drop for Timers {
     }
 }
 
-/// Hot-path collaborators and settings read on every delivered broadcast frame
-/// through a lock-free [`ArcSwap`]: avoids taking the `settings` RwLock, cloning
-/// `Arc`s, or looking up hot metric names in the registry map.
-struct HotConfig {
-    encoder: Arc<dyn Encoder + Send + Sync>,
-    metrics: Arc<dyn Instrumenter>,
-    sent_msg: Option<Arc<Counter>>,
-    data_sent: Option<Arc<Counter>>,
-    write_timeout: Duration,
-}
-
-impl HotConfig {
-    fn from_settings(s: &Settings) -> Self {
-        Self {
-            encoder: Arc::clone(&s.encoder),
-            metrics: Arc::clone(&s.metrics),
-            sent_msg: s.metrics.counter_handle(METRICS_SENT_MSG),
-            data_sent: s.metrics.counter_handle(METRICS_DATA_SENT),
-            write_timeout: s.write_timeout,
-        }
-    }
-
-    #[inline]
-    fn record_sent(&self, bytes: u64) {
-        if let Some(c) = &self.data_sent {
-            c.add(bytes);
-        } else {
-            self.metrics.counter_add(METRICS_DATA_SENT, bytes);
-        }
-        if let Some(c) = &self.sent_msg {
-            c.inc();
-        } else {
-            self.metrics.counter_increment(METRICS_SENT_MSG);
-        }
-    }
-}
-
 /// A client session (upstream `node.Session`). Shared as `Arc<Session>` between
 /// the transport, the node, the hub and the disconnect queue.
 pub struct Session {
     me: Weak<Session>,
     conn: Arc<dyn Connection>,
-    settings: RwLock<Settings>,
-    hot: ArcSwap<HotConfig>,
-    env: Mutex<SessionEnv>,
+    /// Replaced as a whole, with the lock of `identity` held.
+    settings: ArcSwap<Settings>,
+    identity: RwLock<Identity>,
+    env: Mutex<KeptEnv>,
     subscriptions: SubscriptionState,
     lifecycle: Mutex<Lifecycle>,
-    close_token: CancellationToken,
     connected: AtomicBool,
     moved: AtomicBool,
-    restore_token: String,
+    /// See [`Session::restore_token`].
+    restore_token: [u8; 16],
     /// Serializes hub registration with disconnects (upstream `rmu`).
     registration: Mutex<()>,
     /// Held across each write of the session's cache entry, from its
@@ -483,7 +660,7 @@ pub struct Session {
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Session").field("uid", &read(&self.settings).uid).finish_non_exhaustive()
+        f.debug_struct("Session").field("uid", &self.uid()).finish_non_exhaustive()
     }
 }
 
@@ -621,45 +798,33 @@ impl Session {
     /// subscriptions, a 16-frame write queue, 2s write timeout (upstream
     /// `BuildSession`). Neither the writer nor the timers are started.
     pub fn build(conn: Arc<dyn Connection>, env: SessionEnv) -> Arc<Session> {
+        Self::with_id(conn, env, "")
+    }
+
+    fn with_id(conn: Arc<dyn Connection>, env: SessionEnv, uid: &str) -> Arc<Session> {
         let nonblocking = conn.nonblocking();
-        let initial_settings = Settings {
-            uid: String::new(),
-            encoder: Arc::new(Json),
-            executor: None,
-            broker: None,
-            metrics: Arc::new(NoopMetrics),
-            clock: Arc::new(SystemClock),
-            write_timeout: DEFAULT_WRITE_TIMEOUT,
-            ping_interval: Duration::ZERO,
-            ping_precision: String::new(),
-            native_ping: false,
-            pong_timeout: Duration::ZERO,
-            presence_interval: Duration::ZERO,
-            resume_interval: Duration::ZERO,
-            prev_sid: String::new(),
-            inactive: false,
-            node: Weak::new(),
-            log: Logger::default(),
-        };
-        let hot = ArcSwap::from_pointee(HotConfig::from_settings(&initial_settings));
         let session = Arc::new_cyclic(|me| Session {
             me: me.clone(),
             nonblocking,
             refused: Mutex::new(None),
             writable: AtomicBool::new(false),
             conn,
-            settings: RwLock::new(initial_settings),
-            hot,
-            env: Mutex::new(env),
+            settings: ArcSwap::new(Settings::bare()),
+            identity: RwLock::new(Identity {
+                uid: Arc::from(uid),
+                prev_sid: Box::default(),
+                request_id: Box::default(),
+                log: None,
+            }),
+            env: Mutex::new(env.into()),
             subscriptions: SubscriptionState::new(),
             lifecycle: Mutex::new(Lifecycle::default()),
-            close_token: CancellationToken::new(),
             connected: AtomicBool::new(false),
             moved: AtomicBool::new(false),
             restore_token: {
                 let mut bytes = [0; 16];
                 getrandom::fill(&mut bytes).expect("the OS random number generator failed");
-                data_encoding::BASE32_NOPAD.encode(&bytes)
+                bytes
             },
             registration: Mutex::new(()),
             cache_entry: Mutex::new(EntryState::Held),
@@ -720,23 +885,18 @@ impl Session {
         uid: &str,
         opts: Vec<SessionOption>,
     ) -> Arc<Session> {
-        let session = Session::build(conn, SessionEnv::new(url, headers));
-        {
-            let config = node.config();
-            let mut s = write(&session.settings);
-            s.metrics = node.instrumenter();
-            s.executor = Some(node.weak() as Arc<dyn Executor>);
-            s.broker = Some(node.broker());
-            s.clock = node.clock();
-            s.ping_interval = ping_interval_from_seconds(config.ping_interval);
-            s.ping_precision.clone_from(&config.ping_timestamp_precision);
-            s.native_ping = config.enable_native_ping;
-            s.uid = if uid.is_empty() { Self::generate_id() } else { uid.to_owned() };
-            s.node = Arc::downgrade(node);
-            s.log = node.logger().with("sid", s.uid.as_str());
-            session.hot.store(Arc::new(HotConfig::from_settings(&s)));
-        }
-        session.apply(opts);
+        let generated;
+        let uid = if uid.is_empty() {
+            generated = Self::generate_id();
+            &generated
+        } else {
+            uid
+        };
+        let session = Self::with_id(conn, SessionEnv::new(url, headers), uid);
+        session.edit(|identity, settings| {
+            *settings = Settings::of_node(node);
+            session.set_options(identity, settings, opts);
+        });
 
         if !session.is_inactive() {
             session.send_messages();
@@ -750,8 +910,28 @@ impl Session {
         self.me.upgrade().expect("a live session")
     }
 
-    fn settings(&self) -> RwLockReadGuard<'_, Settings> {
-        read(&self.settings)
+    fn settings(&self) -> Guard<Arc<Settings>> {
+        self.settings.load()
+    }
+
+    /// Changes the session's identity and settings, one change at a time. Who reads the
+    /// settings meanwhile does not wait, and gets the old ones.
+    fn edit(&self, edit: impl FnOnce(&mut Identity, &mut Settings)) {
+        let mut identity = write(&self.identity);
+        let mut settings = Settings::clone(&self.settings());
+        edit(&mut identity, &mut settings);
+        self.settings.store(match settings.node.upgrade() {
+            Some(node) => node.session_settings().share(settings),
+            None => Arc::new(settings),
+        });
+    }
+
+    fn edit_settings(&self, edit: impl FnOnce(&mut Settings)) {
+        self.edit(|_, settings| edit(settings));
+    }
+
+    fn uid(&self) -> Arc<str> {
+        Arc::clone(&read(&self.identity).uid)
     }
 
     fn metrics(&self) -> Arc<dyn Instrumenter> {
@@ -759,15 +939,24 @@ impl Session {
     }
 
     /// The session's logger (upstream `Session.Log`): the node's logger with
-    /// `sid` for sessions built by [`Session::new`].
+    /// `sid` for sessions built by [`Session::new`]. Made on each call, so a session
+    /// holds none: call it for a record that is written (as the `log_*!` macros do).
     pub fn logger(&self) -> Logger {
-        self.settings().log.clone()
+        let identity = read(&self.identity);
+        if let Some(log) = &identity.log {
+            return Logger::clone(log);
+        }
+        let log = match &self.settings().log {
+            Some(log) => log.with("sid", &*identity.uid),
+            None => Logger::default(),
+        };
+        if identity.request_id.is_empty() { log } else { log.with("request_id", &*identity.request_id) }
     }
 
     /// Replaces the session's logger (upstream assigns `Session.Log`, e.g.
     /// `session.Log = session.Log.With("ds", path)`).
     pub fn set_logger(&self, log: Logger) {
-        write(&self.settings).log = log;
+        write(&self.identity).log = Some(Box::new(log));
     }
 
     fn encoder(&self) -> Arc<dyn Encoder + Send + Sync> {
@@ -778,67 +967,48 @@ impl Session {
         self.settings().executor.clone()
     }
 
-    fn adopt_executor(s: &mut Settings, executor: Arc<dyn Executor>) {
-        if let Some(clock) = executor.clock() {
-            s.clock = clock;
-        }
-        s.executor = Some(executor);
-    }
-
     /// Applies options after construction (what upstream test helpers do by
     /// calling the option functions on a built session).
     pub fn apply(&self, opts: Vec<SessionOption>) {
+        self.edit(|identity, settings| self.set_options(identity, settings, opts));
+    }
+
+    fn set_options(&self, identity: &mut Identity, s: &mut Settings, opts: Vec<SessionOption>) {
         for opt in opts {
             match opt {
                 SessionOption::HandshakeMessageDeadline(deadline) => lock(&self.timers).handshake = Some(deadline),
                 SessionOption::MaxPendingSize(size) => self.max_pending_size.store(size, Ordering::Release),
-                opt => {
-                    let mut s = write(&self.settings);
-                    let mut hot_changed = false;
-                    match opt {
-                        SessionOption::PingInterval(d) => s.ping_interval = d.min(MAX_PING_INTERVAL),
-                        SessionOption::PingPrecision(p) => s.ping_precision = p,
-                        SessionOption::Encoder(e) => {
-                            s.encoder = e;
-                            hot_changed = true;
-                        }
-                        SessionOption::Executor(e) => Self::adopt_executor(&mut s, e),
-                        SessionOption::Metrics(m) => {
-                            s.metrics = m;
-                            hot_changed = true;
-                        }
-                        SessionOption::KeepaliveIntervals { sessions_ttl, presence_ttl } => {
-                            s.resume_interval = bounded(sessions_ttl);
-                            s.presence_interval = bounded(presence_ttl);
-                        }
-                        SessionOption::PrevSid(sid) => s.prev_sid = sid,
-                        SessionOption::PongTimeout(d) => s.pong_timeout = bounded(d),
-                        SessionOption::WriteTimeout(d) => {
-                            s.write_timeout = bounded(d);
-                            hot_changed = true;
-                        }
-                        SessionOption::Inactive => s.inactive = true,
-                        SessionOption::RequestId(id) => s.log = s.log.with("request_id", id.as_str()),
-                        SessionOption::HandshakeMessageDeadline(_) | SessionOption::MaxPendingSize(_) => {
-                            unreachable!()
-                        }
+                SessionOption::PrevSid(sid) => identity.prev_sid = sid.into(),
+                SessionOption::RequestId(id) => {
+                    if let Some(log) = &mut identity.log {
+                        **log = log.with("request_id", id.as_str());
                     }
-                    if hot_changed {
-                        self.hot.store(Arc::new(HotConfig::from_settings(&s)));
-                    }
+                    identity.request_id = id.into();
                 }
+                SessionOption::PingInterval(d) => s.ping_interval = d.min(MAX_PING_INTERVAL),
+                SessionOption::PingPrecision(p) => s.ping_precision = p,
+                SessionOption::Encoder(e) => s.encoder = e,
+                SessionOption::Executor(e) => s.set_executor(e),
+                SessionOption::Metrics(m) => s.set_metrics(m),
+                SessionOption::KeepaliveIntervals { sessions_ttl, presence_ttl } => {
+                    s.resume_interval = bounded(sessions_ttl);
+                    s.presence_interval = bounded(presence_ttl);
+                }
+                SessionOption::PongTimeout(d) => s.pong_timeout = bounded(d),
+                SessionOption::WriteTimeout(d) => s.write_timeout = bounded(d),
+                SessionOption::Inactive => s.inactive = true,
             }
         }
     }
 
     /// Sets the executor (upstream unexported field `executor`, assigned by test helpers).
     pub fn set_executor(&self, executor: Arc<dyn Executor>) {
-        Self::adopt_executor(&mut write(&self.settings), executor);
+        self.edit_settings(|s| s.set_executor(executor));
     }
 
     /// Sets the broker (upstream unexported field `broker`, assigned by test helpers).
     pub fn set_broker(&self, broker: Arc<dyn Broker>) {
-        write(&self.settings).broker = Some(broker);
+        self.edit_settings(|s| s.broker = Some(broker));
     }
 
     /// The id of the session's encoder, which tells its transport.
@@ -913,7 +1083,7 @@ impl Session {
     /// Writes one frame to a non-blocking transport while holding `WRITER_BUSY`.
     /// Close frames and failures hand off to the pool drain so disconnecting
     /// never runs on a producer's thread (a hub gate, a command).
-    fn try_send_nonblocking(&self, mut frame: Arc<SentFrame>, hot: &HotConfig) -> NonblockingSend {
+    fn try_send_nonblocking(&self, mut frame: Arc<SentFrame>, hot: &Settings) -> NonblockingSend {
         if frame.frame_type == FrameType::Close {
             *lock(&self.refused) = Some(frame);
             self.spawn_drain();
@@ -921,7 +1091,9 @@ impl Session {
         }
 
         loop {
-            self.writable.store(false, Ordering::SeqCst);
+            // Before the transport can refuse the frame and, after that, become writable:
+            // whatever synchronizes the two in the transport orders this store too.
+            self.writable.store(false, Ordering::Relaxed);
             match self.conn.try_write_frame(&frame, hot.write_timeout) {
                 Ok(true) => {
                     hot.record_sent(frame.payload.len() as u64);
@@ -949,7 +1121,7 @@ impl Session {
     /// it takes them; the writer is busy. When the transport is full, the frame
     /// is kept and the drain stops: the transport's writable handler resumes it.
     fn drain_nonblocking(&self) {
-        let hot = self.hot.load();
+        let hot = self.settings();
         loop {
             let Some(frame) = self.next_frame() else {
                 self.writer.store(WRITER_IDLE, Ordering::SeqCst);
@@ -993,13 +1165,13 @@ impl Session {
             let res = self.write_frame(&frame);
 
             if frame.frame_type == FrameType::Close {
-                self.writer.store(WRITER_DONE, Ordering::SeqCst);
+                self.writer.store(WRITER_DONE, Ordering::Release);
                 self.disconnect_now("Close frame sent", CLOSE_NORMAL_CLOSURE);
                 return;
             }
 
             if let Err(e) = res {
-                self.writer.store(WRITER_DONE, Ordering::SeqCst);
+                self.writer.store(WRITER_DONE, Ordering::Release);
                 if e.is_timeout() {
                     log_debug!(self.logger(), "write timed out",
                         "error" => e.to_string(), "msg" => compact_value_bytes(&frame.payload).log_value());
@@ -1293,12 +1465,12 @@ impl Session {
 
     /// Overrides the ping interval (upstream unexported field `pingInterval`).
     pub fn set_ping_interval(&self, interval: Duration) {
-        write(&self.settings).ping_interval = interval.min(MAX_PING_INTERVAL);
+        self.edit_settings(|s| s.ping_interval = interval.min(MAX_PING_INTERVAL));
     }
 
     /// Overrides the cache keepalive interval (upstream unexported field `resumeInterval`).
     pub fn set_resume_interval(&self, interval: Duration) {
-        write(&self.settings).resume_interval = bounded(interval);
+        self.edit_settings(|s| s.resume_interval = bounded(interval));
     }
 
     /// Overrides the pending bytes limit (upstream unexported `maxPendingSize.Store`).
@@ -1324,12 +1496,52 @@ impl Session {
 
     /// Cancelled once the session is closed (upstream unexported `closeCtx`).
     pub fn close_context(&self) -> CancellationToken {
-        self.close_token.clone()
+        let mut l = lock(&self.lifecycle);
+        if l.closed {
+            let token = CancellationToken::new();
+            token.cancel();
+            return token;
+        }
+        let close = l.close_token.get_or_insert_default();
+        close.kept = true;
+        close.token.clone()
+    }
+
+    /// Runs `call`, a call to the application, which the close of the session abandons
+    /// ([`with_close_context`]). The session holds a token for it only meanwhile.
+    pub(super) fn with_close_context<R>(&self, call: impl FnOnce() -> R) -> R {
+        /// Ends the use of the token, also when the call panics.
+        struct Ended<'a>(&'a Session);
+
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                let mut l = lock(&self.0.lifecycle);
+                if let Some(close) = &mut l.close_token {
+                    close.calls -= 1;
+                    if close.calls == 0 && !close.kept {
+                        l.close_token = None;
+                    }
+                }
+            }
+        }
+
+        let token = {
+            let mut l = lock(&self.lifecycle);
+            if l.closed {
+                drop(l);
+                return with_close_context(self.close_context(), call);
+            }
+            let close = l.close_token.get_or_insert_default();
+            close.calls += 1;
+            close.token.clone()
+        };
+        let _ended = Ended(self);
+        with_close_context(token, call)
     }
 
     /// A snapshot of the session env (upstream `GetEnv`).
     pub fn get_env(&self) -> SessionEnv {
-        lock(&self.env).clone()
+        lock(&self.env).to_env()
     }
 
     pub(crate) fn channel_env(&self, id: &str) -> SessionEnv {
@@ -1338,31 +1550,32 @@ impl Session {
 
     /// Replaces the session env (upstream `SetEnv`).
     pub fn set_env(&self, env: SessionEnv) {
-        *lock(&self.env) = env;
+        *lock(&self.env) = env.into();
     }
 
     /// Mutates the env in place (upstream tests write `session.env.MergeChannelState(...)`).
     pub fn update_env(&self, f: &mut dyn FnMut(&mut SessionEnv)) {
-        f(&mut lock(&self.env));
+        lock(&self.env).update(f);
     }
 
     /// Reads a channel state field (upstream `env.GetChannelStateField`).
     pub(crate) fn channel_state_field(&self, id: &str, field: &str) -> String {
-        lock(&self.env).get_channel_state_field(id, field)
+        lock(&self.env).channel_state_field(id, field).to_owned()
     }
 
     /// Merges connection and channel states into the env, atomically with
     /// respect to other merges (upstream `MergeEnv`).
     pub fn merge_env(&self, env: &SessionEnv) {
-        let mut cur = lock(&self.env);
-        if let Some(state) = &env.connection_state {
-            cur.merge_connection_state(state);
-        }
-        if let Some(states) = &env.channel_states {
-            for (id, state) in states {
-                cur.merge_channel_state(id, state);
+        lock(&self.env).update(|cur| {
+            if let Some(state) = &env.connection_state {
+                cur.merge_connection_state(state);
             }
-        }
+            if let Some(states) = &env.channel_states {
+                for (id, state) in states {
+                    cur.merge_channel_state(id, state);
+                }
+            }
+        });
     }
 
     pub fn authenticate_on_connect(&self) -> bool {
@@ -1392,7 +1605,13 @@ impl Session {
     }
 
     pub(super) fn signed_sid(&self) -> String {
-        format!("{}--{}", self.get_id(), self.restore_token)
+        format!("{}--{}", self.uid(), self.restore_token())
+    }
+
+    /// The credential a client restores the session with, kept as the random bytes it
+    /// stands for.
+    fn restore_token(&self) -> String {
+        data_encoding::BASE32_NOPAD.encode(&self.restore_token)
     }
 
     /// Change only the top-level sid value, retaining the application's
@@ -1425,11 +1644,11 @@ impl Session {
     }
 
     pub fn get_id(&self) -> String {
-        self.settings().uid.clone()
+        self.uid().to_string()
     }
 
     pub fn set_id(&self, id: &str) {
-        write(&self.settings).uid = id.to_owned();
+        write(&self.identity).uid = Arc::from(id);
     }
 
     pub fn get_identifiers(&self) -> String {
@@ -1564,23 +1783,21 @@ impl Session {
     /// reading ends, as with `serve`.
     pub fn reader(self: &Arc<Self>, callback: Box<dyn FnOnce() + Send>) -> SessionReader {
         let reader = SessionReader {
-            inner: Arc::new(ReaderInner {
-                session: self.clone(),
-                state: Mutex::new(ReaderState {
-                    events: VecDeque::new(),
-                    running: false,
-                    discarding: false,
-                    finished: false,
-                    callback: Some(callback),
-                    parked: None,
-                }),
+            session: self.clone(),
+            state: Mutex::new(ReaderState {
+                events: Events::default(),
+                running: false,
+                discarding: false,
+                finished: false,
+                callback: Some(callback),
+                parked: None,
             }),
         };
         // Upstream's reader checks whether the session closed before its first
         // read: a session closed already (a rejected connection) reads nothing,
         // and the callback runs at once.
         if self.is_closed() {
-            reader.inner.finish(None);
+            reader.finish(None);
         }
         reader
     }
@@ -1722,22 +1939,24 @@ impl Session {
 
     /// Queues a frame (see [`Session::push_frame_hot`]).
     fn push_frame(&self, frame: Arc<SentFrame>) -> bool {
-        let hot = self.hot.load();
+        let hot = self.settings();
         self.push_frame_hot(frame, &hot)
     }
 
     /// Writes or queues a frame; whether it was taken (a closed queue, one at
     /// the pending size limit, or a transport that has failed refuses it).
-    fn push_frame_hot(&self, frame: Arc<SentFrame>, hot: &HotConfig) -> bool {
+    fn push_frame_hot(&self, frame: Arc<SentFrame>, hot: &Settings) -> bool {
         // Fast path for non-blocking transports (WebSocket): when the writer is
         // idle and nothing is queued, hand the frame straight to the transport
         // without touching `write_queue` or `refused`.
         if self.nonblocking
             && frame.frame_type != FrameType::Close
-            && self.writer.compare_exchange(WRITER_IDLE, WRITER_BUSY, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            // Nothing was queued before this, so it is no half of a pair (see the
+            // module docs): a failure queues the frame and tries again.
+            && self.writer.compare_exchange(WRITER_IDLE, WRITER_BUSY, Ordering::Acquire, Ordering::Relaxed).is_ok()
         {
             if self.write_queue.is_closed_atomic() {
-                self.writer.store(WRITER_DONE, Ordering::SeqCst);
+                self.writer.store(WRITER_DONE, Ordering::Release);
                 return false;
             }
             if !self.write_queue.is_empty_atomic() {
@@ -2013,13 +2232,14 @@ impl Session {
     /// Closes the session (once): its timers stop and its close context is
     /// cancelled. Whether this call closed it.
     pub(super) fn close(&self) -> bool {
-        {
+        let close = {
             let mut l = lock(&self.lifecycle);
             if l.closed {
                 return false;
             }
             l.closed = true;
-        }
+            l.close_token.take()
+        };
         self.conn.closing();
 
         {
@@ -2030,7 +2250,9 @@ impl Session {
             }
         }
 
-        self.close_token.cancel();
+        if let Some(close) = close {
+            close.token.cancel();
+        }
         true
     }
 
@@ -2083,8 +2305,7 @@ impl Session {
     /// The state part of [`Session::restore_from_cache`].
     pub(super) fn apply_cache_entry(&self, entry: CacheEntryIn) {
         self.mark_disconnectable(entry.disconnectable);
-        {
-            let mut env = lock(&self.env);
+        lock(&self.env).update(|env| {
             env.identifiers = entry.ids;
             if let Some(cstate) = &entry.cstate {
                 env.merge_connection_state(cstate);
@@ -2092,7 +2313,7 @@ impl Session {
             for (id, state) in &entry.istate {
                 env.merge_channel_state(id, state);
             }
-        }
+        });
 
         for (id, streams) in &entry.subs {
             self.subscriptions.add_channel(id);
@@ -2103,7 +2324,7 @@ impl Session {
     }
 
     pub fn prev_sid(&self) -> String {
-        self.settings().prev_sid.clone()
+        read(&self.identity).prev_sid.to_string()
     }
 
     /// Native pong received (upstream `HandleNativePong`). As upstream, where
@@ -2117,7 +2338,7 @@ impl Session {
     }
 
     pub fn write_internal_state(&self, key: &str, val: Value) {
-        lock(&self.lifecycle).internal_state.get_or_insert_with(HashMap::new).insert(key.to_owned(), val);
+        lock(&self.lifecycle).internal_state.get_or_insert_default().insert(key.to_owned(), val);
     }
 
     pub fn read_internal_state(&self, key: &str) -> Option<Value> {
@@ -2127,15 +2348,75 @@ impl Session {
 
 /// Holds the transport's permission to read the next message: dropping it lets
 /// the transport read on (see [`SessionReader::message`]).
-pub type ReadPermit = Box<dyn Send>;
+pub struct ReadPermit {
+    _held: Held,
+}
+
+/// What dropping a [`ReadPermit`] drops.
+enum Held {
+    /// A WebSocket connection's, without a box for each message.
+    WebSocket {
+        _permit: crate::ws::ReadPermit,
+    },
+    Other {
+        _permit: Box<dyn Send>,
+    },
+}
+
+impl From<crate::ws::ReadPermit> for ReadPermit {
+    fn from(permit: crate::ws::ReadPermit) -> Self {
+        Self { _held: Held::WebSocket { _permit: permit } }
+    }
+}
+
+impl<P: Send + 'static> From<Box<P>> for ReadPermit {
+    fn from(permit: Box<P>) -> Self {
+        Self { _held: Held::Other { _permit: permit } }
+    }
+}
 
 enum ReadEvent {
     Message(Bytes, ReadPermit),
     End(ConnectionError),
 }
 
+/// The events waiting to be executed, in order. A transport that keeps to its permits
+/// has one at a time, and the end of the connection behind it.
+#[derive(Default)]
+struct Events {
+    first: Option<ReadEvent>,
+    /// Those after `first`; `None` when there are none.
+    #[expect(clippy::box_collection, reason = "a session at rest holds a pointer, not a queue")]
+    more: Option<Box<VecDeque<ReadEvent>>>,
+}
+
+impl Events {
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    fn push(&mut self, event: ReadEvent) {
+        if self.first.is_none() {
+            self.first = Some(event);
+        } else {
+            self.more.get_or_insert_default().push_back(event);
+        }
+    }
+
+    fn pop(&mut self) -> Option<ReadEvent> {
+        let event = self.first.take()?;
+        if let Some(more) = &mut self.more {
+            self.first = more.pop_front();
+            if more.is_empty() {
+                self.more = None;
+            }
+        }
+        Some(event)
+    }
+}
+
 struct ReaderState {
-    events: VecDeque<ReadEvent>,
+    events: Events,
     /// A drain is scheduled or running on the command pool.
     running: bool,
     /// A message could not be decoded: later messages are read and dropped, so
@@ -2149,11 +2430,6 @@ struct ReaderState {
     parked: Option<ReadPermit>,
 }
 
-struct ReaderInner {
-    session: Arc<Session>,
-    state: Mutex<ReaderState>,
-}
-
 /// Executes a session's client messages pushed by its transport (see
 /// [`Session::reader`]): upstream's reader loop (`Serve`) without a thread.
 ///
@@ -2163,9 +2439,9 @@ struct ReaderInner {
 /// the message has been executed, and the transport reads the next message only
 /// then, so a client that sends faster than its commands execute is slowed down
 /// through TCP, as with upstream's blocking reads.
-#[derive(Clone)]
 pub struct SessionReader {
-    inner: Arc<ReaderInner>,
+    session: Arc<Session>,
+    state: Mutex<ReaderState>,
 }
 
 /// Drops the command token taken for a deep message that its command did not
@@ -2183,7 +2459,7 @@ impl Drop for UnusedTokenDropped<'_> {
 
 impl std::fmt::Debug for SessionReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionReader").field("session", &self.inner.session).finish_non_exhaustive()
+        f.debug_struct("SessionReader").field("session", &self.session).finish_non_exhaustive()
     }
 }
 
@@ -2194,7 +2470,8 @@ impl SessionReader {
     /// on the calling (transport) thread: it only queues a pong, and running it
     /// here keeps it from waiting behind other sessions' RPC-bound commands on a
     /// busy command pool. Order is kept, as nothing of this session is pending.
-    pub fn message(&self, msg: Bytes, permit: ReadPermit) {
+    pub fn message(self: &Arc<Self>, msg: Bytes, permit: impl Into<ReadPermit>) {
+        let permit = permit.into();
         if may_be_inline(&msg) && self.try_inline(&msg) {
             drop(permit);
             return;
@@ -2203,59 +2480,47 @@ impl SessionReader {
     }
 
     /// Runs `msg` now if the session is idle and the command never blocks.
-    fn try_inline(&self, msg: &[u8]) -> bool {
+    fn try_inline(self: &Arc<Self>, msg: &[u8]) -> bool {
         {
-            let mut state = lock(&self.inner.state);
+            let mut state = lock(&self.state);
             if state.running || state.discarding || state.finished || !state.events.is_empty() {
                 return false;
             }
             state.running = true;
         }
-        let _running = Running(&self.inner);
-        let session = &self.inner.session;
-        let done = !session.is_closed() && session.try_read_inline(msg);
-        self.inner.stop_or_resume();
+        let _running = Running(self);
+        let done = !self.session.is_closed() && self.session.try_read_inline(msg);
+        self.stop_or_resume();
         done
     }
 
     /// The connection ended with `err` (a read failure or a close): the session
     /// is disconnected after the messages received before (upstream `Serve` on a
     /// failed `Read`).
-    pub fn end(&self, err: ConnectionError) {
+    pub fn end(self: &Arc<Self>, err: ConnectionError) {
         self.push(ReadEvent::End(err));
     }
 
-    fn push(&self, event: ReadEvent) {
-        let mut state = lock(&self.inner.state);
+    fn push(self: &Arc<Self>, event: ReadEvent) {
+        let mut state = lock(&self.state);
         if state.finished || (state.discarding && matches!(event, ReadEvent::Message(..))) {
             return;
         }
-        state.events.push_back(event);
+        state.events.push(event);
         if state.running {
             return;
         }
         state.running = true;
         drop(state);
-        let inner = self.inner.clone();
-        super::tasks::execute(Box::new(move || inner.drain()));
+        self.spawn_drain();
     }
-}
 
-/// Held while a message runs: a message whose execution panics (the
-/// command pool catches the panic) does not leave the reader `running` with
-/// nothing to run it, so the next message and the end of the connection are
-/// still executed.
-struct Running<'a>(&'a Arc<ReaderInner>);
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.stop_or_resume();
-        }
+    /// Runs the events on the command pool; the reader is `running`.
+    fn spawn_drain(self: &Arc<Self>) {
+        let reader = Arc::clone(self);
+        super::tasks::execute(Box::new(move || reader.drain()));
     }
-}
 
-impl ReaderInner {
     /// Ends a run of the reader (which is `running`): it stops, or hands the
     /// events that arrived meanwhile to the command pool.
     fn stop_or_resume(self: &Arc<Self>) {
@@ -2265,8 +2530,7 @@ impl ReaderInner {
             return;
         }
         drop(state);
-        let inner = Arc::clone(self);
-        super::tasks::execute(Box::new(move || inner.drain()));
+        self.spawn_drain();
     }
 
     fn drain(self: Arc<Self>) {
@@ -2276,16 +2540,15 @@ impl ReaderInner {
                 // Back from an RPC call with the command pool over its seat limit:
                 // the rest of this session's messages wait for a seat (in order,
                 // as the reader stays `running`).
-                let inner = Arc::clone(&self);
-                super::tasks::execute(Box::new(move || inner.drain()));
+                self.spawn_drain();
                 return;
             }
             let (event, discarding) = {
                 let mut state = lock(&self.state);
-                match state.events.pop_front() {
+                match state.events.pop() {
                     Some(event) if !state.finished => (event, state.discarding),
                     _ => {
-                        state.events.clear();
+                        state.events = Events::default();
                         state.running = false;
                         return;
                     }
@@ -2323,10 +2586,14 @@ impl ReaderInner {
         let (callback, dropped) = {
             let mut state = lock(&self.state);
             state.discarding = true;
-            let (messages, ends) =
-                std::mem::take(&mut state.events).into_iter().partition(|e| matches!(e, ReadEvent::Message(..)));
-            state.events = ends;
-            let dropped: VecDeque<ReadEvent> = messages;
+            let mut events = std::mem::take(&mut state.events);
+            let mut dropped = Vec::new();
+            while let Some(event) = events.pop() {
+                match event {
+                    ReadEvent::Message(..) => dropped.push(event),
+                    ReadEvent::End(_) => state.events.push(event),
+                }
+            }
             (state.callback.take(), dropped)
         };
         drop(dropped);
@@ -2347,6 +2614,20 @@ impl ReaderInner {
         };
         if let Some(callback) = callback {
             callback();
+        }
+    }
+}
+
+/// Held while a message runs: a message whose execution panics (the
+/// command pool catches the panic) does not leave the reader `running` with
+/// nothing to run it, so the next message and the end of the connection are
+/// still executed.
+struct Running<'a>(&'a Arc<SessionReader>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop_or_resume();
         }
     }
 }
@@ -2414,7 +2695,7 @@ impl Session {
     /// Ends the hold of `identifier`, delivering the held messages that
     /// `history` (sent before) does not contain; nothing without a hold.
     pub(crate) fn release_live(&self, identifier: &str, history: &[cabby_core::common::StreamMessage]) {
-        let hot = self.hot.load();
+        let hot = self.settings();
         self.holds.release(identifier, history, |frame| {
             self.push_frame_hot(frame, &hot);
         });
@@ -2432,12 +2713,16 @@ impl cabby_core::hub::HubSession for Session {
         Session::get_id(self)
     }
 
+    fn shared_id(&self) -> Arc<str> {
+        self.uid()
+    }
+
     fn get_identifiers(&self) -> String {
         Session::get_identifiers(self)
     }
 
     fn send(&self, msg: &cabby_core::hub::EncodedMessage) {
-        let hot = self.hot.load();
+        let hot = self.settings();
         if self.holds.is_active() {
             let limit = self.max_pending_size.load(Ordering::Acquire);
             match self.holds.keep(msg, limit, || msg.fetch_with(hot.encoder.as_ref()).ok()) {
@@ -2463,7 +2748,7 @@ impl cabby_core::hub::HubSession for Session {
     /// `stream`: the state that lets it whisper there lets it receive
     /// whispers there.
     fn whispers_to(&self, identifier: &str, stream: &str) -> bool {
-        self.channel_state_field(identifier, cabby_core::common::WHISPER_STREAM_STATE) == stream
+        lock(&self.env).channel_state_field(identifier, cabby_core::common::WHISPER_STREAM_STATE) == stream
     }
 }
 
@@ -2491,7 +2776,7 @@ impl Cacheable for Session {
             unrecoverable,
             authenticated_at,
             expires_at,
-            tok: &self.restore_token,
+            tok: &self.restore_token(),
         };
         Ok(cabby_core::gojson::to_vec(&entry))
     }
@@ -2664,7 +2949,7 @@ mod tests {
     fn session_on(clock: Arc<dyn Clock>, opts: Vec<SessionOption>) -> (Arc<Session>, Receiver<String>) {
         let (tx, rx) = channel();
         let s = Session::build(Arc::new(Recorder { tx: Mutex::new(tx) }), SessionEnv::new("/cable", None));
-        write(&s.settings).clock = clock;
+        s.edit_settings(|s| s.clock = clock);
         s.apply(opts);
         s.send_messages();
         (s, rx)
@@ -3189,14 +3474,14 @@ mod tests {
             env.merge_connection_state(&[("b".into(), "2".into()), ("a".into(), "1".into())].into())
         });
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
-        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
+        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token()), "");
         assert_eq!(r#"{"ids":"user:1","subs":{"chat":["s1"]},"cstate":{"a":"1","b":"2"},"istate":{}}"#, entry);
 
         // `disc` and `unrec` are written when set (AnyCable 1.6.23).
         s.mark_disconnectable(true);
         s.mark_unrecoverable();
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
-        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
+        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token()), "");
         assert_eq!(
             r#"{"ids":"user:1","subs":{"chat":["s1"]},"cstate":{"a":"1","b":"2"},"istate":{},"disc":true,"unrec":true}"#,
             entry
@@ -3236,7 +3521,7 @@ mod tests {
         s.set_identifiers("user:1");
         s.mark_authenticated(Some(1_800_000_000_000_000), None);
         let entry = String::from_utf8(s.to_cache_entry().unwrap()).unwrap();
-        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token), "");
+        let entry = entry.replace(&format!(r#","tok":"{}""#, s.restore_token()), "");
         assert_eq!(r#"{"ids":"user:1","subs":{},"cstate":{},"istate":{},"authenticated_at":1800000000000000}"#, entry);
         assert_eq!(Some(1_800_000_000_000_000), decode_cache_entry(entry.as_bytes()).unwrap().authenticated_at);
         assert_eq!(None, decode_cache_entry(br#"{"ids":"x"}"#).unwrap().authenticated_at);
@@ -3284,7 +3569,7 @@ mod tests {
         s.set_executor(Arc::new(Commands(Mutex::new(tx))));
         s.set_connected(true);
         let (done_tx, done) = channel();
-        let reader = s.reader(Box::new(move || done_tx.send(()).unwrap()));
+        let reader = Arc::new(s.reader(Box::new(move || done_tx.send(()).unwrap())));
         let released = Arc::new(AtomicU64::new(0));
 
         for i in 0..50 {
@@ -3330,7 +3615,7 @@ mod tests {
         s.set_executor(Arc::new(Panicking(Mutex::new(tx))));
         s.set_connected(true);
         let (done_tx, done) = channel();
-        let reader = s.reader(Box::new(move || done_tx.send(()).unwrap()));
+        let reader = Arc::new(s.reader(Box::new(move || done_tx.send(()).unwrap())));
 
         for id in ["panic", "after"] {
             let msg = format!(r#"{{"command":"message","identifier":"{id}","data":"{{}}"}}"#);
@@ -3393,7 +3678,7 @@ mod tests {
         s.set_executor(Arc::new(Commands(Mutex::new(tx))));
         s.set_connected(true);
         let (done_tx, done) = channel();
-        let reader = s.reader(Box::new(move || done_tx.send(()).unwrap()));
+        let reader = Arc::new(s.reader(Box::new(move || done_tx.send(()).unwrap())));
         let released = Arc::new(AtomicU64::new(0));
 
         reader.message(Bytes::from_static(b"not json"), Box::new(Permit(released.clone())));
@@ -3430,7 +3715,7 @@ mod tests {
             let (s, _frames) = session(&clock, opts);
             s.start_timers();
             let deadline = lock(&s.timers).pong.expect("a pong deadline");
-            let reader = s.reader(Box::new(|| {}));
+            let reader = Arc::new(s.reader(Box::new(|| {})));
             let (released_tx, released) = channel();
             struct Signal(Sender<()>);
             impl Drop for Signal {
@@ -3480,13 +3765,13 @@ mod tests {
             s.set_executor(Arc::new(Pongs));
             s.start_timers();
             let deadline = lock(&s.timers).pong.expect("a pong deadline");
-            let reader = s.reader(Box::new(|| {}));
+            let reader = Arc::new(s.reader(Box::new(|| {})));
             let released = Arc::new(AtomicU64::new(0));
             if undecodable {
                 reader.message(Bytes::from_static(b"not json"), Box::new(()));
                 // Handled, and nothing scheduled any more: a pong would run inline.
                 let due = Instant::now() + Duration::from_secs(5);
-                while lock(&reader.inner.state).running || !lock(&reader.inner.state).discarding {
+                while lock(&reader.state).running || !lock(&reader.state).discarding {
                     assert!(Instant::now() < due, "the message is handled");
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -3935,7 +4220,7 @@ mod tests {
         let clock = TestClock::new();
         let sse =
             StalledSse::new(64, Duration::from_secs(60), vec![SessionOption::PingInterval(Duration::from_secs(3))]);
-        write(&sse.session.settings).clock = Arc::new(clock.clone());
+        sse.session.edit_settings(|s| s.clock = Arc::new(clock.clone()));
         sse.session.send_messages();
         sse.session.start_timers();
         // Two events fill the response's queue; the third waits for the
@@ -4017,6 +4302,115 @@ mod tests {
         assert_eq!(&without[..], &with[..without.len()]);
         assert!(without.last().is_some_and(|a| a.starts_with("sid=")), "{without:?}");
         assert!(with.last().is_some_and(|a| a.starts_with("request_id=") && a.contains("req-1")), "{with:?}");
+
+        // An id given later is added to a logger of the session's own as well.
+        let (s, _rx) = session(&TestClock::new(), vec![]);
+        s.set_logger(Logger::default().with("ds", "stream"));
+        s.apply(vec![SessionOption::RequestId("req-2".into())]);
+        let keys = s.logger().context().iter().map(|a| a.key.to_string()).collect::<Vec<_>>();
+        assert_eq!(["ds", "request_id"], keys[..]);
+    }
+
+    /// Sessions with the same settings hold them once, whatever their ids; a session with
+    /// an encoder of its own, or whose settings change later, shares with none.
+    #[test]
+    fn sessions_with_the_same_settings_share_them() {
+        let node = Node::new(crate::node::Config::new(), Vec::new());
+        let new = |uid: &str, opts: Vec<SessionOption>| {
+            let (tx, _rx) = channel();
+            let conn = Arc::new(Recorder { tx: Mutex::new(tx) });
+            Session::new(&node, conn, "/cable", None, uid, opts)
+        };
+        let shared = |a: &Session, b: &Session| Arc::ptr_eq(&a.settings(), &b.settings());
+        let pinged = |secs| vec![SessionOption::PingInterval(Duration::from_secs(secs)), SessionOption::Inactive];
+        let with = |opt| pinged(5).into_iter().chain([opt]).collect::<Vec<_>>();
+
+        let first = new("a", pinged(5));
+        assert!(shared(&first, &new("b", with(SessionOption::RequestId("r".into())))));
+        assert!(!shared(&first, &new("c", pinged(6))));
+        // More of them than are remembered come in between.
+        let own: Vec<_> = (0..3 * SettingsCache::SIZE)
+            .map(|i| {
+                let s = new(&format!("own-{i}"), with(SessionOption::Encoder(Arc::new(Json))));
+                assert!(!shared(&first, &s), "another encoder");
+                assert!(shared(&first, &new("d", pinged(5))), "after {i}");
+                s
+            })
+            .collect();
+        assert!(!shared(&own[0], &own[1]));
+
+        let (changed, other) = (new("e", pinged(5)), new("f", pinged(5)));
+        changed.edit_settings(|s| s.pong_timeout = Duration::from_secs(1));
+        assert_eq!(Duration::from_secs(1), changed.settings().pong_timeout);
+        assert_eq!(Duration::ZERO, other.settings().pong_timeout, "the others keep theirs");
+        assert!(shared(&first, &other));
+    }
+
+    /// A session holds a token only while something may wait for the session to close.
+    #[test]
+    fn the_close_token_lasts_as_long_as_its_use() {
+        let (s, _rx) = session(&TestClock::new(), vec![]);
+        let held = || lock(&s.lifecycle).close_token.is_some();
+        let cancelled = || crate::node::call_context::close_context().expect("a call's token").is_cancelled();
+
+        assert!(!held());
+        s.with_close_context(|| {
+            s.with_close_context(|| assert!(!cancelled()));
+            assert!(held(), "the outer call still runs");
+        });
+        assert!(!held());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.with_close_context(|| std::panic::resume_unwind(Box::new(())));
+        }));
+        assert!(panicked.is_err() && !held(), "also when the call panics");
+
+        let kept = s.close_context();
+        s.with_close_context(|| ());
+        assert!(held() && !kept.is_cancelled(), "a token given out stays");
+        s.with_close_context(|| {
+            assert!(!cancelled());
+            s.close();
+            assert!(cancelled(), "a call under way learns that the session closed");
+        });
+        assert!(kept.is_cancelled() && !held());
+
+        assert!(s.close_context().is_cancelled(), "a closed session");
+        s.with_close_context(|| assert!(cancelled()));
+        assert!(!held());
+    }
+
+    /// Events leave in the order they came, and only a backlog takes a queue.
+    #[test]
+    fn events_keep_their_order_and_leave_no_queue() {
+        let event = |i: u8| ReadEvent::Message(Bytes::from(vec![i]), Box::new(()).into());
+        let mut events = Events::default();
+        let pop = |events: &mut Events| match events.pop() {
+            Some(ReadEvent::Message(msg, _)) => Some(msg[0]),
+            Some(ReadEvent::End(_)) => panic!("no end was pushed"),
+            None => None,
+        };
+        events.push(event(0));
+        assert!(events.more.is_none());
+        for i in 1..5 {
+            events.push(event(i));
+        }
+        assert_eq!([Some(0), Some(1)], [pop(&mut events), pop(&mut events)]);
+        events.push(event(5));
+        for i in 2..6 {
+            assert!(!events.is_empty());
+            assert_eq!(Some(i), pop(&mut events));
+        }
+        assert!(events.is_empty() && events.more.is_none());
+        assert_eq!(None, pop(&mut events));
+    }
+
+    /// What every session costs, idle or not (64-bit; the locks are smaller on Linux).
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sessions_stay_small() {
+        assert!(size_of::<Session>() <= 936, "{}", size_of::<Session>());
+        assert!(size_of::<SessionReader>() <= 136, "{}", size_of::<SessionReader>());
+        assert!(size_of::<Identity>() <= 56, "{}", size_of::<Identity>());
     }
 
     #[test]

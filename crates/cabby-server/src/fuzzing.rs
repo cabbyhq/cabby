@@ -11,10 +11,10 @@ pub fn without_restore_credential(url: &str) -> String {
     crate::server::without_restore_credential(url.to_owned())
 }
 
-/// What reading bytes through the WebSocket frame scanner gives.
+/// What cutting bytes into WebSocket frames gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameScan {
-    /// The bytes passed on to the WebSocket reader.
+    /// The bytes read before the end of the input or the error.
     pub delivered: usize,
     /// The protocol error found, with gorilla/websocket's text.
     pub error: Option<String>,
@@ -22,20 +22,20 @@ pub struct FrameScan {
     pub close: Option<(u16, String)>,
 }
 
-/// Reads client bytes, cut in `chunks`, through the frame scanner's
-/// `poll_read` until the end of the input or a protocol error.
+/// Cuts client bytes, read in `chunks`, into frames until the end of the input or a
+/// protocol error.
 pub fn scan_frames(chunks: Vec<Vec<u8>>) -> FrameScan {
-    let (delivered, error, close) = crate::ws::connection_fuzzing::scan_reads(chunks);
+    let (delivered, error, close) = crate::ws::reader_fuzzing::scan_reads(chunks);
     FrameScan { delivered, error, close }
 }
 
-/// One call of the frame scanner: the protocol error with the number of bytes
+/// Frames cut in one call: the protocol error with the number of bytes
 /// before the offending frame, and the close frame received (code and text).
 pub type FrameScanOnce = (Result<(), (usize, String)>, Option<(u16, String)>);
 
-/// One call of the frame scanner over `data`.
+/// Cuts `data` into frames in one call.
 pub fn scan_frames_once(data: &[u8]) -> FrameScanOnce {
-    crate::ws::connection_fuzzing::scan_once(data)
+    crate::ws::reader_fuzzing::scan_once(data)
 }
 
 /// What a WebSocket server reads from client bytes.
@@ -49,12 +49,11 @@ pub struct WebSocketRead {
     pub end: String,
 }
 
-/// Reads client bytes, cut in `chunks`, as the WebSocket endpoint does: the
-/// frame scanner under tungstenite, configured from `max_message_size` as the
-/// `[ws]` settings are.
+/// Reads client bytes, cut in `chunks`, as the WebSocket endpoint does, with the limits
+/// of the `[ws]` settings with this `max_message_size`.
 pub fn read_websocket(chunks: Vec<Vec<u8>>, max_message_size: i64) -> WebSocketRead {
-    let config = crate::ws::websocket_config(&crate::ws::Config { max_message_size, ..crate::ws::Config::new() });
-    let (messages, end) = crate::ws::connection_fuzzing::read_messages(chunks, config);
+    let limits = crate::ws::read_limits(&crate::ws::Config { max_message_size, ..crate::ws::Config::new() });
+    let (messages, end) = crate::ws::reader_fuzzing::read_messages(chunks, limits);
     WebSocketRead { messages, end }
 }
 

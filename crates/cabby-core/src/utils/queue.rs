@@ -16,10 +16,11 @@
 //!   are released as soon as they leave the queue.
 //!
 //! [`Queue::lazy`] is a Cabby variant for queues that are mostly empty (a session's
-//! write queue): it allocates its buffer at the first item, not when created, and
-//! halves the buffer only when at most a quarter of it is used, so a queue that
-//! fills and drains around a power of two keeps its buffer instead of reallocating it
-//! on every few items. [`Queue::new`] keeps upstream's layout and policy.
+//! write queue): it allocates its buffer at the first item, not when created, gives it
+//! back when the last item leaves, and halves the buffer only when at most a quarter
+//! of it is used, so a queue that fills and drains around a power of two keeps its
+//! buffer instead of reallocating it on every few items. [`Queue::new`] keeps
+//! upstream's layout and policy.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -64,8 +65,8 @@ struct Ring<T> {
     size: u64,
     closed: bool,
     waiters: usize,
-    /// [`Queue::lazy`]: the buffer is allocated at the first item and shrinks
-    /// with hysteresis.
+    /// [`Queue::lazy`]: the buffer is allocated at the first item, shrinks with
+    /// hysteresis and is given back with the last item.
     lazy: bool,
 }
 
@@ -101,13 +102,21 @@ impl<T> Ring<T> {
         self.cnt += 1;
     }
 
+    /// Gives the buffer back; the queue is empty.
+    fn release(&mut self) {
+        self.nodes = Vec::new();
+        self.head = 0;
+        self.tail = 0;
+    }
+
     fn clear(&mut self, init_cap: usize) {
         self.closed = false;
         self.cnt = 0;
-        self.nodes = Self::slots(if self.lazy { 0 } else { init_cap });
         self.size = 0;
-        self.head = 0;
-        self.tail = 0;
+        self.release();
+        if !self.lazy {
+            self.nodes = Self::slots(init_cap);
+        }
     }
 }
 
@@ -129,9 +138,10 @@ impl<T: Send> Queue<T> {
         Self::with(initial_capacity, false)
     }
 
-    /// A queue that allocates its buffer of `initial_capacity` at its first item
-    /// and halves it only when at most a quarter of it is used (see the module
-    /// docs). Order, sizes, limits and closing are those of [`Queue::new`].
+    /// A queue that allocates its buffer of `initial_capacity` at its first item,
+    /// halves it only when at most a quarter of it is used and holds none while it
+    /// is empty (see the module docs). Order, sizes, limits and closing are those
+    /// of [`Queue::new`].
     pub fn lazy(initial_capacity: usize) -> Self {
         Self::with(initial_capacity, true)
     }
@@ -259,6 +269,10 @@ impl<T: Send> Queue<T> {
         ring.size -= item.size;
         self.cnt.store(ring.cnt, Ordering::SeqCst);
 
+        if ring.lazy && ring.cnt == 0 {
+            ring.release();
+            return Some(item);
+        }
         let n = ring.nodes.len() / 2;
         let used = if ring.lazy { n / 2 } else { n };
         if n >= self.init_cap && ring.cnt <= used && n > 0 {
@@ -362,7 +376,13 @@ mod tests {
         assert!(q.add(item(1)));
         assert_eq!(16, q.cap());
         assert_eq!(Some(1), q.remove().map(|i| i.data));
-        assert_eq!(16, q.cap(), "never below the initial capacity once allocated");
+        assert_eq!((0, 0, 0), (q.cap(), q.head(), q.tail()), "empty, it holds no buffer");
+        assert_eq!(None, q.remove());
+        for i in 0..3 {
+            assert!(q.add(item(i)));
+        }
+        assert_eq!(Some(0), q.remove().map(|i| i.data));
+        assert_eq!(16, q.cap(), "never below the initial capacity while it holds items");
         q.clear();
         assert_eq!(0, q.cap(), "cleared, it holds no buffer");
         assert!(q.add(item(2)));
@@ -401,13 +421,17 @@ mod tests {
         }
         assert_eq!(0, resizes[0], "the lazy queue keeps its buffer");
         assert!(resizes[1] > 10, "the eager queue reallocates: {}", resizes[1]);
-        // Drained to a quarter, the lazy queue halves, but never below 2.
+        // Drained to a quarter, the lazy queue halves, but never below 2 until it is empty.
         while lazy.len() > 4 {
             lazy.remove();
         }
         assert_eq!(8, lazy.cap());
-        while lazy.remove().is_some() {}
+        while lazy.len() > 1 {
+            lazy.remove();
+        }
         assert_eq!(2, lazy.cap());
+        lazy.remove();
+        assert_eq!(0, lazy.cap());
     }
 
     /// Items come out in order across growth, wrap-around and shrinking, as with

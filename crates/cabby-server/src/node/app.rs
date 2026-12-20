@@ -25,10 +25,11 @@ use cabby_core::pubsub::{Activations, Subscriber as PubSubSubscriber};
 use cabby_core::utils::GoPool;
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 
-use super::call_context::with_close_context;
 use super::disconnect_queue::{DisconnectPayload, InFlight, context_done};
 use super::revocations::{self, Revocations};
-use super::session::{CacheEntryIn, EntryState, NOT_RECOVERABLE, decode_cache_entry, go_value_text, random_below};
+use super::session::{
+    CacheEntryIn, EntryState, NOT_RECOVERABLE, SettingsCache, decode_cache_entry, go_value_text, random_below,
+};
 use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
@@ -587,6 +588,10 @@ pub struct Node {
     touches: Touches,
     /// The limits of each client connection (D-200).
     limits: Limits,
+    /// The settings its sessions share.
+    session_settings: SettingsCache,
+    /// Itself, as its sessions, its broker and its pub/sub subscriber hold it.
+    weak: Arc<WeakNode>,
 }
 
 /// What a session that may write its cache entry was authenticated with
@@ -630,7 +635,7 @@ impl Node {
         let touches_log = log.clone();
 
         let registered = metrics.is_some();
-        let node = Arc::new(Node {
+        let node = Arc::new_cyclic(|me| Node {
             id,
             log,
             config,
@@ -657,6 +662,8 @@ impl Node {
             ),
             touches: Touches::new(touches_log),
             limits,
+            session_settings: SettingsCache::default(),
+            weak: Arc::new(WeakNode(me.clone())),
         });
 
         if registered {
@@ -1006,6 +1013,10 @@ impl Node {
         self.clock.clone()
     }
 
+    pub(super) fn session_settings(&self) -> &SettingsCache {
+        &self.session_settings
+    }
+
     fn controller(&self) -> Arc<dyn Controller> {
         read(&self.controller)
     }
@@ -1338,7 +1349,7 @@ impl Node {
         let (started, revocations_seen) = (self.clock.unix_micros(), self.revocations.mark());
         let env = s.get_env();
         let Outcome { result, error } =
-            with_close_context(s.close_context(), || self.controller().authenticate(&s.get_id(), Some(&env)));
+            s.with_close_context(|| self.controller().authenticate(&s.get_id(), Some(&env)));
 
         if s.is_closed() {
             log_debug!(s.logger(), "skip authenticate result: closed");
@@ -1611,7 +1622,7 @@ impl Node {
                 for (identifier, streams) in s.subscriptions().to_map() {
                     for stream in streams {
                         let stream_id = broker.subscribe(&stream);
-                        self.hub.subscribe_session(s, &stream_id, &identifier);
+                        self.hub_subscribe(s, &stream_id, &identifier);
                         resubscribed.push(stream);
                     }
                 }
@@ -1837,7 +1848,7 @@ impl Node {
                 error: None,
             }
         } else {
-            with_close_context(s.close_context(), || {
+            s.with_close_context(|| {
                 let env = s.channel_env(id);
                 self.controller().subscribe(&s.get_id(), Some(&env), &env.identifiers, id)
             })
@@ -1997,9 +2008,8 @@ impl Node {
         }
 
         let env = s.channel_env(id);
-        let Outcome { mut result, error } = with_close_context(s.close_context(), || {
-            self.controller().unsubscribe(&s.get_id(), Some(&env), &env.identifiers, id)
-        });
+        let Outcome { mut result, error } =
+            s.with_close_context(|| self.controller().unsubscribe(&s.get_id(), Some(&env), &env.identifiers, id));
 
         if s.is_closed() {
             log_debug!(s.logger(), "skip unsubscribe result: closed");
@@ -2086,9 +2096,8 @@ impl Node {
         };
 
         let env = s.channel_env(id);
-        let Outcome { result, error } = with_close_context(s.close_context(), || {
-            self.controller().perform(&s.get_id(), Some(&env), &env.identifiers, id, data)
-        });
+        let Outcome { result, error } =
+            s.with_close_context(|| self.controller().perform(&s.get_id(), Some(&env), &env.identifiers, id, data));
 
         if s.is_closed() {
             log_debug!(s.logger(), "skip perform result: closed");
@@ -2659,11 +2668,18 @@ impl Node {
         }
         let stream_id = broker.subscribe(stream);
         if subscriptions.insert_channel_stream(id, &stream_id) {
-            self.hub.subscribe_session(s, &stream_id, id);
+            self.hub_subscribe(s, &stream_id, id);
         } else {
             // The broker identifies the stream by one the channel already has:
             // that membership holds its reference already.
             broker.unsubscribe(stream);
+        }
+    }
+
+    /// Subscribes the session in the hub; both then hold the names once.
+    fn hub_subscribe(&self, s: &Arc<Session>, stream: &str, id: &str) {
+        if let Some((stream, id)) = self.hub.subscribe_session_shared(s, &stream.into(), &id.into()) {
+            s.subscriptions().share_names(&id, &stream);
         }
     }
 
@@ -2898,7 +2914,7 @@ impl Node {
     /// The node held weakly, as its broker and its pub/sub subscriber take it
     /// ([`WeakNode`]).
     pub(crate) fn weak(self: &Arc<Self>) -> Arc<WeakNode> {
-        Arc::new(WeakNode(Arc::downgrade(self)))
+        Arc::clone(&self.weak)
     }
 }
 

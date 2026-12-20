@@ -9,40 +9,35 @@
 //! * [`WsConnection`]: the node's [`Connection`](crate::node::Connection) over a
 //!   WebSocket, one Tokio task per connection (see `connection.rs`).
 //!
-//! # WebSocket library
+//! # WebSocket protocol
 //!
-//! The handshake is ours (it runs inside the hyper service, so the HTTP side
-//! stays one server); reading and control frames use **tungstenite**
-//! (`tokio-tungstenite` for the async stream), and data frames, which a server
-//! neither masks nor compresses, are framed by `connection.rs` and written past it.
-//! Reasons:
+//! The protocol is ours: the handshake, which runs inside the hyper service, so the
+//! HTTP side stays one server (`handler.rs`), reading (`reader.rs`) and writing
+//! (`connection.rs`). Reasons:
 //!
-//! * **Compliance.** tungstenite passes the Autobahn test suite and is the most
-//!   widely used Rust WebSocket implementation; it handles fragmentation, control
-//!   frames interleaved with fragments, close handshakes, UTF-8 validation and
-//!   message/frame size limits. tungstenite 0.30 was already in the workspace (the
-//!   testkit's clients).
-//! * **Memory per connection.** Its read buffer is configurable: `ws.read_buffer_size`
-//!   (1 KiB by default, as upstream) is what an idle connection starts with. Frames
-//!   are not buffered for writing: a connection holds a write buffer only for the
-//!   pongs and the close frame tungstenite writes (control frames, up to 127 bytes
-//!   each), so `ws.write_buffer_size` is accepted but no longer sizes anything that
-//!   matters. There is no per-connection task besides ours.
+//! * **Memory per connection.** An idle connection holds `ws.read_buffer_size` (1 KiB by
+//!   default, as upstream) for reading, also after a large message, and nothing for
+//!   writing: `ws.write_buffer_size` is accepted but sizes nothing. tungstenite, whose
+//!   reader this one replaced, keeps what its largest frame needed, up to 64 KiB, until
+//!   the connection ends.
 //! * **No copies of shared frames.** Payloads are `Bytes`: the hub's `SentFrame`
-//!   payload is shared by every session's queue, with the frame header next to it,
-//!   and a batch of them is written with one vectored write. It is neither cloned,
-//!   re-validated nor copied into a write buffer per session.
+//!   payload is shared by every session's queue, with the frame header next to it.
+//! * **gorilla's answers.** Clients get the close codes and texts they get from
+//!   upstream, which no Rust library produces: each frame's header had to be read a
+//!   first time to check it as gorilla does.
 //!
-//! `fastwebsockets` was the alternative: faster raw framing, but its reads are not
-//! cancel-safe (our io loop multiplexes reads and writes on one task with `select!`,
-//! which tungstenite's incremental parser supports), it leaves fragment reassembly
-//! and UTF-8 checks to helpers, and it is far less widely deployed. Neither crate implements permessage-deflate, so
-//! `ws.enable_compression` is accepted but not negotiated (proposed deviation).
+//! A server reads little of the protocol: no masking of its own frames and no
+//! extensions. tungstenite stays the other end in tests, which compare what both make of
+//! the same bytes.
+//!
+//! permessage-deflate is not implemented, so `ws.enable_compression` is accepted but not
+//! negotiated (proposed deviation).
 
 use cabby_core::toml_config::string_list;
 
 mod connection;
 mod handler;
+mod reader;
 #[cfg(test)]
 mod tests;
 
@@ -57,7 +52,7 @@ pub use connection::{
 pub(crate) use handler::session_callback;
 pub use handler::{SessionCallback, SessionHandler, SharedHeadersExtractor, WebsocketHandler, websocket_handler};
 #[cfg(any(test, feature = "fuzzing"))]
-pub(crate) use {connection::fuzzing as connection_fuzzing, handler::websocket_config};
+pub(crate) use {handler::read_limits, reader::fuzzing as reader_fuzzing};
 
 /// Origin policy built from the comma-separated `allowed_origins` setting.
 #[derive(Debug, Clone)]

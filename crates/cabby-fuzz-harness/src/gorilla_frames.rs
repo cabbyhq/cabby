@@ -8,7 +8,7 @@ use cabby_server::fuzzing::{read_websocket, scan_frames, scan_frames_once};
 /// The `[ws] max_message_size` default.
 const MAX_MESSAGE_SIZE: usize = 65536;
 
-/// Above this, reading one byte at a time is left to the scanner alone.
+/// Above this, reading one byte at a time is left to the frames alone.
 const BYTEWISE_WEBSOCKET_LIMIT: usize = 16 * 1024;
 
 /// The close codes gorilla/websocket accepts from a client.
@@ -24,7 +24,7 @@ pub(crate) fn run(data: &[u8]) {
     let bytewise: Vec<Vec<u8>> = data.chunks(1).map(<[u8]>::to_vec).collect();
     let split = split(data);
 
-    // The scanner alone.
+    // The frames alone.
     let (once, once_close) = scan_frames_once(data);
     let once_error = once.as_ref().err().map(|(_, e)| e.clone());
     for (name, chunks) in [("whole", &whole), ("bytewise", &bytewise), ("split", &split)] {
@@ -49,7 +49,7 @@ pub(crate) fn run(data: &[u8]) {
         assert!(!valid_close_code(code), "close code {code} refused");
     }
 
-    // The scanner under tungstenite, as the WebSocket endpoint reads.
+    // As the WebSocket endpoint reads, with messages put together.
     let max = i64::try_from(MAX_MESSAGE_SIZE).expect("fits");
     let read = read_websocket(whole, max);
     for (opcode, payload) in &read.messages {

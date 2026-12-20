@@ -3,6 +3,7 @@
 
 pub mod backpressure;
 pub mod blocking;
+mod compact_map;
 mod duration;
 mod gopool;
 mod idle_workers;
@@ -13,6 +14,7 @@ mod priority_queue;
 mod queue;
 mod redact;
 
+pub use compact_map::{CompactMap, shrink_sparse};
 pub use duration::go_duration;
 pub use gopool::{
     GoPool, PoolInfo, SPAWN_RETRY, ScheduleTimeoutError, Task, WORKER_IDLE_TIMEOUT, WORKER_RESPAWN_THRESHOLD, WorkerId,

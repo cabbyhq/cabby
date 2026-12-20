@@ -570,11 +570,11 @@ struct Pushed {
 }
 
 impl InboundHandler for Pushed {
-    fn on_message(&self, msg: bytes::Bytes, permit: ReadPermit) {
+    fn on_message(self: Arc<Self>, msg: bytes::Bytes, permit: ReadPermit) {
         let _ = self.messages.lock().unwrap().send((msg.to_vec(), permit));
     }
 
-    fn on_end(&self, err: ConnectionError) {
+    fn on_end(self: Arc<Self>, err: ConnectionError) {
         let _ = self.ends.lock().unwrap().send(err.0);
     }
 }
@@ -756,6 +756,89 @@ fn the_first_failing_frame_of_a_read_decides_the_close() {
 
 type TlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
+/// A stream that [`HttpServer`] did not accept is served as it is: here an HTTP
+/// connection in memory. A frame sent along with the request is read too.
+#[test]
+fn serves_a_stream_of_another_server() {
+    use hyper::server::conn::http1;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (tx, rx) = mpsc::channel();
+    let handler: SessionHandler =
+        Arc::new(move |conn, info, _callback| tx.send(Event::Session(conn, info)).map_err(|e| e.to_string()));
+    let endpoint = websocket_handler(Vec::new(), None, &Config::new(), Arc::new(crate::metrics::NoopMetrics), handler);
+    let service = hyper::service::service_fn(move |req| {
+        let resp = crate::server::Handler::call(&endpoint, req);
+        async move { Ok::<_, std::convert::Infallible>(resp.await) }
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (mut client, io) = tokio::io::duplex(4096);
+    rt.spawn(http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(io), service).with_upgrades());
+    let exchange = |sent: Vec<u8>, client: &mut tokio::io::DuplexStream, end: &[u8]| {
+        rt.block_on(async {
+            client.write_all(&sent).await.unwrap();
+            let mut got = Vec::new();
+            while !got.ends_with(end) {
+                let read = tokio::time::timeout(IO_DEADLINE, client.read_buf(&mut got)).await;
+                assert!(read.expect("an answer").unwrap() > 0, "closed after {got:?}");
+            }
+            got
+        })
+    };
+    let request = "GET /cable HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let sent = [request.as_bytes(), &raw_frame(0x81, b"early", false)].concat();
+    let head = exchange(sent, &mut client, b"\r\n\r\n");
+    assert!(head.starts_with(b"HTTP/1.1 101 "), "{}", String::from_utf8_lossy(&head));
+    let (conn, _info) = session(&rx);
+    assert_eq!(b"early".to_vec(), conn.read().unwrap());
+
+    let pong = exchange(raw_frame(0x89, b"hi", false), &mut client, b"hi");
+    assert_eq!(b"\x8a\x02hi".to_vec(), pong);
+    conn.write(b"late", deadline()).unwrap();
+    assert_eq!(b"\x81\x04late".to_vec(), exchange(Vec::new(), &mut client, b"late"));
+}
+
+/// An upgraded connection keeps its place among the server's connections
+/// (`max_conn`) until its socket is closed, over TCP and TLS.
+#[test]
+fn a_connection_keeps_its_slot_until_its_socket_is_closed() {
+    trait Stream: Read + Write + Send {}
+    impl<T: Read + Write + Send> Stream for T {}
+
+    for ssl in [None, Some(ssl())] {
+        let (tx, rx) = mpsc::channel();
+        let handler: SessionHandler =
+            Arc::new(move |conn, info, _callback| tx.send(Event::Session(conn, info)).map_err(|e| e.to_string()));
+        let server = HttpServer::new("127.0.0.1", "0", ssl.as_ref(), 1).unwrap();
+        server.setup_handler(
+            "/cable",
+            websocket_handler(Vec::new(), None, &Config::new(), Arc::new(crate::metrics::NoopMetrics), handler),
+        );
+        let addr = start(&server);
+        let connect = || -> Box<dyn Stream> {
+            match &ssl {
+                None => Box::new(connect(addr)),
+                Some(_) => Box::new(connect_tls(addr)),
+            }
+        };
+        let mut first = connect();
+        upgrade(&mut first, "/cable");
+        let (conn, _info) = session(&rx);
+
+        let next = std::thread::spawn({
+            let mut next = connect();
+            move || upgrade(&mut next, "/cable")
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "the only slot is taken");
+        drop(conn);
+        session(&rx);
+        next.join().unwrap();
+        server.shutdown();
+    }
+}
+
 fn ssl() -> SslConfig {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     SslConfig { cert_path: format!("{fixtures}/server.crt"), key_path: format!("{fixtures}/server.key") }
@@ -788,10 +871,11 @@ fn upgrade(stream: &mut (impl Read + Write), path: &str) {
     assert_eq!(101, read_response(stream).status);
 }
 
-/// Every layer between the io loop and the socket passes vectored writes on, with
-/// and without TLS: a batch is one system call, or one TLS write.
+/// The io loop writes to the accepted socket itself, with and without TLS, and the
+/// socket takes vectored writes: a batch is one system call, or one TLS write.
 #[test]
 fn upgraded_sockets_take_vectored_writes() {
+    use crate::server::UpgradedSocket;
     use tokio::io::AsyncWrite;
 
     let ssl = ssl();
@@ -802,9 +886,12 @@ fn upgraded_sockets_take_vectored_writes() {
             let on_upgrade = hyper::upgrade::on(&mut req);
             let tx = tx.clone();
             tokio::spawn(async move {
-                // As `WebsocketHandler` wraps the socket.
-                let io = hyper_util::rt::TokioIo::new(on_upgrade.await.expect("upgraded"));
-                tx.send(connection::GorillaFrames::new(io).is_write_vectored()).unwrap();
+                let vectored = match UpgradedSocket::new(on_upgrade.await.expect("upgraded")).0 {
+                    UpgradedSocket::Plain(io) => !tls && io.is_write_vectored(),
+                    UpgradedSocket::Tls(io) => tls && io.is_write_vectored(),
+                    UpgradedSocket::Other(_) => false,
+                };
+                tx.send(vectored).unwrap();
             });
             let mut resp = http::Response::new(crate::server::empty());
             *resp.status_mut() = http::StatusCode::SWITCHING_PROTOCOLS;

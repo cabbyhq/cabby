@@ -169,7 +169,8 @@ where
 /// takes read no clock.
 pub(crate) struct WatchedSocket<I> {
     io: I,
-    state: Arc<ConnState>,
+    /// `None` once the connection is upgraded: its writes are not watched.
+    state: Option<Arc<ConnState>>,
     /// The timer of the write that waits, if one does.
     stall: Option<Box<Stall>>,
     /// While the send buffer is capped for a live stream: its size before,
@@ -179,7 +180,7 @@ pub(crate) struct WatchedSocket<I> {
 
 impl<I> WatchedSocket<I> {
     fn new(io: I, state: Arc<ConnState>) -> Self {
-        Self { io, state, stall: None, uncapped: None }
+        Self { io, state: Some(state), stall: None, uncapped: None }
     }
 }
 
@@ -278,10 +279,11 @@ impl<I: AsyncWrite + SendBuffer + Unpin> WatchedSocket<I> {
         cx: &mut Context<'_>,
         write: impl FnOnce(Pin<&mut I>, &mut Context<'_>) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
+        let Some(state) = &self.state else { return write(Pin::new(&mut self.io), cx) };
         // The cap is set whatever the size (a smaller buffer would grow on
         // Linux, where setting one ends its automatic sizing); the size is
         // given back only if it was larger.
-        if self.state.watch().caps_send_buffer() {
+        if state.watch().caps_send_buffer() {
             if self.uncapped.is_none()
                 && let Some(bytes) = self.io.send_buffer()
             {
@@ -296,17 +298,17 @@ impl<I: AsyncWrite + SendBuffer + Unpin> WatchedSocket<I> {
         let written = write(Pin::new(&mut self.io), cx);
         match &written {
             Poll::Ready(Ok(n)) if *n > 0 => self.stall = None,
-            Poll::Pending if self.state.watch().write_timeout().is_some() => {
+            Poll::Pending if state.watch().write_timeout().is_some() => {
                 // Registered before the watch is read again, so that a change
                 // made meanwhile (a wind-down) wakes the task.
-                self.state.stall_waker.register(cx.waker());
-                let (limit, wind_down) = self.state.stall_times();
+                state.stall_waker.register(cx.waker());
+                let (limit, wind_down) = state.stall_times();
                 if limit.is_none() && wind_down.is_none() {
                     // Nothing ends this wait: no timer.
                     self.stall = None;
                 } else if self.stall.get_or_insert_with(Stall::new).passed(limit, wind_down, cx) {
                     self.stall = None;
-                    self.state.write_stalled.store(true, Ordering::Release);
+                    state.write_stalled.store(true, Ordering::Release);
                     return Poll::Ready(Err(write_stall_error()));
                 }
             }
@@ -1678,9 +1680,9 @@ impl ConnState {
     }
 
     /// The socket is taken over (WebSocket): no more HTTP heads. The wakers
-    /// of the reader and of a waiting write go too: the upgraded stream keeps
-    /// this state for the life of the WebSocket, and a waker kept here would
-    /// keep the finished connection task's memory with it.
+    /// of the reader and of a waiting write go too: an upgraded stream keeps
+    /// this state until it is unwrapped ([`UpgradedSocket`]), and a waker kept
+    /// here would keep the finished connection task's memory with it.
     fn upgraded(&self) {
         self.phase.store(PHASE_UPGRADED, Ordering::Release);
         self.wake_reader();
@@ -2155,7 +2157,7 @@ impl hyper::body::Body for ResponseBody {
 
 /// A socket holding a `max_conn` slot until it is dropped (also after a
 /// WebSocket upgrade, since the upgraded connection owns the socket).
-struct Slotted<I> {
+pub(crate) struct Slotted<I> {
     io: I,
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -2192,6 +2194,45 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Slotted<I> {
     }
 }
 
+type TlsSocket = tokio_rustls::server::TlsStream<WatchedSocket<tokio::net::TcpStream>>;
+
+/// The socket of an upgraded connection, without what only HTTP needs: the header
+/// timeouts and the request state ([`ConnState`]) are released, and reads and writes go
+/// straight to the socket. It keeps its `max_conn` slot.
+#[expect(clippy::large_enum_variant, reason = "matched at once, and each socket moved into a task of its own type")]
+pub(crate) enum UpgradedSocket {
+    Plain(Slotted<tokio::net::TcpStream>),
+    Tls(Slotted<TlsSocket>),
+    /// A stream this server did not accept, as it is.
+    Other(TokioIo<hyper::upgrade::Upgraded>),
+}
+
+impl UpgradedSocket {
+    /// Unwraps the stream hyper hands over. The bytes are what was read past the
+    /// request's head: they come before anything read from the socket.
+    pub(crate) fn new(upgraded: hyper::upgrade::Upgraded) -> (Self, Bytes) {
+        type Served<I> = TokioIo<HeaderTimeout<Slotted<I>>>;
+
+        let upgraded = match upgraded.downcast::<Served<WatchedSocket<tokio::net::TcpStream>>>() {
+            Ok(parts) => {
+                let Slotted { io, _permit } = parts.io.into_inner().io;
+                return (Self::Plain(Slotted { io: io.io, _permit }), parts.read_buf);
+            }
+            Err(upgraded) => upgraded,
+        };
+        match upgraded.downcast::<Served<TlsSocket>>() {
+            Ok(parts) => {
+                let mut socket = parts.io.into_inner().io;
+                // The TLS stream cannot be put around another socket.
+                socket.io.get_mut().0.state = None;
+                (Self::Tls(socket), parts.read_buf)
+            }
+            // hyper puts the bytes it read in front of this one.
+            Err(upgraded) => (Self::Other(TokioIo::new(upgraded)), Bytes::new()),
+        }
+    }
+}
+
 /// A handler for tests: upgrades the connection, waits for a byte, then writes
 /// the TCP keep-alive settings of the accepted socket as one line (see
 /// `server::tests::support::assert_accepted_sockets_keep_alive`).
@@ -2199,12 +2240,8 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Slotted<I> {
 pub(crate) fn socket_options_handler() -> impl Handler {
     use socket2::SockRef;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpStream;
 
-    type Plain = TokioIo<HeaderTimeout<Slotted<WatchedSocket<TcpStream>>>>;
-    type Tls = TokioIo<HeaderTimeout<Slotted<tokio_rustls::server::TlsStream<WatchedSocket<TcpStream>>>>>;
-
-    fn describe(tcp: &TcpStream) -> String {
+    fn describe(tcp: &tokio::net::TcpStream) -> String {
         let sock = SockRef::from(tcp);
         let mut line = format!("keepalive={}", sock.keepalive().unwrap());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2227,17 +2264,18 @@ pub(crate) fn socket_options_handler() -> impl Handler {
     |mut req: Request| async move {
         let on_upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
-            match on_upgrade.await.expect("upgraded").downcast::<Plain>() {
-                Ok(parts) => {
-                    let io = parts.io.into_inner();
-                    let line = describe(&io.io.io.io);
+            match UpgradedSocket::new(on_upgrade.await.expect("upgraded")).0 {
+                UpgradedSocket::Plain(io) => {
+                    let line = describe(&io.io);
                     reply(io, line).await;
                 }
-                Err(upgraded) => {
-                    let io = upgraded.downcast::<Tls>().expect("a TCP or TLS connection").io.into_inner();
-                    let line = describe(&io.io.io.get_ref().0.io);
+                UpgradedSocket::Tls(io) => {
+                    let watched = io.io.get_ref().0;
+                    assert!(watched.state.is_none(), "the request state is released");
+                    let line = describe(&watched.io);
                     reply(io, line).await;
                 }
+                UpgradedSocket::Other(_) => panic!("a TCP or TLS connection"),
             }
         });
         let mut resp = status_response(101);
@@ -2357,11 +2395,10 @@ mod tests {
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), idle).await }).expect("woken");
     }
 
-    /// An upgraded connection keeps its `ConnState` for the life of the
-    /// WebSocket (the upgraded stream holds it), so the upgrade wakes and
-    /// drops a reader's waker: a waker kept there would keep the finished
-    /// connection task's memory (about 5 KB) for as long as the WebSocket
-    /// lives.
+    /// An upgraded stream that is not unwrapped ([`UpgradedSocket`]) keeps its
+    /// `ConnState`, so the upgrade wakes and drops a reader's waker: a waker
+    /// kept there would keep the finished connection task's memory (about
+    /// 5 KB) for as long as the stream lives.
     #[test]
     fn an_upgrade_keeps_no_reader_waker() {
         let state = ConnState::default();

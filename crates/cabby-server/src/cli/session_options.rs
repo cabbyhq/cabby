@@ -57,10 +57,36 @@ pub(super) fn secs(v: i64) -> Duration {
     Duration::from_secs(u64::try_from(v).unwrap_or(0))
 }
 
+/// The encoders of the binary subprotocols. They are the same for every session, so that
+/// the sessions can share their settings (the JSON encoder is the default one).
+#[derive(Clone)]
+struct Encoders {
+    msgpack: Arc<dyn Encoder + Send + Sync>,
+    protobuf: Arc<dyn Encoder + Send + Sync>,
+    protobuf_ext: Arc<dyn Encoder + Send + Sync>,
+}
+
+impl Default for Encoders {
+    fn default() -> Self {
+        Self {
+            msgpack: Arc::new(MsgpackEncoder),
+            protobuf: Arc::new(ProtobufEncoder),
+            protobuf_ext: Arc::new(ProtobufExtEncoder),
+        }
+    }
+}
+
+impl std::fmt::Debug for Encoders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encoders").finish_non_exhaustive()
+    }
+}
+
 /// The settings session options are derived from (a copy, so the handler does
 /// not hold the whole configuration).
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSettings {
+    encoders: Encoders,
     ws: ws::Config,
     sessions_ttl: i64,
     presence_ttl: i64,
@@ -71,6 +97,7 @@ pub(crate) struct SessionSettings {
 impl SessionSettings {
     pub(crate) fn new(c: &Config) -> Self {
         Self {
+            encoders: Encoders::default(),
             ws: c.ws.clone(),
             sessions_ttl: c.broker.sessions_ttl,
             presence_ttl: c.broker.presence_ttl,
@@ -82,14 +109,14 @@ impl SessionSettings {
     /// Upstream `sessionOptionsFromProtocol`.
     fn protocol_options(&self, protocol: &str) -> Vec<SessionOption> {
         let mut opts = Vec::new();
-        let encoder: Option<Arc<dyn Encoder + Send + Sync>> = match protocol {
-            ACTION_CABLE_V1_MSGPACK | ACTION_CABLE_V1_EXT_MSGPACK => Some(Arc::new(MsgpackEncoder)),
-            ACTION_CABLE_V1_PROTOBUF => Some(Arc::new(ProtobufEncoder)),
-            ACTION_CABLE_V1_EXT_PROTOBUF => Some(Arc::new(ProtobufExtEncoder)),
+        let encoder = match protocol {
+            ACTION_CABLE_V1_MSGPACK | ACTION_CABLE_V1_EXT_MSGPACK => Some(&self.encoders.msgpack),
+            ACTION_CABLE_V1_PROTOBUF => Some(&self.encoders.protobuf),
+            ACTION_CABLE_V1_EXT_PROTOBUF => Some(&self.encoders.protobuf_ext),
             _ => None,
         };
         if let Some(encoder) = encoder {
-            opts.push(SessionOption::Encoder(encoder));
+            opts.push(SessionOption::Encoder(Arc::clone(encoder)));
         }
         if is_extended_action_cable_protocol(protocol) {
             // Session cache and presence keepalive intervals, slightly less than

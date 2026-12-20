@@ -35,6 +35,12 @@
 //!   hub state, then session list, then gate. Session methods (`get_id`, `send`, ...) are never
 //!   called while any hub or gate lock is held, so sessions may call into the
 //!   hub while holding their own locks.
+//! * **Memory per subscription.** Most streams have one subscriber and most
+//!   subscribers one identifier, so those collections are [`CompactMap`]s, which keep
+//!   one entry without an allocation. A name (a session id, a stream, an identifier)
+//!   is one `Arc<str>` wherever it is kept: a subscription takes the stream's name
+//!   from the gate and the identifier from another subscriber of the stream, if it
+//!   has the same one ([`Hub::subscribe_session_shared`]).
 //!
 //! The hub is generic over the session type so the node can use its concrete
 //! session (`Hub<Session>`, static dispatch, `find_by_identifier` returning the
@@ -57,7 +63,7 @@ use crate::common::{self, DisconnectMessage, RemoteDisconnectMessage, Reply, Str
 pub use crate::encoders::CachedEncodedMessage as EncodedMessage;
 pub use crate::encoders::{CachedEncodedMessage, SharedFrame};
 use crate::logger::{LogValuer, Logger};
-use crate::utils::{GoPool, SPAWN_RETRY, blocking};
+use crate::utils::{CompactMap, GoPool, SPAWN_RETRY, blocking, shrink_sparse};
 use crate::{log_debug, log_error, log_warn};
 
 /// Capacity of each gate's broadcast queue (upstream `make(chan ..., 256)`).
@@ -77,6 +83,12 @@ pub trait HubSession: Send + Sync {
     fn get_identifiers(&self) -> String;
     fn send(&self, msg: &EncodedMessage);
     fn disconnect_with_message(&self, msg: &EncodedMessage, code: &str);
+
+    /// [`HubSession::get_id`], shared: each subscription keeps it, and a session
+    /// that keeps it as such lends its own.
+    fn shared_id(&self) -> Arc<str> {
+        self.get_id().into()
+    }
 
     /// Whether the session's subscription `identifier` takes whispers on
     /// `stream` (its whisper stream is `stream`): a whisper (`meta.whisper`)
@@ -130,7 +142,9 @@ impl Hasher for AddrHasher {
     }
 }
 
-type BySession<V> = HashMap<usize, V, BuildHasherDefault<AddrHasher>>;
+type ByAddr = BuildHasherDefault<AddrHasher>;
+
+type BySession<V> = HashMap<usize, V, ByAddr>;
 
 /// Upstream `index(stream, size)`: FNV-1a 64 of the stream modulo the gate count.
 fn gate_index(stream: &str, size: usize) -> usize {
@@ -227,7 +241,7 @@ impl Default for GateContext {
 struct Subscriber<S: ?Sized> {
     session: Arc<S>,
     sid: Arc<str>,
-    identifiers: Vec<Arc<str>>,
+    identifiers: CompactMap<Arc<str>, ()>,
 }
 
 struct Member<S: ?Sized> {
@@ -257,7 +271,7 @@ type Observer = Arc<dyn Fn(&str, &str, Transition) + Send + Sync>;
 
 #[derive(Default)]
 struct ObservedCounts {
-    counts: HashMap<String, HashMap<Arc<str>, usize>>,
+    counts: HashMap<Arc<str>, CompactMap<Arc<str>, usize>>,
     /// Called in the order they were installed.
     observers: Vec<Observer>,
 }
@@ -281,14 +295,21 @@ pub struct ActiveStream {
 }
 
 struct StreamSubscribers<S: ?Sized> {
-    sessions: BySession<Subscriber<S>>,
+    sessions: CompactMap<usize, Subscriber<S>, ByAddr>,
     /// Built lazily by the broadcast loop; reset whenever `sessions` changes.
     snapshot: OnceLock<Arc<Snapshot<S>>>,
 }
 
 impl<S: ?Sized> StreamSubscribers<S> {
     fn new() -> Self {
-        Self { sessions: BySession::default(), snapshot: OnceLock::new() }
+        Self { sessions: CompactMap::default(), snapshot: OnceLock::new() }
+    }
+
+    /// `identifier` as a subscriber of the stream keeps it, if the one looked at has
+    /// it: the subscribers of a stream mostly share their identifier.
+    fn interned(&self, identifier: &str) -> Option<Arc<str>> {
+        let subscriber = self.sessions.values().next()?;
+        subscriber.identifiers.get_key_value(identifier).map(|(id, ())| Arc::clone(id))
     }
 
     fn snapshot(&self) -> Arc<Snapshot<S>> {
@@ -296,7 +317,7 @@ impl<S: ?Sized> StreamSubscribers<S> {
             let mut index: HashMap<&str, usize> = HashMap::new();
             let mut groups: Vec<Group<S>> = Vec::new();
             for sub in self.sessions.values() {
-                for id in &sub.identifiers {
+                for id in sub.identifiers.keys() {
                     let i = *index.entry(id).or_insert_with(|| {
                         groups.push(Group { identifier: Arc::clone(id), members: Vec::new() });
                         groups.len() - 1
@@ -311,7 +332,7 @@ impl<S: ?Sized> StreamSubscribers<S> {
 
 struct GateState<S: ?Sized> {
     /// stream -> session -> identifiers (upstream `streams`).
-    streams: HashMap<String, StreamSubscribers<S>>,
+    streams: HashMap<Arc<str>, StreamSubscribers<S>>,
     // Only observed gates maintain counts. The same write lock protects both
     // indexes and orders transition notifications per stream.
     counts: Option<ObservedCounts>,
@@ -329,7 +350,7 @@ impl<S: ?Sized + HubSession> GateShared<S> {
     /// Delivers `msg` to the stream's subscribers; a whisper only to those
     /// that take whispers on the stream ([`HubSession::whispers_to`]).
     fn perform_broadcast(&self, msg: &StreamMessage) {
-        let snapshot = match read(&self.state).streams.get(&msg.stream) {
+        let snapshot = match read(&self.state).streams.get(msg.stream.as_str()) {
             Some(subs) => subs.snapshot(),
             None => return,
         };
@@ -425,7 +446,7 @@ impl<S: ?Sized + HubSession> Gate<S> {
     /// the order it sent them.
     pub fn broadcast(&self, msg: StreamMessage) {
         log_debug!(self.log, "schedule broadcast", "stream" => &msg.stream, "message" => msg.log_value());
-        if !read(&self.shared.state).streams.contains_key(&msg.stream) {
+        if !read(&self.shared.state).streams.contains_key(msg.stream.as_str()) {
             log_debug!(self.log, "no sessions", "stream" => &msg.stream);
             return;
         }
@@ -441,43 +462,52 @@ impl<S: ?Sized + HubSession> Gate<S> {
     }
 
     pub fn subscribe(&self, session: &Arc<S>, stream: &str, identifier: &str) {
-        self.subscribe_as(session, &session.get_id(), stream, identifier);
+        self.subscribe_as(session, &session.shared_id(), &stream.into(), &identifier.into());
     }
 
     /// [`Gate::subscribe`] with the session id already known (the hub calls it
     /// while holding the session's subscription list, where session methods must
-    /// not be called).
-    fn subscribe_as(&self, session: &Arc<S>, sid: &str, stream: &str, identifier: &str) {
+    /// not be called). Returns the stream and the identifier as the gate keeps
+    /// them, and whether the subscription is new.
+    fn subscribe_as(
+        &self,
+        session: &Arc<S>,
+        sid: &Arc<str>,
+        stream: &Arc<str>,
+        identifier: &Arc<str>,
+    ) -> (SharedSubscription, bool) {
         let key = session_key(session);
 
         let _garbage: Option<Arc<Snapshot<S>>>;
         let mut state = write(&self.shared.state);
         let GateState { streams, counts } = &mut *state;
-        if !streams.contains_key(stream) {
-            streams.insert(stream.to_owned(), StreamSubscribers::new());
-            if let Some(observed) = counts {
-                observed.counts.insert(stream.to_owned(), HashMap::new());
-            }
+        let (stream, subs) = match streams.entry(Arc::clone(stream)) {
+            Entry::Occupied(entry) => (Arc::clone(entry.key()), entry.into_mut()),
+            Entry::Vacant(entry) => (Arc::clone(stream), entry.insert(StreamSubscribers::new())),
+        };
+        let known = subs.sessions.get(&key).and_then(|sub| sub.identifiers.get_key_value(&**identifier));
+        if let Some((identifier, ())) = known {
+            return ((stream, Arc::clone(identifier)), false);
         }
-        let subs = streams.get_mut(stream).expect("stream entry");
-        let sub = subs.sessions.entry(key).or_insert_with(|| Subscriber {
-            session: Arc::clone(session),
-            sid: sid.into(),
-            identifiers: Vec::with_capacity(1),
-        });
-        if !sub.identifiers.iter().any(|id| **id == *identifier) {
-            let id: Arc<str> = identifier.into();
-            if let Some(observed) = counts {
-                let entry = observed.counts.get_mut(stream).expect("observed stream");
-                let count = entry.entry(id.clone()).or_default();
+        let identifier = subs.interned(identifier).unwrap_or_else(|| Arc::clone(identifier));
+        if let Some(observed) = counts {
+            let entry = observed.counts.entry(Arc::clone(&stream)).or_default();
+            if let Some(count) = entry.get_mut(&*identifier) {
                 *count += 1;
-                if *count == 1 {
-                    observed.notify(stream, &id, Transition::Occupied);
-                }
+            } else {
+                entry.insert(Arc::clone(&identifier), 1);
+                observed.notify(&stream, &identifier, Transition::Occupied);
             }
-            sub.identifiers.push(id);
-            _garbage = subs.snapshot.take();
         }
+        if let Some(sub) = subs.sessions.get_mut(&key) {
+            sub.identifiers.insert(Arc::clone(&identifier), ());
+        } else {
+            let mut identifiers = CompactMap::default();
+            identifiers.insert(Arc::clone(&identifier), ());
+            subs.sessions.insert(key, Subscriber { session: Arc::clone(session), sid: Arc::clone(sid), identifiers });
+        }
+        _garbage = subs.snapshot.take();
+        ((stream, identifier), true)
     }
 
     pub fn unsubscribe(&self, session: &Arc<S>, stream: &str, identifier: &str) {
@@ -490,9 +520,9 @@ impl<S: ?Sized + HubSession> Gate<S> {
         let GateState { streams, counts } = &mut *state;
         let Some(subs) = streams.get_mut(stream) else { return };
         let Some(sub) = subs.sessions.get_mut(&key) else { return };
-        let Some(pos) = sub.identifiers.iter().position(|id| **id == *identifier) else { return };
-
-        sub.identifiers.swap_remove(pos);
+        if sub.identifiers.remove(identifier).is_none() {
+            return;
+        }
         let removed = if sub.identifiers.is_empty() { subs.sessions.remove(&key) } else { None };
         let snapshot = subs.snapshot.take();
         if let Some(observed) = counts {
@@ -503,11 +533,15 @@ impl<S: ?Sized + HubSession> Gate<S> {
                 entry.remove(identifier);
                 if entry.is_empty() {
                     observed.counts.remove(stream);
+                    shrink_sparse(&mut observed.counts);
                 }
                 observed.notify(stream, identifier, Transition::Vacated);
             }
         }
         let stream_entry = if subs.sessions.is_empty() { streams.remove(stream) } else { None };
+        if stream_entry.is_some() {
+            shrink_sparse(streams);
+        }
         _garbage = (removed, stream_entry, snapshot);
     }
 
@@ -523,7 +557,7 @@ impl<S: ?Sized + HubSession> Gate<S> {
             return observed.counts.get(stream).and_then(|counts| counts.get(identifier)).copied().unwrap_or(0);
         }
         let Some(subs) = state.streams.get(stream) else { return 0 };
-        subs.sessions.values().filter(|sub| sub.identifiers.iter().any(|id| **id == *identifier)).count()
+        subs.sessions.values().filter(|sub| sub.identifiers.contains_key(identifier)).count()
     }
 
     /// Counts sessions once per matching stream, omitting zero counts.
@@ -542,9 +576,9 @@ impl<S: ?Sized + HubSession> Gate<S> {
             }
             let identifier_matches = matcher_for(stream);
             let count =
-                subs.sessions.values().filter(|sub| sub.identifiers.iter().any(|id| identifier_matches(id))).count();
+                subs.sessions.values().filter(|sub| sub.identifiers.keys().any(|id| identifier_matches(id))).count();
             if count > 0 {
-                counts.push((stream.to_owned(), count));
+                counts.push((stream.to_string(), count));
             }
         }
         counts
@@ -563,16 +597,16 @@ impl<S: ?Sized + HubSession> Gate<S> {
         let mut total = 0;
         for (stream, subs) in state.streams.iter().filter(|(stream, _)| stream.starts_with(prefix)) {
             total += 1;
-            if first.len() >= limit && first.last_key_value().is_none_or(|(last, _)| stream >= last) {
+            if first.len() >= limit && first.last_key_value().is_none_or(|(last, _)| **stream >= **last) {
                 continue;
             }
             let matches = match state.counts.as_ref().and_then(|observed| observed.counts.get(stream)) {
                 Some(counts) => counts.keys().any(|id| identifier_matches(id)),
-                None => subs.sessions.values().flat_map(|sub| &sub.identifiers).any(|id| identifier_matches(id)),
+                None => subs.sessions.values().flat_map(|sub| sub.identifiers.keys()).any(|id| identifier_matches(id)),
             };
             let active =
-                ActiveStream { stream: stream.clone(), sessions: subs.sessions.len(), identifier_matches: matches };
-            first.insert(stream.clone(), active);
+                ActiveStream { stream: stream.to_string(), sessions: subs.sessions.len(), identifier_matches: matches };
+            first.insert(stream.to_string(), active);
             if first.len() > limit {
                 first.pop_last();
             }
@@ -592,14 +626,36 @@ impl<S: ?Sized + HubSession> Gate<S> {
 
 // ----------------------------------------------------------------- hub ---
 
+/// A stream and a channel identifier, as the hub keeps them.
+pub type SharedSubscription = (Arc<str>, Arc<str>);
+
 #[derive(Default)]
 struct SessionStreams {
     /// Set once the session is unregistered; later subscriptions are ignored.
     removed: bool,
     /// Set when the session is registered again: the new entry took the list.
     replaced: bool,
-    /// Stream-identifier pairs, in subscription order (upstream `HubSessionInfo.streams`).
-    list: Vec<(String, String)>,
+    /// Stream-identifier pairs, in subscription order (upstream
+    /// `HubSessionInfo.streams`), each once.
+    list: Vec<SharedSubscription>,
+}
+
+impl SessionStreams {
+    /// Adds a pair; the first one takes room for itself only, as most sessions have
+    /// few.
+    fn push(&mut self, subscription: SharedSubscription) {
+        if self.list.capacity() == 0 {
+            self.list.reserve_exact(1);
+        }
+        self.list.push(subscription);
+    }
+
+    /// Gives back the room of pairs removed, if most of the list is.
+    fn shrink(&mut self) {
+        if self.list.capacity() >= 4 * self.list.len() {
+            self.list.shrink_to(2 * self.list.len());
+        }
+    }
 }
 
 /// A registered session (upstream `HubSessionInfo`).
@@ -614,14 +670,14 @@ struct HubState<S: ?Sized> {
     /// Keyed as in gates: several sessions may have the same id (D-077).
     sessions: BySession<Arc<SessionInfo<S>>>,
     /// Connection identifiers -> session keys.
-    identifiers: HashMap<Arc<str>, HashSet<usize, BuildHasherDefault<AddrHasher>>>,
+    identifiers: HashMap<Arc<str>, CompactMap<usize, (), ByAddr>>,
 }
 
 impl<S: ?Sized> HubState<S> {
     /// Registers the session's entry, returning the one it replaces.
     fn insert(&mut self, key: usize, info: Arc<SessionInfo<S>>) -> Option<Arc<SessionInfo<S>>> {
         let replaced = self.remove(key);
-        self.identifiers.entry(Arc::clone(&info.identifiers)).or_default().insert(key);
+        self.identifiers.entry(Arc::clone(&info.identifiers)).or_default().insert(key, ());
         self.sessions.insert(key, info);
         replaced
     }
@@ -633,8 +689,10 @@ impl<S: ?Sized> HubState<S> {
             keys.remove(&key);
             if keys.is_empty() {
                 self.identifiers.remove(&info.identifiers);
+                shrink_sparse(&mut self.identifiers);
             }
         }
+        shrink_sparse(&mut self.sessions);
         Some(info)
     }
 }
@@ -823,7 +881,7 @@ impl<S: ?Sized + HubSession> HubInner<S> {
     fn disconnect_sessions(&self, identifier: &str, reconnect: bool) {
         let sessions: Vec<Arc<S>> = {
             let state = read(&self.state);
-            let keys = state.identifiers.get(identifier).into_iter().flatten();
+            let keys = state.identifiers.get(identifier).into_iter().flat_map(CompactMap::keys);
             keys.filter_map(|key| state.sessions.get(key)).map(|info| Arc::clone(&info.session)).collect()
         };
         if sessions.is_empty() {
@@ -1136,12 +1194,13 @@ impl<S: ?Sized + HubSession> Hub<S> {
     fn remove_channels(&self, session: &Arc<S>, channel: Option<&str>) {
         self.with_streams(session, |streams| {
             streams.list.retain(|(stream, id)| {
-                if channel.is_some_and(|c| c != id) {
+                if channel.is_some_and(|c| *c != **id) {
                     return true;
                 }
                 self.remove_subscription(session, stream, id);
                 channel.is_none()
             });
+            streams.shrink();
         });
     }
 
@@ -1156,25 +1215,40 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// Subscribes a registered session to `stream` under the channel `identifier`.
     /// Unregistered sessions are ignored (upstream logs an error).
     pub fn subscribe_session(&self, session: &Arc<S>, stream: &str, identifier: &str) {
-        let sid = session.get_id();
-        let registered = self
+        self.subscribe_session_shared(session, &stream.into(), &identifier.into());
+    }
+
+    /// [`Hub::subscribe_session`], returning the two names as the hub keeps them
+    /// (those given, or equal ones that other subscriptions have), for a caller that
+    /// keeps them too; `None` for a session not registered.
+    pub fn subscribe_session_shared(
+        &self,
+        session: &Arc<S>,
+        stream: &Arc<str>,
+        identifier: &Arc<str>,
+    ) -> Option<SharedSubscription> {
+        let sid = session.shared_id();
+        let subscription = self
             .with_streams(session, |streams| {
                 if streams.removed {
-                    return false;
+                    return None;
                 }
-                self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
-                streams.list.push((stream.to_owned(), identifier.to_owned()));
-                true
+                let (kept, new) = self.inner.gate(stream).subscribe_as(session, &sid, stream, identifier);
+                if new {
+                    streams.push(kept.clone());
+                }
+                Some(kept)
             })
-            .unwrap_or(false);
+            .flatten();
 
-        if !registered {
-            log_error!(self.inner.log, "attempted to subscribe a session without registration", "sid" => sid);
-            return;
+        if subscription.is_none() {
+            log_error!(self.inner.log, "attempted to subscribe a session without registration", "sid" => &*sid);
+            return None;
         }
 
         log_debug!(self.inner.log, "subscribed",
-            "sid" => sid, "identifier" => filtered_identifier(identifier).log_value(), "stream" => stream);
+            "sid" => &*sid, "identifier" => filtered_identifier(identifier).log_value(), "stream" => &**stream);
+        subscription
     }
 
     /// Removes the session's subscription to `stream` under the channel
@@ -1185,8 +1259,9 @@ impl<S: ?Sized + HubSession> Hub<S> {
         if self
             .with_streams(session, |streams| {
                 self.remove_subscription(session, stream, identifier);
-                if let Some(pos) = streams.list.iter().position(|(s, id)| s == stream && id == identifier) {
+                if let Some(pos) = streams.list.iter().position(|(s, id)| **s == *stream && **id == *identifier) {
                     streams.list.remove(pos);
+                    streams.shrink();
                 }
             })
             .is_none()
@@ -1202,7 +1277,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
     pub fn find_by_identifier(&self, identifier: &str) -> Option<Arc<S>> {
         let state = read(&self.inner.state);
         let keys = state.identifiers.get(identifier)?;
-        keys.iter().find_map(|key| state.sessions.get(key)).map(|info| Arc::clone(&info.session))
+        keys.keys().find_map(|key| state.sessions.get(key)).map(|info| Arc::clone(&info.session))
     }
 
     /// The session registered with the connection `identifier` and the id
@@ -1210,7 +1285,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
     pub fn find_session(&self, identifier: &str, sid: &str) -> Option<Arc<S>> {
         let state = read(&self.inner.state);
         let keys = state.identifiers.get(identifier)?;
-        keys.iter()
+        keys.keys()
             .filter_map(|key| state.sessions.get(key))
             .find(|info| info.session.get_id() == sid)
             .map(|info| Arc::clone(&info.session))
@@ -1451,6 +1526,70 @@ mod tests {
             let expected = if i % 2 == 0 { Transition::Occupied } else { Transition::Vacated };
             assert_eq!(expected, t, "out-of-order transition at index {i}");
         }
+        hub.shutdown();
+    }
+
+    /// A name is kept once: the subscribers of a stream share its name and their
+    /// identifier, and a session's list has the same ones, each pair once.
+    #[test]
+    fn subscriptions_share_their_names() {
+        let (hub, first) = hub_with_a_session();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let second: SessionRef = Arc::new(Recorder { sid: "2".into(), frames: tx });
+        hub.add_session(Arc::clone(&second));
+        let subscribe = |session, stream: &str, id: &str| {
+            hub.subscribe_session_shared(session, &stream.into(), &id.into()).expect("a registered session")
+        };
+        let same = |a: &SharedSubscription, b: &SharedSubscription| (Arc::ptr_eq(&a.0, &b.0), Arc::ptr_eq(&a.1, &b.1));
+
+        let kept = subscribe(&first, "room", "chat");
+        assert_eq!(("room", "chat"), (&*kept.0, &*kept.1));
+        assert_eq!((true, true), same(&kept, &subscribe(&second, "room", "chat")), "another session");
+        assert_eq!((true, true), same(&kept, &subscribe(&first, "room", "chat")), "again");
+        assert_eq!((true, false), same(&kept, &subscribe(&second, "room", "other")));
+
+        let list = |session| hub.with_streams(session, |streams| streams.list.clone()).unwrap();
+        assert_eq!(vec![("room".into(), "chat".into())], list(&first), "subscribed twice, listed once");
+        assert_eq!((true, true), same(&kept, &list(&first)[0]));
+        assert_eq!((true, true), same(&kept, &list(&second)[0]));
+
+        hub.unsubscribe_session(&first, "room", "chat");
+        assert!(list(&first).is_empty());
+        assert_eq!(0, hub.with_streams(&first, |streams| streams.list.capacity()).unwrap());
+        assert_eq!(1, hub.stream_identifier_count("room", "chat"));
+        hub.shutdown();
+    }
+
+    /// What one more subscriber, stream or session costs, apart from its names.
+    #[test]
+    fn hub_entries_stay_small() {
+        struct Concrete;
+        assert!(size_of::<Subscriber<Concrete>>() <= 48);
+        assert!(size_of::<StreamSubscribers<Concrete>>() <= 80, "{}", size_of::<StreamSubscribers<Concrete>>());
+        assert!(size_of::<SessionInfo<Concrete>>() <= 72, "{}", size_of::<SessionInfo<Concrete>>());
+        assert!(size_of::<SharedSubscription>() <= 32);
+    }
+
+    /// The tables of a hub shrink after a peak.
+    #[test]
+    fn the_hub_gives_back_the_memory_of_a_peak() {
+        let (hub, _session) = hub_with_a_session();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sessions: Vec<SessionRef> =
+            (0..5000).map(|i| Arc::new(Recorder { sid: i.to_string(), frames: tx.clone() }) as SessionRef).collect();
+        for (i, session) in sessions.iter().enumerate() {
+            hub.add_session(Arc::clone(session));
+            hub.subscribe_session(session, &format!("room {i}"), "chat");
+        }
+        let room = || {
+            let state = read(&hub.inner.state);
+            [state.sessions.capacity(), read(&hub.inner.gates[0].shared.state).streams.capacity()]
+        };
+        assert!(room().iter().all(|n| *n >= 5000), "{:?}", room());
+        for session in &sessions {
+            assert!(hub.remove_session(session));
+        }
+        assert!(room().iter().all(|n| *n <= 128), "{:?}", room());
         hub.shutdown();
     }
 
