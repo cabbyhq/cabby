@@ -120,6 +120,8 @@ production.
 In the browser, `@rails/actioncable` works as it is, and
 [`@cabby/web`](https://github.com/cabbyhq/cabby-web) adds missed messages after a reconnect,
 presence, whispers, binary WebSocket codecs, and HTTP long-polling fallback.
+Enable [GraphQL subscriptions](docs/graphql.md) with `--graphql` for Apollo Client and other
+`graphql-transport-ws` clients at `/graphql`.
 [Direct stream settings](docs/configuration.md#direct-stream-subscriptions) let you turn off public
 and signed stream whispers or the built-in `$pubsub` channel.
 
@@ -133,7 +135,7 @@ and [building from source](docs/development.md#build-from-source).
 
 ## What it does
 
-- **Protocols:** Action Cable (WebSocket & HTTP long polling), Pusher, Server-Sent Events, Durable Streams
+- **Protocols:** Action Cable (WebSocket & HTTP long polling), GraphQL subscriptions, Pusher, Server-Sent Events, Durable Streams
 - **Your app:** RPC over HTTP or gRPC; broadcasts over HTTP, Redis, NATS or PostgreSQL
 - **Rails and browsers:** the `cabby-rails` gem and the `@cabby/web` client; AnyCable's and
   Pusher's libraries work too

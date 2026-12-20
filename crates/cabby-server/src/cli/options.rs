@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE, CABBY_GRAPHQL, CABBY_GRAPHQL_PATH, CABBY_GRAPHQL_CHANNEL, CABBY_GRAPHQL_INIT_TIMEOUT, CABBY_GRAPHQL_PING_INTERVAL, CABBY_GRAPHQL_MAX_SUBSCRIPTIONS and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -778,6 +778,7 @@ pub(super) fn definitions(c: &Config) -> Vec<Flag> {
     flags.extend(embedded_nats_flags(c));
     flags.extend(sse_flags(c));
     flags.extend(poll_flags(c));
+    flags.extend(graphql_flags(c));
     flags.extend(pusher_flags(c));
     flags.extend(ds_flags(c));
     flags.extend(api_flags(c));
@@ -1770,6 +1771,37 @@ fn sse_flags(c: &Config) -> Vec<Flag> {
     )
 }
 
+fn graphql_flags(c: &Config) -> Vec<Flag> {
+    fn uint(name: &str, default: u64, usage: &str, set: fn(&mut State, u64)) -> Flag {
+        cabby_only(Flag::new(name, Val::Uint(default), usage, Binding::Action { init: true, set: Setter::Uint(set) }))
+    }
+    let g = &c.graphql;
+    with_defaults(
+        "GRAPHQL:",
+        vec![
+            cabby_only(bool_flag("graphql", g.enabled, "Enable graphql-transport-ws subscriptions", |s, v| {
+                s.c.graphql.enabled = v
+            })),
+            cabby_only(str_flag("graphql_path", &g.path, "GraphQL WebSocket path", |s, v| s.c.graphql.path = v)),
+            cabby_only(str_flag("graphql_channel", &g.channel, "GraphQL backend channel", |s, v| {
+                s.c.graphql.channel = v
+            })),
+            uint("graphql_init_timeout", g.init_timeout, "Seconds to wait for connection_init (1-300)", |s, v| {
+                s.c.graphql.init_timeout = v
+            }),
+            uint("graphql_ping_interval", g.ping_interval, "GraphQL ping interval in seconds (0 disables)", |s, v| {
+                s.c.graphql.ping_interval = v
+            }),
+            uint(
+                "graphql_max_subscriptions",
+                g.max_subscriptions as u64,
+                "Concurrent operations per connection (1-10000)",
+                |s, v| s.c.graphql.max_subscriptions = usize::try_from(v).unwrap_or(usize::MAX),
+            ),
+        ],
+    )
+}
+
 fn poll_flags(c: &Config) -> Vec<Flag> {
     let p = &c.poll;
     with_defaults(
@@ -1867,6 +1899,45 @@ mod tests {
         full.extend_from_slice(args);
         let res = new_config_from_cli_to(&full, &env, vec![], &mut out);
         (res, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn deviation_d249_graphql_settings() {
+        let expected = crate::graphql::Config {
+            enabled: true,
+            path: "/g".into(),
+            channel: "Updates".into(),
+            init_timeout: 3,
+            ping_interval: 0,
+            max_subscriptions: 22,
+        };
+        let env = [
+            ("CABBY_GRAPHQL", "true"),
+            ("CABBY_GRAPHQL_PATH", "/g"),
+            ("CABBY_GRAPHQL_CHANNEL", "Updates"),
+            ("CABBY_GRAPHQL_INIT_TIMEOUT", "3"),
+            ("CABBY_GRAPHQL_PING_INTERVAL", "0"),
+            ("CABBY_GRAPHQL_MAX_SUBSCRIPTIONS", "22"),
+        ];
+        assert_eq!(run(&[], &env).0.unwrap().0.graphql, expected);
+        assert_eq!(run(&[], &[("ANYCABLE_GRAPHQL", "true")]).0.unwrap().0.graphql, crate::graphql::Config::default());
+        let (result, printed) = run(
+            &[
+                "--print-config",
+                "--graphql",
+                "--graphql_path=/g",
+                "--graphql_channel=Updates",
+                "--graphql_init_timeout=3",
+                "--graphql_ping_interval=0",
+                "--graphql_max_subscriptions=22",
+            ],
+            &[],
+        );
+        assert!(result.unwrap().1);
+        let file = config_file("printed-graphql", &printed);
+        let config = run_file(&file, &["--strict-config"], &[]).unwrap().0;
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(config.graphql, expected);
     }
 
     #[test]
@@ -3294,6 +3365,12 @@ mod tests {
             "CABBY_POLL_INTERVAL",
             "CABBY_POLL_SESSION_TTL",
             "CABBY_POLL_MAX_BODY_SIZE",
+            "CABBY_GRAPHQL",
+            "CABBY_GRAPHQL_PATH",
+            "CABBY_GRAPHQL_CHANNEL",
+            "CABBY_GRAPHQL_INIT_TIMEOUT",
+            "CABBY_GRAPHQL_PING_INTERVAL",
+            "CABBY_GRAPHQL_MAX_SUBSCRIPTIONS",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
             "CABBY_PUSHER_WEBHOOK_URL",
             "CABBY_PUSHER_WEBHOOK_EVENTS",

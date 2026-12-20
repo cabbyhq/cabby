@@ -212,6 +212,15 @@ session_ttl = 15
 # Maximum request size in bytes (0 disables the limit)
 max_body_size = 1048576
 
+# GraphQL WebSocket subscriptions
+[graphql]
+enabled = false
+path = "/graphql"
+channel = "GraphqlChannel"
+init_timeout = 10
+ping_interval = 30
+max_subscriptions = 100
+
 # Pusher compatibility configuration
 [pusher]
 # Pusher application ID

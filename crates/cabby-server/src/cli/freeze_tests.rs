@@ -200,6 +200,7 @@ fn freeze_wire_protocols() {
     let mut lines = vec![
         format!("WebSocket (server preference) {}", super::action_cable_protocols().join(" ")),
         format!("Pusher protocol {version}"),
+        format!("GraphQL WebSocket {} {}", crate::graphql::Config::default().path, crate::graphql::PROTOCOL),
         format!("HTTP long-polling POST {} NDJSON {}", crate::poll::Config::default().path, crate::poll::POLL_HEADERS),
     ];
     for name in [

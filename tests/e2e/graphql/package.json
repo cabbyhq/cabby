@@ -1,0 +1,12 @@
+{
+  "name": "cabby-graphql-e2e",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=15000"
+  },
+  "dependencies": {
+    "graphql": "16.11.0",
+    "graphql-ws": "6.0.6"
+  }
+}

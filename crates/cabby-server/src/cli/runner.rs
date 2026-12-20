@@ -316,7 +316,7 @@ impl Runner {
 
     /// Starts the node and the servers, and puts their shutdown steps in
     /// order: everything [`Runner::serve`] does before it handles signals.
-    fn start_serving(&mut self) -> Result<(), CliError> {
+    pub(crate) fn start_serving(&mut self) -> Result<(), CliError> {
         // Before anything starts (D-066).
         check_before_start(&self.config, self.built_adapters())?;
         let _guard = self.runtime.enter();
@@ -382,6 +382,12 @@ impl Runner {
                 &c.sse.path,
                 crate::sse::handler(node.clone(), metrics, ws_server.shutdown_token(), extractor, &c.sse),
             );
+        }
+
+        if c.graphql.enabled {
+            log_info(&format!("Handle GraphQL WebSocket connections at {}{}", ws_server.address(), c.graphql.path));
+            ws_server
+                .setup_handler(&c.graphql.path, crate::graphql::handler(node.clone(), ws_server.shutdown_token(), &c));
         }
 
         if c.poll.enabled {
@@ -1161,6 +1167,9 @@ pub(crate) fn startup_warnings(c: &Config, prepared: &Preparation) -> Vec<Startu
     out.extend(redis_channel_prefix_warning(c).map(|w| warn(w.to_owned())));
     out.extend(stream_stall_timeout_warnings(c).into_iter().map(warn));
     out.extend(c.streams.shared_key_warning().map(warn));
+    if c.graphql.enabled && c.skip_auth && c.streams.secret.is_empty() {
+        out.push(warn("GraphQL connections allow anonymous clients and no stream signing secret is configured".into()));
+    }
     if let Some(message) = c.pusher.public_channel_warning(c.rpc.implementation != "none", &c.streams) {
         out.push(warn(message.to_owned()));
     }
@@ -1771,13 +1780,15 @@ fn check_http_broadcast_port_conflict(c: &Config) -> Result<(), CliError> {
     )))
 }
 
-/// Refuse `--poll_path` when it would replace or be shadowed by another route
-/// mounted on the main listener.
 fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
-    if !c.poll.enabled {
-        return Ok(());
+    if c.poll.enabled {
+        check_endpoint_path(c, "--poll_path", &c.poll.path)?;
     }
-    let path = &c.poll.path;
+    Ok(())
+}
+
+/// Exact routes must be distinct from other routes on the main listener.
+fn check_endpoint_path(c: &Config, flag: &str, path: &str) -> Result<(), CliError> {
     let conflicts = |pattern: &str| -> bool {
         if let Some(prefix) = pattern.strip_suffix("/*") {
             path == prefix || path.starts_with(&format!("{prefix}/"))
@@ -1788,25 +1799,25 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
     for ws_path in &c.ws.paths {
         if conflicts(ws_path) {
             return Err(CliError(format!(
-                "--poll_path ({path}) conflicts with the WebSocket path ({ws_path}): choose a distinct --poll_path"
+                "{flag} ({path}) conflicts with the WebSocket path ({ws_path}): choose a distinct {flag}"
             )));
         }
     }
     if conflicts(&c.server.health_path) {
         return Err(CliError(format!(
-            "--poll_path ({path}) conflicts with the health path ({}): choose a distinct --poll_path",
+            "{flag} ({path}) conflicts with the health path ({}): choose a distinct {flag}",
             c.server.health_path
         )));
     }
     if c.sse.enabled && conflicts(&c.sse.path) {
         return Err(CliError(format!(
-            "--poll_path ({path}) conflicts with the SSE path ({}): choose a distinct --poll_path",
+            "{flag} ({path}) conflicts with the SSE path ({}): choose a distinct {flag}",
             c.sse.path
         )));
     }
     if c.ds.enabled && conflicts(&format!("{}/*", c.ds.path)) {
         return Err(CliError(format!(
-            "--poll_path ({path}) conflicts with the Durable Streams path ({}/*): choose a distinct --poll_path",
+            "{flag} ({path}) conflicts with the Durable Streams path ({}/*): choose a distinct {flag}",
             c.ds.path
         )));
     }
@@ -1814,14 +1825,14 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
         let pws = c.pusher.websocket_path();
         if conflicts(&pws) {
             return Err(CliError(format!(
-                "--poll_path ({path}) conflicts with the Pusher WebSocket path ({pws}): choose a distinct --poll_path"
+                "{flag} ({path}) conflicts with the Pusher WebSocket path ({pws}): choose a distinct {flag}"
             )));
         }
         if c.pusher.api_port == 0 {
             let papi = c.pusher.api_path();
             if conflicts(&papi) {
                 return Err(CliError(format!(
-                    "--poll_path ({path}) conflicts with the Pusher API path ({papi}): choose a distinct --poll_path"
+                    "{flag} ({path}) conflicts with the Pusher API path ({papi}): choose a distinct {flag}"
                 )));
             }
         }
@@ -1830,7 +1841,7 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
         let api_pat = format!("{}/*", c.api.path);
         if conflicts(&api_pat) {
             return Err(CliError(format!(
-                "--poll_path ({path}) conflicts with the API path ({api_pat}): choose a distinct --poll_path"
+                "{flag} ({path}) conflicts with the API path ({api_pat}): choose a distinct {flag}"
             )));
         }
     }
@@ -1840,7 +1851,7 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
         && conflicts(&ep.path)
     {
         return Err(CliError(format!(
-            "--poll_path ({path}) conflicts with the metrics path ({}): choose a distinct --poll_path",
+            "{flag} ({path}) conflicts with the metrics path ({}): choose a distinct {flag}",
             ep.path
         )));
     }
@@ -1850,7 +1861,7 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
         && conflicts(&c.http_broadcast.path)
     {
         return Err(CliError(format!(
-            "--poll_path ({path}) conflicts with the HTTP broadcast path ({}): choose a distinct --poll_path",
+            "{flag} ({path}) conflicts with the HTTP broadcast path ({}): choose a distinct {flag}",
             c.http_broadcast.path
         )));
     }
@@ -1861,7 +1872,7 @@ fn check_poll_path_conflict(c: &Config) -> Result<(), CliError> {
 /// `context=config`: upstream's public mode line, which also says when every
 /// origin is allowed, or else [`every_origin_warning`] when every origin is.
 fn access_warning(c: &Config) -> Option<(String, bool)> {
-    let every_origin = (!c.ws.paths.is_empty() || c.poll.enabled)
+    let every_origin = (!c.ws.paths.is_empty() || c.poll.enabled || c.graphql.enabled)
         && server::AllowedOrigins::new(&c.server.allowed_origins).allows_every_site();
     match (c.public_mode, every_origin) {
         (true, true) => Some((PUBLIC_MODE_EVERY_ORIGIN_WARNING.to_owned(), false)),
@@ -2003,6 +2014,13 @@ pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(),
     c.rpc.check_concurrency().map_err(CliError)?;
     c.poll.validate().map_err(CliError)?;
     check_poll_path_conflict(c)?;
+    if c.graphql.enabled {
+        c.graphql.validate().map_err(CliError)?;
+        check_endpoint_path(c, "--graphql_path", &c.graphql.path)?;
+        if c.poll.enabled && c.graphql.path == c.poll.path {
+            return Err(CliError("--graphql_path conflicts with --poll_path".into()));
+        }
+    }
     check_pusher_secret(c)?;
     crate::pusher::webhooks::validate(&c.pusher).map_err(CliError)?;
     check_api_port_conflict(c)?;

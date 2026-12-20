@@ -141,7 +141,7 @@ in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_su
 [Per-connection limits](#per-connection-limits)), and for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
 [Pusher public channels](#pusher-public-channels)).
-The [HTTP long polling](#http-long-polling) and [Pusher webhook](#pusher-webhooks) settings
+The [GraphQL](#graphql-subscriptions), [HTTP long polling](#http-long-polling) and [Pusher webhook](#pusher-webhooks) settings
 also use only their `CABBY_*` names.
 So do the `--postgres_*` settings of the PostgreSQL adapters (`CABBY_POSTGRES_URL` and
 the others, the `[postgres]` section, deviations D-070 and D-071; see
@@ -366,6 +366,22 @@ The `-ext-` protocols support [session restore](#session-restore) and stream pos
 with a broker that keeps history. After a restore, request missed messages with a
 `history` command for each restored subscription, using the last received stream
 epoch and offset.
+
+## GraphQL subscriptions
+
+[GraphQL subscriptions](graphql.md) use `graphql-transport-ws` on the main listener (D-249).
+The route exists only when enabled. The same origin checks and WebSocket size limits as
+`/cable` apply. Use `cabby doctor` to check the path and limits. It also warns when anonymous
+connections are enabled without a stream signing secret.
+
+| Flag | Environment variable | Key in `[graphql]` | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `--graphql` | `CABBY_GRAPHQL` | `enabled` | `false` | Mount the WebSocket endpoint |
+| `--graphql_path` | `CABBY_GRAPHQL_PATH` | `path` | `"/graphql"` | Exact path starting with `/`, distinct from other routes |
+| `--graphql_channel` | `CABBY_GRAPHQL_CHANNEL` | `channel` | `"GraphqlChannel"` | Backend channel for RPC operations |
+| `--graphql_init_timeout` | `CABBY_GRAPHQL_INIT_TIMEOUT` | `init_timeout` | `10` | Seconds to receive `connection_init`, from 1 to 300 |
+| `--graphql_ping_interval` | `CABBY_GRAPHQL_PING_INTERVAL` | `ping_interval` | `30` | Seconds between server pings, 0 disables them |
+| `--graphql_max_subscriptions` | `CABBY_GRAPHQL_MAX_SUBSCRIPTIONS` | `max_subscriptions` | `100` | Active IDs per connection, from 1 to 10000 |
 
 ## HTTP long polling
 
@@ -1052,7 +1068,7 @@ signal stops the wait immediately. Either cutoff can leave writes or deliveries 
 | From | Until | What happens |
 |---|---|---|
 | the signal | `--shutdown_delay` | New connections are still accepted. The health endpoint answers `503 Service Unavailable` (`Shutting down`), so a load balancer stops sending clients |
-| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: WebSocket clients, waiting polls and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics). A session closes on schedule; it is then detached from the server, with its Disconnect call, on at most `--shutdown_pool_size` (16 by default) sessions at a time, so a slow application delays the calls, not the closing. From the start of the window every Disconnect call is made at once rather than through the rate-limited disconnect queue, including those of clients that close on their own, which the [RPC concurrency limit](#rpc-concurrency) bounds |
+| `--shutdown_delay` | `+ --shutdown_drain_window` | The main port's listener closes, so new connections to it are refused, health checks included. Each open session closes at a uniformly random time within the window: GraphQL sockets close with code 1001, Action Cable clients, waiting polls and SSE clients get the `server_restart` disconnect message with `reconnect: true`, Durable Streams responses end (`410` for a long poll). Each counts one `server_restart` in [`disconnects_total`](#disconnect-metrics). A session closes on schedule; it is then detached from the server, with its Disconnect call, on at most `--shutdown_pool_size` (16 by default) sessions at a time, so a slow application delays the calls, not the closing. From the start of the window every Disconnect call is made at once rather than through the rate-limited disconnect queue, including those of clients that close on their own, which the [RPC concurrency limit](#rpc-concurrency) bounds |
 | the end of the drain: the end of the window, or sooner once every session it closes has closed and been detached | `--shutdown_timeout` | Long-running responses still open end, sessions still open are closed, and the Disconnect calls finish: the queued ones and the ones already in progress. They get the time left, at least `shutdown_timeout - shutdown_delay - shutdown_drain_window`; once it is over, sessions still open get no `server_restart` and no Disconnect call, and their connections end with the server |
 
 `--shutdown_drain_window` (`CABBY_SHUTDOWN_DRAIN_WINDOW`, `shutdown_drain_window` under `[app]`)
@@ -1147,14 +1163,14 @@ reason the server had; one the client closes, or that is lost, does not count.
 
 | `reason` | The server refuses or closes the connection when |
 |---|---|
-| `origin` | the WebSocket handshake (Action Cable or Pusher), the HTTP poll, the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
+| `origin` | the WebSocket handshake (Action Cable, GraphQL or Pusher), the HTTP poll, the SSE request or the Durable Streams read comes from an origin `--allowed_origins` does not allow; the client gets `403` |
 | `max_conn` | the server refuses a WebSocket connection because it is at capacity. No source yet: the server never refuses for capacity, and `--max-conn` makes new connections wait for a free slot |
 | `auth_failed` | authentication does not succeed: the application refuses the connection or answers with an error, or the RPC call fails; or a Durable Streams request is not allowed its stream (`401`) |
 | `too_slow` | the client falls `--ws_max_pending_size` behind (it gets the `too_slow` disconnect message), or does not take a frame within the write timeout |
 | `no_pong` | the client stops answering pings. Each native pong clears an outstanding pong deadline until the next ping (`--pong_timeout`) |
 | `invalid_frame` | a poll command exceeds `--max_message_size` or the client sends an invalid WebSocket frame (protocol error, oversized message or invalid UTF-8) |
 | `rate_limited` | the client is refused `3 × burst` times within 10 s by one of its [per-connection limits](#per-connection-limits) (it gets the `rate_limited` disconnect message, free to reconnect) |
-| `server_restart` | the server shuts down: WebSocket clients, waiting polls and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
+| `server_restart` | the server shuts down: GraphQL sockets close with code 1001, Action Cable clients, waiting polls and SSE clients get the `server_restart` disconnect message, Durable Streams responses end (`410` for a long-poll) |
 | `remote` | a remote disconnect names the session's identifiers |
 | `session_moved` | a previous connection's session was restored on another connection |
 

@@ -303,3 +303,47 @@ fn deviation_d247_server_and_doctor_validate_enabled_webhooks() {
         }
     }
 }
+
+#[test]
+fn deviation_d249_server_and_doctor_validate_graphql() {
+    for flag in [
+        "--graphql_path=relative",
+        "--graphql_path=/g/*",
+        "--graphql_path=/cable",
+        "--graphql_path=/lp",
+        "--graphql_channel=",
+        "--graphql_init_timeout=0",
+        "--graphql_init_timeout=301",
+        "--graphql_max_subscriptions=0",
+        "--graphql_max_subscriptions=10001",
+    ] {
+        for doctor in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+            if doctor {
+                cmd.arg("doctor");
+            }
+            let out = cmd
+                .env_clear()
+                .args(["--ignore-config-path", "--disconnect_rate=0", "--poll", "--graphql", flag])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(flag.split_once('=').unwrap().0), "{out:?}");
+        }
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_cabby"))
+        .env_clear()
+        .args([
+            "doctor",
+            "--ignore-config-path",
+            "--norpc",
+            "--noauth",
+            "--graphql",
+            "--pubsub=none",
+            "--broadcast_adapter=http",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("GraphQL connections allow anonymous clients"), "{out:?}");
+}

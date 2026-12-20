@@ -790,7 +790,7 @@ fn jwt_rig() -> Rig {
     rig
 }
 
-fn jwt(claims: &str) -> String {
+pub(crate) fn jwt(claims: &str) -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use hmac::{Hmac, KeyInit, Mac};
     let input = format!("{}.{}", b64.encode(r#"{"alg":"HS256"}"#), b64.encode(claims));

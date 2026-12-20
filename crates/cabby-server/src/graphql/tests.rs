@@ -1,0 +1,440 @@
+//! D-249 on the main listener, using the runner's router and memory broker.
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Mutex;
+
+use cabby_core::common::{
+    ConnectResult, Controller, ControllerError, Outcome, SessionEnv, StreamMessage, confirmation_message,
+};
+use cabby_core::utils::MessageVerifier;
+use tungstenite::{ClientRequestBuilder, Message as Frame, WebSocket};
+
+use super::*;
+use crate::cli::{Runner, RunnerOption, new_config_from_cli};
+use crate::node::test_support::wait_until;
+use crate::server::tests::support;
+
+#[derive(Default)]
+struct App {
+    calls: Mutex<Vec<Value>>,
+}
+
+fn success<T>(value: T) -> Outcome<T> {
+    Outcome { result: Some(value), error: None }
+}
+
+impl Controller for App {
+    fn start(&self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+    fn shutdown(&self) -> Result<(), ControllerError> {
+        Ok(())
+    }
+    fn authenticate(&self, _: &str, env: Option<&SessionEnv>) -> Outcome<ConnectResult> {
+        let headers = env.unwrap().headers.clone().unwrap_or_default();
+        self.calls.lock().unwrap().push(json!(["connect", headers]));
+        let status = match headers.get("authorization").map(String::as_str) {
+            Some("deny") => Status::Failure,
+            Some("fail") => return Outcome { result: None, error: Some(ControllerError::new("offline")) },
+            _ => Status::Success,
+        };
+        success(ConnectResult {
+            status,
+            identifier: "{}".into(),
+            disconnect_interest: 1,
+            transmissions: vec![r#"{"type":"welcome"}"#.into()],
+            ..Default::default()
+        })
+    }
+    fn subscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, id: &str) -> Outcome<CommandResult> {
+        let channel: Value = serde_json::from_str(id).unwrap();
+        self.calls.lock().unwrap().push(json!(["subscribe", channel]));
+        let status = if channel["id"] == "reject" { Status::Failure } else { Status::Success };
+        success(CommandResult { status, transmissions: vec![confirmation_message(id)], ..Default::default() })
+    }
+    fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, id: &str, data: &str) -> Outcome<CommandResult> {
+        let action: Value = serde_json::from_str(data).unwrap();
+        self.calls.lock().unwrap().push(json!(["perform", action]));
+        let response = match action["query"].as_str().unwrap() {
+            "fail" => return Outcome { result: None, error: Some(ControllerError::new("offline")) },
+            "once" => json!({"result":{"data":1},"more":false}),
+            "raw" => json!({"data":2,"errors":[{"message":"partial"}]}),
+            _ => json!({"identifier":id,"message":{"result":{"data":0},"more":true}}),
+        };
+        success(CommandResult {
+            streams: vec!["events".into()],
+            transmissions: vec![response.to_string()],
+            ..Default::default()
+        })
+    }
+    fn unsubscribe(&self, _: &str, _: Option<&SessionEnv>, _: &str, id: &str) -> Outcome<CommandResult> {
+        self.calls.lock().unwrap().push(json!(["unsubscribe", serde_json::from_str::<Value>(id).unwrap()]));
+        success(CommandResult::default())
+    }
+    fn disconnect(&self, _: &str, _: Option<&SessionEnv>, _: &str, subs: &[String]) -> Result<(), ControllerError> {
+        self.calls.lock().unwrap().push(json!(["disconnect", subs]));
+        Ok(())
+    }
+}
+
+struct Served {
+    _port: cabby_bench::ports::Port,
+    addr: SocketAddr,
+    runner: Runner,
+    app: Arc<App>,
+    path: String,
+}
+
+type Socket = WebSocket<TcpStream>;
+
+impl Served {
+    fn start(args: &[&str]) -> Self {
+        let port = cabby_bench::ports::reserve();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port.get()));
+        let main = format!("--port={}", port.get());
+        let broadcast = format!("--http_broadcast_port={}", port.get());
+        let mut flags = vec![
+            "cabby",
+            "--ignore-config-path",
+            "--host=127.0.0.1",
+            &main,
+            &broadcast,
+            "--broadcast_adapter=http",
+            "--broker=memory",
+        ];
+        flags.extend_from_slice(args);
+        let (config, _) = new_config_from_cli(&flags, &Default::default(), vec![]).unwrap();
+        let app = Arc::new(App::default());
+        let controller = app.clone();
+        let path = config.graphql.path.clone();
+        let mut runner = Runner::new(
+            config,
+            vec![
+                RunnerOption::Name("Cabby".into()),
+                RunnerOption::Controller(Box::new(move |_, _| Ok(controller))),
+                RunnerOption::DefaultBroker,
+                RunnerOption::DefaultSubscriber,
+                RunnerOption::DefaultBroadcaster,
+            ],
+        )
+        .unwrap();
+        runner.start_serving().unwrap();
+        Self { _port: port, addr, runner, app, path }
+    }
+
+    fn socket(&self) -> Socket {
+        let uri = format!("ws://{}{}", self.addr, self.path).parse().unwrap();
+        let req = ClientRequestBuilder::new(uri).with_header("Sec-WebSocket-Protocol", PROTOCOL);
+        let (ws, res) = tungstenite::client(req, support::connect(self.addr)).unwrap();
+        assert_eq!(PROTOCOL, res.headers()["Sec-WebSocket-Protocol"]);
+        ws
+    }
+
+    fn open(&self) -> Socket {
+        let mut ws = self.socket();
+        write_json(&mut ws, json!({"type":"connection_init"}));
+        assert_eq!(read_json(&mut ws), json!({"type":"connection_ack"}));
+        ws
+    }
+
+    fn publish(&self, value: Value) {
+        self.runner
+            .node()
+            .unwrap()
+            .broker()
+            .handle_broadcast(&StreamMessage { stream: "events".into(), data: value.to_string(), ..Default::default() })
+            .unwrap();
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        self.app.calls.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        for step in self.runner.shutdownables() {
+            step.shutdown().unwrap();
+        }
+    }
+}
+
+fn write_json(ws: &mut Socket, value: Value) {
+    ws.send(Frame::text(value.to_string())).unwrap();
+}
+fn read_json(ws: &mut Socket) -> Value {
+    let msg = ws.read().unwrap();
+    assert!(msg.is_text(), "{msg:?}");
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+fn close(ws: &mut Socket, code: u16) {
+    let msg = ws.read().unwrap();
+    let Frame::Close(Some(frame)) = msg else { panic!("expected {code}, got {msg:?}") };
+    assert_eq!(u16::from(frame.code), code, "{frame:?}");
+}
+fn subscribe(ws: &mut Socket, id: &str, query: &str, ext: Value) {
+    write_json(ws, json!({"type":"subscribe","id":id,"payload":{"query":query,"extensions":ext}}));
+}
+fn sync(ws: &mut Socket) {
+    write_json(ws, json!({"type":"ping"}));
+    assert_eq!(read_json(ws), json!({"type":"pong"}));
+}
+
+#[test]
+fn deviation_d249_handshake() {
+    let off = Served::start(&[]);
+    assert_eq!(support::get(off.addr, "/graphql").status, 404);
+    let s = Served::start(&["--graphql", "--graphql_path=/g", "--allowed_origins=app.example.com"]);
+    assert_eq!(support::get(s.addr, "/graphql").status, 404);
+    for (origin, offer, expected) in [
+        ("other.example.com", PROTOCOL, 403),
+        ("app.example.com", "graphql-ws", 101),
+        ("app.example.com", "", 101),
+        ("app.example.com", "graphql-ws, graphql-transport-ws", 101),
+    ] {
+        let mut tcp = support::connect(s.addr);
+        let protocol = if offer.is_empty() { String::new() } else { format!("Sec-WebSocket-Protocol: {offer}\r\n") };
+        write!(tcp,"GET /g HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://{origin}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{protocol}\r\n",s.addr).unwrap();
+        // Keep any close frame coalesced with the upgrade response.
+        let mut head = vec![];
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            tcp.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let headers = String::from_utf8(head).unwrap().to_lowercase();
+        assert!(headers.starts_with(&format!("http/1.1 {expected}")), "{headers}");
+        if expected == 101 {
+            if offer.contains(PROTOCOL) {
+                assert!(headers.contains("sec-websocket-protocol: graphql-transport-ws"));
+            } else {
+                assert!(!headers.contains("sec-websocket-protocol:"));
+                close(&mut WebSocket::from_raw_socket(tcp, tungstenite::protocol::Role::Client, None), 4406);
+            }
+        }
+    }
+}
+
+#[test]
+fn deviation_d249_init_and_keepalive() {
+    let s = Served::start(&["--graphql", "--graphql_init_timeout=1", "--graphql_ping_interval=1"]);
+    let mut waiting = s.socket();
+    sync(&mut waiting);
+    let mut ws = s.open();
+    write_json(&mut ws, json!({"type":"ping","payload":{"a":1}}));
+    assert_eq!(read_json(&mut ws), json!({"type":"pong","payload":{"a":1}}));
+    write_json(&mut ws, json!({"type":"pong"}));
+    close(&mut waiting, 4408);
+    assert_eq!(read_json(&mut ws), json!({"type":"ping"}));
+    write_json(&mut ws, json!({"type":"connection_init"}));
+    close(&mut ws, 4429);
+}
+
+#[test]
+fn deviation_d249_invalid_messages() {
+    let s = Served::start(&["--graphql", "--max_message_size=512"]);
+    for (frame, code) in [
+        (json!({"type":"subscribe"}), 4401),
+        (json!({"type":"complete","id":"1"}), 4401),
+        (json!({"type":"bogus"}), 4400),
+        (json!({"type":"connection_init","payload":[]}), 4400),
+        (json!({"type":"connection_init","payload":{"authorization":"deny"}}), 4403),
+        (json!({"type":"connection_init","payload":{"Authorization":"fail"}}), 4403),
+    ] {
+        let mut ws = s.socket();
+        write_json(&mut ws, frame);
+        close(&mut ws, code);
+    }
+    for (text, code) in
+        [("{".into(), 4400), (format!("{}0{}", "[".repeat(130), "]".repeat(130)), 4400), ("x".repeat(513), 1009)]
+    {
+        let mut ws = s.open();
+        ws.send(Frame::text(text)).unwrap();
+        close(&mut ws, code);
+    }
+    for frame in [
+        json!({"type":"subscribe","id":"","payload":{"query":"x"}}),
+        json!({"type":"subscribe","id":1,"payload":{"query":"x"}}),
+        json!({"type":"subscribe","id":"a".repeat(257),"payload":{"query":"x"}}),
+        json!({"type":"subscribe","id":"1","payload":{"query":false}}),
+        json!({"type":"subscribe","id":"1","payload":{"query":"x","variables":[]}}),
+        json!({"type":"complete"}),
+    ] {
+        let mut ws = s.open();
+        write_json(&mut ws, frame);
+        close(&mut ws, 4400);
+    }
+}
+
+#[test]
+fn deviation_d249_rpc_lifecycle() {
+    let s = Served::start(&["--graphql", "--graphql_channel=Updates"]);
+    let mut ws = s.socket();
+    write_json(
+        &mut ws,
+        json!({"type":"connection_init","payload":{"Authorization":"Bearer ok","cookie":"other","host":"other"}}),
+    );
+    assert_eq!(read_json(&mut ws), json!({"type":"connection_ack"}));
+    let payload =
+        json!({"query":"subscription T { value }","operationName":"T","variables":{"x":1},"extensions":{"trace":true}});
+    write_json(&mut ws, json!({"type":"subscribe","id":"1","payload":payload}));
+    assert_eq!(read_json(&mut ws), json!({"type":"next","id":"1","payload":{"data":0}}));
+    let channel = json!({"channel":"Updates","id":"1"});
+    let calls = s.calls();
+    assert_eq!(calls[0][1]["authorization"], "Bearer ok");
+    assert_ne!(calls[0][1]["cookie"], "other");
+    assert_ne!(calls[0][1]["host"], "other");
+    assert_eq!(calls[1], json!(["subscribe", channel]));
+    let mut action = payload;
+    action["action"] = json!("execute");
+    assert_eq!(calls[2], json!(["perform", action]));
+    s.publish(json!({"result":{"data":1},"more":true}));
+    assert_eq!(read_json(&mut ws), json!({"type":"next","id":"1","payload":{"data":1}}));
+    s.publish(json!({"result":{"data":2},"more":false}));
+    assert_eq!(read_json(&mut ws), json!({"type":"next","id":"1","payload":{"data":2}}));
+    assert_eq!(read_json(&mut ws), json!({"type":"complete","id":"1"}));
+    sync(&mut ws);
+    assert_eq!(s.calls()[3], json!(["unsubscribe", channel]));
+    assert_eq!(s.runner.node().unwrap().hub().streams_size(), 0);
+    subscribe(&mut ws, "1", "raw", Value::Null);
+    assert_eq!(read_json(&mut ws)["payload"], json!({"data":2,"errors":[{"message":"partial"}]}));
+    write_json(&mut ws, json!({"id":"1","type":"complete"}));
+    sync(&mut ws);
+    assert_eq!(s.calls()[6], json!(["unsubscribe", channel]));
+    subscribe(&mut ws, "1", "once", Value::Null);
+    assert_eq!(read_json(&mut ws)["payload"], json!({"data":1}));
+    assert_eq!(read_json(&mut ws)["type"], "complete");
+    subscribe(&mut ws, "1", "again", Value::Null);
+    assert_eq!(read_json(&mut ws)["type"], "next");
+    ws.close(None).unwrap();
+    wait_until("disconnect", || s.calls().last().unwrap()[0] == "disconnect");
+    assert_eq!(s.runner.node().unwrap().size(), 0);
+    assert_eq!(s.runner.node().unwrap().hub().streams_size(), 0);
+}
+
+#[test]
+fn deviation_d249_rpc_errors_and_operation_limits() {
+    let s = Served::start(&["--graphql", "--graphql_max_subscriptions=1"]);
+    let mut ws = s.open();
+    for (id, q) in [("reject", "x"), ("1", "fail")] {
+        subscribe(&mut ws, id, q, json!({}));
+        let error = read_json(&mut ws);
+        assert_eq!(error["type"], "error");
+        assert_eq!(error["id"], id);
+    }
+    subscribe(&mut ws, "1", "raw", json!({}));
+    assert_eq!(read_json(&mut ws)["type"], "next");
+    subscribe(&mut ws, "2", "raw", json!({}));
+    assert_eq!(
+        read_json(&mut ws),
+        json!({"id":"2","type":"error","payload":[{"message":"Too many active subscriptions"}]})
+    );
+    subscribe(&mut ws, "1", "raw", json!({}));
+    close(&mut ws, 4409);
+}
+
+#[test]
+fn deviation_d249_direct_streams() {
+    let s = Served::start(&["--graphql", "--norpc", "--noauth", "--secret=local"]);
+    let mut a = s.open();
+    let mut b = s.open();
+    let sign = |name: &str| MessageVerifier::new("local").generate(&json!(name)).unwrap();
+    for ext in [
+        json!({}),
+        json!({"stream":"events"}),
+        json!({"signedStream":"bad"}),
+        json!({"signedStream":sign("$pusher:events")}),
+    ] {
+        subscribe(&mut a, "1", "x", ext);
+        assert_eq!(read_json(&mut a)["type"], "error");
+    }
+    for ws in [&mut a, &mut b] {
+        subscribe(ws, "1", "x", json!({"signedStream":sign("events")}));
+        sync(ws);
+    }
+    let data = json!({"result":{"data":true},"more":false});
+    s.publish(data.clone());
+    for ws in [&mut a, &mut b] {
+        assert_eq!(read_json(ws), json!({"type":"next","id":"1","payload":data}));
+        write_json(ws, json!({"type":"complete","id":"1"}));
+        sync(ws);
+    }
+    assert_eq!(s.runner.node().unwrap().hub().streams_size(), 0);
+    assert!(s.calls().is_empty());
+}
+
+#[test]
+fn deviation_d249_public_stream_and_shutdown() {
+    let s = Served::start(&["--graphql", "--public_streams"]);
+    let mut pending = s.socket();
+    let mut ws = s.open();
+    subscribe(&mut ws, "1", "x", json!({"stream":"$pusher"}));
+    assert_eq!(read_json(&mut ws)["type"], "error");
+    subscribe(&mut ws, "1", "x", json!({"stream":"events"}));
+    sync(&mut ws);
+    s.publish(json!({"data":1}));
+    assert_eq!(read_json(&mut ws)["payload"], json!({"data":1}));
+    assert_eq!(s.calls().len(), 1);
+    drop(s);
+    close(&mut ws, 1001);
+    close(&mut pending, 1001);
+}
+
+#[test]
+fn deviation_d249_jwt_from_init_and_local_stream_policy() {
+    let s = Served::start(&[
+        "--graphql",
+        "--norpc",
+        "--jwt_secret=s",
+        "--enforce_jwt",
+        "--public_streams",
+        "--no_pubsub_channel",
+    ]);
+    let mut invalid = s.socket();
+    write_json(&mut invalid, json!({"type":"connection_init","payload":{"token":"invalid"}}));
+    close(&mut invalid, 4403);
+
+    let mut ws = s.socket();
+    let token = node::session_cache_tests::jwt(r#"{"ext":"alice"}"#);
+    write_json(&mut ws, json!({"type":"connection_init","payload":{"token":token}}));
+    assert_eq!(read_json(&mut ws)["type"], "connection_ack");
+    assert!(s.runner.node().unwrap().lookup_session("alice").is_some());
+    subscribe(&mut ws, "1", "x", json!({"stream":"events"}));
+    assert_eq!(read_json(&mut ws)["type"], "error");
+    assert!(s.calls().is_empty());
+}
+
+#[test]
+fn deviation_d249_multiplexed_operations() {
+    let s = Served::start(&["--graphql", "--streams_secret=local", "--graphql_ping_interval=0"]);
+    let mut ws = s.open();
+    let signed = MessageVerifier::new("local").generate(&json!("events")).unwrap();
+    subscribe(&mut ws, "direct", "x", json!({"signedStream":signed}));
+    subscribe(&mut ws, "rpc", "subscription {score}", json!({}));
+    assert_eq!(read_json(&mut ws)["id"], "rpc");
+    let data = json!({"result":{"data":{"score":20}},"more":true});
+    s.publish(data.clone());
+    let mut replies = [read_json(&mut ws), read_json(&mut ws)];
+    replies.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+    assert_eq!(replies[0], json!({"type":"next","id":"direct","payload":data}));
+    assert_eq!(replies[1], json!({"type":"next","id":"rpc","payload":data["result"]}));
+    assert_eq!(s.runner.instrumenter().counter(node::METRICS_BROADCAST_MSG).unwrap().value(), 1);
+    write_json(&mut ws, json!({"type":"complete","id":"direct"}));
+    sync(&mut ws);
+    s.publish(json!({"more":false}));
+    assert_eq!(read_json(&mut ws), json!({"type":"complete","id":"rpc"}));
+    sync(&mut ws);
+    assert_eq!(s.runner.node().unwrap().hub().streams_size(), 0);
+}
+
+#[test]
+fn deviation_d249_input_shapes_and_bounds() {
+    assert!(valid_operation(&json!({"query":"x","operationName":null,"variables":null,"extensions":null})));
+    assert!(!valid_operation(&json!({"query":"x","operationName":4})));
+    assert!(!valid_operation(&json!({"query":"x","extensions":[]})));
+    assert!(operation_id(&json!({"id":"é".repeat(128)})).is_ok());
+    assert!(operation_id(&json!({"id":"é".repeat(129)})).is_err());
+    for (init_timeout, max_subscriptions) in [(1, 1), (300, 10_000)] {
+        assert!(Config { init_timeout, max_subscriptions, ..Default::default() }.validate().is_ok());
+    }
+}

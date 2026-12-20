@@ -120,6 +120,11 @@ pub trait Encoder {
     fn id_str(&self) -> Cow<'_, str> {
         Cow::Owned(self.id())
     }
+    /// Fetch a shared frame, or route the message through a session-specific
+    /// protocol handler when delivery also changes operation state.
+    fn encode_cached(&self, message: &CachedEncodedMessage) -> SharedFrame {
+        message.fetch(&self.id_str(), |msg| self.encode_optional(msg))
+    }
     fn encode(&self, msg: &dyn EncodedMessageJson) -> Result<SentFrame, EncodeError>;
     fn encode_transmission(&self, msg: &str) -> Result<SentFrame, EncodeError>;
     fn decode(&self, payload: &[u8]) -> Result<Message, EncodeError>;
@@ -371,7 +376,7 @@ impl CachedEncodedMessage {
     /// frames included, see [`Encoder::encode_optional`]).
     #[inline]
     pub fn fetch_with(&self, encoder: &dyn Encoder) -> SharedFrame {
-        self.fetch(&encoder.id_str(), |msg| encoder.encode_optional(msg))
+        encoder.encode_cached(self)
     }
 
     /// The [`Json`] encoder's (shared) frame for this message.

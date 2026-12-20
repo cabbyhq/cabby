@@ -1326,7 +1326,9 @@ impl Node {
             "response" => result_value(result.as_ref()), "err" => error_value(error.as_ref()));
 
         if let Some(err) = error {
-            s.disconnect_for(DisconnectReason::AuthFailed, "Auth Error", CLOSE_INTERNAL_SERVER_ERR);
+            if disconnect_on_failure {
+                s.disconnect_for(DisconnectReason::AuthFailed, "Auth Error", CLOSE_INTERNAL_SERVER_ERR);
+            }
             return Err(decorate(&err, "failed to authenticate".into()));
         }
         let Some(res) = result else { return Ok(None) };
@@ -1722,6 +1724,36 @@ impl Node {
     /// client had joined it, when commands are limited.
     fn note_leave(&self, s: &Session, id: &str) -> bool {
         self.limits.commands.is_some() && s.limits().leave(id)
+    }
+
+    /// Register a verified stream without a controller call. Use the same
+    /// admission, broker references and activation wait as a channel reply.
+    pub(crate) fn subscribe_stream(&self, s: &Arc<Session>, id: &str, stream: String) -> bool {
+        if self.admit_subscription(s, id).is_err() || self.stream_refusal(&stream).is_some() || s.is_closed() {
+            return false;
+        }
+        s.subscriptions().add_channel(id);
+        let msg = Message { identifier: id.into(), ..Default::default() };
+        let reply = CommandResult { streams: vec![stream], ..Default::default() };
+        self.handle_command_reply(s, &msg, &reply, Subscription::Held);
+        !s.is_closed()
+    }
+
+    /// Finish a local operation, including when the controller could not
+    /// acknowledge its unsubscribe. Disconnect owns any remaining references.
+    pub(crate) fn release_channel(&self, s: &Arc<Session>, id: &str) {
+        let _reg = s.registration();
+        if s.is_closed() || !s.subscriptions().has_channel(id) {
+            return;
+        }
+        self.hub.unsubscribe_session_from_channel(s, id);
+        let broker = self.broker();
+        for stream in s.subscriptions().remove_channel_streams(id).unwrap_or_default() {
+            broker.unsubscribe(&stream);
+        }
+        s.subscriptions().remove_channel(id);
+        s.update_env(&mut |env| env.remove_channel_state(id));
+        self.note_leave(s, id);
     }
 
     /// [`Node::subscribe`] with no per-connection limit: for Durable Streams

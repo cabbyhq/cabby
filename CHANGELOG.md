@@ -9,6 +9,14 @@ commitment in [`docs/stability.md`](docs/stability.md).
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- [GraphQL subscriptions](docs/graphql.md) over `graphql-transport-ws` (D-249). Enable
+  `--graphql` for Apollo Client and other GraphQL WebSocket clients. Operations can run
+  through a backend channel or receive results from signed or public streams.
+
 ## [1.0.0] - 2026-12-18
 
 Cabby 1.0.0 is the first stable release under the 1.x [Semantic Versioning](docs/policy.md) and

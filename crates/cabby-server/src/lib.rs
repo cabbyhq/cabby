@@ -15,6 +15,7 @@ mod file_access;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzzing;
+pub mod graphql;
 pub mod healthcheck;
 mod http_client;
 mod inbox;

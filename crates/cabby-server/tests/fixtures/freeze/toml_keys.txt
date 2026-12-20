@@ -57,6 +57,13 @@ embedded_nats.name string
 embedded_nats.routes array
 embedded_nats.service_addr string
 embedded_nats.trace boolean
+graphql table
+graphql.channel string
+graphql.enabled boolean
+graphql.init_timeout integer
+graphql.max_subscriptions integer
+graphql.path string
+graphql.ping_interval integer
 http_broadcast table
 http_broadcast.cors_headers boolean
 http_broadcast.host string

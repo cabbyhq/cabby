@@ -42,6 +42,12 @@
 --enats_store_dir Str("") hidden
 --enats_trace Bool(false) hidden no-form=none
 --enforce_jwt Bool(false) no-form=none
+--graphql Bool(false) no-form=none
+--graphql_channel Str("GraphqlChannel")
+--graphql_init_timeout Uint(10)
+--graphql_max_subscriptions Uint(100)
+--graphql_path Str("/graphql")
+--graphql_ping_interval Uint(30)
 --headers Str("cookie")
 --health-path Str("/health")
 --help Bool(false) alias=-h no-form=none
