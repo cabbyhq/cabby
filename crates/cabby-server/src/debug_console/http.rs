@@ -588,10 +588,17 @@ struct Feed {
 }
 
 impl Feed {
+    fn session_active(&self) -> bool {
+        match self.by {
+            Some(SignedIn::Cookie(session)) => self.console.credentials.goes_on(session, auth::unix_now()),
+            _ => true,
+        }
+    }
+
     /// The next chunk; `None` ends the response.
     async fn next(&mut self) -> Option<Bytes> {
         loop {
-            if self.console.stopping.is_cancelled() {
+            if self.console.stopping.is_cancelled() || self.closed.is_cancelled() || !self.session_active() {
                 return None;
             }
             if let Some(event) = self.pending.pop_front() {
@@ -603,15 +610,16 @@ impl Feed {
                 () = self.console.stopping.cancelled() => return None,
                 () = self.closed.cancelled() => return None,
                 _ = self.ticks.tick() => {
-                    if let Some(SignedIn::Cookie(session)) = self.by
-                        && !self.console.credentials.goes_on(session, auth::unix_now())
-                    {
+                    if !self.session_active() {
                         return None;
                     }
                     let snapshot = tokio::select! {
                         () = self.console.stopping.cancelled() => return None,
                         snapshot = self.console.snapshot(&self.closed) => snapshot,
                     };
+                    if !self.session_active() {
+                        return None;
+                    }
                     // One that failed is skipped: the next follows soon.
                     if let Ok(snapshot) = snapshot {
                         return Some(format!("event: snapshot\ndata: {snapshot}\n\n").into());
@@ -694,5 +702,119 @@ mod tests {
         let closed = CancellationToken::new();
         assert_eq!(504, status(&closed, Duration::from_millis(20), None, move || ends.recv()).await);
         drop(end);
+    }
+
+    #[tokio::test]
+    async fn deviation_d248_a_signed_out_feed_stops_pending_events() {
+        let node = Node::new(crate::node::Config::default(), Vec::new());
+        let stopping = CancellationToken::new();
+        let tape = Arc::new(DebugTape::new(10, false));
+        let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+        let credentials = Credentials::new("s3cret").unwrap();
+        let now = auth::unix_now();
+        let cookie_val = credentials.cookie(now);
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::COOKIE, HeaderValue::from_str(&format!("c={cookie_val}")).unwrap());
+        let session = credentials.session(&headers, "c", now).unwrap();
+
+        let console = Arc::new(Console {
+            node,
+            tape: Arc::clone(&tape),
+            metrics,
+            facts: Facts {
+                protocols: Vec::new(),
+                broker: String::new(),
+                pubsub: String::new(),
+                broadcast_adapters: Vec::new(),
+                pusher: false,
+                webhooks: false,
+            },
+            path: "/_debug".into(),
+            index: Bytes::new(),
+            hosts: HostRule::new(Vec::new(), "127.0.0.1", 8091),
+            credentials,
+            failures: Failures::default(),
+            secure: false,
+            feeds: Arc::new(Semaphore::new(MAX_LIVE_FEEDS)),
+            presence_queries: Arc::new(Semaphore::new(MAX_PRESENCE_QUERIES)),
+            stopping,
+            started: Instant::now(),
+            log: Logger::default(),
+        });
+
+        let make_event = |id| {
+            Arc::new(DebugEvent {
+                id,
+                ts_ms: 0,
+                kind: super::super::Kind::Broadcast,
+                protocol: super::super::Protocol::Stream,
+                channel: format!("ch-{id}"),
+                event: String::new(),
+                summary: String::new(),
+                payload_preview: String::new(),
+                truncated: false,
+            })
+        };
+
+        let (_live_tx, live) = broadcast::channel(8);
+        let slot = Arc::clone(&console.feeds).try_acquire_owned().unwrap();
+        let mut feed = Feed {
+            console: Arc::clone(&console),
+            live,
+            pending: VecDeque::from([make_event(1), make_event(2)]),
+            sent: 0,
+            ticks: tokio::time::interval(SNAPSHOT_INTERVAL),
+            by: Some(SignedIn::Cookie(session)),
+            closed: CancellationToken::new(),
+            _slot: slot,
+        };
+
+        let first = feed.next().await.expect("first pending event before sign-out");
+        assert!(std::str::from_utf8(&first).unwrap().contains("ch-1"));
+
+        console.credentials.sign_out(session, auth::unix_now());
+        assert!(feed.next().await.is_none(), "second pending event is never emitted after sign-out");
+
+        // Signing out while an async snapshot read is already in flight also
+        // suppresses the snapshot frame instead of emitting it after logout.
+        let cookie2 = console.credentials.cookie(now);
+        let mut headers2 = HeaderMap::new();
+        headers2.insert(http::header::COOKIE, HeaderValue::from_str(&format!("c={cookie2}")).unwrap());
+        let session2 = console.credentials.session(&headers2, "c", now).unwrap();
+
+        let (held, holds) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let tape_for_holder = Arc::clone(&tape);
+        let holder = std::thread::spawn(move || {
+            let _guard = tape_for_holder.ring();
+            held.send(()).unwrap();
+            released.recv_timeout(WAIT).unwrap();
+        });
+        holds.recv_timeout(WAIT).unwrap();
+
+        let (_snap_tx, live) = broadcast::channel(8);
+        let slot = Arc::clone(&console.feeds).try_acquire_owned().unwrap();
+        let mut snap_feed = Feed {
+            console: Arc::clone(&console),
+            live,
+            pending: VecDeque::new(),
+            sent: 0,
+            ticks: tokio::time::interval(Duration::from_millis(1)),
+            by: Some(SignedIn::Cookie(session2)),
+            closed: CancellationToken::new(),
+            _slot: slot,
+        };
+        let next_frame = tokio::spawn(async move { snap_feed.next().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!next_frame.is_finished(), "feed must still be waiting on the in-flight snapshot");
+        console.credentials.sign_out(session2, auth::unix_now());
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            tokio::time::timeout(WAIT, next_frame).await.unwrap().unwrap().is_none(),
+            "in-flight snapshot is suppressed after sign-out"
+        );
+        drop(_snap_tx);
+        drop(_live_tx);
     }
 }

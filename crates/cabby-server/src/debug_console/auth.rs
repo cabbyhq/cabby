@@ -194,11 +194,14 @@ struct SignedOut {
 impl SignedOut {
     fn insert(&mut self, session: Session, now: u64) {
         self.sessions.retain(|_, expires| *expires > now);
+        if session.id < self.first || session.expires <= now {
+            return;
+        }
         self.sessions.insert(session.id, session.expires);
         if self.sessions.len() > MAX_SIGNED_OUT
             && let Some((id, _)) = self.sessions.pop_first()
         {
-            self.first = id + 1;
+            self.first = self.first.max(id.saturating_add(1));
         }
     }
 
@@ -502,6 +505,25 @@ mod tests {
         assert_eq!(MAX_SIGNED_OUT, remembered());
         assert!(!credentials.goes_on(first, 1000), "forgotten, and still ended");
         assert!(others.iter().all(|session| !credentials.goes_on(*session, 1000)));
+        assert!(credentials.goes_on(last, 1000));
+
+        // Advance the cutoff further, then attempt out-of-order sign-outs for
+        // already-invalidated sessions (e.g. concurrent logouts): the cutoff
+        // must never move backwards and evicted sessions must stay ended.
+        let extra: Vec<Session> = (0..10).map(|_| open(1000)).collect();
+        for session in &extra {
+            credentials.sign_out(*session, 1000);
+        }
+        let cutoff = credentials.signed_out.lock().unwrap().first;
+        assert!(cutoff > others[0].id, "cutoff advanced past evicted entries");
+        credentials.sign_out(first, 1000);
+        credentials.sign_out(second, 1000);
+        assert_eq!(cutoff, credentials.signed_out.lock().unwrap().first);
+        assert_eq!(MAX_SIGNED_OUT, remembered());
+        assert!(!credentials.goes_on(first, 1000));
+        assert!(!credentials.goes_on(second, 1000));
+        assert!(others.iter().all(|session| !credentials.goes_on(*session, 1000)));
+        assert!(extra.iter().all(|session| !credentials.goes_on(*session, 1000)));
         assert!(credentials.goes_on(last, 1000));
 
         let later = 1000 + SESSION_TTL.as_secs();

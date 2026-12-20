@@ -380,7 +380,14 @@ fn deviation_d248_signing_out_ends_the_session() {
     assert_eq!(200, served.request("POST /logout", &[&cookie], "").status);
     assert_eq!((401, 200), (status(&cookie), status(&other)));
     assert_eq!(401, served.request("GET /api/stream", &[&cookie], "").status);
-    while feed.next().is_some() {}
+    assert_eq!(200, served.publish(&json!({ "mode": "stream", "stream": "after-logout", "data": 1 })).status);
+    while let Some((_, kind, data)) = feed.next() {
+        assert_ne!(
+            Some("after-logout"),
+            (kind == "debug").then(|| data["channel"].as_str()).flatten(),
+            "post-logout event must not be delivered"
+        );
+    }
 }
 
 /// A browser sends the cookies of `localhost` to every port of it: a console
