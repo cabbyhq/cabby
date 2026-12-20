@@ -102,7 +102,9 @@ fn decode_type<'de, D: Deserializer<'de>>(de: D) -> Result<i32, D::Error> {
 }
 
 fn pack_message<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<u8>, D::Error> {
-    msgpack::encode(&Value::deserialize(de)?).map_err(de::Error::custom)
+    // From the message's text: its numbers are packed by how they are written.
+    let raw = Box::<serde_json::value::RawValue>::deserialize(de)?;
+    msgpack::encode_text(raw.get()).map_err(de::Error::custom)
 }
 
 impl WireReply {
@@ -118,7 +120,10 @@ impl WireReply {
         Ok(Self {
             kind: type_id(&reply.kind)?,
             identifier: reply.identifier.clone(),
-            message: reply.message.as_ref().map(msgpack::encode).transpose()?.unwrap_or_default(),
+            message: match &reply.broadcast {
+                Some(data) => data.msgpack()?.to_vec(),
+                None => reply.message.as_ref().map(msgpack::encode).transpose()?.unwrap_or_default(),
+            },
             reason: reply.reason.clone(),
             reconnect: reply.reconnect,
             stream_id: reply.stream_id.clone(),
@@ -174,6 +179,22 @@ fn check_whisper_depth(value: &Value, depth: usize) -> Result<(), EncodeError> {
     Ok(())
 }
 
+/// The value of a structured whisper: `None` for data that is not a JSON object
+/// or array, and an error for one holding a number no `float64` holds, which
+/// `serde_json` refuses as it reads it.
+fn whisper_value(data: &str) -> Option<Result<Value, EncodeError>> {
+    if !matches!(data.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+        return None;
+    }
+    match serde_json::from_str(data) {
+        Ok(value) => Some(Ok(value)),
+        Err(e) => {
+            let text = crate::gojson::number_out_of_range(data.as_bytes(), &e)?;
+            crate::gojson::syntax::syntax_error(data.as_bytes()).is_none().then_some(Err(EncodeError(text)))
+        }
+    }
+}
+
 fn decode(payload: &[u8]) -> Result<Message, EncodeError> {
     let msg = WireMessage::decode(payload).map_err(|e| EncodeError(e.to_string()))?;
     let command = match msg.command {
@@ -189,14 +210,14 @@ fn decode(payload: &[u8]) -> Result<Message, EncodeError> {
         Some(s) => {
             // The JS encoder stringifies structured whispers. Perform data, by
             // contrast, is the JSON string the application expects to receive.
-            if command == common::WHISPER_COMMAND
-                && let Ok(mut value @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(&s)
-            {
-                crate::gojson::to_go_interface(&mut value).map_err(|e| EncodeError(e.to_string()))?;
-                check_whisper_depth(&value, MAX_WHISPER_DEPTH)?;
-                Some(MessageData::Json(value))
-            } else {
-                Some(MessageData::Json(Value::String(s)))
+            match whisper_value(&s) {
+                Some(value) if command == common::WHISPER_COMMAND => {
+                    let mut value = value?;
+                    crate::gojson::to_go_interface(&mut value).map_err(|e| EncodeError(e.to_string()))?;
+                    check_whisper_depth(&value, MAX_WHISPER_DEPTH)?;
+                    Some(MessageData::Json(value))
+                }
+                _ => Some(MessageData::Json(Value::String(s))),
             }
         }
         None => None,

@@ -347,7 +347,7 @@ pub fn encode_sse_control_event(offset: &str, cursor: &str, up_to_date: bool) ->
 /// without the blank line that ends it.
 fn write_data_event(out: &mut Vec<u8>, reply: &cabby_core::common::Reply) {
     out.extend_from_slice(b"event: data\ndata:[");
-    cabby_core::gojson::write(out, &reply.message);
+    reply.write_message_json(out);
     out.push(b']');
 }
 
@@ -660,7 +660,7 @@ impl NodeEncoder for PollEncoder {
     fn encode_optional(&self, msg: &dyn EncodedMessageJson) -> Result<Option<SentFrame>, EncodeError> {
         let Some(reply) = data_reply(msg) else { return Ok(None) };
         let mut payload = live_payload(reply);
-        cabby_core::gojson::write(&mut payload, &reply.message);
+        reply.write_message_json(&mut payload);
         Ok(Some(SentFrame::text(payload)))
     }
 

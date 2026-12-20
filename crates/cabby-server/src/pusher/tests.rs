@@ -1169,14 +1169,21 @@ fn deviation_d198_numeric_user_ids_keep_their_text() {
     }
 }
 
-/// D-198: `serde_json` reads its private number and raw value forms as
-/// numbers, so a `user_id` written in them is the user of that text.
+/// D-198: `serde_json` reads its private raw value form as the value its
+/// text holds, so a `user_id` written in it is the user of that number. Its
+/// private number form is an object like any other and fails the
+/// subscription.
 #[test]
-fn deviation_d198_serde_json_private_number_forms_read_as_numbers() {
-    for form in ["$serde_json::private::Number", "$serde_json::private::RawValue"] {
-        let data = format!(r#"{{"user_id":{{"{form}":"10"}}}}"#);
-        assert_eq!("10", decode_user_presence(&data).expect(&data).id, "{form}");
-    }
+fn deviation_d198_serde_json_private_forms() {
+    let data = r#"{"user_id":{"$serde_json::private::RawValue":"10"}}"#;
+    assert_eq!("10", decode_user_presence(data).expect(data).id);
+
+    let data = r#"{"user_id":{"$serde_json::private::Number":"10"}}"#;
+    assert_eq!(
+        "failed to unmarshal presence data, cause: json: cannot unmarshal object into Go struct field \
+         pusher.UserPresence.user_id of type string",
+        decode_user_presence(data).expect_err(data).message
+    );
 }
 
 /// D-198: the signature covers `channel_data` as the client sent it: data

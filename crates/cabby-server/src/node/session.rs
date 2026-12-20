@@ -63,8 +63,8 @@ use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
 use cabby_core::broker::{Broker, BrokerError, Cacheable};
 use cabby_core::common::{
-    DisconnectMessage, Message, NO_PONG_REASON, PONG_TYPE, PingMessage, REMOTE_DISCONNECT_REASON, Reply,
-    SERVER_RESTART_REASON, SLOW_CLIENT_REASON, SessionEnv, StringMap,
+    DisconnectMessage, Message, NO_PONG_REASON, REMOTE_DISCONNECT_REASON, Reply, SERVER_RESTART_REASON,
+    SLOW_CLIENT_REASON, SessionEnv, StringMap,
 };
 use cabby_core::encoders::{EncodedMessageJson, Encoder, FrameType, Json, SentFrame};
 use cabby_core::gojson::deep::DeepNestingError;
@@ -77,6 +77,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::call_context::with_close_context;
 use super::live_hold::{HoldGuard, Keep, LiveHolds};
+use super::ping::PingPrecision;
 use super::session_env::KeptEnv;
 use super::{
     CLOSE_ABNORMAL_CLOSURE, CLOSE_GOING_AWAY, CLOSE_NORMAL_CLOSURE, Clock, DisconnectReason, METRICS_DATA_RECEIVED,
@@ -203,7 +204,7 @@ pub enum SessionOption {
     /// `WithPingInterval` (zero disables pings).
     PingInterval(Duration),
     /// `WithPingPrecision`.
-    PingPrecision(String),
+    PingPrecision(PingPrecision),
     /// `WithEncoder`.
     Encoder(Arc<dyn Encoder + Send + Sync>),
     /// `WithExecutor`.
@@ -320,7 +321,7 @@ struct Settings {
     clock: Arc<dyn Clock>,
     write_timeout: Duration,
     ping_interval: Duration,
-    ping_precision: String,
+    ping_precision: PingPrecision,
     native_ping: bool,
     pong_timeout: Duration,
     presence_interval: Duration,
@@ -348,7 +349,7 @@ impl Settings {
                 clock: Arc::new(SystemClock),
                 write_timeout: DEFAULT_WRITE_TIMEOUT,
                 ping_interval: Duration::ZERO,
-                ping_precision: String::new(),
+                ping_precision: PingPrecision::Sec,
                 native_ping: false,
                 pong_timeout: Duration::ZERO,
                 presence_interval: Duration::ZERO,
@@ -368,7 +369,7 @@ impl Settings {
             broker: Some(node.broker()),
             clock: node.clock(),
             ping_interval: ping_interval_from_seconds(config.ping_interval),
-            ping_precision: config.ping_timestamp_precision.clone(),
+            ping_precision: PingPrecision::parse(&config.ping_timestamp_precision),
             native_ping: config.enable_native_ping,
             node: Arc::downgrade(node),
             log: Some(node.logger()),
@@ -1231,14 +1232,15 @@ impl Session {
         let generation = t.generation;
         let me = self.me.clone();
         let delay = at.saturating_duration_since(clock.now());
-        t.timer = Some(clock.after(
-            delay,
-            Box::new(move || {
-                if let Some(session) = me.upgrade() {
-                    session.on_timer(generation);
-                }
-            }),
-        ));
+        let fire = Box::new(move || {
+            if let Some(session) = me.upgrade() {
+                session.on_timer(generation);
+            }
+        });
+        // A ping over a non-blocking transport queues a frame and arms the
+        // next ping: it needs no thread of its own (see `Clock::after_inline`).
+        let inline = self.nonblocking && matches!(t.armed, Some((TimerEvent::Ping, _)));
+        t.timer = Some(if inline { clock.after_inline(delay, fire) } else { clock.after(delay, fire) });
     }
 
     /// Re-arms after the pong deadline changed, unless the timer is armed for another
@@ -1343,15 +1345,16 @@ impl Session {
         tests::pause_before_ping();
         let (interval, precision, native) = {
             let s = self.settings();
-            (s.ping_interval, s.ping_precision.clone(), s.native_ping)
+            (s.ping_interval, s.ping_precision, s.native_ping)
         };
 
         let deadline = Instant::now() + interval / 2;
-        let mut res = match self.encoder().encode(&new_ping_message(&precision)) {
+        // The sessions pinged within a second share the frame of a timestamp in seconds.
+        let mut res = match self.encoder().encode_ping(precision.now(), precision == PingPrecision::Sec) {
             // Behind the frames already queued: a non-blocking transport is never
             // waited for (a dead connection fails the queued writes instead).
             Ok(frame) if self.nonblocking => {
-                self.push_frame(Arc::new(frame));
+                self.push_frame(frame);
                 Ok(())
             }
             Ok(frame) => {
@@ -1363,7 +1366,7 @@ impl Session {
                 if self.is_closed() {
                     return;
                 }
-                self.write_data_locked(&Arc::new(frame), deadline)
+                self.write_data_locked(&frame, deadline)
             }
             Err(e) => {
                 log_error!(self.logger(), "failed to encode ping message", "error" => e.0.clone());
@@ -1377,7 +1380,14 @@ impl Session {
 
         if let Err(e) = res {
             self.note_failure(&e);
-            self.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE);
+            if super::clock::on_timer_thread() {
+                // Detaching the session may block: not on the thread that
+                // keeps every session's timers.
+                let me = self.clone();
+                super::tasks::spawn(Box::new(move || me.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE)));
+            } else {
+                self.disconnect("Ping failed", CLOSE_ABNORMAL_CLOSURE);
+            }
             return;
         }
 
@@ -1439,7 +1449,14 @@ impl Session {
     /// Answers a client ping (upstream `handleClientPing`).
     pub(super) fn handle_client_ping(&self) {
         log_debug!(self.logger(), "ping received");
-        self.send(&Reply { kind: PONG_TYPE.to_owned(), ..Default::default() });
+        match self.encoder().encode_pong() {
+            Ok(Some(frame)) => {
+                self.push_frame(frame);
+            }
+            Ok(None) => {}
+            // Encoded once more, to be logged as any reply that is not encoded.
+            Err(_) => self.send(&Reply::pong()),
+        }
     }
 
     /// Marks the session as served by the Pusher executor.
@@ -2672,18 +2689,6 @@ pub(super) fn random_below(span: Duration) -> Duration {
     Duration::from_nanos(random % nanos)
 }
 
-/// Upstream `newPingMessage(format)`: the current time in seconds, or in
-/// milliseconds / nanoseconds for `ms` / `ns`.
-fn new_ping_message(format: &str) -> PingMessage {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let ts: u128 = match format {
-        "ns" => now.as_nanos(),
-        "ms" => now.as_millis(),
-        _ => u128::from(now.as_secs()),
-    };
-    PingMessage { kind: "ping".to_owned(), message: Some(Value::from(ts as u64)) }
-}
-
 /// The session as a hub participant. The hub calls `send` and
 /// `disconnect_with_message` from its gate threads with a
 /// [`CachedEncodedMessage`](cabby_core::hub::CachedEncodedMessage): fetch the
@@ -2787,6 +2792,9 @@ impl Cacheable for Session {
         Ok(cabby_core::gojson::to_vec(&entry))
     }
 }
+
+#[cfg(test)]
+mod ping_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4481,7 +4489,7 @@ mod tests {
     fn a_failed_write_before_the_session_is_connected_closes_the_connection() {
         let (s, rx) = broken();
         s.send_messages();
-        s.send(&Reply { kind: PONG_TYPE.to_owned(), ..Default::default() });
+        s.send(&Reply::pong());
         assert_eq!(format!("close:{CLOSE_ABNORMAL_CLOSURE}"), next(&rx));
         super::super::test_support::wait_until("the queue closes", || s.write_queue.is_closed_atomic());
         assert!(!s.is_closed());

@@ -32,8 +32,9 @@ and what needs a deviation first.
 - **Byte-exact where it matters.** JSON produced for clients and RPC must match Go's
   `encoding/json` output wherever a test compares bytes: key order (Go sorts map keys, struct
   fields in declaration order), `omitempty`, HTML escaping (`<`, `>` and `&` become `<`,
-  `>` and `&`), number formatting, and `json.Number` preservation (`UseNumber`, so
-  serde_json `arbitrary_precision`).
+  `>` and `&`), number formatting, and `json.Number` preservation (`UseNumber`: a
+  `serde_json::Value` does not keep a number's text, so such JSON is handled as text with
+  `gojson::canonical`).
 - **Dependencies.** Prefer maintained, widely used crates. Add them as workspace dependencies
   with exact current versions, at least two weeks old. Note each one in the commit message.
 - **Concurrency.** Use Tokio for I/O. Never hold a lock across an `.await` or a network wait. Give

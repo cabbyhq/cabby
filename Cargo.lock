@@ -279,6 +279,7 @@ dependencies = [
 name = "cabby-core"
 version = "1.1.0"
 dependencies = [
+ "arc-swap",
  "async-nats",
  "base64",
  "bytes",

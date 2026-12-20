@@ -3,18 +3,31 @@
 //! Upstream uses `time.AfterFunc` (a runtime timer, the callback on a fresh
 //! goroutine) and `time.NewTicker`. Here:
 //!
-//! * **Timers** live in one process-wide map ordered by deadline, served by a single
-//!   thread. Due callbacks run on the node's task pool (see `tasks`), so a slow callback
-//!   does not delay other sessions' timers until the pool's `TASK_POOL_MAX_WORKERS`
-//!   threads are all busy; past that, callbacks queue. A
-//!   stopped timer is removed at once, so the map holds the timers that can still fire
-//!   and no others, whatever the rate at which timers are armed and stopped, and its lock
-//!   is held for one insertion or removal, or to take the timers that are due.
+//! * **Timers** live in a process-wide wheel served by a single thread. The
+//!   wheel is a number of shards, each a map ordered by deadline behind its own
+//!   lock: a timer is armed and stopped under the lock of its shard only, held
+//!   for one insertion or removal, so sessions arming timers at the same time
+//!   (each ping arms the next) seldom meet. A stopped timer is removed at
+//!   once, so the wheel holds the timers that can still fire and no others,
+//!   whatever the rate at which timers are armed and stopped. The thread
+//!   takes the timers that are due from each shard and sleeps until the
+//!   earliest deadline left; a timer armed for an earlier one wakes it.
+//! * A due callback runs on the node's task pool (see `tasks`), so a slow
+//!   callback does not delay other sessions' timers until the pool's
+//!   `TASK_POOL_MAX_WORKERS` threads are all busy; past that, callbacks queue.
+//!   A callback armed with [`after_inline`] runs on the wheel's thread
+//!   instead: it must not block. The ping of a session over a non-blocking
+//!   transport is one: it queues a frame and arms the next ping, so the
+//!   pings of thousands of idle sessions cost no pool thread, and no thread
+//!   hand-over each.
 //! * **Tickers** get a thread each (the node uses one, for the disconnect queue)
 //!   and follow Go's `time.Ticker`: one tick is buffered, further ticks are
 //!   dropped while nobody receives, and a stopped ticker never ticks again.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,6 +38,9 @@ type Callback = Box<dyn FnOnce() + Send>;
 /// Where timers with unrepresentable deadlines go.
 const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
+/// The shards of a wheel. A power of two: a timer's shard is its ID's low bits.
+const SHARDS: usize = 16;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -33,14 +49,54 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// they were armed.
 type Key = (Instant, u64);
 
-#[derive(Default)]
-struct WheelState {
-    pending: BTreeMap<Key, Callback>,
-    next_id: u64,
+/// A pending callback, and where it runs once due.
+struct Entry {
+    callback: Callback,
+    /// On the wheel's thread, not on the task pool.
+    inline: bool,
 }
 
+thread_local! {
+    /// The thread runs an inline callback of a wheel.
+    static INLINE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the caller is a callback running on a wheel's thread
+/// ([`after_inline`]): what may block goes to the task pool from there.
+pub(super) fn on_timer_thread() -> bool {
+    INLINE.get()
+}
+
+impl Entry {
+    fn run(self) {
+        if !self.inline {
+            return super::tasks::spawn(self.callback);
+        }
+        INLINE.set(true);
+        // A callback that panics takes neither the thread nor the timers after it.
+        let _ = catch_unwind(AssertUnwindSafe(self.callback));
+        INLINE.set(false);
+    }
+}
+
+/// The serving thread is looking for due timers, or sleeps with no timer
+/// left: every timer armed tells it.
+const WAKE_FOR_ANY: u64 = u64::MAX;
+/// The serving thread runs due callbacks and looks again afterwards: no timer
+/// armed needs to tell it.
+const WAKE_FOR_NONE: u64 = 0;
+
 struct Wheel {
-    state: Mutex<WheelState>,
+    shards: [Mutex<BTreeMap<Key, Entry>>; SHARDS],
+    next_id: AtomicU64,
+    /// What deadlines are measured from in `wake_at`.
+    base: Instant,
+    /// The deadline the serving thread sleeps until, in nanoseconds after
+    /// `base`: a timer armed for an earlier one wakes the thread. Arming a
+    /// later one takes no lock but its shard's.
+    wake_at: AtomicU64,
+    /// Whether a timer was armed that the serving thread may not have seen.
+    rescan: Mutex<bool>,
     changed: Condvar,
 }
 
@@ -49,27 +105,16 @@ fn wheel() -> &'static Arc<Wheel> {
     WHEEL.get_or_init(Wheel::start)
 }
 
-impl WheelState {
-    /// Removes the timers due at `now`; returns their callbacks, earliest first.
-    fn take_due(&mut self, now: Instant) -> Vec<Callback> {
-        let mut due = Vec::new();
-        while let Some(first) = self.pending.first_entry()
-            && first.key().0 <= now
-        {
-            due.push(first.remove());
-        }
-        due
-    }
-
-    #[cfg(test)]
-    fn entries(&self) -> usize {
-        self.pending.len()
-    }
-}
-
 impl Wheel {
     fn new() -> Arc<Self> {
-        Arc::new(Wheel { state: Mutex::new(WheelState::default()), changed: Condvar::new() })
+        Arc::new(Wheel {
+            shards: std::array::from_fn(|_| Mutex::default()),
+            next_id: AtomicU64::new(0),
+            base: Instant::now(),
+            wake_at: AtomicU64::new(WAKE_FOR_ANY),
+            rescan: Mutex::new(false),
+            changed: Condvar::new(),
+        })
     }
 
     /// A wheel and the thread that serves it.
@@ -83,40 +128,83 @@ impl Wheel {
         wheel
     }
 
+    fn shard(&self, id: u64) -> &Mutex<BTreeMap<Key, Entry>> {
+        &self.shards[id as usize % SHARDS]
+    }
+
+    /// `at` in nanoseconds after `base`, between the two marks of `wake_at`.
+    fn nanos(&self, at: Instant) -> u64 {
+        let nanos = at.saturating_duration_since(self.base).as_nanos();
+        u64::try_from(nanos).unwrap_or(WAKE_FOR_ANY).clamp(WAKE_FOR_NONE + 1, WAKE_FOR_ANY - 1)
+    }
+
+    /// Removes the timers due at `now`; returns them, earliest first (those
+    /// with one deadline in the order they were armed), and the earliest
+    /// deadline left.
+    fn take_due(&self, now: Instant) -> (Vec<Entry>, Option<Instant>) {
+        let mut due = Vec::new();
+        let mut next: Option<Instant> = None;
+        for shard in &self.shards {
+            let mut pending = lock(shard);
+            while let Some(first) = pending.first_entry()
+                && first.key().0 <= now
+            {
+                let (key, entry) = first.remove_entry();
+                due.push((key, entry));
+            }
+            if let Some(((at, _), _)) = pending.first_key_value() {
+                next = Some(next.map_or(*at, |next| next.min(*at)));
+            }
+        }
+        due.sort_unstable_by_key(|(key, _)| *key);
+        (due.into_iter().map(|(_, entry)| entry).collect(), next)
+    }
+
+    #[cfg(test)]
+    fn entries(&self) -> usize {
+        self.shards.iter().map(|shard| lock(shard).len()).sum()
+    }
+
     fn serve(&self) {
-        let mut state = lock(&self.state);
         loop {
+            // From here on, a timer armed in a shard already looked at tells.
+            {
+                let mut rescan = lock(&self.rescan);
+                *rescan = false;
+                self.wake_at.store(WAKE_FOR_ANY, Ordering::SeqCst);
+            }
             let now = Instant::now();
-            let due = state.take_due(now);
+            let (due, next) = self.take_due(now);
             if !due.is_empty() {
-                drop(state);
-                for cb in due {
-                    super::tasks::spawn(cb);
-                }
-                state = lock(&self.state);
+                self.wake_at.store(WAKE_FOR_NONE, Ordering::SeqCst);
+                due.into_iter().for_each(Entry::run);
                 continue;
             }
-            state = match state.pending.first_key_value() {
-                None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
-                Some(((at, _), _)) => {
+            let rescan = lock(&self.rescan);
+            if *rescan {
+                continue;
+            }
+            match next {
+                None => drop(self.changed.wait_while(rescan, |rescan| !*rescan)),
+                Some(at) => {
+                    self.wake_at.store(self.nanos(at), Ordering::SeqCst);
                     let wait = at.saturating_duration_since(now);
-                    self.changed.wait_timeout(state, wait).unwrap_or_else(PoisonError::into_inner).0
+                    drop(self.changed.wait_timeout_while(rescan, wait, |rescan| !*rescan));
                 }
-            };
+            }
         }
     }
 
-    fn add(self: &Arc<Self>, delay: Duration, f: Callback) -> SystemTimer {
+    fn add(self: &Arc<Self>, delay: Duration, callback: Callback, inline: bool) -> SystemTimer {
         // A delay past what `Instant` can represent fires "never" (in 30 years).
         let now = Instant::now();
         let at = now.checked_add(delay).or_else(|| now.checked_add(FAR_FUTURE)).unwrap_or(now);
-        let mut state = lock(&self.state);
-        state.next_id += 1;
-        let key = (at, state.next_id);
-        let earliest = state.pending.first_key_value().is_none_or(|((first, _), _)| at < *first);
-        state.pending.insert(key, f);
-        drop(state);
-        if earliest {
+        let key = (at, self.next_id.fetch_add(1, Ordering::Relaxed));
+        lock(self.shard(key.1)).insert(key, Entry { callback, inline });
+        // Read after the insertion: the serving thread either finds the timer
+        // or has published, before looking, that it is to be told.
+        if self.nanos(at) < self.wake_at.load(Ordering::SeqCst) {
+            *lock(&self.rescan) = true;
             self.changed.notify_one();
         }
         SystemTimer { wheel: self.clone(), key }
@@ -131,15 +219,21 @@ pub(super) struct SystemTimer {
 
 impl Timer for SystemTimer {
     fn stop(&self) -> bool {
-        let callback = lock(&self.wheel.state).pending.remove(&self.key);
+        let entry = lock(self.wheel.shard(self.key.1)).remove(&self.key);
         // Dropped without the lock.
-        callback.is_some()
+        entry.is_some()
     }
 }
 
 /// Upstream `time.AfterFunc(delay, f)`.
 pub(super) fn after(delay: Duration, f: Callback) -> Box<dyn Timer> {
-    Box::new(wheel().add(delay, f))
+    Box::new(wheel().add(delay, f, false))
+}
+
+/// [`after`] for a callback that does not block: it runs on the wheel's
+/// thread, which the other timers wait for meanwhile.
+pub(super) fn after_inline(delay: Duration, f: Callback) -> Box<dyn Timer> {
+    Box::new(wheel().add(delay, f, true))
 }
 
 #[derive(Default)]
@@ -255,7 +349,7 @@ impl TestWheel {
 
     /// Entries the wheel keeps.
     pub(super) fn entries(&self) -> usize {
-        lock(&self.0.state).entries()
+        self.0.entries()
     }
 }
 
@@ -266,7 +360,11 @@ impl super::Clock for TestWheel {
     }
 
     fn after(&self, delay: Duration, f: Callback) -> Box<dyn Timer> {
-        Box::new(self.0.add(delay, f))
+        Box::new(self.0.add(delay, f, false))
+    }
+
+    fn after_inline(&self, delay: Duration, f: Callback) -> Box<dyn Timer> {
+        Box::new(self.0.add(delay, f, true))
     }
 
     fn ticker(&self, _period: Duration) -> Arc<dyn Ticker> {
@@ -386,13 +484,14 @@ mod tests {
     #[test]
     fn stopped_timers_leave_nothing_behind() {
         let wheel = Wheel::new();
-        let kept = wheel.add(HOUR, Box::new(|| {}));
-        for _ in 0..10_000 {
-            assert!(wheel.add(HOUR, Box::new(|| {})).stop());
+        let kept = wheel.add(HOUR, Box::new(|| {}), false);
+        for i in 0..10_000 {
+            assert!(wheel.add(HOUR, Box::new(|| {}), i % 2 == 0).stop());
         }
-        assert_eq!(1, lock(&wheel.state).entries());
+        assert_eq!(1, wheel.entries());
         assert!(kept.stop());
-        assert_eq!(0, lock(&wheel.state).entries());
+        assert!(!kept.stop());
+        assert_eq!(0, wheel.entries());
     }
 
     /// Timers that come due together are taken in order; later ones stay.
@@ -401,15 +500,16 @@ mod tests {
         const TIMERS: usize = 10_000;
         let wheel = Wheel::new();
         let fired = Arc::new(Mutex::new(Vec::new()));
-        wheel.add(HOUR, Box::new(|| {}));
+        let later = wheel.add(HOUR, Box::new(|| {}), false);
         for i in 0..TIMERS {
             let fired = fired.clone();
-            wheel.add(Duration::ZERO, Box::new(move || lock(&fired).push(i)));
+            wheel.add(Duration::ZERO, Box::new(move || lock(&fired).push(i)), true);
         }
-        let due = lock(&wheel.state).take_due(Instant::now());
-        due.into_iter().for_each(|cb| cb());
+        let (due, next) = wheel.take_due(Instant::now());
+        due.into_iter().for_each(|entry| (entry.callback)());
         assert!(lock(&fired).iter().copied().eq(0..TIMERS), "in order, each once");
-        assert_eq!(1, lock(&wheel.state).entries());
+        assert_eq!(1, wheel.entries());
+        assert_eq!(Some(later.key.0), next, "the earliest deadline left");
     }
 
     /// How long the lock is held when timers come due does not depend on how many were
@@ -420,13 +520,13 @@ mod tests {
             .map(|_| {
                 let wheel = Wheel::new();
                 for _ in 0..5000 {
-                    wheel.add(Duration::ZERO, Box::new(|| {}));
+                    wheel.add(Duration::ZERO, Box::new(|| {}), false);
                     for _ in 0..10 {
-                        wheel.add(Duration::ZERO, Box::new(|| {})).stop();
+                        wheel.add(Duration::ZERO, Box::new(|| {}), false).stop();
                     }
                 }
                 let started = Instant::now();
-                let due = lock(&wheel.state).take_due(started);
+                let (due, _) = wheel.take_due(started);
                 let held = started.elapsed();
                 assert_eq!(5000, due.len());
                 held
@@ -440,10 +540,10 @@ mod tests {
     #[test]
     fn a_timer_earlier_than_the_next_one_fires() {
         let wheel = Wheel::start();
-        wheel.add(HOUR, Box::new(|| {}));
+        wheel.add(HOUR, Box::new(|| {}), false);
         std::thread::sleep(Duration::from_millis(20));
         let (tx, rx) = mpsc::channel();
-        wheel.add(Duration::from_millis(1), Box::new(move || tx.send(()).unwrap()));
+        wheel.add(Duration::from_millis(1), Box::new(move || tx.send(()).unwrap()), false);
         assert!(rx.recv_timeout(Duration::from_secs(60)).is_ok());
     }
 
@@ -456,18 +556,100 @@ mod tests {
         let soon = Instant::now() + Duration::from_millis(100);
         for _ in 0..TIMERS {
             let tx = tx.clone();
-            wheel.add(soon.saturating_duration_since(Instant::now()), Box::new(move || tx.send(None).unwrap()));
+            wheel.add(soon.saturating_duration_since(Instant::now()), Box::new(move || tx.send(None).unwrap()), false);
         }
         std::thread::sleep(soon.saturating_duration_since(Instant::now()));
         for i in 0..100 {
             let tx = tx.clone();
             let at = Instant::now() + Duration::from_millis(i % 20);
-            wheel.add(at - Instant::now(), Box::new(move || tx.send(Some(Instant::now() >= at)).unwrap()));
+            let inline = i % 2 == 0;
+            wheel.add(at - Instant::now(), Box::new(move || tx.send(Some(Instant::now() >= at)).unwrap()), inline);
         }
         for _ in 0..TIMERS + 100 {
             let fired = rx.recv_timeout(Duration::from_secs(60)).expect("every timer fires");
             assert_ne!(Some(false), fired, "early");
         }
-        assert_eq!(0, lock(&wheel.state).entries());
+        assert_eq!(0, wheel.entries());
+    }
+
+    /// An inline callback runs on the wheel's thread, another on the task
+    /// pool; a callback of either kind may arm and stop timers.
+    #[test]
+    fn inline_callbacks_run_on_the_wheels_thread() {
+        let wheel = Wheel::start();
+        let (tx, rx) = mpsc::channel();
+        let thread = || (std::thread::current().name().map(str::to_owned), on_timer_thread());
+        for inline in [true, false] {
+            let (tx, again) = (tx.clone(), wheel.clone());
+            let first = move || {
+                let tx2 = tx.clone();
+                let stopped = again.add(HOUR, Box::new(|| {}), inline).stop();
+                again.add(Duration::from_millis(1), Box::new(move || tx2.send((thread(), true)).unwrap()), inline);
+                tx.send((thread(), stopped)).unwrap();
+            };
+            wheel.add(Duration::from_millis(1), Box::new(first), inline);
+            for _ in 0..2 {
+                let ((name, on_timer), stopped) = rx.recv_timeout(Duration::from_secs(60)).expect("the timer fires");
+                assert!(stopped);
+                assert_eq!(inline, on_timer);
+                assert_eq!(inline, name.as_deref() == Some("cabby-timers"), "{name:?}");
+            }
+        }
+        assert!(!on_timer_thread());
+        assert_eq!(0, wheel.entries());
+    }
+
+    /// A panic in an inline callback leaves the wheel serving.
+    #[test]
+    fn an_inline_callback_that_panics_does_not_stop_the_wheel() {
+        let wheel = Wheel::start();
+        let (tx, rx) = mpsc::channel();
+        wheel.add(Duration::ZERO, Box::new(|| panic!("an inline callback panics (expected in this test)")), true);
+        wheel.add(Duration::from_millis(5), Box::new(move || tx.send(on_timer_thread()).unwrap()), true);
+        assert_eq!(Ok(true), rx.recv_timeout(Duration::from_secs(60)));
+    }
+
+    /// Timers armed from many threads at once, most of them stopped, into
+    /// every shard: each one left fires once, none early, and the thread
+    /// wakes for each earlier deadline.
+    #[test]
+    fn timers_armed_from_many_threads_fire_once() {
+        const THREADS: usize = 8;
+        const TIMERS: usize = 2000;
+        let wheel = Wheel::start();
+        let (tx, rx) = mpsc::channel();
+        let arming: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (wheel, tx) = (wheel.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    for i in 0..TIMERS {
+                        let delay = Duration::from_micros(((i * 37 + t * 11) % 40_000) as u64);
+                        let at = Instant::now() + delay;
+                        let tx = tx.clone();
+                        let timer =
+                            wheel.add(delay, Box::new(move || tx.send(Instant::now() >= at).unwrap()), i % 2 == 0);
+                        if i % 4 == 3 {
+                            // Stopped, unless it fired already: it then counts as fired.
+                            if timer.stop() {
+                                wheel.add(Duration::ZERO, Box::new(|| {}), true).stop();
+                                continue;
+                            }
+                        }
+                        if i % 4 != 3 && i % 64 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        arming.into_iter().for_each(|t| t.join().unwrap());
+        drop(tx);
+        let mut fired = 0;
+        while let Ok(on_time) = rx.recv_timeout(Duration::from_secs(60)) {
+            assert!(on_time, "early");
+            fired += 1;
+        }
+        assert!((THREADS * TIMERS * 3 / 4..=THREADS * TIMERS).contains(&fired), "{fired}");
+        assert_eq!(0, wheel.entries());
     }
 }

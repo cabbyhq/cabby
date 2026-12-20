@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cabby_core::broker::PresenceInfoOptions;
 use cabby_core::common::StreamMessage;
+use cabby_core::gojson::canonical;
 use cabby_core::logger::Logger;
 use cabby_core::{log_info, log_warn};
 use http::header::{
@@ -219,16 +220,18 @@ pub(super) fn session_cookie(name: &str, path: &str, value: &str, max_age: u64, 
 
 /// A test event (`POST <path>/api/publish`).
 #[derive(Debug, PartialEq)]
+/// A test event; `data` is JSON text, each number as the console sent it.
 enum TestEvent {
-    Pusher { channel: String, event: String, data: Value },
-    Stream { stream: String, data: Value },
+    Pusher { channel: String, event: String, data: String },
+    Stream { stream: String, data: String },
 }
 
 impl TestEvent {
     fn parse(body: &[u8]) -> Result<Self, String> {
-        let Ok(Value::Object(mut fields)) = serde_json::from_slice(body) else {
+        let Ok(Value::Object(fields)) = serde_json::from_slice(body) else {
             return Err("a JSON object is required".into());
         };
+        let whole = std::str::from_utf8(body).ok().and_then(canonical::encode_plain).unwrap_or_default();
         let text = |name: &str| {
             let value = fields.get(name).and_then(Value::as_str).filter(|v| !v.is_empty());
             value.map(str::to_owned).ok_or_else(|| format!("{name} must be a non-empty string"))
@@ -239,7 +242,7 @@ impl TestEvent {
             "stream" => (text("stream")?, String::new()),
             _ => return Err("mode must be pusher or stream".into()),
         };
-        let data = fields.remove("data").ok_or("data is required")?;
+        let data = canonical::member(&whole, "data").ok_or("data is required")?.to_owned();
         Ok(match mode.as_str() {
             "pusher" => Self::Pusher { channel, event, data },
             _ => Self::Stream { stream: channel, data },
@@ -511,16 +514,11 @@ impl Console {
                 return Err(refuse(400, "Pusher is not configured on this server"));
             }
             TestEvent::Pusher { channel, event, data } => {
-                let data = match data {
-                    Value::String(text) => text,
-                    other => other.to_string(),
-                };
+                let data = canonical::string_content(&data).map(std::borrow::Cow::into_owned).unwrap_or(data);
                 let data = crate::pusher::broadcast_data(&event, &data);
                 StreamMessage { stream: channel, data, ..Default::default() }
             }
-            TestEvent::Stream { stream, data } => {
-                StreamMessage { stream, data: data.to_string(), ..Default::default() }
-            }
+            TestEvent::Stream { stream, data } => StreamMessage { stream, data, ..Default::default() },
         };
         // Through the broker, as a broadcast from the application: it gives
         // the message the position that SSE and Durable Streams clients read.
@@ -816,5 +814,24 @@ mod tests {
         );
         drop(_snap_tx);
         drop(_live_tx);
+    }
+
+    /// A test event's data is sent as the console wrote it, each number with
+    /// its text; a Pusher event's string is its data.
+    #[test]
+    fn test_event_data_keeps_its_numbers() {
+        let body = br#"{"mode":"stream","stream":"s","data":{"b":1.50,"a":[12345678901234567890123,1E2],"c":"<x>"}}"#;
+        let Ok(TestEvent::Stream { stream, data }) = TestEvent::parse(body) else { panic!("a stream event") };
+        assert_eq!(
+            ("s", r#"{"a":[12345678901234567890123,1e+2],"b":1.50,"c":"<x>"}"#),
+            (stream.as_str(), data.as_str())
+        );
+
+        let body = br#"{"mode":"pusher","channel":"c","event":"e","data":"{\"n\": 1.0}"}"#;
+        let Ok(TestEvent::Pusher { data, .. }) = TestEvent::parse(body) else { panic!("a Pusher event") };
+        assert_eq!(r#""{\"n\": 1.0}""#, data);
+        assert_eq!(Some(r#"{"n": 1.0}"#.into()), canonical::string_content(&data));
+
+        assert_eq!(Some("data is required".to_owned()), TestEvent::parse(br#"{"mode":"stream","stream":"s"}"#).err());
     }
 }

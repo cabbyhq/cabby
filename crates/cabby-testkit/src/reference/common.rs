@@ -276,7 +276,7 @@ impl From<&Reply> for GoReply {
         GoReply {
             kind: r.kind.clone(),
             identifier: r.identifier.clone(),
-            message: r.message.clone(),
+            message: r.message_value().map(std::borrow::Cow::into_owned),
             presence: r.presence.as_ref().map(Into::into),
             reason: r.reason.clone(),
             reconnect: r.reconnect,
@@ -296,6 +296,7 @@ impl From<GoReply> for Reply {
             kind: g.kind,
             identifier: g.identifier,
             message: g.message,
+            broadcast: None,
             presence: g.presence.map(Into::into),
             reason: g.reason,
             reconnect: g.reconnect,

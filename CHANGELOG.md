@@ -32,6 +32,19 @@ Differences from the AnyCable Go server are listed by ID in
 - For embedders: a `node::SessionReader` is used through an `Arc`, `node::ReadPermit` is a type
   made from any `Box` instead of a `Box<dyn Send>`, and the methods of `ws::InboundHandler` take
   `self: Arc<Self>`.
+- Broadcast data is checked, and re-encoded when needed, as JSON text in one pass instead of
+  being parsed into a value. Data that is already the compact JSON Cabby writes is sent as it
+  is, and the encoded data is shared by all the subscriptions a broadcast reaches.
+- Cabby no longer builds `serde_json` with `arbitrary_precision`. Numbers in broadcast data,
+  Pusher `user_id`s, GraphQL payloads and debug console test events keep the text they were
+  written with, as before. A number outside the range of a 64-bit float (`1e999`) is still
+  kept in broadcast data; other JSON that holds one is refused when it is read. Objects keyed
+  with `serde_json`'s internal `$serde_json::private::Number` / `RawValue` markers are now
+  treated as ordinary objects, matching Go.
+- Server pings to non-blocking sessions (WebSocket, SSE, Durable Streams and long polling) are
+  sent from the timer thread instead of the task pool, and timers are kept in a sharded wheel,
+  so idle connections use fewer threads. JSON sessions pinged within the same second share one
+  ping frame, and one frame answers every client ping.
 
 ## [1.1.0] - 2026-12-20
 

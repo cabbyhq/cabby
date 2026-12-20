@@ -87,7 +87,9 @@ impl Encoder for Inbox {
         let generation = self.generation.load(Ordering::Acquire);
         // Share the hub's JSON until the owning task can check the operation
         // and decide whether this result ends it.
-        if !self.full.load(Ordering::Relaxed) && message.target().as_reply().is_some_and(|r| r.message.is_some()) {
+        if !self.full.load(Ordering::Relaxed)
+            && message.target().as_reply().is_some_and(|r| r.message.is_some() || r.broadcast.is_some())
+        {
             let frame = message.json_frame()?;
             let mut permit = None;
             if let Some(budget) = &self.budget {

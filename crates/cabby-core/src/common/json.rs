@@ -40,7 +40,12 @@ impl Serialize for Reply {
         let mut st = s.serialize_struct("Reply", 12)?;
         field(&mut st, !self.kind.is_empty(), "type", &self.kind)?;
         field(&mut st, !self.identifier.is_empty(), "identifier", &self.identifier)?;
-        field(&mut st, non_nil(&self.message), "message", &self.message)?;
+        match &self.broadcast {
+            // The JSON encoder does not come here: it copies the text
+            // ([`Reply::write_broadcast_json`]).
+            Some(data) => st.serialize_field("message", &gojson::canonical::Json(data.json()))?,
+            None => field(&mut st, non_nil(&self.message), "message", &self.message)?,
+        }
         field(&mut st, self.presence.is_some(), "presence", &self.presence)?;
         field(&mut st, !self.reason.is_empty(), "reason", &self.reason)?;
         field(&mut st, self.reconnect, "reconnect", &self.reconnect)?;
@@ -51,6 +56,54 @@ impl Serialize for Reply {
         field(&mut st, self.restored, "restored", &self.restored)?;
         field(&mut st, !self.restored_ids.is_empty(), "restored_ids", &self.restored_ids)?;
         st.end()
+    }
+}
+
+/// Writes the fields of a JSON object one after another.
+struct Fields<'a> {
+    out: &'a mut Vec<u8>,
+    any: bool,
+}
+
+impl Fields<'_> {
+    fn key(&mut self, name: &str) {
+        self.out.push(if self.any { b',' } else { b'{' });
+        self.any = true;
+        self.out.push(b'"');
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.extend_from_slice(b"\":");
+    }
+
+    /// A field left out when `present` is false (Go `omitempty`).
+    fn field<T: Serialize + ?Sized>(&mut self, present: bool, name: &str, value: &T) {
+        if present {
+            self.key(name);
+            gojson::write(self.out, value);
+        }
+    }
+}
+
+impl Reply {
+    /// The Go JSON of a reply to a broadcast, written field by field around
+    /// the message's text `data` (the fields and their order are those of
+    /// the `Serialize` impl above).
+    pub(crate) fn write_broadcast_json(&self, data: &str, out: &mut Vec<u8>) {
+        out.reserve(data.len() + self.identifier.len() + self.stream_id.len() + self.epoch.len() + 96);
+        let mut fields = Fields { out, any: false };
+        fields.field(!self.kind.is_empty(), "type", &self.kind);
+        fields.field(!self.identifier.is_empty(), "identifier", &self.identifier);
+        fields.key("message");
+        fields.out.extend_from_slice(data.as_bytes());
+        fields.field(self.presence.is_some(), "presence", &self.presence);
+        fields.field(!self.reason.is_empty(), "reason", &self.reason);
+        fields.field(self.reconnect, "reconnect", &self.reconnect);
+        fields.field(!self.stream_id.is_empty(), "stream_id", &self.stream_id);
+        fields.field(!self.epoch.is_empty(), "epoch", &self.epoch);
+        fields.field(self.offset != 0, "offset", &self.offset);
+        fields.field(!self.sid.is_empty(), "sid", &self.sid);
+        fields.field(self.restored, "restored", &self.restored);
+        fields.field(!self.restored_ids.is_empty(), "restored_ids", &self.restored_ids);
+        fields.out.push(b'}');
     }
 }
 
@@ -106,7 +159,9 @@ impl Serialize for EncodedMessage {
 impl EncodedMessage {
     /// The Go JSON encoding (upstream `encoders.JSON.Encode` payload).
     pub fn to_json(&self) -> Vec<u8> {
-        gojson::to_vec(self)
+        let mut out = Vec::with_capacity(128);
+        crate::encoders::EncodedMessageJson::write_json(self, &mut out);
+        out
     }
 }
 
@@ -182,7 +237,15 @@ fn decode_with<'de, S: DeserializeSeed<'de>>(raw: &'de [u8], seed: S) -> Result<
     let mut de = gojson::deep::deserializer(raw).map_err(DecodeError)?;
     let res = seed.deserialize(&mut de).and_then(|value| de.end().map(|()| value));
     // Go checks the syntax before decoding: a syntax error wins over a type error.
-    let value = res.map_err(|e| gojson::syntax::syntax_error(raw).map_or_else(|| decode_error(e), DecodeError))?;
+    let value = res.map_err(|e| {
+        gojson::syntax::syntax_error(raw).map_or_else(
+            || match gojson::number_out_of_range(raw, &e) {
+                Some(text) => DecodeError(format!("{text} at line {} column {}", e.line(), e.column())),
+                None => decode_error(e),
+            },
+            DecodeError,
+        )
+    })?;
     // Fields not read were skipped without a nesting limit on ordinary threads;
     // deep-nesting threads already ran `check_depth` inside `deserializer`.
     if !gojson::deep::is_deep_thread() {
@@ -286,12 +349,7 @@ fn scalar<'de, A: MapAccess<'de>, T: Deserialize<'de>>(map: &mut A, slot: &mut T
 
 /// A Go `interface{}` field: `null` is nil, numbers are `float64`.
 fn interface<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<Value>, A::Error> {
-    let mut v: Value = map.next_value()?;
-    if v.is_null() {
-        return Ok(None);
-    }
-    gojson::to_go_interface(&mut v).map_err(de::Error::custom)?;
-    Ok(Some(v))
+    map.next_value_seed(gojson::GoInterface)
 }
 
 // --- Decoding: client messages ----------------------------------------------------------

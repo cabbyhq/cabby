@@ -40,6 +40,7 @@ mod drain_tests;
 mod history_metrics_tests;
 mod limits;
 mod live_hold;
+mod ping;
 #[cfg(test)]
 mod presence_tests;
 mod revocations;
@@ -73,6 +74,7 @@ pub use disconnect_queue::{DisconnectPayload, DisconnectQueue, Disconnector, Inl
 pub use disconnect_reason::DisconnectReason;
 pub(crate) use limits::{Bucket, Charge, SessionLimits};
 pub use limits::{Limits, OVERRUN_WINDOW, OVERRUNS_PER_BURST, Rate};
+pub use ping::PingPrecision;
 pub use session::{
     Connection, ConnectionError, Executor, MAX_PING_INTERVAL, ReadPermit, Session, SessionOption, SessionReader,
     ping_interval_from_seconds,

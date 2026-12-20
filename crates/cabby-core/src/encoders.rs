@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 
 use crate::common::{self, DisconnectMessage, Message, PingMessage, Reply};
@@ -138,6 +139,23 @@ pub trait Encoder {
     fn encode_transmission_optional(&self, msg: &str) -> Result<Option<SentFrame>, EncodeError> {
         self.encode_transmission(msg).map(Some)
     }
+
+    /// The frame of a server ping that carries `timestamp`
+    /// ([`PingMessage::at`]). `per_second` tells that `timestamp` is the Unix
+    /// time in seconds, which the sessions pinged within a second share: an
+    /// encoder whose frames do not depend on the session may keep that frame
+    /// for them.
+    fn encode_ping(&self, timestamp: u64, per_second: bool) -> Result<Arc<SentFrame>, EncodeError> {
+        let _ = per_second;
+        self.encode(&PingMessage::at(timestamp)).map(Arc::new)
+    }
+
+    /// The frame of the answer to a client's ping (a `pong` reply); `Ok(None)`
+    /// means nothing to send. An encoder whose frames do not depend on the
+    /// session may keep the frame.
+    fn encode_pong(&self) -> Result<Option<Arc<SentFrame>>, EncodeError> {
+        self.encode_optional(&Reply::pong()).map(|frame| frame.map(Arc::new))
+    }
 }
 
 /// The error an encoder's frame-returning methods report where upstream returns
@@ -209,18 +227,65 @@ macro_rules! serialize_json_as {
 }
 
 serialize_json!(PingMessage);
-serialize_json_as!(Reply { as_reply -> Reply = |m| Some(m) });
 serialize_json_as!(DisconnectMessage { as_disconnect -> DisconnectMessage = |m| Some(m) });
-serialize_json_as!(common::EncodedMessage {
-    as_reply -> Reply = |m| match m {
-        common::EncodedMessage::Reply(r) => Some(r),
-        _ => None,
-    },
-    as_disconnect -> DisconnectMessage = |m| match m {
-        common::EncodedMessage::Disconnect(d) => Some(d),
-        _ => None,
+
+impl EncodedMessageJson for Reply {
+    fn to_json_value(&self) -> serde_json::Value {
+        let Some(data) = &self.broadcast else {
+            return serde_json::to_value(self).expect("JSON value of a message");
+        };
+        // The data's numbers are text, which a value does not hold.
+        let rest = Reply { broadcast: None, message: None, ..self.clone() };
+        let mut value = serde_json::to_value(&rest).expect("JSON value of a message");
+        if let Some(object) = value.as_object_mut() {
+            object.insert("message".to_owned(), data.to_value());
+        }
+        value
     }
-});
+
+    fn write_json(&self, out: &mut Vec<u8>) {
+        match &self.broadcast {
+            Some(data) => self.write_broadcast_json(data.json(), out),
+            None => gojson::write(out, self),
+        }
+    }
+
+    fn as_reply(&self) -> Option<&Reply> {
+        Some(self)
+    }
+}
+
+impl EncodedMessageJson for common::EncodedMessage {
+    fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            common::EncodedMessage::Reply(m) => m.to_json_value(),
+            common::EncodedMessage::Ping(m) => m.to_json_value(),
+            common::EncodedMessage::Disconnect(m) => m.to_json_value(),
+        }
+    }
+
+    fn write_json(&self, out: &mut Vec<u8>) {
+        match self {
+            common::EncodedMessage::Reply(m) => m.write_json(out),
+            common::EncodedMessage::Ping(m) => m.write_json(out),
+            common::EncodedMessage::Disconnect(m) => m.write_json(out),
+        }
+    }
+
+    fn as_reply(&self) -> Option<&Reply> {
+        match self {
+            common::EncodedMessage::Reply(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn as_disconnect(&self) -> Option<&DisconnectMessage> {
+        match self {
+            common::EncodedMessage::Disconnect(d) => Some(d),
+            _ => None,
+        }
+    }
+}
 
 /// Identifier of the [`Json`] encoder.
 pub const JSON_ENCODER_ID: &str = "json";
@@ -251,6 +316,30 @@ impl Encoder for Json {
 
     fn decode(&self, payload: &[u8]) -> Result<Message, EncodeError> {
         Message::from_json(payload).map_err(|e| EncodeError(e.0))
+    }
+
+    /// One frame for the pings of a second: a server pings its idle sessions
+    /// at the same rate, thousands of them within the same second.
+    fn encode_ping(&self, timestamp: u64, per_second: bool) -> Result<Arc<SentFrame>, EncodeError> {
+        static LAST: ArcSwapOption<(u64, Arc<SentFrame>)> = ArcSwapOption::const_empty();
+        if !per_second {
+            return self.encode(&PingMessage::at(timestamp)).map(Arc::new);
+        }
+        if let Some(last) = LAST.load().as_deref().filter(|last| last.0 == timestamp) {
+            return Ok(last.1.clone());
+        }
+        let frame = Arc::new(self.encode(&PingMessage::at(timestamp))?);
+        LAST.store(Some(Arc::new((timestamp, frame.clone()))));
+        Ok(frame)
+    }
+
+    fn encode_pong(&self) -> Result<Option<Arc<SentFrame>>, EncodeError> {
+        static PONG: OnceLock<Arc<SentFrame>> = OnceLock::new();
+        if let Some(frame) = PONG.get() {
+            return Ok(Some(frame.clone()));
+        }
+        let frame = Arc::new(self.encode(&Reply::pong())?);
+        Ok(Some(PONG.get_or_init(|| frame).clone()))
     }
 }
 
@@ -426,5 +515,59 @@ impl EncodedMessageJson for CachedEncodedMessage {
 
     fn as_disconnect(&self) -> Option<&DisconnectMessage> {
         self.target.as_disconnect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The JSON encoder keeps the frame of a ping whose timestamp is in
+    /// seconds while the second lasts, and encodes any other ping: each is
+    /// the frame `encode` makes.
+    #[test]
+    fn the_json_encoder_keeps_the_ping_of_a_second() {
+        let encoded = |timestamp| Json.encode(&PingMessage::at(timestamp)).unwrap();
+        let first = Json.encode_ping(41, true).unwrap();
+        assert_eq!(r#"{"type":"ping","message":41}"#, std::str::from_utf8(&first.payload).unwrap());
+        assert_eq!(encoded(41), *first);
+        assert!(Arc::ptr_eq(&first, &Json.encode_ping(41, true).unwrap()));
+
+        let next = Json.encode_ping(42, true).unwrap();
+        assert_eq!(encoded(42), *next);
+        assert!(Arc::ptr_eq(&next, &Json.encode_ping(42, true).unwrap()));
+
+        // Milliseconds and nanoseconds: no two pings alike, nothing is kept.
+        let precise = Json.encode_ping(42, false).unwrap();
+        assert_eq!(encoded(42), *precise);
+        assert!(!Arc::ptr_eq(&next, &precise));
+        assert!(Arc::ptr_eq(&next, &Json.encode_ping(42, true).unwrap()));
+        assert_eq!(encoded(u64::MAX), *Json.encode_ping(u64::MAX, false).unwrap());
+    }
+
+    #[test]
+    fn the_json_encoder_keeps_the_pong() {
+        let pong = Json.encode_pong().unwrap().expect("a frame");
+        assert_eq!(SentFrame::text(&br#"{"type":"pong"}"#[..]), *pong);
+        assert_eq!(Json.encode(&Reply::pong()).unwrap(), *pong);
+        assert!(Arc::ptr_eq(&pong, &Json.encode_pong().unwrap().unwrap()));
+    }
+
+    /// Encoders without frames of their own to keep encode each ping and pong.
+    #[test]
+    fn other_encoders_encode_each_ping_and_pong() {
+        let encoders: [&dyn Encoder; 3] = [&MsgpackEncoder, &ProtobufEncoder, &ProtobufExtEncoder];
+        for encoder in encoders {
+            for per_second in [true, false] {
+                let ping = encoder.encode_ping(1_766_282_424, per_second).unwrap();
+                assert_eq!(encoder.encode(&PingMessage::at(1_766_282_424)).unwrap(), *ping, "{}", encoder.id());
+                assert_eq!(FrameType::Binary, ping.frame_type);
+                assert!(!Arc::ptr_eq(&ping, &encoder.encode_ping(1_766_282_424, per_second).unwrap()));
+            }
+            // A frame, or the encoder's refusal of a reply it has no form for.
+            let pong = encoder.encode_pong().map(|frame| frame.map(|frame| (*frame).clone()));
+            assert_eq!(encoder.encode_optional(&Reply::pong()), pong, "{}", encoder.id());
+            assert_eq!(encoder.id() == "msgpack", matches!(pong, Ok(Some(_))), "{}", encoder.id());
+        }
     }
 }

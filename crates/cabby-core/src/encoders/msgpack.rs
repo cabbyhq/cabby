@@ -6,7 +6,8 @@ use std::borrow::Cow;
 
 use serde_json::{Map, Number, Value};
 
-use super::{EncodeError, EncodedMessageJson, Encoder, Message, SentFrame};
+use super::{EncodeError, EncodedMessageJson, Encoder, Message, Reply, SentFrame};
+use crate::gojson::canonical;
 
 const MAX_DEPTH: usize = 128;
 // Bound the expansion of tiny values even if the WebSocket size limit is disabled.
@@ -25,12 +26,35 @@ impl Encoder for MsgpackEncoder {
     }
 
     fn encode(&self, msg: &dyn EncodedMessageJson) -> Result<SentFrame, EncodeError> {
-        encode(&msg.to_json_value()).map(SentFrame::binary)
+        let Some((reply, data)) = msg.as_reply().and_then(|r| Some((r, r.broadcast.as_ref()?))) else {
+            return encode(&msg.to_json_value()).map(SentFrame::binary);
+        };
+        // A broadcast: the reply's other fields around the data, packed once
+        // for the broadcast, where the map's sorted keys put `message`.
+        let rest = Reply { broadcast: None, message: None, ..reply.clone() }.to_json_value();
+        let fields = rest.as_object().ok_or_else(|| EncodeError("a reply is a map".into()))?;
+        let mut out = Vec::with_capacity(data.json().len() + 96);
+        write_len(&mut out, fields.len() + 1, 0x80, 0xde)?;
+        let mut data = Some(data);
+        for (key, item) in fields {
+            if key.as_str() > MESSAGE
+                && let Some(data) = data.take()
+            {
+                write_str(&mut out, MESSAGE)?;
+                out.extend_from_slice(data.msgpack()?);
+            }
+            write_str(&mut out, key)?;
+            write_value(&mut out, item, MAX_DEPTH - 1)?;
+        }
+        if let Some(data) = data {
+            write_str(&mut out, MESSAGE)?;
+            out.extend_from_slice(data.msgpack()?);
+        }
+        Ok(SentFrame::binary(out))
     }
 
     fn encode_transmission(&self, msg: &str) -> Result<SentFrame, EncodeError> {
-        let value = serde_json::from_str(msg).map_err(|e| EncodeError(e.to_string()))?;
-        encode(&value).map(SentFrame::binary)
+        encode_text(msg).map(SentFrame::binary)
     }
 
     fn decode(&self, payload: &[u8]) -> Result<Message, EncodeError> {
@@ -40,6 +64,126 @@ impl Encoder for MsgpackEncoder {
         }
         Message::from_value(value).map_err(|e| EncodeError(e.0))
     }
+}
+
+const MESSAGE: &str = "message";
+
+/// Encode JSON text as its value would be: a map's keys sorted (a repeated
+/// key keeps its last value), each number by its text ([`encode_json`]).
+pub(crate) fn encode_text(text: &str) -> Result<Vec<u8>, EncodeError> {
+    match canonical::canonical(text) {
+        Some(json) => encode_json(&json),
+        None if text.trim_matches([' ', '\n', '\t', '\r']) == "null" => Ok(vec![0xc0]),
+        // The failure `serde_json` reports for text that is not JSON.
+        None => Err(EncodeError(match serde_json::from_str::<Value>(text) {
+            Err(e) => e.to_string(),
+            Ok(_) => "invalid JSON".to_owned(),
+        })),
+    }
+}
+
+/// Encode canonical JSON ([`canonical`]) without building its value, in one
+/// pass over the text: maps keep its key order, and a number is an integer
+/// when its text is one (so `-0` is the integer zero), a float otherwise.
+pub fn encode_json(json: &str) -> Result<Vec<u8>, EncodeError> {
+    let mut out = Vec::with_capacity(json.len());
+    let mut text = Text { json, at: 0 };
+    text.value(&mut out, MAX_DEPTH)?;
+    if text.at == json.len() { Ok(out) } else { Err(not_canonical()) }
+}
+
+fn not_canonical() -> EncodeError {
+    EncodeError("JSON text that is not canonical".into())
+}
+
+/// Canonical JSON text being encoded, and how far it has been read.
+struct Text<'a> {
+    json: &'a str,
+    at: usize,
+}
+
+impl<'a> Text<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.json.as_bytes().get(self.at).copied()
+    }
+
+    /// Reads the string at the cursor.
+    fn string(&mut self) -> Result<std::borrow::Cow<'a, str>, EncodeError> {
+        let end = canonical::string_end(self.json, self.at);
+        let token = self.json.get(self.at..end).ok_or_else(not_canonical)?;
+        self.at = end;
+        canonical::string_content(token).ok_or_else(not_canonical)
+    }
+
+    /// Encodes the value at the cursor. Every step moves the cursor or
+    /// fails, whatever the text.
+    fn value(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<(), EncodeError> {
+        match self.peek().ok_or_else(not_canonical)? {
+            b'"' => write_str(out, &self.string()?)?,
+            open @ (b'{' | b'[') => {
+                let depth = descend(depth)?;
+                let (close, fix, tag16) = if open == b'{' { (b'}', 0x80, 0xde) } else { (b']', 0x90, 0xdc) };
+                let header = out.len();
+                out.push(fix);
+                self.at += 1;
+                let mut len = 0;
+                while self.peek() != Some(close) {
+                    // Past the comma between two items.
+                    self.at += usize::from(len > 0);
+                    if open == b'{' {
+                        write_str(out, &self.string()?)?;
+                        // Past the colon.
+                        self.at += 1;
+                    }
+                    self.value(out, depth)?;
+                    len += 1;
+                }
+                self.at += 1;
+                set_len(out, header, len, tag16)?;
+            }
+            b't' => self.literal(out, 0xc3, 4),
+            b'f' => self.literal(out, 0xc2, 5),
+            b'n' => self.literal(out, 0xc0, 4),
+            _ => {
+                let rest = self.json.get(self.at..).ok_or_else(not_canonical)?;
+                let len = rest.find([',', ']', '}']).unwrap_or(rest.len());
+                write_number_text(out, &rest[..len])?;
+                self.at += len;
+            }
+        }
+        Ok(())
+    }
+
+    fn literal(&mut self, out: &mut Vec<u8>, byte: u8, len: usize) {
+        out.push(byte);
+        self.at += len;
+    }
+}
+
+/// Sets the length of the map or array whose items were written after its
+/// one-byte header at `at`: the short form holds up to 15 items, a longer
+/// header takes its place otherwise.
+fn set_len(out: &mut Vec<u8>, at: usize, len: usize, tag16: u8) -> Result<(), EncodeError> {
+    if len < 16 {
+        out[at] |= len as u8;
+        return Ok(());
+    }
+    let mut header = Vec::with_capacity(5);
+    write_len(&mut header, len, 0, tag16)?;
+    out.splice(at..=at, header);
+    Ok(())
+}
+
+fn write_number_text(out: &mut Vec<u8>, text: &str) -> Result<(), EncodeError> {
+    if let Ok(n) = text.parse::<u64>() {
+        write_u64(out, n);
+    } else if let Ok(n) = text.parse::<i64>() {
+        write_i64(out, n);
+    } else {
+        let f = text.parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(non_finite)?;
+        tagged(out, 0xcb, &f.to_be_bytes());
+    }
+    Ok(())
 }
 
 /// Encode one JSON value, retaining the full signed and unsigned integer ranges.
@@ -79,23 +223,31 @@ fn tagged(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+fn write_u64(out: &mut Vec<u8>, n: u64) {
+    match n {
+        0..=127 => out.push(n as u8),
+        128..=255 => tagged(out, 0xcc, &[n as u8]),
+        256..=65535 => tagged(out, 0xcd, &(n as u16).to_be_bytes()),
+        65536..=0xffff_ffff => tagged(out, 0xce, &(n as u32).to_be_bytes()),
+        _ => tagged(out, 0xcf, &n.to_be_bytes()),
+    }
+}
+
+fn write_i64(out: &mut Vec<u8>, n: i64) {
+    match n {
+        -32.. => out.push(n as u8),
+        -128.. => tagged(out, 0xd0, &[n as u8]),
+        -32768.. => tagged(out, 0xd1, &(n as i16).to_be_bytes()),
+        -2147483648.. => tagged(out, 0xd2, &(n as i32).to_be_bytes()),
+        _ => tagged(out, 0xd3, &n.to_be_bytes()),
+    }
+}
+
 fn write_number(out: &mut Vec<u8>, n: &Number) -> Result<(), EncodeError> {
     if let Some(n) = n.as_u64() {
-        match n {
-            0..=127 => out.push(n as u8),
-            128..=255 => tagged(out, 0xcc, &[n as u8]),
-            256..=65535 => tagged(out, 0xcd, &(n as u16).to_be_bytes()),
-            65536..=0xffff_ffff => tagged(out, 0xce, &(n as u32).to_be_bytes()),
-            _ => tagged(out, 0xcf, &n.to_be_bytes()),
-        }
+        write_u64(out, n);
     } else if let Some(n) = n.as_i64() {
-        match n {
-            -32.. => out.push(n as u8),
-            -128.. => tagged(out, 0xd0, &[n as u8]),
-            -32768.. => tagged(out, 0xd1, &(n as i16).to_be_bytes()),
-            -2147483648.. => tagged(out, 0xd2, &(n as i32).to_be_bytes()),
-            _ => tagged(out, 0xd3, &n.to_be_bytes()),
-        }
+        write_i64(out, n);
     } else {
         let f = n.as_f64().filter(|f| f.is_finite()).ok_or_else(non_finite)?;
         tagged(out, 0xcb, &f.to_be_bytes());

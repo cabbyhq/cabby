@@ -156,7 +156,7 @@ mod test_stream_message_to_reply_for {
         // assert.JSONEq: semantic JSON equality. serde_json keeps 2675291807195071852 as an
         // exact integer, so a lossy (float) decoding would not compare equal.
         let expected: Value = serde_json::from_str(r#"{"sender_id":2675291807195071852,"name":"test"}"#).unwrap();
-        assert_eq!(Some(expected), reply.message);
+        assert_eq!(Some(expected), reply.message_value().map(|v| v.into_owned()));
     }
 
     /// upstream: common/common_test.go#TestStreamMessageToReplyFor/with_trailing_garbage
@@ -166,7 +166,7 @@ mod test_stream_message_to_reply_for {
 
         let reply = to_reply_for(&sm, "test_channel");
 
-        assert_eq!(Some(json!("123abc")), reply.message);
+        assert_eq!(Some(json!("123abc")), reply.message_value().map(|v| v.into_owned()));
     }
 }
 

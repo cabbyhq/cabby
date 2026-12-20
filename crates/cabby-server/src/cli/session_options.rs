@@ -163,7 +163,7 @@ impl SessionSettings {
         }
         let precision = info.param(PING_PRECISION_PARAMETER);
         if !precision.is_empty() {
-            opts.push(SessionOption::PingPrecision(precision));
+            opts.push(SessionOption::PingPrecision(precision.as_str().into()));
         }
         let header = info.anycable_header(PREV_SESSION_HEADER);
         if !header.is_empty() {
@@ -280,12 +280,13 @@ mod tests {
         let values: Vec<&str> = opts
             .iter()
             .map(|o| match o {
-                SessionOption::PingPrecision(p) => p.as_str(),
+                // No precision upstream knows: seconds.
+                SessionOption::PingPrecision(crate::node::PingPrecision::Sec) => "seconds",
                 SessionOption::PrevSid(sid) => sid.as_str(),
                 _ => "another option",
             })
             .collect();
-        assert_eq!(vec!["\u{FFFD}", "\u{FFFD}"], values);
+        assert_eq!(vec!["seconds", "\u{FFFD}"], values);
     }
 
     fn prev_sid(target: &str, headers: &[(&str, &str)]) -> Vec<String> {

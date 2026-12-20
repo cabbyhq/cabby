@@ -56,7 +56,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["arbitrary_precision", "raw_value", "unbounded_depth"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value", "unbounded_depth"] }
 sha2 = "0.11.1"
 subtle = "2.6.1"
 thiserror = "2.0.21"

@@ -12,6 +12,7 @@
 
 use std::io;
 
+pub mod canonical;
 pub mod deep;
 pub mod syntax;
 
@@ -141,20 +142,14 @@ fn exponent_form(s: String) -> String {
 }
 
 /// Converts the numbers of a decoded value to Go's `interface{}` semantics: Go
-/// decodes JSON numbers into `float64` (no `UseNumber`), so their text becomes
-/// Go's float formatting and out-of-range numbers are an error.
+/// decodes JSON numbers into `float64` (no `UseNumber`), so each number becomes
+/// the nearest `float64` ([`go_number`]).
 pub fn to_go_interface(value: &mut Value) -> Result<(), String> {
     match value {
         Value::Number(n) => {
-            let text = n.as_str();
-            let f: f64 = text.parse().map_err(|_| number_error(text))?;
-            if !f.is_finite() {
-                return Err(number_error(text));
-            }
-            let go = format_float(f);
-            if go != text {
-                *n = serde_json::from_str::<Number>(&go).map_err(|e| e.to_string())?;
-            }
+            // An integer converts as Go parses its digits: to the nearest float64.
+            let f = n.as_f64().ok_or_else(|| number_error(&n.to_string()))?;
+            *n = go_number(f).ok_or_else(|| number_error(&n.to_string()))?;
             Ok(())
         }
         Value::Array(items) => items.iter_mut().try_for_each(to_go_interface),
@@ -163,8 +158,135 @@ pub fn to_go_interface(value: &mut Value) -> Result<(), String> {
     }
 }
 
+/// A Go `float64` as a JSON number that [`GoFormatter`] writes as Go's
+/// `json.Marshal` does: a whole number Go prints without an exponent is an
+/// integer when a `u64` or an `i64` holds it (so `100` reads back as an
+/// integer, as its text does), anything else a float. `None` for a value that
+/// is not finite.
+pub fn go_number(f: f64) -> Option<Number> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if f.fract() == 0.0 && !(f == 0.0 && f.is_sign_negative()) {
+        if (0.0..2.0 * TWO_POW_63).contains(&f) {
+            return Some(Number::from(f as u64));
+        }
+        if (-TWO_POW_63..0.0).contains(&f) {
+            return Some(Number::from(f as i64));
+        }
+    }
+    Number::from_f64(f)
+}
+
 fn number_error(text: &str) -> String {
     format!("json: cannot unmarshal number {text} into Go value of type float64")
+}
+
+/// The text of a decoding failure for a number no `float64` holds, which
+/// `serde_json` refuses as it reads it: Go names the number. `None` for other
+/// failures.
+pub fn number_out_of_range(input: &[u8], e: &serde_json::Error) -> Option<String> {
+    if !(e.classify() == serde_json::error::Category::Syntax && e.to_string().starts_with("number out of range")) {
+        return None;
+    }
+    let line = input.split(|b| *b == b'\n').nth(e.line().checked_sub(1)?)?;
+    let is_number = |b: &u8| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-');
+    // The failure is reported inside the number or right after it.
+    let at = e.column().min(line.len()).checked_sub(1)?;
+    let start = line[..at].iter().rposition(|b| !is_number(b)).map_or(0, |i| i + 1);
+    let end = line[at..].iter().position(|b| !is_number(b)).map_or(line.len(), |i| at + i);
+    let text = std::str::from_utf8(&line[start..end]).ok().filter(|t| !t.is_empty())?;
+    Some(number_error(text))
+}
+
+/// Decodes a Go `interface{}` value: `null` is nil (`None`), and a number is a
+/// `float64`, as [`to_go_interface`] makes it, without a second pass over the
+/// value.
+#[derive(Debug, Clone, Copy)]
+pub struct GoInterface;
+
+impl<'de> DeserializeSeed<'de> for GoInterface {
+    type Value = Option<Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        let value = deserializer.deserialize_any(GoValue)?;
+        Ok((!value.is_null()).then_some(value))
+    }
+}
+
+/// A value inside a Go `interface{}`: `null` stays `null` there.
+struct GoValue;
+
+impl<'de> DeserializeSeed<'de> for GoValue {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl GoValue {
+    fn number<E: serde::de::Error>(f: f64, text: impl std::fmt::Display) -> Result<Value, E> {
+        go_number(f).map(Value::Number).ok_or_else(|| E::custom(number_error(&text.to_string())))
+    }
+}
+
+impl<'de> Visitor<'de> for GoValue {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Value, E> {
+        Self::number(v as f64, v)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Value, E> {
+        Self::number(v as f64, v)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+        Self::number(v, v)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+        while let Some(item) = seq.next_element_seed(GoValue)? {
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            object.insert(key, map.next_value_seed(GoValue)?);
+        }
+        Ok(Value::Object(object))
+    }
 }
 
 /// The index of the struct field `key` names, matched the way Go's decoder does:
@@ -288,8 +410,7 @@ pub fn decode_string_fields<const N: usize>(
     }
 
     // Objects (and `null`) are visited straight from the text, so keys are seen in
-    // document order. Anything else is only classified for the error: with
-    // `arbitrary_precision` a number would otherwise reach `visit_map`.
+    // document order. Anything else is only classified for the error.
     let starts_object = matches!(input.trim_start().as_bytes().first(), Some(b'{' | b'n'));
     let mut de = serde_json::Deserializer::from_str(input);
     if !starts_object {
@@ -362,21 +483,104 @@ mod tests {
         assert_eq!("0.000001", format_float(1e-6));
     }
 
+    /// A decoded value holds each number as an integer or as the nearest
+    /// `float64`; number text is kept by [`canonical`] only.
     #[test]
-    /// Digits are kept exactly; serde_json normalizes the exponent marker (D-010).
-    fn keeps_number_text() {
-        let v: Value = serde_json::from_str(r#"{"b":1.10,"a":2675291807195071852123,"c":1e2}"#).unwrap();
-        assert_eq!(r#"{"a":2675291807195071852123,"b":1.10,"c":1e+2}"#, to_string(&v));
+    fn values_do_not_keep_number_text() {
+        let text = r#"{"b":1.10,"a":2675291807195071852123,"c":1e2}"#;
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(r#"{"a":2.675291807195072e+21,"b":1.1,"c":100}"#, to_string(&v));
+        assert_eq!(Some(r#"{"a":2675291807195071852123,"b":1.10,"c":1e+2}"#.into()), canonical::encode(text));
     }
 
     #[test]
     fn interface_numbers_are_floats() {
-        let mut v: Value = serde_json::from_str(r#"[1.10, 1e2, 2675291807195071852, 3]"#).unwrap();
+        let text = r#"[1.10, 1e2, 2675291807195071852, 3, -0, -0.0, 18446744073709551615, -9223372036854775808]"#;
+        let expected = "[1.1,100,2675291807195072000,3,-0,-0,18446744073709552000,-9223372036854775808]";
+        let mut v: Value = serde_json::from_str(text).unwrap();
         to_go_interface(&mut v).unwrap();
-        assert_eq!("[1.1,100,2675291807195072000,3]", to_string(&v));
-        assert_eq!(json!([1.1, 100, 2675291807195072000u64, 3]), v);
-        let mut v: Value = serde_json::from_str("1e999").unwrap();
-        assert!(to_go_interface(&mut v).is_err());
+        assert_eq!(expected, to_string(&v));
+        assert!(v[1].is_u64() && v[2].is_u64() && v[4].is_f64() && v[6].is_f64() && v[7].is_i64());
+        let mut de = serde_json::Deserializer::from_str(text);
+        let seeded = GoInterface.deserialize(&mut de).unwrap();
+        assert_eq!(Some(expected.to_owned()), seeded.as_ref().map(to_string));
+        assert_eq!(Some(v), seeded);
+        assert_eq!(None, GoInterface.deserialize(&mut serde_json::Deserializer::from_str("null")).unwrap());
+    }
+
+    /// `serde_json` refuses a number no `float64` holds as it reads it; the
+    /// failure names the number as Go does.
+    #[test]
+    fn a_number_out_of_range_is_named() {
+        for (text, number) in [
+            ("1e999", "1e999"),
+            ("[1, -1E+400]", "-1E+400"),
+            ("{\"a\":\n [2.5e309]}", "2.5e309"),
+            ("  17e999  ", "17e999"),
+        ] {
+            let e = serde_json::from_str::<Value>(text).unwrap_err();
+            assert_eq!(
+                Some(format!("json: cannot unmarshal number {number} into Go value of type float64")),
+                number_out_of_range(text.as_bytes(), &e),
+                "{text}"
+            );
+        }
+        let e = serde_json::from_str::<Value>("[1,").unwrap_err();
+        assert_eq!(None, number_out_of_range(b"[1,", &e));
+    }
+
+    /// Floats are read correctly rounded (`float_roundtrip`), as Go's
+    /// `strconv.ParseFloat` and Rust's `str::parse` read them.
+    #[test]
+    fn floats_are_read_correctly_rounded() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut texts: Vec<String> = [
+            "0.1",
+            "1.10",
+            "2.675291807195072e21",
+            "5e-324",
+            "2.2250738585072011e-308",
+            "1.7976931348623157e308",
+            "9007199254740993.0",
+            "0.30000000000000004",
+            "123456789012345678901234567890.5",
+            "1e23",
+            "8.5e-5",
+            "4.9406564584124654e-324",
+            "0.000001",
+            "100000000000000000000.0",
+            "1.0000000000000002",
+        ]
+        .map(str::to_owned)
+        .into();
+        for _ in 0..20_000 {
+            let digits = 1 + next() % 25;
+            let mut text: String = (0..digits).map(|_| char::from(b'0' + (next() % 10) as u8)).collect();
+            text = text.trim_start_matches('0').to_owned();
+            if text.is_empty() {
+                text.push('7');
+            }
+            text.insert(1 + (next() as usize) % text.len(), '.');
+            text.push_str(&format!("5e{}", (next() % 600) as i64 - 300));
+            texts.push(text);
+            texts.push(format!("{:e}", f64::from_bits(next() >> 1)));
+        }
+        for text in texts {
+            let expected: f64 = text.parse().unwrap();
+            if !expected.is_finite() {
+                continue;
+            }
+            let read: f64 = serde_json::from_str(&text).unwrap();
+            assert_eq!(expected.to_bits(), read.to_bits(), "{text}");
+            let Value::Number(n) = serde_json::from_str(&text).unwrap() else { panic!("{text}") };
+            assert_eq!(Some(expected), n.as_f64(), "{text}");
+        }
     }
 
     #[test]

@@ -184,7 +184,7 @@ fn presence_event_json(p: &PresenceEvent) -> Value {
 pub(crate) fn encoded_message_json(m: &EncodedMessage) -> Value {
     match m {
         EncodedMessage::Reply(r) => json!({"kind": "reply", "msg": {
-            "type": r.kind, "identifier": r.identifier, "message": r.message,
+            "type": r.kind, "identifier": r.identifier, "message": r.message_value(),
             "presence": r.presence.as_ref().map(presence_event_json),
             "reason": r.reason, "reconnect": r.reconnect, "stream_id": r.stream_id, "epoch": r.epoch,
             "offset": r.offset, "sid": r.sid, "restored": r.restored, "restored_ids": r.restored_ids,

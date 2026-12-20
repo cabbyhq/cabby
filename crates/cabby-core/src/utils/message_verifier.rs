@@ -145,18 +145,16 @@ mod tests {
         assert_eq!("[9007199254740993,1.1]", go_json(&serde_json::from_str("[9007199254740993, 1.10]").unwrap()));
     }
 
-    /// A number no Go `float64` holds (`1e+999`, which the JSON decoder keeps
-    /// as text) cannot be signed. Before, it was signed as `0`.
+    /// A number no Go `float64` holds (`1e+999`) is refused when the payload's
+    /// JSON is read, so no payload holds one; every number of a payload is
+    /// signed as the `float64` Go would sign.
     #[test]
-    fn a_number_go_cannot_hold_is_not_signed() {
-        let payload: Value = serde_json::from_str(r#"{"n":[1e+999]}"#).expect("JSON");
+    fn a_number_go_cannot_hold_is_not_a_payload() {
+        assert!(serde_json::from_str::<Value>(r#"{"n":[1e+999]}"#).is_err());
 
-        let signed = MessageVerifier::new("k").generate(&payload);
+        let payload: Value = serde_json::from_str(r#"{"n":[1.7976931348623157e308,1e2,1.50]}"#).expect("JSON");
 
-        assert_eq!(
-            Err(VerifierError("json: cannot unmarshal number 1e+999 into Go value of type float64".into())),
-            signed
-        );
+        assert_eq!(r#"{"n":[1.7976931348623157e+308,100,1.5]}"#, go_json(&payload));
     }
 
     #[test]

@@ -69,6 +69,13 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
     /// Runs `f` once after `delay` unless the returned timer is stopped first.
     fn after(&self, delay: Duration, f: Box<dyn FnOnce() + Send>) -> Box<dyn Timer>;
+    /// [`Clock::after`] for a callback that does not block (it queues a
+    /// frame, arms a timer): a clock may run it on the thread that keeps its
+    /// timers, without handing it to another. The ping of a session over a
+    /// non-blocking transport is armed so.
+    fn after_inline(&self, delay: Duration, f: Box<dyn FnOnce() + Send>) -> Box<dyn Timer> {
+        self.after(delay, f)
+    }
     fn ticker(&self, period: Duration) -> Arc<dyn Ticker>;
     /// Wall-clock time in microseconds since the Unix epoch: when sessions are
     /// authenticated and remote disconnects arrive (D-084). Defaults to the
@@ -83,7 +90,8 @@ fn system_unix_micros() -> i64 {
 }
 
 /// The operating system clock: one timer thread for the whole process, fired
-/// callbacks on a worker pool (see the `clock` module).
+/// callbacks on a worker pool or, those that do not block, on that thread
+/// (see the `clock` module).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
@@ -93,6 +101,9 @@ impl Clock for SystemClock {
     }
     fn after(&self, delay: Duration, f: Box<dyn FnOnce() + Send>) -> Box<dyn Timer> {
         super::clock::after(delay, f)
+    }
+    fn after_inline(&self, delay: Duration, f: Box<dyn FnOnce() + Send>) -> Box<dyn Timer> {
+        super::clock::after_inline(delay, f)
     }
     fn ticker(&self, period: Duration) -> Arc<dyn Ticker> {
         super::clock::ticker(period)

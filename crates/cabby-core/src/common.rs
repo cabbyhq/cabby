@@ -353,16 +353,102 @@ impl Message {
     }
 }
 
+/// A broadcast's data as its subscribers receive it: the `message` of their
+/// replies, encoded once and shared by every reply of the broadcast.
+///
+/// Upstream decodes stream data with `UseNumber` and encodes it again: keys
+/// come out sorted and each number keeps its text. This holds that JSON as
+/// text ([`crate::gojson::canonical`]), so no value is built for it, and data
+/// that is not JSON (or is `null`) as the JSON string upstream sends instead.
+#[derive(Clone)]
+pub struct BroadcastData(std::sync::Arc<EncodedData>);
+
+struct EncodedData {
+    json: Box<str>,
+    /// The MessagePack form, made when the first binary encoder asks for it.
+    msgpack: std::sync::OnceLock<Result<Vec<u8>, crate::encoders::EncodeError>>,
+}
+
+impl BroadcastData {
+    /// The data of a stream message (upstream `ToReplyFor`: `json.Valid`, then
+    /// a `UseNumber` decode; `null` decodes to nil and is sent as a string too).
+    pub fn new(data: &str) -> Self {
+        match crate::gojson::canonical::canonical(data) {
+            Some(json) => Self::encoded(json.into()),
+            None => Self::encoded(crate::gojson::to_string(data).into()),
+        }
+    }
+
+    /// [`BroadcastData::new`] of data the caller is done with: canonical JSON
+    /// is kept without a copy.
+    pub fn from_string(data: String) -> Self {
+        if crate::gojson::canonical::is_canonical(&data) { Self::encoded(data.into()) } else { Self::new(&data) }
+    }
+
+    fn encoded(json: Box<str>) -> Self {
+        Self(std::sync::Arc::new(EncodedData { json, msgpack: std::sync::OnceLock::new() }))
+    }
+
+    /// The message as Go JSON.
+    pub fn json(&self) -> &str {
+        &self.0.json
+    }
+
+    /// The message when it is a string (data that was a JSON string, or was not JSON).
+    pub fn as_str(&self) -> Option<std::borrow::Cow<'_, str>> {
+        crate::gojson::canonical::string_content(self.json())
+    }
+
+    /// The JSON of the member `key` when the message is an object.
+    pub fn member(&self, key: &str) -> Option<&str> {
+        crate::gojson::canonical::member(self.json(), key)
+    }
+
+    /// Whether the message is a JSON object.
+    pub fn is_object(&self) -> bool {
+        self.json().starts_with('{')
+    }
+
+    /// The message as a value, for logs and for encoders that take values: its
+    /// numbers are read as `serde_json` reads them, not kept as text.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::from_str(self.json()).unwrap_or_else(|_| serde_json::Value::String(self.json().to_owned()))
+    }
+
+    /// The message as MessagePack, encoded once for the broadcast.
+    pub fn msgpack(&self) -> Result<&[u8], crate::encoders::EncodeError> {
+        match self.0.msgpack.get_or_init(|| crate::encoders::msgpack::encode_json(self.json())) {
+            Ok(packed) => Ok(packed),
+            Err(e) => Err(e.clone()),
+        }
+    }
+}
+
+impl PartialEq for BroadcastData {
+    fn eq(&self, other: &Self) -> bool {
+        self.json() == other.json()
+    }
+}
+
+impl std::fmt::Debug for BroadcastData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BroadcastData").field(&self.json()).finish()
+    }
+}
+
 /// An outgoing client message (upstream `common.Reply`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reply {
     pub kind: String,
     pub identifier: String,
-    /// Arbitrary JSON (`None`: absent). Upstream decodes stream data with
-    /// `UseNumber` and re-encodes it: keys come out sorted (as with serde_json's
-    /// default map) and number text is preserved exactly. The implementation must
-    /// enable serde_json's `arbitrary_precision` to keep the latter.
+    /// Arbitrary JSON (`None`: absent). A broadcast's message is in
+    /// [`Reply::broadcast`] instead.
     pub message: Option<serde_json::Value>,
+    /// The message of a broadcast ([`StreamMessage::to_reply_for`]), encoded
+    /// already; it takes the place of [`Reply::message`]. Read either through
+    /// [`Reply::has_message`], [`Reply::write_message_json`],
+    /// [`Reply::message_text`] and [`Reply::message_value`].
+    pub broadcast: Option<BroadcastData>,
     pub presence: Option<PresenceEvent>,
     pub reason: String,
     pub reconnect: bool,
@@ -382,23 +468,61 @@ impl Reply {
     }
 }
 
-impl StreamMessage {
-    /// Builds the client reply for a subscription identifier. The data is decoded as
-    /// JSON when valid (keeping integer precision), otherwise sent as a string.
-    pub fn to_reply_for(&self, identifier: &str) -> Reply {
-        // Go: `json.Valid`, then a `UseNumber` decode. JSON `null` decodes to nil, which
-        // falls back to the raw string too. `arbitrary_precision` keeps number text.
-        let message = match serde_json::from_str::<serde_json::Value>(&self.data) {
-            Ok(serde_json::Value::Null) | Err(_) => serde_json::Value::String(self.data.clone()),
-            Ok(value) => value,
-        };
+impl Reply {
+    /// The answer to a client's ping (upstream `handleClientPing`).
+    pub fn pong() -> Self {
+        Self { kind: PONG_TYPE.to_owned(), ..Default::default() }
+    }
 
+    /// Whether the reply has a message: a value other than `null`, or a
+    /// broadcast's data.
+    pub fn has_message(&self) -> bool {
+        self.broadcast.is_some() || self.message.as_ref().is_some_and(|v| !v.is_null())
+    }
+
+    /// Appends the message as Go JSON; `null` without one.
+    pub fn write_message_json(&self, out: &mut Vec<u8>) {
+        match &self.broadcast {
+            Some(data) => out.extend_from_slice(data.json().as_bytes()),
+            None => crate::gojson::write(out, &self.message),
+        }
+    }
+
+    /// The message as text: a string as it is, any other value as Go JSON
+    /// (`null` without a message).
+    pub fn message_text(&self) -> String {
+        match (&self.broadcast, &self.message) {
+            (Some(data), _) => data.as_str().map_or_else(|| data.json().to_owned(), |s| s.into_owned()),
+            (None, Some(serde_json::Value::String(s))) => s.clone(),
+            (None, other) => crate::gojson::to_string(other),
+        }
+    }
+
+    /// The message as a value (a broadcast's: [`BroadcastData::to_value`]).
+    pub fn message_value(&self) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+        match &self.broadcast {
+            Some(data) => Some(std::borrow::Cow::Owned(data.to_value())),
+            None => self.message.as_ref().map(std::borrow::Cow::Borrowed),
+        }
+    }
+}
+
+impl StreamMessage {
+    /// Builds the client reply for a subscription identifier. The data is sent as
+    /// JSON when valid (each number with its text), otherwise as a string.
+    pub fn to_reply_for(&self, identifier: &str) -> Reply {
+        self.to_reply_with(identifier, BroadcastData::new(&self.data))
+    }
+
+    /// [`StreamMessage::to_reply_for`] with the message's data encoded already:
+    /// the replies of one broadcast share it.
+    pub fn to_reply_with(&self, identifier: &str, data: BroadcastData) -> Reply {
         // Only include the stream if offset/epoch is present.
         let stream_id = if self.epoch.is_empty() { String::new() } else { self.stream.clone() };
 
         Reply {
             identifier: identifier.to_owned(),
-            message: Some(message),
+            broadcast: Some(data),
             stream_id,
             offset: self.offset,
             epoch: self.epoch.clone(),
@@ -673,8 +797,11 @@ impl LogValuer for Reply {
         if !self.identifier.is_empty() {
             attrs.push(Attr::new("identifier", filtered_identifier(&self.identifier).log_value()));
         }
-        if self.message.is_some() {
-            attrs.push(Attr::new("message", logger::compact_any(json_any(&self.message)).log_value()));
+        if let Some(message) = self.message_value() {
+            attrs.push(Attr::new(
+                "message",
+                logger::compact_any(logger::AnyValue::Json(message.into_owned())).log_value(),
+            ));
         }
         if !self.reason.is_empty() {
             attrs.push(Attr::new("reason", LogValue::String(self.reason.clone())));
@@ -814,6 +941,14 @@ pub struct PingMessage {
     /// Go `Type`.
     pub kind: String,
     pub message: Option<serde_json::Value>,
+}
+
+impl PingMessage {
+    /// A ping that carries `timestamp`: the Unix time, in the unit the server
+    /// is configured for (upstream `newPingMessage`).
+    pub fn at(timestamp: u64) -> Self {
+        Self { kind: PING_TYPE.to_owned(), message: Some(serde_json::Value::from(timestamp)) }
+    }
 }
 
 /// Server disconnect notice (upstream `common.DisconnectMessage`).

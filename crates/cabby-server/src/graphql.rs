@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cabby_core::common::{CommandResult, Message, MessageData, Status};
+use cabby_core::gojson::canonical;
 use cabby_core::streams::StreamsController;
 use cabby_core::toml_config::toml_quote;
 use serde_json::{Value, json};
@@ -191,6 +192,36 @@ fn send(session: &Session, value: Value) {
     session.send_frame(ws::SentFrame::text(value.to_string()));
 }
 
+/// Sends `next` for the operation `id`. `payload` is JSON text as
+/// [`canonical::encode_plain`] writes it, each number as the application
+/// wrote it.
+fn send_next(session: &Session, id: &str, payload: &str) {
+    let id = Value::from(id).to_string();
+    session
+        .send_frame(ws::SentFrame::text([r#"{"id":"#, &id, r#","payload":"#, payload, r#","type":"next"}"#].concat()));
+}
+
+/// The frame `data` as [`canonical::encode_plain`] writes it: what
+/// `serde_json` writes for its value, each number with its text.
+fn frame_text(data: &[u8]) -> Option<String> {
+    canonical::encode_plain(std::str::from_utf8(data).ok()?)
+}
+
+/// The `execute` command of the `subscribe` frame `data`, its fields as the
+/// client sent them.
+fn execute_command(data: &[u8]) -> Option<String> {
+    let frame = frame_text(data)?;
+    let payload = canonical::member(&frame, "payload")?;
+    let mut execute = String::from(r#"{"action":"execute""#);
+    for key in ["extensions", "operationName", "query", "variables"] {
+        if let Some(value) = canonical::member(payload, key) {
+            execute.extend([",\"", key, "\":", value]);
+        }
+    }
+    execute.push('}');
+    Some(execute)
+}
+
 fn operation_id(frame: &Value) -> Result<&str, Close> {
     frame["id"].as_str().filter(|id| (1..=256).contains(&id.len())).ok_or_else(bad_request)
 }
@@ -316,11 +347,13 @@ impl Client {
             Some("connection_init") if object_or_null(payload) => Ok(Some(frame)),
             Some("subscribe" | "complete") => Ok(Some(frame)),
             Some("ping") if object_or_null(payload) => {
-                let mut pong = json!({"type":"pong"});
-                if payload.is_object() {
-                    pong["payload"] = payload.clone();
+                let text = if payload.is_object() { frame_text(data) } else { None };
+                match text.as_deref().and_then(|frame| canonical::member(frame, "payload")) {
+                    Some(payload) => self
+                        .session
+                        .send_frame(ws::SentFrame::text([r#"{"payload":"#, payload, r#","type":"pong"}"#].concat())),
+                    None => send(&self.session, json!({"type":"pong"})),
                 }
-                send(&self.session, pong);
                 Ok(None)
             }
             Some("pong") if object_or_null(payload) => {
@@ -358,7 +391,7 @@ impl Client {
                     if frame["type"] == "connection_init" {
                         return Err(duplicate_init());
                     }
-                    self.operation(&frame).await?;
+                    self.operation(&frame, &data).await?;
                 }
                 event => self.deliver(event, None)?,
             }
@@ -432,7 +465,8 @@ impl Client {
         });
     }
 
-    async fn operation(&mut self, frame: &Value) -> Result<(), Close> {
+    /// Handles the `subscribe` or `complete` frame `data`, decoded as `frame`.
+    async fn operation(&mut self, frame: &Value, data: &[u8]) -> Result<(), Close> {
         let id = operation_id(frame)?;
         if frame["type"] == "complete" {
             self.finish(id, None);
@@ -483,13 +517,8 @@ impl Client {
             return Ok(());
         }
         self.operations.insert(id.into(), op);
-        let mut execute = json!({"action":"execute","query":payload["query"]});
-        for key in ["variables", "operationName", "extensions"] {
-            if let Some(value) = payload.get(key) {
-                execute[key] = value.clone();
-            }
-        }
-        for data in [None, Some(MessageData::Json(Value::String(execute.to_string())))] {
+        let execute = execute_command(data).ok_or_else(bad_request)?;
+        for data in [None, Some(MessageData::Json(Value::String(execute)))] {
             let msg = Message {
                 command: if data.is_some() { "message" } else { "subscribe" }.into(),
                 identifier: identifier.clone(),
@@ -522,22 +551,21 @@ impl Client {
             return false;
         }
         for raw in &reply.transmissions {
-            let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
+            let Some(text) = canonical::encode_plain(raw) else {
                 self.error(id, "Invalid operation result");
                 return false;
             };
-            if let Some(identifier) = value["identifier"].as_str() {
+            let mut value = text.as_str();
+            if let Some(identifier) = canonical::member(value, "identifier").and_then(canonical::string_content) {
                 if identifier != self.operations[id].identifier {
                     continue;
                 }
-                if value["type"] == "reject_subscription" {
+                if canonical::member(value, "type") == Some(r#""reject_subscription""#) {
                     self.error(id, "Operation rejected");
                     return false;
                 }
-                if value.get("message").is_none() {
-                    continue;
-                }
-                value = value["message"].take();
+                let Some(message) = canonical::member(value, "message") else { continue };
+                value = message;
             }
             if !self.result(id, value) {
                 return false;
@@ -555,10 +583,13 @@ impl Client {
             Event::Full => return Err((1013, "Slow client".into())),
             Event::Broadcast(frame, generation, _budget) => (frame, *generation),
         };
-        let Ok(mut reply) = serde_json::from_slice::<Value>(&frame.payload) else { return Ok(()) };
-        let Some(identifier) = reply["identifier"].as_str() else { return Ok(()) };
-        let Ok(key) = serde_json::from_str::<Value>(identifier) else { return Ok(()) };
-        let Some(id) = key["id"].as_str() else { return Ok(()) };
+        let Some(reply) = frame_text(&frame.payload) else { return Ok(()) };
+        let Some(identifier) = canonical::member(&reply, "identifier").and_then(canonical::string_content) else {
+            return Ok(());
+        };
+        let Some(key) = canonical::encode_plain(&identifier) else { return Ok(()) };
+        let Some(id) = canonical::member(&key, "id").and_then(canonical::string_content) else { return Ok(()) };
+        let id = id.as_ref();
         if opening == Some(id) {
             self.deferred.push_back(event);
             return Ok(());
@@ -567,26 +598,27 @@ impl Client {
         else {
             return Ok(());
         };
-        let data = reply["message"].take();
+        let data = canonical::member(&reply, "message").unwrap_or("null");
         if op.direct {
-            send(&self.session, json!({"id":id,"type":"next","payload":data}));
+            send_next(&self.session, id, data);
         } else {
             self.result(id, data);
         }
         Ok(())
     }
 
-    fn result(&mut self, id: &str, mut value: Value) -> bool {
-        let done = value["more"] == false;
-        if let Some(fields) = value.as_object_mut() {
-            fields.remove("more");
-        }
-        if value.get("result").is_some() {
-            value = value["result"].take();
-        }
+    /// Takes an operation's result, JSON text as [`canonical::encode_plain`]
+    /// writes it.
+    fn result(&mut self, id: &str, value: &str) -> bool {
+        let done = canonical::member(value, "more") == Some("false");
+        let payload = match canonical::member(value, "result") {
+            Some(result) => result.into(),
+            None => canonical::without_member(value, "more"),
+        };
         // graphql-anycable acknowledges registration with a null data placeholder.
-        if !value["data"].is_null() || value.get("errors").is_some() {
-            send(&self.session, json!({"id":id,"type":"next","payload":value}));
+        let data = canonical::member(&payload, "data");
+        if data.is_some_and(|data| data != "null") || canonical::member(&payload, "errors").is_some() {
+            send_next(&self.session, id, &payload);
         }
         if done {
             self.finish(id, Some(json!({"id":id,"type":"complete"})));

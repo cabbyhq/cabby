@@ -56,7 +56,9 @@ use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 
-use crate::common::{self, DisconnectMessage, RemoteDisconnectMessage, Reply, StreamMessage, filtered_identifier};
+use crate::common::{
+    self, BroadcastData, DisconnectMessage, RemoteDisconnectMessage, Reply, StreamMessage, filtered_identifier,
+};
 /// The messages a hub hands to sessions (upstream `encoders.EncodedMessage`, which
 /// the hub always passes as an `encoders.CachedEncodedMessage`). Its `to_json` is
 /// the `encoders.JSON` payload.
@@ -159,9 +161,10 @@ fn gate_index(stream: &str, size: usize) -> usize {
     (hash % size as u64) as usize
 }
 
-/// The reply for subscribers of `identifier` (upstream `buildMessage` before wrapping).
-fn reply_for(msg: &StreamMessage, identifier: &str) -> Reply {
-    let mut reply = msg.to_reply_for(identifier);
+/// The reply for subscribers of `identifier` (upstream `buildMessage` before
+/// wrapping), around the broadcast's data, which its replies share.
+fn reply_for(msg: &StreamMessage, identifier: &str, data: BroadcastData) -> Reply {
+    let mut reply = msg.to_reply_with(identifier, data);
     if let Some(meta) = &msg.meta {
         reply.kind = meta.broadcast_type.clone();
     }
@@ -171,7 +174,8 @@ fn reply_for(msg: &StreamMessage, identifier: &str) -> Reply {
 /// Builds the reply delivered to subscribers of `identifier` (upstream unexported
 /// `buildMessage`).
 pub fn build_message(msg: &StreamMessage, identifier: &str) -> EncodedMessage {
-    CachedEncodedMessage::new(common::EncodedMessage::Reply(reply_for(msg, identifier)))
+    let reply = reply_for(msg, identifier, BroadcastData::new(&msg.data));
+    CachedEncodedMessage::new(common::EncodedMessage::Reply(reply))
 }
 
 // ---------------------------------------------------------------- gate ---
@@ -349,7 +353,8 @@ type Garbage<S> = (Option<Subscriber<S>>, Option<StreamSubscribers<S>>, Option<A
 impl<S: ?Sized + HubSession> GateShared<S> {
     /// Delivers `msg` to the stream's subscribers; a whisper only to those
     /// that take whispers on the stream ([`HubSession::whispers_to`]).
-    fn perform_broadcast(&self, msg: &StreamMessage) {
+    fn perform_broadcast(&self, mut msg: StreamMessage) {
+        let mut raw = Some(std::mem::take(&mut msg.data));
         let snapshot = match read(&self.state).streams.get(msg.stream.as_str()) {
             Some(subs) => subs.snapshot(),
             None => return,
@@ -357,8 +362,9 @@ impl<S: ?Sized + HubSession> GateShared<S> {
 
         let exclude = msg.meta.as_ref().map_or("", |m| m.excluded_sid());
         let whisper = msg.meta.as_ref().is_some_and(|m| m.whisper);
-        let shared_template = snapshot.groups.len() > 1;
-        let mut template: Option<Reply> = None;
+        // The data is encoded once per broadcast, when its first subscriber
+        // is found; the replies of every identifier share it.
+        let mut data: Option<BroadcastData> = None;
 
         for group in &snapshot.groups {
             let mut encoded: Option<EncodedMessage> = None;
@@ -370,17 +376,8 @@ impl<S: ?Sized + HubSession> GateShared<S> {
                     continue;
                 }
                 let encoded = encoded.get_or_insert_with(|| {
-                    // Parse the data once per broadcast; other identifiers reuse it.
-                    let reply = match &template {
-                        Some(t) => Reply { identifier: group.identifier.to_string(), ..t.clone() },
-                        None => {
-                            let reply = reply_for(msg, &group.identifier);
-                            if shared_template {
-                                template = Some(reply.clone());
-                            }
-                            reply
-                        }
-                    };
+                    let data = data.get_or_insert_with(|| BroadcastData::from_string(raw.take().unwrap_or_default()));
+                    let reply = reply_for(&msg, &group.identifier, data.clone());
                     CachedEncodedMessage::new(common::EncodedMessage::Reply(reply))
                 });
                 member.session.send(encoded);
@@ -398,7 +395,7 @@ fn gate_loop<S: ?Sized + HubSession>(shared: Arc<GateShared<S>>, queue: Receiver
             // A panicking session must not end the gate's deliveries for every other
             // stream it serves (D-013; a Go panic would end the process).
             GateCommand::Broadcast(msg) => {
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| shared.perform_broadcast(&msg)));
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| shared.perform_broadcast(msg)));
             }
             GateCommand::Stop => return,
         }

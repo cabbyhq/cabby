@@ -17,9 +17,17 @@ use crate::server::tests::support;
 #[derive(Default)]
 struct App {
     calls: Mutex<Vec<Value>>,
+    /// The data of each `perform`, as it came.
+    performed: Mutex<Vec<String>>,
     perform_gate: Mutex<Option<sync_mpsc::Receiver<()>>>,
     unsubscribe_gate: Mutex<Option<sync_mpsc::Receiver<()>>>,
 }
+
+/// A result whose numbers and strings a JSON value would not write back as
+/// they are.
+const NUMBERS: &str = r#"{ "more": MORE, "result": {"data": {"price": 1.50, "id": 12345678901234567890123, "e": 1E2, "html": "<&>\u2028"}} }"#;
+const NUMBERS_PAYLOAD: &str =
+    "{\"data\":{\"e\":1e+2,\"html\":\"<&>\u{2028}\",\"id\":12345678901234567890123,\"price\":1.50}}";
 
 fn pause(gate: &Mutex<Option<sync_mpsc::Receiver<()>>>) -> sync_mpsc::Sender<()> {
     let (tx, rx) = sync_mpsc::channel();
@@ -70,12 +78,20 @@ impl Controller for App {
     fn perform(&self, _: &str, _: Option<&SessionEnv>, _: &str, id: &str, data: &str) -> Outcome<CommandResult> {
         let action: Value = serde_json::from_str(data).unwrap();
         self.calls.lock().unwrap().push(json!(["perform", action]));
+        self.performed.lock().unwrap().push(data.to_owned());
         wait_for_release(&self.perform_gate);
         let response = match action["query"].as_str().unwrap() {
             "fail" => return Outcome { result: None, error: Some(ControllerError::new("offline")) },
             "placeholder" => json!({"result":{"data":null},"more":true}),
             "once" => json!({"result":{"data":1},"more":false}),
             "raw" => json!({"data":2,"errors":[{"message":"partial"}]}),
+            "numbers" => {
+                return success(CommandResult {
+                    streams: vec!["events".into()],
+                    transmissions: vec![NUMBERS.replace("MORE", "true")],
+                    ..Default::default()
+                });
+            }
             _ => json!({"identifier":id,"message":{"result":{"data":0},"more":true}}),
         };
         success(CommandResult {
@@ -201,6 +217,9 @@ fn read_json(ws: &mut Socket) -> Value {
     assert!(msg.is_text(), "{msg:?}");
     serde_json::from_str(msg.to_text().unwrap()).unwrap()
 }
+fn read_text(ws: &mut Socket) -> String {
+    ws.read().unwrap().into_text().unwrap().to_string()
+}
 fn close(ws: &mut Socket, code: u16) {
     let msg = ws.read().unwrap();
     let Frame::Close(Some(frame)) = msg else { panic!("expected {code}, got {msg:?}") };
@@ -264,6 +283,45 @@ fn deviation_d249_init_and_keepalive() {
     write_json(&mut ws, json!({"type":"connection_init"}));
     close(&mut ws, 4429);
     assert_eq!(s.disconnects(DisconnectReason::InvalidFrame), 2);
+}
+
+/// Numbers keep the text they were written with, in both directions: the
+/// operation's variables as the application gets them, its results (from the
+/// RPC call and from broadcasts, with and without RPC) and a ping's payload.
+#[test]
+fn deviation_d249_numbers_keep_their_text() {
+    let next = format!(r#"{{"id":"n","payload":{NUMBERS_PAYLOAD},"type":"next"}}"#);
+    let publish = |s: &Served, more: &str| {
+        let data = NUMBERS.replace("MORE", more);
+        let msg = StreamMessage { stream: "events".into(), data, ..Default::default() };
+        s.runner.node().unwrap().broker().handle_broadcast(&msg).unwrap();
+    };
+    let s = Served::start(&["--graphql"]);
+    let mut ws = s.open();
+    ws.send(Frame::text(r#"{"type":"ping","payload":{"at":1.0,"n":[1E2,-0]}}"#)).unwrap();
+    assert_eq!(r#"{"payload":{"at":1.0,"n":[1e+2,-0]},"type":"pong"}"#, read_text(&mut ws));
+    let frame = r#"{"type":"subscribe","id":"n","payload":{"variables":{"amount":1.50,"id":12345678901234567890123,"e":1E2},"query":"numbers","operationName":null}}"#;
+    ws.send(Frame::text(frame)).unwrap();
+    assert_eq!(next, read_text(&mut ws));
+    assert_eq!(
+        vec![
+            r#"{"action":"execute","operationName":null,"query":"numbers","variables":{"amount":1.50,"e":1e+2,"id":12345678901234567890123}}"#
+        ],
+        *s.app.performed.lock().unwrap()
+    );
+    publish(&s, "true");
+    assert_eq!(next, read_text(&mut ws));
+    publish(&s, "false");
+    assert_eq!(next, read_text(&mut ws));
+    assert_eq!(r#"{"id":"n","type":"complete"}"#, read_text(&mut ws));
+
+    let direct = Served::start(&["--graphql", "--norpc", "--noauth", "--public_streams"]);
+    let mut ws = direct.open();
+    subscribe(&mut ws, "n", "x", json!({"stream":"events"}));
+    sync(&mut ws);
+    publish(&direct, "true");
+    let whole = format!(r#"{{"more":true,"result":{NUMBERS_PAYLOAD}}}"#);
+    assert_eq!(format!(r#"{{"id":"n","payload":{whole},"type":"next"}}"#), read_text(&mut ws));
 }
 
 #[test]

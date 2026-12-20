@@ -264,7 +264,11 @@ impl<const TERMINATED: bool> EventEncoder<TERMINATED> {
             return None;
         }
         let reply = msg.as_reply();
-        let size = reply.and_then(|r| r.message.as_ref()?.as_str()).map_or(0, str::len);
+        let size = reply.map_or(0, |r| match (&r.broadcast, &r.message) {
+            (Some(data), _) => data.json().len(),
+            (None, Some(serde_json::Value::String(s))) => s.len(),
+            _ => 0,
+        });
         let mut payload = Vec::with_capacity(128 + size);
         // D-098: only a single line can name an event or set its id.
         if !msg_type.is_empty() && single_line(&msg_type) {
@@ -272,9 +276,13 @@ impl<const TERMINATED: bool> EventEncoder<TERMINATED> {
         }
         payload.extend_from_slice(b"data: ");
         match reply {
-            Some(r) if r.kind.is_empty() && self.unwrap_data => match &r.message {
-                Some(serde_json::Value::String(s)) => write_sse_data(&mut payload, s.as_bytes()),
-                other => cabby_core::gojson::write(&mut payload, other),
+            Some(r) if r.kind.is_empty() && self.unwrap_data => match (&r.broadcast, &r.message) {
+                (Some(data), _) => match data.as_str() {
+                    Some(s) => write_sse_data(&mut payload, s.as_bytes()),
+                    None => payload.extend_from_slice(data.json().as_bytes()),
+                },
+                (None, Some(serde_json::Value::String(s))) => write_sse_data(&mut payload, s.as_bytes()),
+                (None, other) => cabby_core::gojson::write(&mut payload, other),
             },
             // Compact JSON escapes line terminators in every string.
             _ => msg.write_json(&mut payload),

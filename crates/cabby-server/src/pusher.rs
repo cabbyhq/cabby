@@ -24,9 +24,10 @@ use cabby_core::common::{
     PresenceEvent, Reply, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap,
 };
 use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, SentFrame};
-use cabby_core::gojson;
+use cabby_core::gojson::{self, canonical};
 use cabby_core::logger::{Attr, Level, LogValue};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::node::{Executor as NodeExecutor, Node, NodeError, Session, SessionOption};
@@ -488,7 +489,75 @@ struct PusherConnectionData<'a> {
 struct PusherPresenceData<'a> {
     user_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    user_info: Option<&'a Value>,
+    user_info: Option<JsonRef<'a>>,
+}
+
+/// A reply's message, or a part of it: a value, or the JSON of a broadcast's
+/// data ([`common::BroadcastData`]), which is read and written as text so
+/// that its numbers keep theirs.
+#[derive(Clone, Copy)]
+enum JsonRef<'a> {
+    Value(&'a Value),
+    /// Canonical JSON ([`canonical`]).
+    Text(&'a str),
+}
+
+impl<'a> JsonRef<'a> {
+    fn of(r: &'a common::Reply) -> Option<Self> {
+        match &r.broadcast {
+            Some(data) => Some(Self::Text(data.json())),
+            None => r.message.as_ref().map(Self::Value),
+        }
+        .filter(|v| !v.is_null())
+    }
+
+    fn is_null(self) -> bool {
+        match self {
+            Self::Value(v) => v.is_null(),
+            Self::Text(t) => t == "null",
+        }
+    }
+
+    fn is_object(self) -> bool {
+        match self {
+            Self::Value(v) => v.is_object(),
+            Self::Text(t) => t.starts_with('{'),
+        }
+    }
+
+    /// The member `key` of an object.
+    fn get(self, key: &str) -> Option<Self> {
+        match self {
+            Self::Value(v) => v.as_object()?.get(key).map(Self::Value),
+            Self::Text(t) => canonical::member(t, key).map(Self::Text),
+        }
+    }
+
+    /// The content of a string.
+    fn as_str(self) -> Option<Cow<'a, str>> {
+        match self {
+            Self::Value(v) => v.as_str().map(Cow::Borrowed),
+            Self::Text(t) => canonical::string_content(t),
+        }
+    }
+
+    /// As a value, for the text of a failure: a number of [`JsonRef::Text`]
+    /// is then read as `serde_json` reads it.
+    fn to_value(self) -> Cow<'a, Value> {
+        match self {
+            Self::Value(v) => Cow::Borrowed(v),
+            Self::Text(t) => Cow::Owned(serde_json::from_str(t).unwrap_or_else(|_| Value::String(t.to_owned()))),
+        }
+    }
+}
+
+impl Serialize for JsonRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value(v) => v.serialize(s),
+            Self::Text(t) => canonical::Json(t).serialize(s),
+        }
+    }
 }
 
 fn frame<D: Serialize>(event: &str, data: Option<D>, channel: &str) -> SentFrame {
@@ -661,7 +730,7 @@ struct ReplyFields {
 struct ReplyRef<'a> {
     kind: &'a str,
     identifier: &'a str,
-    message: Option<&'a Value>,
+    message: Option<JsonRef<'a>>,
     reason: &'a str,
     reconnect: bool,
     sid: &'a str,
@@ -674,7 +743,7 @@ impl<'a> ReplyRef<'a> {
         Self {
             kind: &r.kind,
             identifier: &r.identifier,
-            message: r.message.as_ref().filter(|v| !v.is_null()),
+            message: JsonRef::of(r),
             reason: &r.reason,
             reconnect: r.reconnect,
             sid: &r.sid,
@@ -687,7 +756,7 @@ impl ReplyFields {
         ReplyRef {
             kind: &self.kind,
             identifier: &self.identifier,
-            message: self.message.as_ref(),
+            message: self.message.as_ref().map(JsonRef::Value),
             reason: &self.reason,
             reconnect: self.reconnect,
             sid: &self.sid,
@@ -866,7 +935,7 @@ impl Encoder {
         if r.kind == common::CONFIRMED_TYPE {
             let channel = identifier_to_channel(r.identifier)?;
             let empty = Value::String("{}".into());
-            let data = r.message.unwrap_or(&empty);
+            let data = r.message.unwrap_or(JsonRef::Value(&empty));
             return Ok(Some(frame(SUBSCRIPTION_SUCCEEDED_TYPE, Some(data), &channel)));
         }
 
@@ -883,26 +952,25 @@ impl Encoder {
         if r.kind == common::PRESENCE_TYPE {
             // The event must be an object with a string id and a join or leave
             // type, as in AnyCable 1.6.23; the texts are Go's `%v (%T)`.
-            let Some(event) = r.message.and_then(Value::as_object) else {
+            let Some(event) = r.message.filter(|m| m.is_object()) else {
                 let message = go_value_or_nil(r.message);
                 return Err(encode_error(format!("failed to encode presence event: {message}")));
             };
-            let invalid = |what: &str, v: Option<&Value>| {
+            let invalid = |what: &str, v: Option<JsonRef<'_>>| {
                 encode_error(format!("invalid presence event {what}: {} ({})", go_value_or_nil(v), go_type_name(v)))
             };
-            let user_id = match event.get("id") {
-                Some(Value::String(id)) => id.as_str(),
-                other => return Err(invalid("id", other)),
-            };
+            let id = event.get("id");
+            let Some(user_id) = id.and_then(JsonRef::as_str) else { return Err(invalid("id", id)) };
 
-            let mut data = PusherPresenceData { user_id, user_info: None };
-            let pusher_event = match event.get("type") {
-                Some(Value::String(t)) if t == common::PRESENCE_JOIN_TYPE => {
+            let mut data = PusherPresenceData { user_id: &user_id, user_info: None };
+            let kind = event.get("type");
+            let pusher_event = match kind.and_then(JsonRef::as_str).as_deref() {
+                Some(common::PRESENCE_JOIN_TYPE) => {
                     data.user_info = event.get("info").filter(|v| !v.is_null());
                     MEMBER_ADDED_TYPE
                 }
-                Some(Value::String(t)) if t == common::PRESENCE_LEAVE_TYPE => MEMBER_REMOVED_TYPE,
-                other => return Err(invalid("type", other)),
+                Some(common::PRESENCE_LEAVE_TYPE) => MEMBER_REMOVED_TYPE,
+                _ => return Err(invalid("type", kind)),
             };
 
             let channel = identifier_to_channel(r.identifier)?;
@@ -911,14 +979,14 @@ impl Encoder {
 
         let channel = identifier_to_channel(r.identifier)?;
 
-        let mut event_name = "";
+        let mut event_name = Cow::Borrowed("");
         let mut event_data = r.message;
 
-        if let Some(Value::Object(m)) = r.message {
-            if let Some(Value::String(event)) = m.get("event") {
+        if let Some(message) = r.message.filter(|m| m.is_object()) {
+            if let Some(event) = message.get("event").and_then(JsonRef::as_str) {
                 event_name = event;
             }
-            if let Some(data) = m.get("data") {
+            if let Some(data) = message.get("data") {
                 event_data = Some(data);
             }
         }
@@ -927,7 +995,7 @@ impl Encoder {
             return Ok(None);
         }
 
-        Ok(Some(frame(event_name, event_data.filter(|v| !v.is_null()), &channel)))
+        Ok(Some(frame(&event_name, event_data.filter(|v| !v.is_null()), &channel)))
     }
 
     /// Upstream `Decode`. `Message::data` is a typed `PusherSubscriptionData`
@@ -1101,14 +1169,33 @@ fn presence_frame(raw: &str) -> Option<Result<SentFrame, EncodeError>> {
 }
 
 /// Go's `%v` of a decoded JSON value in an `interface{}` (`<nil>` when missing).
-fn go_value_or_nil(v: Option<&Value>) -> String {
-    v.map_or_else(|| "<nil>".to_owned(), crate::node::go_value_text)
+fn go_value_or_nil(v: Option<JsonRef<'_>>) -> String {
+    match v {
+        None => "<nil>".to_owned(),
+        Some(JsonRef::Value(v)) => crate::node::go_value_text(v),
+        Some(JsonRef::Text(t)) => go_text(t),
+    }
+}
+
+/// [`crate::node::go_value_text`] of canonical JSON: each number is the text
+/// it is written with (a `json.Number`).
+fn go_text(json: &str) -> String {
+    match json.as_bytes().first() {
+        Some(b'"') => canonical::string_content(json).map_or_else(|| json.to_owned(), Cow::into_owned),
+        Some(b'[') => format!("[{}]", canonical::elements(json).map(go_text).collect::<Vec<_>>().join(" ")),
+        Some(b'{') => {
+            let parts: Vec<String> = canonical::members(json).map(|(k, v)| format!("{k}:{}", go_text(v))).collect();
+            format!("map[{}]", parts.join(" "))
+        }
+        Some(b'n') => "<nil>".to_owned(),
+        _ => json.to_owned(),
+    }
 }
 
 /// Go's `%T` of a decoded JSON value in an `interface{}`; numbers are
 /// `json.Number` (broadcast data is decoded with `UseNumber`).
-fn go_type_name(v: Option<&Value>) -> &'static str {
-    match v {
+fn go_type_name(v: Option<JsonRef<'_>>) -> &'static str {
+    match v.map(JsonRef::to_value).as_deref() {
         None | Some(Value::Null) => "<nil>",
         Some(Value::Bool(_)) => "bool",
         Some(Value::Number(_)) => "json.Number",
@@ -1126,7 +1213,7 @@ pub(crate) fn decode_user_presence(raw: &str) -> Result<PresenceEvent, Controlle
 
     let value = parse_json(raw.as_bytes()).map_err(decorate)?;
     let [id, mut info] = take_fields(value, TY, ["user_id", "user_info"]).map_err(decorate)?;
-    let id = presence_user_id(id, TY).map_err(decorate)?;
+    let id = presence_user_id(raw, id, TY).map_err(decorate)?;
     gojson::to_go_interface(&mut info).map_err(encode_error).map_err(decorate)?;
     let info = (!info.is_null()).then_some(info);
     if id.is_empty() {
@@ -1137,16 +1224,23 @@ pub(crate) fn decode_user_presence(raw: &str) -> Result<PresenceEvent, Controlle
 
 /// The `user_id` of presence data: a string, or a JSON number as the text it
 /// is written with, so that `10` and `"10"` are one user and `1.50` is the
-/// user `"1.50"` (D-198). `serde_json`'s `arbitrary_precision` keeps the
-/// digits; it writes an exponent as `e` with its sign (`1E3` is `1e+3`).
-/// With that feature, `serde_json` also reads its private number and raw
-/// value forms (`{"$serde_json::private::Number":"10"}`) as numbers; the
-/// data carries the application's signature all the same.
-fn presence_user_id(value: Value, ty: &str) -> Result<String, EncodeError> {
+/// user `"1.50"` (D-198). The text is read from `raw`, the data as it was
+/// sent; an exponent is written `e` with its sign (`1E3` is `1e+3`).
+fn presence_user_id(raw: &str, value: Value, ty: &str) -> Result<String, EncodeError> {
     match value {
-        Value::Number(n) => Ok(n.to_string()),
+        Value::Number(n) => Ok(go_field_text(raw, "user_id")
+            .and_then(|text| canonical::encode(text.get()))
+            .unwrap_or_else(|| n.to_string())),
         other => take_string(other, "user_id", ty),
     }
+}
+
+/// The text the struct field `name` of the JSON object `raw` is written
+/// with: that of the member [`go_field`] takes.
+fn go_field_text<'a>(raw: &'a str, name: &'static str) -> Option<&'a RawValue> {
+    // Sorted, a repeated key keeping its last value, as the object's map is.
+    let members: BTreeMap<String, &RawValue> = serde_json::from_str(raw).ok()?;
+    members.into_iter().filter(|(key, _)| gojson::field_index(key, &[name]).is_some()).map(|(_, text)| text).next_back()
 }
 
 fn error_outcome(message: String) -> Outcome<CommandResult> {
