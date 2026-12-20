@@ -58,7 +58,7 @@ impl Connection for Recorder {
 
 fn session_over(conn: Recorder, clock: Arc<dyn Clock>, opts: Vec<SessionOption>) -> Arc<Session> {
     let s = Session::build(Arc::new(conn), SessionEnv::new("/cable", None));
-    write(&s.settings).clock = clock;
+    s.edit(|_, settings| settings.clock = clock);
     s.apply(opts);
     s.send_messages();
     s
@@ -199,7 +199,8 @@ fn a_nonblocking_sessions_pings_are_written_by_the_timer_thread() {
             assert!(text(&frame).starts_with(r#"{"type":"ping","message":"#));
             assert_eq!(nonblocking, thread.as_deref() == Some(TIMER_THREAD), "{thread:?}");
         }
-        assert_eq!(1, wheel.entries(), "one timer, for the next ping");
+        // The recorder receives the frame before `send_ping` re-arms the next timer.
+        crate::node::test_support::wait_until("one timer, for the next ping", || wheel.entries() == 1);
         s.disconnect_now("Read closed", CLOSE_NORMAL_CLOSURE);
         assert_eq!(0, wheel.entries());
     }
@@ -214,7 +215,7 @@ fn a_ping_that_fails_on_the_timer_thread_disconnects_from_the_pool() {
     let conn = Recorder { tx: Mutex::new(tx), nonblocking: true, broken_ping: true };
     let wheel = TestWheel::new();
     let s = session_over(conn, Arc::new(wheel.clone()), ping_options(Duration::from_millis(20), Duration::ZERO));
-    write(&s.settings).native_ping = true;
+    s.edit(|_, settings| settings.native_ping = true);
     s.set_connected(true);
     s.start_timers();
 

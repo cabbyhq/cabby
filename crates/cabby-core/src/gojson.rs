@@ -159,18 +159,28 @@ pub fn to_go_interface(value: &mut Value) -> Result<(), String> {
 }
 
 /// A Go `float64` as a JSON number that [`GoFormatter`] writes as Go's
-/// `json.Marshal` does: a whole number Go prints without an exponent is an
-/// integer when a `u64` or an `i64` holds it (so `100` reads back as an
-/// integer, as its text does), anything else a float. `None` for a value that
-/// is not finite.
+/// `json.Marshal` does: whole numbers with `|f| < 2^53` are exact in `f64` and
+/// convert directly to `u64`/`i64`; larger whole floats derive their integer
+/// from Go's shortest round-trip decimal (`format_float`) when representable,
+/// otherwise staying a float so [`GoFormatter`] writes `format_float(f)`.
+/// `None` for a value that is not finite.
 pub fn go_number(f: f64) -> Option<Number> {
-    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    const EXACT_INT_LIMIT: f64 = 9_007_199_254_740_992.0; // 2^53
     if f.fract() == 0.0 && !(f == 0.0 && f.is_sign_negative()) {
-        if (0.0..2.0 * TWO_POW_63).contains(&f) {
+        if (0.0..EXACT_INT_LIMIT).contains(&f) {
             return Some(Number::from(f as u64));
         }
-        if (-TWO_POW_63..0.0).contains(&f) {
+        if (-EXACT_INT_LIMIT..0.0).contains(&f) {
             return Some(Number::from(f as i64));
+        }
+        if f.is_finite() {
+            let text = format_float(f);
+            if let Ok(u) = text.parse::<u64>() {
+                return Some(Number::from(u));
+            }
+            if let Ok(i) = text.parse::<i64>() {
+                return Some(Number::from(i));
+            }
         }
     }
     Number::from_f64(f)
@@ -495,12 +505,12 @@ mod tests {
 
     #[test]
     fn interface_numbers_are_floats() {
-        let text = r#"[1.10, 1e2, 2675291807195071852, 3, -0, -0.0, 18446744073709551615, -9223372036854775808]"#;
-        let expected = "[1.1,100,2675291807195072000,3,-0,-0,18446744073709552000,-9223372036854775808]";
+        let text = r#"[1.10, 1e2, 2675291807195071852, 3, -0, -0.0, 18446744073709551615, -9223372036854775808, 1234567890123456789, 12345678901234567890, 9223372036854775807, -9223372036854775809, 4611686018427387904]"#;
+        let expected = "[1.1,100,2675291807195072000,3,-0,-0,18446744073709552000,-9223372036854776000,1234567890123456800,12345678901234567000,9223372036854776000,-9223372036854776000,4611686018427388000]";
         let mut v: Value = serde_json::from_str(text).unwrap();
         to_go_interface(&mut v).unwrap();
         assert_eq!(expected, to_string(&v));
-        assert!(v[1].is_u64() && v[2].is_u64() && v[4].is_f64() && v[6].is_f64() && v[7].is_i64());
+        assert!(v[1].is_u64() && v[2].is_u64() && v[4].is_f64() && v[6].is_f64() && v[7].is_f64());
         let mut de = serde_json::Deserializer::from_str(text);
         let seeded = GoInterface.deserialize(&mut de).unwrap();
         assert_eq!(Some(expected.to_owned()), seeded.as_ref().map(to_string));

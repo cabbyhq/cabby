@@ -218,9 +218,9 @@ pub(super) fn session_cookie(name: &str, path: &str, value: &str, max_age: u64, 
     HeaderValue::try_from(cookie).expect("the path and the value are ASCII")
 }
 
-/// A test event (`POST <path>/api/publish`).
+/// A test event (`POST <path>/api/publish`); `data` is JSON text with each
+/// number kept as the console sent it.
 #[derive(Debug, PartialEq)]
-/// A test event; `data` is JSON text, each number as the console sent it.
 enum TestEvent {
     Pusher { channel: String, event: String, data: String },
     Stream { stream: String, data: String },

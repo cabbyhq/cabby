@@ -540,15 +540,6 @@ impl<'a> JsonRef<'a> {
             Self::Text(t) => canonical::string_content(t),
         }
     }
-
-    /// As a value, for the text of a failure: a number of [`JsonRef::Text`]
-    /// is then read as `serde_json` reads it.
-    fn to_value(self) -> Cow<'a, Value> {
-        match self {
-            Self::Value(v) => Cow::Borrowed(v),
-            Self::Text(t) => Cow::Owned(serde_json::from_str(t).unwrap_or_else(|_| Value::String(t.to_owned()))),
-        }
-    }
 }
 
 impl Serialize for JsonRef<'_> {
@@ -1195,13 +1186,24 @@ fn go_text(json: &str) -> String {
 /// Go's `%T` of a decoded JSON value in an `interface{}`; numbers are
 /// `json.Number` (broadcast data is decoded with `UseNumber`).
 fn go_type_name(v: Option<JsonRef<'_>>) -> &'static str {
-    match v.map(JsonRef::to_value).as_deref() {
-        None | Some(Value::Null) => "<nil>",
-        Some(Value::Bool(_)) => "bool",
-        Some(Value::Number(_)) => "json.Number",
-        Some(Value::String(_)) => "string",
-        Some(Value::Array(_)) => "[]interface {}",
-        Some(Value::Object(_)) => "map[string]interface {}",
+    match v {
+        None => "<nil>",
+        Some(JsonRef::Value(v)) => match v {
+            Value::Null => "<nil>",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "json.Number",
+            Value::String(_) => "string",
+            Value::Array(_) => "[]interface {}",
+            Value::Object(_) => "map[string]interface {}",
+        },
+        Some(JsonRef::Text(t)) => match t.as_bytes().first() {
+            None | Some(b'n') => "<nil>",
+            Some(b't' | b'f') => "bool",
+            Some(b'"') => "string",
+            Some(b'[') => "[]interface {}",
+            Some(b'{') => "map[string]interface {}",
+            _ => "json.Number",
+        },
     }
 }
 

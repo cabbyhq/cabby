@@ -209,15 +209,17 @@ fn decode(payload: &[u8]) -> Result<Message, EncodeError> {
     let data = match msg.data {
         Some(s) => {
             // The JS encoder stringifies structured whispers. Perform data, by
-            // contrast, is the JSON string the application expects to receive.
-            match whisper_value(&s) {
-                Some(value) if command == common::WHISPER_COMMAND => {
-                    let mut value = value?;
-                    crate::gojson::to_go_interface(&mut value).map_err(|e| EncodeError(e.to_string()))?;
-                    check_whisper_depth(&value, MAX_WHISPER_DEPTH)?;
-                    Some(MessageData::Json(value))
-                }
-                _ => Some(MessageData::Json(Value::String(s))),
+            // contrast, is the JSON string the application expects to receive,
+            // so skip JSON parsing for non-whisper commands.
+            if command == common::WHISPER_COMMAND
+                && let Some(value) = whisper_value(&s)
+            {
+                let mut value = value?;
+                crate::gojson::to_go_interface(&mut value).map_err(|e| EncodeError(e.to_string()))?;
+                check_whisper_depth(&value, MAX_WHISPER_DEPTH)?;
+                Some(MessageData::Json(value))
+            } else {
+                Some(MessageData::Json(Value::String(s)))
             }
         }
         None => None,

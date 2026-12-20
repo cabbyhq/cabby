@@ -382,7 +382,15 @@ impl BroadcastData {
     /// [`BroadcastData::new`] of data the caller is done with: canonical JSON
     /// is kept without a copy.
     pub fn from_string(data: String) -> Self {
-        if crate::gojson::canonical::is_canonical(&data) { Self::encoded(data.into()) } else { Self::new(&data) }
+        if crate::gojson::canonical::is_canonical(&data) {
+            Self::encoded(data.into())
+        } else {
+            let json = match crate::gojson::canonical::encode(&data) {
+                Some(encoded) => encoded,
+                None => crate::gojson::to_string(&data),
+            };
+            Self::encoded(json.into())
+        }
     }
 
     fn encoded(json: Box<str>) -> Self {
