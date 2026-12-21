@@ -1,7 +1,7 @@
-date=2026-12-18T08:41:15Z
-cpu=Intel(R) Xeon(R) Platinum 8358 CPU @ 2.60GHz
+date=2026-12-21T08:48:24Z
+cpu=Intel(R) Xeon(R) Platinum 8168 CPU @ 2.70GHz
 kernel=7.0.0-48-generic
-server_cpus=0-1 bench_cpus=4-11 bench_threads=4 runs=5 warmup=1 order=shuffled seed=42
+server_cpus=0-1 bench_cpus=2-15 bench_threads=14 runs=5 warmup=1 order=shuffled seed=42
 suts=anycable-go cabby
-cabby=1b59454
+cabby=c6f3dbe6
 anycable-go="e93f02aa6fea82a6576e317f81be2eaff4a011d4"

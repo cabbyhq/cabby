@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" width="720" height="340" role="img" aria-labelledby="t d">
-<title id="t">Highest load one core can hold</title><desc id="d">p99 at most 50 ms and no message lost, 1,000 clients; higher is better. one core, untuned settings: AnyCable (Go) 150 thousand msg/s, Cabby (Rust) at least 400 thousand msg/s</desc>
+<title id="t">Highest load one core can hold</title><desc id="d">p99 at most 50 ms and no message lost, 1,000 clients; higher is better. one core, untuned settings: AnyCable (Go) 100 thousand msg/s, Cabby (Rust) at least 400 thousand msg/s</desc>
 <style>
   .surface { fill: #ffffff; } .actioncable { fill: #059669; } .anycable-go { fill: #0284c7; } .cabby { fill: #f43f5e; }
   .soketi { fill: #d97706; } .reverb { fill: #7c3aed; }
@@ -31,8 +31,8 @@
 <line class="grid" x1="64" x2="696" y1="92.0" y2="92.0" stroke-width="1"/>
 <text class="t2" x="56" y="96.0" font-size="11" text-anchor="end">500</text>
 <text class="t2" x="14" y="192" font-size="11" transform="rotate(-90 14 192)" text-anchor="middle">thousand msg/s</text>
-<path class="anycable-go" d="M323.0,292.0 V236.0 Q323.0,232.0 327.0,232.0 H375.0 Q379.0,232.0 379.0,236.0 V292.0 Z"/>
-<text class="t1" x="351.0" y="226.0" font-size="11" text-anchor="middle">150</text>
+<path class="anycable-go" d="M323.0,292.0 V256.0 Q323.0,252.0 327.0,252.0 H375.0 Q379.0,252.0 379.0,256.0 V292.0 Z"/>
+<text class="t1" x="351.0" y="246.0" font-size="11" text-anchor="middle">100</text>
 <path class="cabby" d="M381.0,292.0 V136.0 Q381.0,132.0 385.0,132.0 H433.0 Q437.0,132.0 437.0,136.0 V292.0 Z"/>
 <text class="t1" x="409.0" y="126.0" font-size="11" text-anchor="middle">at least 400</text>
 <text class="t2" x="380.0" y="311" font-size="12" text-anchor="middle">one core</text>

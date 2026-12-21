@@ -14,32 +14,33 @@ flags and `anycable.toml`. Swap the binary, keep your channels. It also speaks t
 
 ## Benchmarks
 
-Medians of 5 runs on one DigitalOcean c-16 (Xeon Platinum 8358), the same settings and workloads
-for every server (measured 2026-12-18).
+Medians of 5 runs on one DigitalOcean c-16 (Xeon Platinum 8168), the same settings and workloads
+for every server (measured 2026-12-21, Cabby 1.2.0).
 
-**At least 2.7× the load on one core** on this host, with p99 kept under 50 ms, at untuned settings
-(at least 4× on an earlier Xeon Platinum 8280 c-16, where AnyCable held 100k and Cabby at least
-400k).
-
-<p align="center">
-  <img src="docs/benchmarks/ceiling.svg" width="720" alt="Highest load one core can hold, p99 at most 50 ms and no message lost. AnyCable 150 thousand messages per second, Cabby at least 400 thousand." />
-</p>
-
-**Under two-fifths of AnyCable's memory,** and it stays low with large messages.
+**At least 4× the load on one core** with p99 kept under 50 ms at untuned settings (AnyCable held
+100k msg/s, Cabby held at least 400k at 9.4 ms p99; on a newer Xeon Platinum 8358 c-16 in the 1.0
+baseline, AnyCable held 150k and Cabby at least 400k).
 
 <p align="center">
-  <img src="docs/benchmarks/memory.svg" width="720" alt="Server memory. 10,000 idle clients: Action Cable 403 MB, AnyCable 294, Cabby 112. 5,000-client room at 100k messages per second: AnyCable 175 MB, Cabby 65. 5,000-client room with 32 KiB messages: Action Cable 734 MB, AnyCable 181, Cabby 65." />
+  <img src="docs/benchmarks/ceiling.svg" width="720" alt="Highest load one core can hold, p99 at most 50 ms and no message lost. AnyCable 100 thousand messages per second, Cabby at least 400 thousand." />
 </p>
 
-**Up to 5× lower p99 latency from 50k to 150k messages/s** (and up to 9.5× lower over Pusher).
+**Under a fifth of AnyCable's memory** (58 MB vs 300 MB for 10,000 idle clients — 4.5 KB per extra
+connection), and it stays low with large messages.
 
 <p align="center">
-  <img src="docs/benchmarks/latency.svg" width="720" alt="Broadcast delivery latency p99 with 1,000 clients. 50k messages per second: AnyCable 0.81 ms, Cabby 0.55. 100k: 1.69 and 0.50 ms. 150k: 4.72 and 0.94 ms. Action Cable did not sustain any of these loads." />
+  <img src="docs/benchmarks/memory.svg" width="720" alt="Server memory. 10,000 idle clients: Action Cable 422 MB, AnyCable 300, Cabby 58. 5,000-client room at 100k messages per second: AnyCable 176 MB, Cabby 37. 5,000-client room with 32 KiB messages: Action Cable 645 MB, AnyCable 174, Cabby 37." />
 </p>
 
-Cabby doesn't win everywhere: it uses more OS threads (84 against AnyCable's 10 with 10,000 idle
-clients, 368 against 10 in a reconnect flood), reconnects take as long as AnyCable's, and Soketi
-needs less memory per extra Pusher connection (4.0 against 9.4 KB).
+**Up to 5.5× lower p99 latency from 50k to 150k messages/s** (and up to 6.7× lower over Pusher).
+
+<p align="center">
+  <img src="docs/benchmarks/latency.svg" width="720" alt="Broadcast delivery latency p99 with 1,000 clients. 50k messages per second: AnyCable 1.26 ms, Cabby 0.90. 100k: 4.28 and 0.78 ms. 150k: 9.35 and 5.74 ms. Action Cable did not sustain any of these loads." />
+</p>
+
+Cabby doesn't win everywhere: it uses more OS threads (94 against AnyCable's 10 with 10,000 idle
+clients, 396 against 10 in a reconnect flood), reconnects take as long as AnyCable's, and Soketi
+needs slightly less memory per extra Pusher connection (4.1 against 4.6 KB).
 [`docs/benchmarks.md`](docs/benchmarks.md) has every workload, the Soketi and Reverb comparison, the
 method, and the scripts to rerun it all.
 
@@ -67,7 +68,7 @@ docker run -d --name cabby --restart unless-stopped --network app \
   -e CABBY_ALLOWED_ORIGINS=https://app.example.com \
   -e CABBY_HTTP_BROADCAST_PORT=8090 \
   -v cabby_data:/var/lib/cabby \
-  ghcr.io/cabbyhq/cabby:1.1.0 \
+  ghcr.io/cabbyhq/cabby:1.2.0 \
   --broker=sqlite --sqlite_path=/var/lib/cabby/cabby.db
 ```
 
@@ -107,7 +108,7 @@ only:
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8090:8090 \
-  ghcr.io/cabbyhq/cabby:1.1.0 --norpc --public --http_broadcast_host=0.0.0.0
+  ghcr.io/cabbyhq/cabby:1.2.0 --norpc --public --http_broadcast_host=0.0.0.0
 
 curl -X POST http://127.0.0.1:8090/_broadcast -H 'Content-Type: application/json' \
   -d '{"stream":"demo","data":"{\"text\":\"hello\"}"}'

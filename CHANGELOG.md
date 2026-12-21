@@ -9,11 +9,19 @@ commitment in [`docs/stability.md`](docs/stability.md).
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [1.2.0] - 2026-12-21
+
+Cabby 1.2.0 halves per-connection memory (`57.5 MB` for 10,000 idle connections, `4.5 KB` per
+extra connection on Linux x86_64), bounds WebSocket read buffers after large frames, removes
+DOM parsing on the broadcast hot path, and reduces allocations and lock holds across RPC,
+Pusher, SSE, Durable Streams, disconnect queues, timers, and the SQLite broker. Configuration,
+wire protocols, Prometheus metrics, and storage schemas remain 1.x compatible.
 
 ### Changed
 
-- Release builds now enable full link-time optimization (`lto = "fat"`) and strip debug info (`strip = "debuginfo"`), reducing Linux binary size by ~8% and baseline RSS by ~1.2 MB while preserving panic unwinding.
+- Release builds now enable full link-time optimization (`lto = "fat"`) and strip debug info
+  (`strip = "debuginfo"`), reducing Linux binary size by ~8% and baseline RSS by ~1.2 MB while
+  preserving panic unwinding.
 - Reduce allocations in RPC calls, Pusher events and presence subscriptions, SSE and
   Durable Streams delivery, and HTTP broadcast and API requests.
 - Queued Disconnect calls keep only what the call sends (session ID, request environment,
@@ -23,8 +31,9 @@ Differences from the AnyCable Go server are listed by ID in
   times; free pages are returned incrementally in proportion to the freelist size; repeated
   writes of a session, and history beyond `history_limit`, within a batch are coalesced; and
   the write queue gives back its memory after a burst. The storage schema is unchanged.
-- An idle WebSocket connection takes about half the memory: 4.9 KiB of heap instead of
-  10.2 KiB for an Action Cable client with one subscription (measured on macOS without TLS).
+- An idle WebSocket connection takes about half the memory: 4.5 KB per extra connection on
+  Linux x86_64 (`57.5 MB` for 10,000 idle Action Cable clients, down from `112 MB` in 1.0) and
+  4.9 KiB of heap instead of 10.2 KiB on macOS without TLS.
 - A WebSocket connection gives back the memory of a large message once it is read. It kept a
   read buffer of up to 64 KiB until it was closed. A fragmented message whose combined size
   exceeds `ws.max_message_size` now closes with 1009 as soon as the offending fragment's
