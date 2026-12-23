@@ -929,6 +929,7 @@ fn deviation_d250_rollback_between_nodes_recovers_counts() {
     assert!(reports.all().is_empty());
 
     let snapshot = lock(&memory.data).clone();
+    let old_epoch = snapshot.epoch.clone().unwrap();
     std::thread::sleep(TIMING.hold);
 
     // Node B drains the first 250 kept-back events.
@@ -941,17 +942,27 @@ fn deviation_d250_rollback_between_nodes_recovers_counts() {
     *lock(&memory.data) = snapshot;
     let call_a = a.next_call().unwrap();
     assert!(a.send(call_a));
-    assert_eq!(BATCH_LIMIT, reports.take().len(), "restored log events repeat when A runs before B");
+    let replayed = reports.take();
+    fn strip_node(events: &[String]) -> Vec<&str> {
+        events.iter().map(|e| e.split_once(' ').expect("node prefix").1).collect()
+    }
+    assert_eq!(strip_node(&first_batch), strip_node(&replayed), "restored log events repeat when A runs before B");
+    assert_eq!(Some(&old_epoch), lock(&memory.data).epoch.as_ref(), "A did not detect B's rolled-back drain");
 
-    // B then contacts Redis, detects the rollback and ends the epoch; both re-register and converge.
+    // B then contacts Redis, detects the rollback and ends the epoch; both re-register under a new epoch.
     std::thread::sleep(TIMING.beat);
     let call_b2 = b.next_call().unwrap();
     assert!(b.send(call_b2));
+    assert!(lock(&memory.data).epoch.is_none(), "B ended the rolled-back epoch");
     send_all(&mut b);
+    let new_epoch = lock(&memory.data).epoch.clone().unwrap();
+    assert_ne!(old_epoch, new_epoch);
     // A learns the epoch ended on its next heartbeat and restores its counts.
     let call_a2 = a.next_call().unwrap();
     assert!(a.send(call_a2));
     send_all(&mut a);
+    assert_eq!(Some(new_epoch.as_ref()), a.registration.as_ref().map(|r| r.epoch.as_ref()));
+    assert_eq!(Some(new_epoch.as_ref()), b.registration.as_ref().map(|r| r.epoch.as_ref()));
     assert!(names.iter().all(|name| lock(&memory.data).total(name) == 1));
 }
 
