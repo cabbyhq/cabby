@@ -1756,6 +1756,8 @@ impl Handler {
         // must be the requested one, since the data is read by the URL's name.
         let identifier = sp.to_subscribe_command(self.config.streams_channel()).identifier;
         let verified = match self.streams.verified_stream(&identifier) {
+            // Its history is read without a subscription (D-251).
+            Ok(_) if crate::pusher::users::is_reserved_stream(&sp.name) => Err("the stream is reserved".to_owned()),
             Ok((_, verified)) if verified == sp.name => Ok(()),
             Ok((_, verified)) => Err(format!("stream mismatch: requested {:?}, authorized {verified:?}", sp.name)),
             Err(e) => Err(e.message),

@@ -701,6 +701,57 @@ fn deviation_d248_pusher_events_presence_and_webhooks() {
 }
 
 #[test]
+fn deviation_d251_the_console_keeps_sign_ins_and_the_streams_of_users_to_itself() {
+    let served = Served::new(&PUSHER);
+    let verifier = crate::pusher::Verifier::new("k", "s");
+    let user = r#"{"id":"42","email":"ada@example.com"}"#;
+    let sign_in = |sign: &dyn Fn(&str) -> String| {
+        let (mut ws, established) = served.socket("/app/k");
+        let data: Value = serde_json::from_str(established["data"].as_str().unwrap()).unwrap();
+        let signature = sign(data["socket_id"].as_str().unwrap());
+        let signin =
+            json!({ "event": "pusher:signin", "data": { "auth": format!("k:{signature}"), "user_data": user } });
+        ws.send(Message::text(signin.to_string())).unwrap();
+        (next(&mut ws)["event"].clone(), signature, ws)
+    };
+    let (accepted, signature, mut ws) = sign_in(&|sid| verifier.sign(&format!("{sid}::user::{user}")));
+    assert_eq!("pusher:signin_success", accepted);
+    let (refused, forged, _) = sign_in(&|_| "f00d".repeat(16));
+    assert_eq!("pusher:error", refused);
+
+    // The console reaches a user as the REST API does.
+    let event = json!({ "mode": "pusher", "channel": "#server-to-user-42", "event": "greet", "data": {} });
+    assert_eq!(200, served.publish(&event).status);
+    let received = next(&mut ws);
+    assert_eq!((&json!("greet"), &json!("#server-to-user-42")), (&received["event"], &received["channel"]));
+    served.event("the broadcast", |e| e["kind"] == "broadcast" && e["event"] == "greet");
+
+    // Not by the internal name of the user's stream, which is not listed.
+    let stream = crate::pusher::users::stream("42");
+    for event in [
+        json!({ "mode": "stream", "stream": stream, "data": {} }),
+        json!({ "mode": "stream", "stream": "#server-to-user-42", "data": {} }),
+        json!({ "mode": "pusher", "channel": stream, "event": "greet", "data": {} }),
+        json!({ "mode": "pusher", "channel": "#server-to-user-", "event": "greet", "data": {} }),
+    ] {
+        assert_eq!(400, served.publish(&event).status, "{event}");
+    }
+    assert_eq!(None, served.node().broker().history_since(&stream, 0).unwrap());
+    let _cable = served.cable("orders");
+    let listed = json!([{ "stream": "orders", "kind": "stream", "subscribers": 1 }]);
+    for query in ["limit=1", "limit=200"] {
+        let streams = served.get(&format!("/api/streams?{query}"));
+        assert_eq!((&listed, &json!(1)), (&streams["streams"], &streams["total"]));
+    }
+    assert_eq!(0, served.get(&format!("/api/streams?prefix={stream}"))["total"]);
+
+    let tape = served.get("/api/events?limit=1000").to_string();
+    for private in [signature.as_str(), &forged, "ada@example.com"] {
+        assert!(!tape.contains(private), "{tape}");
+    }
+}
+
+#[test]
 fn deviation_d248_presence_without_a_broker_is_answered_501() {
     let served = Served::new(&["--broker=none"]);
     assert_eq!(501, served.request("GET /api/streams/presence?stream=s", &[BEARER], "").status);

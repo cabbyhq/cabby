@@ -2441,3 +2441,212 @@ fn exclusions_are_bare_before_the_broker_receives_them() {
     assert!(!whisper.payload.contains("PRIVATE"));
     assert_eq!("a", whisper.to_whisper_message().unwrap().meta.unwrap().exclude_socket);
 }
+
+/// The connection identifiers of the Pusher user `42`.
+const USER_42: &str = r#"{"$pusher_user":"42"}"#;
+const PUSHER_REMOTE: [&str; 2] = [r#"{"type":"disconnect","reason":"remote","reconnect":false}"#, "close 4009"];
+const PUSHER_AGAIN: [&str; 2] = [r#"{"type":"disconnect","reason":"remote","reconnect":true}"#, "close 1000"];
+
+impl Rig {
+    /// A Pusher client connected now, not signed in.
+    fn pusher_client(&self, sid: &str) -> Client {
+        let client = self.client_with(sid, None, Vec::new());
+        client.session.mark_pusher();
+        self.node.authenticated(&client.session, sid);
+        client
+    }
+
+    /// Signs the client in as the user `42`; returns the frames it gets, up
+    /// to the close if there is one.
+    fn sign_in(&self, client: &Client) -> Vec<String> {
+        use crate::pusher::users::UserSubscription;
+        let msg = UserSubscription::message("42", Some("{}".into()), SentFrame::text(r#""signed in""#));
+        Executor::handle_command(self.node.as_ref(), &client.session, &msg).unwrap();
+        match client.next() {
+            frame if frame == r#""signed in""# => vec![frame],
+            frame => vec![frame, client.next()],
+        }
+    }
+
+    fn sign_in_new(&self, sid: &str) -> (Client, Vec<String>) {
+        let client = self.pusher_client(sid);
+        let frames = self.sign_in(&client);
+        (client, frames)
+    }
+
+    /// Ends the connections of the user `42`.
+    fn terminate(&self) -> Result<(), cabby_core::broadcast::Undelivered> {
+        let payload = serde_json::json!({ "identifier": USER_42, "reconnect": false });
+        let command = serde_json::json!({ "command": "disconnect", "payload": payload });
+        self.node.handle_acknowledged_broadcast(command.to_string().as_bytes())
+    }
+}
+
+/// Two nodes that share a broker, five seconds after the clocks' start; no
+/// command reaches either, as while pub/sub is unreachable.
+fn cut_off() -> (Rig, Rig) {
+    let broker = RecordingBroker::with_sharing(true);
+    let (a, b) = (rig_on(broker.clone()), rig_on(broker.clone()));
+    lock(&broker.nodes).clear();
+    (a, b)
+}
+
+const SIGNED_IN: [&str; 1] = [r#""signed in""#];
+
+/// A termination that pub/sub did not bring to a node is read from the
+/// broker as a client signs in there. Within the clock margin after it, the
+/// client connects again; the node that was asked needs no margin.
+#[test]
+fn deviation_d251_a_sign_in_asks_the_broker_for_a_termination_pubsub_lost() {
+    let (a, b) = cut_off();
+    let (here, there) = (a.pusher_client("here"), b.pusher_client("there"));
+    for rig in [&a, &b] {
+        rig.clock.advance(Duration::from_secs(5));
+    }
+    assert_eq!(Ok(()), a.terminate());
+    assert_eq!(Some(UNIX_START_MICROS + 5 * SEC_MICROS), a.broker.kept_revocation(USER_42));
+
+    assert_eq!(PUSHER_REMOTE, *a.sign_in(&here));
+    assert_eq!(PUSHER_REMOTE, *b.sign_in(&there));
+    assert_eq!(SIGNED_IN, *a.sign_in_new("here-again").1);
+    b.clock.advance(Duration::from_millis(1000));
+    assert_eq!(PUSHER_AGAIN, *b.sign_in_new("there-soon").1);
+    b.clock.advance(Duration::from_millis(1));
+    assert_eq!(SIGNED_IN, *b.sign_in_new("there-later").1);
+
+    // Without an answer of the broker, the client connects again.
+    a.broker.fail_revocations.store(true, Ordering::SeqCst);
+    assert_eq!(PUSHER_AGAIN, *b.sign_in_new("unanswered").1);
+}
+
+/// A termination that reaches a node late ends the connections made before
+/// it was asked for, and those only, and does not date it anew.
+#[test]
+fn deviation_d251_a_late_termination_spares_the_connections_made_since() {
+    let (a, b) = cut_off();
+    let before = b.sign_in_new("before").0;
+    let waiting = b.pusher_client("waiting");
+    for rig in [&a, &b] {
+        rig.clock.advance(Duration::from_secs(5));
+    }
+    assert_eq!(Ok(()), a.terminate());
+    b.clock.advance(Duration::from_millis(500));
+    let unsure = b.pusher_client("unsure");
+    b.clock.advance(Duration::from_secs(5));
+    let (after, frames) = b.sign_in_new("after");
+    assert_eq!(SIGNED_IN, *frames);
+    let unknown = b.pusher_client("unknown");
+
+    let command = lock(&a.broker.commands).last().unwrap().clone();
+    for _ in 0..2 {
+        b.node.execute_remote_command(&command);
+        a.node.execute_remote_command(&command);
+    }
+    assert_eq!(PUSHER_REMOTE, [before.next(), before.next()].each_ref().map(String::as_str));
+    assert_eq!(PUSHER_REMOTE, *b.sign_in(&waiting));
+    assert_eq!(PUSHER_AGAIN, *b.sign_in(&unsure));
+    assert_eq!(SIGNED_IN, *b.sign_in(&unknown));
+    assert_eq!(SIGNED_IN, *b.sign_in_new("since").1);
+    assert_eq!(None, after.frames.try_recv().ok());
+    assert!(!after.session.is_closed());
+    // The one of the node asked, and the late one.
+    test_support::wait_until("the late write", || b.broker.revocation_writes.load(Ordering::SeqCst) == 2);
+    assert_eq!(Some(UNIX_START_MICROS + 5 * SEC_MICROS), a.broker.kept_revocation(USER_42));
+}
+
+/// A termination that the broker cannot keep is not a success, and ends the
+/// user's connections to this node all the same.
+#[test]
+fn deviation_d251_a_termination_the_broker_cannot_keep_ends_the_connections_here() {
+    let (a, _b) = cut_off();
+    let user = a.sign_in_new("user").0;
+    a.broker.fail_revocations.store(true, Ordering::SeqCst);
+    assert!(matches!(a.terminate(), Err(cabby_core::broadcast::Undelivered::NotKept(_))));
+    assert_eq!(PUSHER_REMOTE, [user.next(), user.next()].each_ref().map(String::as_str));
+}
+
+/// The node asked closes the user's connections before it answers: they get
+/// no event sent afterwards, though the hub has not come to the remote
+/// disconnects it queued.
+#[test]
+fn deviation_d251_no_event_follows_a_termination_that_was_answered() {
+    let (a, _b) = cut_off();
+    a.node.hub().stall_remote_disconnects();
+    let (user, frames) = a.sign_in_new("user");
+    assert_eq!(SIGNED_IN, *frames);
+    let publish = |n: u32| {
+        let stream = crate::pusher::users::stream("42");
+        a.node.broadcast(&StreamMessage { stream, data: n.to_string(), ..Default::default() });
+    };
+    publish(1);
+    assert!(user.next().contains('1'));
+
+    assert_eq!(Ok(()), a.terminate());
+    assert!(user.session.is_closed());
+    let later = a.sign_in_new("later").0;
+    publish(2);
+    assert!(later.next().contains('2'), "the event was delivered");
+    assert_eq!(PUSHER_REMOTE, [user.next(), user.next()].each_ref().map(String::as_str));
+    assert!(user.frames.try_iter().all(|frame| frame.starts_with("close ")), "the end of the transport only");
+}
+
+/// Within the clock margin after a termination that this node knows of, a
+/// later one that only the broker knows of decides that the client may not
+/// reconnect.
+#[test]
+fn deviation_d251_the_broker_may_know_of_a_later_termination() {
+    let (a, b) = cut_off();
+    a.terminate().unwrap();
+    let command = lock(&a.broker.commands).last().unwrap().clone();
+    b.clock.advance(Duration::from_millis(500));
+    let (first, second) = (b.pusher_client("first"), b.pusher_client("second"));
+    b.node.execute_remote_command(&command);
+    assert_eq!(PUSHER_AGAIN, *b.sign_in(&first));
+    a.clock.advance(Duration::from_secs(5));
+    a.terminate().unwrap();
+    assert_eq!(PUSHER_REMOTE, *b.sign_in(&second));
+}
+
+/// A user's connections end though an earlier termination reaches the node
+/// before the hub carries out a newer one.
+#[test]
+fn deviation_d251_an_earlier_termination_does_not_undo_a_newer_one() {
+    let (a, b) = cut_off();
+    a.terminate().unwrap();
+    let earlier = lock(&a.broker.commands).last().unwrap().clone();
+    b.clock.advance(Duration::from_secs(5));
+    let (user, waiting) = (b.sign_in_new("user").0, b.pusher_client("waiting"));
+    a.clock.advance(Duration::from_secs(10));
+    a.terminate().unwrap();
+    let newer = lock(&a.broker.commands).last().unwrap().clone();
+    b.node.execute_remote_command(&newer);
+    b.node.execute_remote_command(&earlier);
+    assert_eq!(PUSHER_REMOTE, [user.next(), user.next()].each_ref().map(String::as_str));
+    assert_eq!(PUSHER_REMOTE, *b.sign_in(&waiting));
+}
+
+/// What the application broadcasts with its answer to a command is kept in
+/// no history when it is for a user, with a restore token to leave out or
+/// without.
+#[test]
+fn deviation_d251_the_broadcasts_of_an_answer_to_a_user_are_not_kept() {
+    let rig = rig();
+    let except = cabby_core::common::StreamMessageMetadata { exclude_socket: "a--TOKEN".into(), ..Default::default() };
+    let broadcasts: Vec<_> = ["#server-to-user-42", &crate::pusher::users::stream("42"), "orders"]
+        .into_iter()
+        .flat_map(|stream| [None, Some(except.clone())].map(|meta| (stream.to_owned(), meta)))
+        .map(|(stream, meta)| StreamMessage { stream, data: "{}".into(), meta, ..Default::default() })
+        .collect();
+    let expected: Vec<_> =
+        broadcasts.iter().map(|m| (m.stream.clone(), m.stream != "orders", m.meta.is_some())).collect();
+    *lock(&rig.app.connect_broadcasts) = broadcasts;
+    let _client = rig.connect("a", Some("alice"), None);
+    let sent: Vec<_> = lock(&rig.broker.broadcasts)
+        .iter()
+        .map(|m| {
+            let meta = m.meta.clone().unwrap_or_default();
+            (m.stream.clone(), meta.transient, meta.exclude_socket == "a")
+        })
+        .collect();
+    assert_eq!(expected, sent);
+}

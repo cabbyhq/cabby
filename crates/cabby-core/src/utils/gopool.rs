@@ -162,7 +162,7 @@ struct Shared {
     start_ended: Condvar,
     /// Thread starts that fail, as the system's do when it has no thread to
     /// give (tests set it).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     failing_spawns: std::sync::atomic::AtomicUsize,
     /// Holds the next thread start until the test passes it twice: once to
     /// know the start is under way, once to let it go on (tests set it).
@@ -180,9 +180,10 @@ impl Shared {
                 held.wait();
                 held.wait();
             }
-            if self.failing_spawns.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
-                return Err(std::io::ErrorKind::WouldBlock.into());
-            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.failing_spawns.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
         }
         std::thread::Builder::new().name(name).spawn(f).map(drop)
     }
@@ -266,7 +267,7 @@ impl GoPool {
             }),
             space: Condvar::new(),
             start_ended: Condvar::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             failing_spawns: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             held_spawn: Mutex::new(None),
@@ -351,7 +352,7 @@ impl GoPool {
     }
 
     /// Makes the next `n` thread starts fail (tests of callers).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn fail_spawns(&self, n: usize) {
         self.shared.failing_spawns.store(n, Ordering::SeqCst);
     }

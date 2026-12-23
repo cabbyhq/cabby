@@ -642,18 +642,18 @@ impl<S: ?Sized + HubSession> Gate<S> {
         counts
     }
 
-    /// Adds the gate's streams that start with `prefix` to `first`, which
-    /// keeps the first `limit` by name; returns how many there are.
+    /// Adds the gate's streams that `stream_matches` to `first`, which keeps
+    /// the first `limit` by name; returns how many there are.
     fn active_streams(
         &self,
-        prefix: &str,
+        stream_matches: &impl Fn(&str) -> bool,
         limit: usize,
         identifier_matches: &impl Fn(&str) -> bool,
         first: &mut BTreeMap<String, ActiveStream>,
     ) -> usize {
         let state = read(&self.shared.state);
         let mut total = 0;
-        for (stream, subs) in state.streams.iter().filter(|(stream, _)| stream.starts_with(prefix)) {
+        for (stream, subs) in state.streams.iter().filter(|(stream, _)| stream_matches(stream)) {
             total += 1;
             if first.len() >= limit && first.last_key_value().is_none_or(|(last, _)| **stream >= **last) {
                 continue;
@@ -724,10 +724,15 @@ struct SessionInfo<S: ?Sized> {
     session: Arc<S>,
     /// The connection identifiers it is registered with.
     identifiers: Arc<str>,
+    /// Its place in the order in which sessions were registered with their
+    /// identifiers: a remote disconnect ends those registered before it.
+    registration: u64,
     streams: Mutex<SessionStreams>,
 }
 
 struct HubState<S: ?Sized> {
+    /// The latest [`SessionInfo::registration`].
+    registrations: u64,
     /// Keyed as in gates: several sessions may have the same id (D-077).
     sessions: BySession<Arc<SessionInfo<S>>>,
     /// Connection identifiers -> session keys.
@@ -735,11 +740,19 @@ struct HubState<S: ?Sized> {
 }
 
 impl<S: ?Sized> HubState<S> {
-    /// Registers the session's entry, returning the one it replaces.
-    fn insert(&mut self, key: usize, info: Arc<SessionInfo<S>>) -> Option<Arc<SessionInfo<S>>> {
+    /// Registers the session's entry, returning the one it replaces, whose
+    /// place it takes if it has the same identifiers.
+    fn insert(&mut self, key: usize, mut info: SessionInfo<S>) -> Option<Arc<SessionInfo<S>>> {
         let replaced = self.remove(key);
+        info.registration = match &replaced {
+            Some(old) if old.identifiers == info.identifiers => old.registration,
+            _ => {
+                self.registrations += 1;
+                self.registrations
+            }
+        };
         self.identifiers.entry(Arc::clone(&info.identifiers)).or_default().insert(key, ());
-        self.sessions.insert(key, info);
+        self.sessions.insert(key, Arc::new(info));
         replaced
     }
 
@@ -768,6 +781,16 @@ struct Lifecycle {
 /// may reconnect.
 type Disconnect = (Arc<str>, bool);
 
+/// A [`Disconnect`] waiting in the queue.
+#[derive(Clone, Copy)]
+struct Queued {
+    /// The number it was queued under.
+    number: u64,
+    /// The latest session registered when it was asked for: those registered
+    /// later stay.
+    last: u64,
+}
+
 /// Remote disconnects waiting for the remote-commands pool, in arrival
 /// order, each command once: the queue holds at most two per identifier
 /// (`reconnect` true and false), and only for identifiers with a session in
@@ -778,8 +801,8 @@ struct DisconnectQueue {
     /// under: an entry whose command left the queue, or was queued again
     /// since, is skipped.
     order: VecDeque<(Disconnect, u64)>,
-    /// The commands waiting, with the number each was queued under.
-    queued: HashMap<Disconnect, u64>,
+    /// The commands waiting.
+    queued: HashMap<Disconnect, Queued>,
     /// The number the next command is queued under.
     next: u64,
 }
@@ -788,22 +811,35 @@ impl DisconnectQueue {
     /// How many commands an empty queue keeps room for.
     const KEPT_CAPACITY: usize = 64;
 
-    /// Queues `command`; false when the same command waits already.
-    fn push(&mut self, command: Disconnect) -> bool {
-        let Entry::Vacant(entry) = self.queued.entry(command) else { return false };
-        self.order.push_back((entry.key().clone(), self.next));
-        entry.insert(self.next);
-        self.next += 1;
-        true
+    /// Queues `command` for the sessions registered up to `last`; false when
+    /// the same command waits already, which then ends these too.
+    fn push(&mut self, command: Disconnect, last: u64) -> bool {
+        match self.queued.entry(command) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().last = last;
+                false
+            }
+            Entry::Vacant(entry) => {
+                self.order.push_back((entry.key().clone(), self.next));
+                entry.insert(Queued { number: self.next, last });
+                self.next += 1;
+                true
+            }
+        }
     }
 
-    /// The next command.
-    fn pop(&mut self) -> Option<Disconnect> {
+    /// Whether `command` still waits as queued under `number`.
+    fn waits(queued: &HashMap<Disconnect, Queued>, command: &Disconnect, number: u64) -> bool {
+        queued.get(command).is_some_and(|q| q.number == number)
+    }
+
+    /// The next command, and the latest session it ends.
+    fn pop(&mut self) -> Option<(Disconnect, u64)> {
         let next =
-            std::iter::from_fn(|| self.order.pop_front()).find(|(command, n)| self.queued.get(command) == Some(n));
-        let next = next.map(|(command, _)| {
-            self.queued.remove(&command);
-            command
+            std::iter::from_fn(|| self.order.pop_front()).find(|(command, n)| Self::waits(&self.queued, command, *n));
+        let next = next.and_then(|(command, _)| {
+            let queued = self.queued.remove(&command)?;
+            Some((command, queued.last))
         });
         self.give_back_memory();
         next
@@ -816,7 +852,7 @@ impl DisconnectQueue {
         }
         // The entries skipped take no more room than the commands waiting.
         if self.order.len() > 2 * self.queued.len() + Self::KEPT_CAPACITY {
-            self.order.retain(|(command, n)| self.queued.get(command) == Some(n));
+            self.order.retain(|(command, n)| Self::waits(&self.queued, command, *n));
         }
         self.give_back_memory();
     }
@@ -846,18 +882,19 @@ struct Disconnects {
 }
 
 impl Disconnects {
-    /// Queues `command`, under the hub state's read lock: whether the queue
-    /// was empty, and whether the command was added (it was not waiting yet).
-    fn push(&self, command: Disconnect) -> (bool, bool) {
+    /// Queues `command` for the sessions registered up to `last`, under the
+    /// hub state's read lock: whether the queue was empty, and whether the
+    /// command was added (it was not waiting yet).
+    fn push(&self, command: Disconnect, last: u64) -> (bool, bool) {
         let mut queue = lock(&self.queue);
         let first = queue.queued.is_empty();
-        let added = queue.push(command);
+        let added = queue.push(command, last);
         self.waiting.store(true, Ordering::Relaxed);
         (first, added)
     }
 
-    /// The next command.
-    fn pop(&self) -> Option<Disconnect> {
+    /// The next command, and the latest session it ends.
+    fn pop(&self) -> Option<(Disconnect, u64)> {
         let mut queue = lock(&self.queue);
         let next = queue.pop();
         self.waiting.store(!queue.queued.is_empty(), Ordering::Relaxed);
@@ -929,21 +966,23 @@ impl<S: ?Sized + HubSession> HubInner<S> {
     fn disconnect_queued(&self) {
         // Not `while let`: the queue's lock must not be held while sessions disconnect.
         loop {
-            let Some((identifier, reconnect)) = self.disconnects.pop() else { return };
-            self.disconnect_sessions(&identifier, reconnect);
+            let Some(((identifier, reconnect), last)) = self.disconnects.pop() else { return };
+            self.disconnect_sessions(&identifier, reconnect, last);
         }
     }
 
     /// Upstream `disconnectSessions`' scheduled task: disconnects every session
-    /// registered with `identifier`, as AnyCable 1.6.23 does (1.6.21 disconnected
-    /// the first one it found). The sessions are collected under the lock and disconnected after
-    /// it is released, each with the same message, so a session may unregister
-    /// itself while it disconnects.
-    fn disconnect_sessions(&self, identifier: &str, reconnect: bool) {
+    /// registered with `identifier` up to the registration `last`, as AnyCable
+    /// 1.6.23 does (1.6.21 disconnected the first one it found). The sessions
+    /// are collected under the lock and disconnected after it is released, each
+    /// with the same message, so a session may unregister itself while it
+    /// disconnects.
+    fn disconnect_sessions(&self, identifier: &str, reconnect: bool, last: u64) {
         let sessions: Vec<Arc<S>> = {
             let state = read(&self.state);
             let keys = state.identifiers.get(identifier).into_iter().flat_map(CompactMap::keys);
-            keys.filter_map(|key| state.sessions.get(key)).map(|info| Arc::clone(&info.session)).collect()
+            let infos = keys.filter_map(|key| state.sessions.get(key)).filter(|info| info.registration <= last);
+            infos.map(|info| Arc::clone(&info.session)).collect()
         };
         if sessions.is_empty() {
             return;
@@ -988,7 +1027,11 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
                 gates,
                 log,
                 ctx,
-                state: RwLock::new(HubState { sessions: BySession::default(), identifiers: HashMap::new() }),
+                state: RwLock::new(HubState {
+                    registrations: 0,
+                    sessions: BySession::default(),
+                    identifiers: HashMap::new(),
+                }),
                 // Created eagerly, as upstream: it is listed by `utils::all_pools()`
                 // (the runner's "Go pools initialized" log line).
                 pool: GoPool::new("remote commands", REMOTE_COMMANDS_POOL_SIZE),
@@ -999,9 +1042,25 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
         }
     }
 
+    /// [`Hub::remote_disconnect`] on the calling thread: once it returns,
+    /// every session registered with `msg.identifier` before the call is
+    /// closed, and gets nothing that is broadcast from then on.
+    pub fn remote_disconnect_now(&self, msg: &RemoteDisconnectMessage) {
+        let last = read(&self.inner.state).registrations;
+        self.inner.disconnect_sessions(&msg.identifier, msg.reconnect, last);
+    }
+
+    /// Keeps the hub from carrying out the remote disconnects it queues, as
+    /// while its pool is busy. For tests only, on a hub that has got none.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stall_remote_disconnects(&self) {
+        self.inner.pool.fail_spawns(usize::MAX);
+    }
+
     /// Enqueues a remote disconnect command: every session registered with
     /// `msg.identifier` receives a `remote` disconnect message, on the
-    /// remote-commands pool.
+    /// remote-commands pool. One registered after this call stays, however
+    /// late the pool carries it out.
     ///
     /// The caller (a pub/sub reader, which hands over the broadcasts after
     /// it) does not wait for the pool: the command joins the hub's queue of
@@ -1028,7 +1087,8 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
             state
                 .identifiers
                 .get_key_value(msg.identifier.as_str())
-                .map(|(identifier, _)| self.inner.disconnects.push((Arc::clone(identifier), msg.reconnect)))
+                .map(|(identifier, _)| (Arc::clone(identifier), msg.reconnect))
+                .map(|command| self.inner.disconnects.push(command, state.registrations))
         };
         let Some((first, added)) = queued else {
             log_debug!(self.inner.log, "cannot disconnect session",
@@ -1174,19 +1234,23 @@ impl<S: ?Sized + HubSession> Hub<S> {
         counts
     }
 
-    /// The first `limit` streams by name that start with `prefix` and have
+    /// The first `limit` streams by name that `stream_matches` and have
     /// subscribers, and how many such streams there are. Reads one gate at a
-    /// time; `identifier_matches` runs under its read lock and must not
-    /// re-enter the hub.
+    /// time; the callbacks run under its read lock and must not re-enter the
+    /// hub.
     pub fn active_streams(
         &self,
-        prefix: &str,
+        stream_matches: impl Fn(&str) -> bool,
         limit: usize,
         identifier_matches: impl Fn(&str) -> bool,
     ) -> (Vec<ActiveStream>, usize) {
         let mut first = BTreeMap::new();
-        let total =
-            self.inner.gates.iter().map(|g| g.active_streams(prefix, limit, &identifier_matches, &mut first)).sum();
+        let total = self
+            .inner
+            .gates
+            .iter()
+            .map(|g| g.active_streams(&stream_matches, limit, &identifier_matches, &mut first))
+            .sum();
         (first.into_values().collect(), total)
     }
 
@@ -1196,11 +1260,12 @@ impl<S: ?Sized + HubSession> Hub<S> {
         let uid = session.get_id();
         let identifiers: Arc<str> = session.get_identifiers().into();
         let key = session_key(&session);
-        let info = Arc::new(SessionInfo {
+        let info = SessionInfo {
             session,
             identifiers: Arc::clone(&identifiers),
+            registration: 0,
             streams: Mutex::new(SessionStreams::default()),
-        });
+        };
 
         let mut state = write(&self.inner.state);
         let replaced = state.insert(key, info);
@@ -1654,7 +1719,7 @@ mod tests {
         struct Concrete;
         assert!(size_of::<Subscriber<Concrete>>() <= 48);
         assert!(size_of::<StreamSubscribers<Concrete>>() <= 80, "{}", size_of::<StreamSubscribers<Concrete>>());
-        assert!(size_of::<SessionInfo<Concrete>>() <= 72, "{}", size_of::<SessionInfo<Concrete>>());
+        assert!(size_of::<SessionInfo<Concrete>>() <= 80, "{}", size_of::<SessionInfo<Concrete>>());
         assert!(size_of::<SharedSubscription>() <= 32);
     }
 
@@ -1778,7 +1843,7 @@ mod tests {
             hub.subscribe_session(&sessions[1], "room-1", "chat");
             hub.subscribe_session(&sessions[1], "elsewhere", "chat");
 
-            let (streams, total) = hub.active_streams("room-", 3, |id| id == "other");
+            let (streams, total) = hub.active_streams(|s| s.starts_with("room-"), 3, |id| id == "other");
             let expected: Vec<_> = [("room-0", 1, false), ("room-1", 2, true), ("room-2", 1, false)]
                 .map(|(stream, sessions, identifier_matches)| ActiveStream {
                     stream: stream.to_owned(),
@@ -1788,10 +1853,10 @@ mod tests {
                 .into();
             assert_eq!((expected, 10), (streams, total));
             assert_eq!((11, 11), {
-                let (streams, total) = hub.active_streams("", 100, |_| false);
+                let (streams, total) = hub.active_streams(|_| true, 100, |_| false);
                 (streams.len(), total)
             });
-            assert_eq!((Vec::new(), 0), hub.active_streams("none", 100, |_| true));
+            assert_eq!((Vec::new(), 0), hub.active_streams(|_| false, 100, |_| true));
             hub.shutdown();
         }
     }
@@ -2249,9 +2314,9 @@ mod tests {
         let (hub, tx, frames) = remote_hub();
         let a = connection(&hub, &tx, "a", "1", "user-1", false);
 
-        hub.inner.disconnect_sessions("user-2", true);
-        hub.inner.disconnect_sessions("user", true);
-        hub.inner.disconnect_sessions("", true);
+        for identifier in ["user-2", "user", ""] {
+            hub.inner.disconnect_sessions(identifier, true, u64::MAX);
+        }
         hub.remote_disconnect(RemoteDisconnectMessage { identifier: "user-2".into(), reconnect: true });
 
         assert!(frames.try_recv().is_err());
@@ -2337,6 +2402,35 @@ mod tests {
         hub.shutdown();
     }
 
+    /// A remote disconnect carried out late ends the sessions registered when
+    /// it was asked for (the last time, when it waited already), and not one
+    /// that connected since. A session registered again meanwhile is ended.
+    #[test]
+    fn deviation_d251_a_late_remote_disconnect_spares_the_sessions_that_came_after_it() {
+        let (hub, tx, frames) = remote_hub();
+        hub.inner.pool.fail_spawns(usize::MAX);
+        let disconnect =
+            || hub.remote_disconnect(RemoteDisconnectMessage { identifier: "user-1".into(), reconnect: true });
+
+        let first = connection(&hub, &tx, "first", "1", "user-1", false);
+        disconnect();
+        let second = connection(&hub, &tx, "second", "2", "user-1", false);
+        disconnect();
+        let third = connection(&hub, &tx, "third", "3", "user-1", false);
+        hub.add_session(first.clone());
+        assert!(frames.try_recv().is_err(), "nothing ran yet");
+
+        hub.inner.disconnect_queued();
+        assert_eq!(vec!["first", "second"], disconnected(&frames, 2, true));
+        assert!(second.closed.load(Ordering::SeqCst) && !third.closed.load(Ordering::SeqCst));
+        assert!(frames.try_recv().is_err());
+
+        disconnect();
+        hub.inner.disconnect_queued();
+        assert_eq!(vec!["third"], disconnected(&frames, 1, true));
+        hub.shutdown();
+    }
+
     /// A hub dropped after its shutdown, with remote disconnects queued for
     /// a pool that has no worker (none could start), is freed.
     #[test]
@@ -2398,7 +2492,7 @@ mod tests {
             hub.add_session(Arc::clone(session));
             hub.remote_disconnect(RemoteDisconnectMessage { identifier: session.get_identifiers(), reconnect: true });
         }
-        assert_eq!(Some((Arc::from("x"), true)), hub.inner.disconnects.pop(), "as a worker takes it");
+        assert_eq!(Some((Arc::from("x"), true)), hub.inner.disconnects.pop().map(|(x, _)| x), "as a worker takes it");
         hub.remove_session(&sessions[1]);
         assert_eq!(1, queued_disconnects(&hub).0, "z's command waits");
         hub.remove_session(&sessions[2]);
@@ -2561,31 +2655,32 @@ mod tests {
     fn deviation_d203_queued_remote_disconnects_are_kept_once() {
         let command = |identifier: &str, reconnect| (Arc::<str>::from(identifier), reconnect);
         let mut queue = DisconnectQueue::default();
-        assert!(queue.push(command("a", true)));
-        assert!(!queue.push(command("a", true)), "already waiting");
-        assert!(queue.push(command("a", false)));
-        assert!(queue.push(command("b", true)));
-        assert_eq!(Some(command("a", true)), queue.pop());
-        assert!(queue.push(command("a", true)), "taken already, so waiting again");
+        assert!(queue.push(command("a", true), 0));
+        assert!(!queue.push(command("a", true), 0), "already waiting");
+        assert!(queue.push(command("a", false), 0));
+        assert!(queue.push(command("b", true), 0));
+        assert!(!queue.push(command("a", true), 7), "already waiting, for later sessions too");
+        assert_eq!(Some((command("a", true), 7)), queue.pop());
+        assert!(queue.push(command("a", true), 0), "taken already, so waiting again");
         queue.remove(&"b".into());
-        assert!(queue.push(command("b", true)), "dropped, so queued again, last");
-        let rest: Vec<_> = std::iter::from_fn(|| queue.pop()).collect();
+        assert!(queue.push(command("b", true), 0), "dropped, so queued again, last");
+        let rest: Vec<_> = std::iter::from_fn(|| queue.pop()).map(|(command, _)| command).collect();
         assert_eq!(vec![command("a", false), command("a", true), command("b", true)], rest);
 
-        (0..1000).for_each(|i| assert!(queue.push(command(&i.to_string(), true))));
+        (0..1000).for_each(|i| assert!(queue.push(command(&i.to_string(), true), 0)));
         while queue.pop().is_some() {}
         assert!(queue.order.capacity() <= 2 * DisconnectQueue::KEPT_CAPACITY, "{}", queue.order.capacity());
         assert!(queue.queued.capacity() <= 2 * DisconnectQueue::KEPT_CAPACITY, "{}", queue.queued.capacity());
 
         // Identifiers that come and go leave no entries behind.
-        assert!(queue.push(command("kept", true)));
+        assert!(queue.push(command("kept", true), 0));
         for i in 0..1000 {
             let identifier: Arc<str> = i.to_string().into();
-            assert!(queue.push((Arc::clone(&identifier), true)));
+            assert!(queue.push((Arc::clone(&identifier), true), 0));
             queue.remove(&identifier);
         }
         assert!(queue.order.len() <= 1 + DisconnectQueue::KEPT_CAPACITY, "{}", queue.order.len());
-        assert_eq!(Some(command("kept", true)), queue.pop());
+        assert_eq!(Some((command("kept", true), 0)), queue.pop());
         assert_eq!(None, queue.pop());
     }
 

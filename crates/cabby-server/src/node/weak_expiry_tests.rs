@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use cabby_core::broker::{self, Broker};
 use cabby_core::common::{Message, RemoteDisconnectMessage, StreamMessage};
+use cabby_core::encoders::SentFrame;
 use cabby_core::pubsub::Subscriber;
 
 use super::session_cache_tests::RecordingBroker;
 use super::test_support::{Fixture, TestDatabase, assert_node_dropped, wait_until};
 use super::*;
+use crate::pusher::users::{self, UserSubscription};
 use crate::rpc::Context;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -263,4 +265,20 @@ fn deviation_d250_a_pusher_cluster_does_not_own_the_node() {
     drop(cluster);
     wait_until("the cluster to drop", || weak.upgrade().is_none());
     runtime.block_on(worker.shutdown(WAIT)).unwrap();
+}
+
+#[test]
+fn deviation_d251_a_signed_in_user_does_not_own_the_node() {
+    let f = Fixture::new();
+    let session = f.session("client");
+    let command = UserSubscription::message("42", Some("{}".into()), SentFrame::text("{}"));
+    let executor = f.node.weak();
+    f.pubsub.activate(&users::stream("42"));
+    executor.handle_command(&session, &command).unwrap();
+    assert_eq!(1, f.node.hub().streams_size());
+    assert!(session.is_signed_in());
+    let weak = Arc::downgrade(&session);
+    drop(session);
+    stop(f.node);
+    wait_until("the signed-in session to drop", || weak.upgrade().is_none());
 }
