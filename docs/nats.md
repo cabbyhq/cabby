@@ -105,7 +105,13 @@ error.
 
 The NATS broker keeps a stream's history in the JetStream stream `_ac_<stream>`, and JetStream
 refuses names with dots, `*`, `>` or blanks: with `--broker=nats`, broadcasts to such a stream answer
-`501` and its history requests are rejected.
+`501` and its history requests are rejected. The last event of a
+[Pusher cache channel](pusher.md#cache-channels) is read from that JetStream stream directly, with
+one `$JS.API.STREAM.MSG.GET._ac_<stream>` request for each subscription, after one
+`$JS.API.STREAM.INFO._ac_<stream>` request and, when there is an event, before another: they show
+that the stream was not made again meanwhile. When it was, the event is read again, with at most 3
+`STREAM.MSG.GET` and 4 `STREAM.INFO` requests in all. One more `STREAM.INFO` request is made when a
+live event that may be older than the last event reaches the subscriber after it.
 
 ## The NATS broker's copy of the history
 

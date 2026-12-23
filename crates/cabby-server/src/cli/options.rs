@@ -67,7 +67,7 @@ const NON_FLAG_ENV: &[&str] = &["FILTER_LOGS", "FLY_RPC_APP_NAME"];
 
 /// The last line of `--help` (D-061). Cabby-only settings (D-065) have no
 /// `ANYCABLE_*` name; a test checks that each one is named here.
-const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE, CABBY_GRAPHQL, CABBY_GRAPHQL_PATH, CABBY_GRAPHQL_CHANNEL, CABBY_GRAPHQL_INIT_TIMEOUT, CABBY_GRAPHQL_PING_INTERVAL, CABBY_GRAPHQL_MAX_SUBSCRIPTIONS, CABBY_DEBUG_CONSOLE, CABBY_DEBUG_CONSOLE_* and CABBY_POSTGRES_*.";
+const ENV_FOOTER: &str = "Every CABBY_* variable can also be set as ANYCABLE_* (CABBY_* takes precedence), except the Cabby-only CABBY_REQUEST_ID_AS_SESSION_ID, CABBY_IDLE_TIMEOUT, CABBY_STREAM_STALL_TIMEOUT, CABBY_SHUTDOWN_DRAIN_WINDOW, CABBY_WHISPER_COMPAT_0_5, CABBY_MAX_SUBSCRIPTIONS_PER_SESSION, CABBY_CLIENT_COMMAND_RATE, CABBY_CLIENT_COMMAND_BURST, CABBY_WHISPER_RATE, CABBY_WHISPER_BURST, CABBY_SQLITE_PATH, CABBY_REDIS_BROKER_KEY_PREFIX, CABBY_REDIS_BROKER_TIMEOUT, CABBY_REDIS_PUBSUB_CHANNEL_PREFIX, CABBY_REDIS_SENTINEL_TLS, CABBY_HTTP_BROADCAST_HOST, CABBY_RPC_DYNAMIC_CONCURRENCY, CABBY_RPC_MIN_CONCURRENCY, CABBY_RPC_MAX_CONCURRENCY, CABBY_API_HOST, CABBY_METRICS_NAMESPACE, CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX, CABBY_PUSHER_CACHE_CHANNELS, CABBY_PUSHER_WEBHOOK_*, CABBY_POLL, CABBY_POLL_PATH, CABBY_POLL_INTERVAL, CABBY_POLL_SESSION_TTL, CABBY_POLL_MAX_BODY_SIZE, CABBY_GRAPHQL, CABBY_GRAPHQL_PATH, CABBY_GRAPHQL_CHANNEL, CABBY_GRAPHQL_INIT_TIMEOUT, CABBY_GRAPHQL_PING_INTERVAL, CABBY_GRAPHQL_MAX_SUBSCRIPTIONS, CABBY_DEBUG_CONSOLE, CABBY_DEBUG_CONSOLE_* and CABBY_POSTGRES_*.";
 
 /// The `doctor` subcommand in `--help` (run by the `cabby` executable).
 const DOCTOR_USAGE: &str = "check the configuration and the services it uses, print the startup warnings, and exit \
@@ -1673,6 +1673,13 @@ fn pusher_flags(c: &Config) -> Vec<Flag> {
                 "",
                 "Let Pusher clients subscribe only to the public channels whose names start with this prefix (empty: any name) (Cabby only)",
                 |s, v| s.c.pusher.public_channel_prefix = v,
+            )),
+            // Cabby only (D-252).
+            cabby_only(bool_flag(
+                "pusher_cache_channels",
+                p.cache_channels,
+                "Send the last event of Pusher cache channels to new subscribers, from the broker's history (Cabby only)",
+                |s, v| s.c.pusher.cache_channels = v,
             )),
             cabby_only(str_flag(
                 "pusher_webhook_url",
@@ -3354,6 +3361,30 @@ mod tests {
         );
     }
 
+    /// D-252: `--pusher_cache_channels` is off by default and Cabby-only
+    /// (`CABBY_PUSHER_CACHE_CHANNELS`, no `ANYCABLE_*` alias, `[pusher]`
+    /// `cache_channels`), and a printed configuration loads back.
+    #[test]
+    fn deviation_d252_cache_channels_flag_env_and_print_config() {
+        const FLAG: &str = "--pusher_cache_channels";
+        let on = |res: Result<(Config, bool), CliError>| res.unwrap().0.pusher.cache_channels;
+        assert!(!on(run(&[], &[]).0));
+        assert!(on(run(&[FLAG], &[]).0));
+        assert!(on(run(&[], &[("CABBY_PUSHER_CACHE_CHANNELS", "true")]).0));
+        assert!(!on(run(&["--pusher_cache_channels=false"], &[("CABBY_PUSHER_CACHE_CHANNELS", "true")]).0));
+        assert!(!on(run(&[], &[("ANYCABLE_PUSHER_CACHE_CHANNELS", "true")]).0), "no ANYCABLE_* alias");
+
+        for (args, expected) in [(&["--print-config"][..], false), (&[FLAG, "--print-config"], true)] {
+            let (_, printed) = run(args, &[]);
+            assert!(printed.contains(&format!("\ncache_channels = {expected}\n")), "{printed}");
+            let file = config_file(&format!("d252-{expected}"), &printed);
+            let back = run_file(&file, &[], &[]).unwrap().0;
+            std::fs::remove_file(&file).unwrap();
+            assert!(back.unknown_config_keys.is_empty());
+            assert_eq!(expected, back.pusher.cache_channels);
+        }
+    }
+
     #[test]
     fn redis_broker_flags_show_in_help() {
         let (_, out) = run(&["--help"], &[]);
@@ -3449,6 +3480,7 @@ mod tests {
             "CABBY_GRAPHQL_PING_INTERVAL",
             "CABBY_GRAPHQL_MAX_SUBSCRIPTIONS",
             "CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX",
+            "CABBY_PUSHER_CACHE_CHANNELS",
             "CABBY_PUSHER_WEBHOOK_URL",
             "CABBY_PUSHER_WEBHOOK_EVENTS",
             "CABBY_PUSHER_WEBHOOK_TIMEOUT",

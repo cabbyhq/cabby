@@ -76,7 +76,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::call_context::with_close_context;
-use super::live_hold::{HoldGuard, Keep, LiveHolds};
+use super::live_hold::{Check, HoldGuard, Keep, Latest, LiveHolds};
 use super::ping::PingPrecision;
 use super::session_env::KeptEnv;
 use super::{
@@ -2320,6 +2320,7 @@ impl Session {
             l.close_token.take()
         };
         self.conn.closing();
+        self.holds.close();
 
         {
             let mut t = lock(&self.timers);
@@ -2774,10 +2775,54 @@ impl Session {
         });
     }
 
+    /// [`Session::release_live`] after `last`, the stream's last message, was
+    /// sent: live messages it covers are not delivered later either, until
+    /// [`Session::forget_replay`].
+    pub(crate) fn replayed_live(&self, identifier: &str, last: Latest) {
+        let hot = self.settings();
+        let check = self.holds.replayed(identifier, last, |frame| {
+            self.push_frame_hot(frame, &hot);
+        });
+        if let Some(check) = check {
+            self.check_replay(check);
+        }
+    }
+
+    /// Runs `check` on the command pool: it may wait for the broker.
+    fn check_replay(&self, check: Check) {
+        let me = self.me();
+        super::tasks::execute(Box::new(move || {
+            let hot = me.settings();
+            let checked = me.holds.check(check, |frame| {
+                me.push_frame_hot(frame, &hot);
+            });
+            if let Err(e) = checked {
+                log_warn!(me.logger(), "failed to check whether a stream started again: its live messages are delivered",
+                    "error" => e.message);
+            }
+        }));
+    }
+
+    /// The subscription `identifier` ended: what was replayed to it no longer counts.
+    pub(crate) fn forget_replay(&self, identifier: &str) {
+        self.holds.forget(identifier);
+    }
+
+    /// How many live messages of the subscription `identifier` are held.
+    pub(crate) fn held_for(&self, identifier: &str) -> usize {
+        self.holds.held_for(identifier)
+    }
+
     /// How many live messages are held (tests).
     #[cfg(test)]
     pub(crate) fn held_live(&self) -> usize {
         self.holds.held()
+    }
+
+    /// How many frames remain in the write queue (tests).
+    #[cfg(test)]
+    pub(crate) fn queued_writes(&self) -> usize {
+        self.write_queue.len()
     }
 }
 
@@ -2800,7 +2845,8 @@ impl cabby_core::hub::HubSession for Session {
             let limit = self.max_pending_size.load(Ordering::Acquire);
             match self.holds.keep(msg, limit, || msg.fetch_with(hot.encoder.as_ref()).ok()) {
                 Keep::Deliver => {}
-                Keep::Held => return,
+                Keep::Held | Keep::Covered => return,
+                Keep::Check(check) => return self.check_replay(check),
                 Keep::Full => return self.disconnect_slow_client(limit),
             }
         }

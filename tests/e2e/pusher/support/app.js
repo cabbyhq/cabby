@@ -10,6 +10,7 @@ import { APP_ID, APP_KEY, APP_SECRET, HOST } from './cabby.js';
 export const FORBIDDEN_CHANNEL = 'private-forbidden';
 /** Channels the endpoint authorizes with a signature made with another secret. */
 export const MISSIGNED_CHANNEL = 'private-missigned';
+export const MISSIGNED_CACHE_CHANNEL = 'private-cache-missigned';
 
 const hmac = (secret, text) => createHmac('sha256', secret).update(text).digest('hex');
 
@@ -49,7 +50,7 @@ export async function startAuthEndpoint(sign = authorize) {
 
     if (!socketId || !channel || !userId) return respond(res, 400, { message: 'bad request' });
     if (channel === FORBIDDEN_CHANNEL) return respond(res, 403, { message: 'forbidden' });
-    const auth = channel === MISSIGNED_CHANNEL
+    const auth = [MISSIGNED_CHANNEL, MISSIGNED_CACHE_CHANNEL].includes(channel)
       ? authorize(socketId, channel, userId, { secret: 'another-secret' })
       : sign(socketId, channel, userId);
     respond(res, 200, auth);

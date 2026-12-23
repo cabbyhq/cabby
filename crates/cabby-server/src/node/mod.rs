@@ -74,6 +74,7 @@ pub use disconnect_queue::{DisconnectPayload, DisconnectQueue, Disconnector, Inl
 pub use disconnect_reason::DisconnectReason;
 pub(crate) use limits::{Bucket, Charge, SessionLimits};
 pub use limits::{Limits, OVERRUN_WINDOW, OVERRUNS_PER_BURST, Rate};
+pub(crate) use live_hold::Latest;
 pub use ping::PingPrecision;
 pub use session::{
     Connection, ConnectionError, Executor, MAX_PING_INTERVAL, ReadPermit, Session, SessionOption, SessionReader,

@@ -239,6 +239,8 @@ secret = "pusher-secret"
 max_body_size = 1048576
 # Public channels clients may subscribe to: names that start with this prefix (empty = any name) (Cabby only)
 # public_channel_prefix = ""
+# Send the last event of cache channels to new subscribers, from the broker's history (Cabby only)
+cache_channels = false
 # HTTP or HTTPS webhook destination (empty disables delivery)
 # webhook_url = ""
 # Comma-separated webhook events (default occupancy and membership changes)

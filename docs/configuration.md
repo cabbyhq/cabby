@@ -103,6 +103,7 @@ means `false`.
 | `--stream_stall_timeout` | `CABBY_STREAM_STALL_TIMEOUT` only |
 | `--max_subscriptions_per_session`, `--client_command_*`, `--whisper_rate`, `--whisper_burst` | `CABBY_MAX_SUBSCRIPTIONS_PER_SESSION`, `CABBY_CLIENT_COMMAND_*`, `CABBY_WHISPER_RATE`, `CABBY_WHISPER_BURST` only |
 | `--pusher_public_channel_prefix` | `CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX` only |
+| `--pusher_cache_channels` | `CABBY_PUSHER_CACHE_CHANNELS` only |
 | `--postgres_url`, `--postgres_*` | `CABBY_POSTGRES_URL`, `CABBY_POSTGRES_*` only |
 
 Two settings aren't flags and follow the same order: `CABBY_FILTER_LOGS` / `ANYCABLE_FILTER_LOGS`
@@ -138,9 +139,11 @@ deviation D-202; see
 `--whisper_compat_0_5` (`CABBY_WHISPER_COMPAT_0_5`, `whisper_compat_0_5`
 in `[app]`; see [Whispers](#whispers)), for the per-connection limits (`--max_subscriptions_per_session`,
 `--client_command_rate` and the others, keys in `[app]`; see
-[Per-connection limits](#per-connection-limits)), and for `--pusher_public_channel_prefix`
+[Per-connection limits](#per-connection-limits)), for `--pusher_public_channel_prefix`
 (`CABBY_PUSHER_PUBLIC_CHANNEL_PREFIX`, `public_channel_prefix` in `[pusher]`; see
-[Pusher public channels](#pusher-public-channels)).
+[Pusher public channels](#pusher-public-channels)), and for `--pusher_cache_channels`
+(`CABBY_PUSHER_CACHE_CHANNELS`, `cache_channels` in `[pusher]`, deviation D-252; see
+[Pusher cache channels](#pusher-cache-channels)).
 The [GraphQL](#graphql-subscriptions), [HTTP long polling](#http-long-polling),
 [Pusher webhook](#pusher-webhooks) and [debug console](#debug-console) settings also use only
 their `CABBY_*` names.
@@ -668,6 +671,32 @@ and `--print-config` writes `# public_channel_prefix = ""` when it is empty.
 
 For subscriptions, client events and presence, see [`pusher.md`](pusher.md).
 
+## Pusher cache channels
+
+`--pusher_cache_channels` (`CABBY_PUSHER_CACHE_CHANNELS`, `cache_channels` under `[pusher]`)
+accepts subscriptions to `cache-`, `private-cache-`, `private-encrypted-cache-` and
+`presence-cache-` channels and sends each new subscriber the channel's last event. It is off by
+default, and these subscriptions are then refused.
+
+The last event comes from the broker's history. When Pusher is enabled, startup and `cabby doctor`
+refuse the setting without all of these:
+
+- a broker that keeps history: `--broker=memory`, `sqlite`, `redis`, `postgres` or `nats` (an
+  application that embeds Cabby with its own broker, `RunnerOption::Broker`, cannot use it)
+- `--history_limit` of at least 1
+- `--history_ttl` of at least 1 second; an event older than that is no longer sent
+
+```toml
+[broker]
+adapter = "memory"
+history_ttl = 1800
+
+[pusher]
+cache_channels = true
+```
+
+See [Cache channels](pusher.md#cache-channels) for authorization and what clients receive.
+
 ## Pusher webhooks
 
 These settings use only `CABBY_*` environment variables. Startup and `cabby doctor` check
@@ -678,7 +707,7 @@ values: [any of them](pusher.md#webhooks-from-several-nodes) can be the one that
 | Flag | Environment variable | Key in `[pusher]` | Default | Meaning |
 |---|---|---|---|---|
 | `--pusher_webhook_url` | `CABBY_PUSHER_WEBHOOK_URL` | `webhook_url` | `""` | HTTP or HTTPS URL with a host and no user information or fragment. Empty disables delivery. |
-| `--pusher_webhook_events` | `CABBY_PUSHER_WEBHOOK_EVENTS` | `webhook_events` | `""` | Comma-separated names. Empty selects `channel_occupied,channel_vacated,member_added,member_removed`. Include `client_event` explicitly to forward client data. |
+| `--pusher_webhook_events` | `CABBY_PUSHER_WEBHOOK_EVENTS` | `webhook_events` | `""` | Comma-separated names. Empty selects `channel_occupied,channel_vacated,member_added,member_removed`. Include `client_event` explicitly to forward client data, and `cache_miss` to report [cache channel](pusher.md#cache-channels) misses. |
 | `--pusher_webhook_timeout` | `CABBY_PUSHER_WEBHOOK_TIMEOUT` | `webhook_timeout` | `5` | Positive timeout in seconds per attempt, including name resolution and connection setup. |
 | `--pusher_webhook_batch_window` | `CABBY_PUSHER_WEBHOOK_BATCH_WINDOW` | `webhook_batch_window` | `50` | Milliseconds to collect events. Zero sends immediately. |
 | `--pusher_webhook_max_queue` | `CABBY_PUSHER_WEBHOOK_MAX_QUEUE` | `webhook_max_queue` | `1000` | Positive number of events the queue can hold. |

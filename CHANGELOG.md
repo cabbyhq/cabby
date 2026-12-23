@@ -24,6 +24,17 @@ Differences from the AnyCable Go server are listed by ID in
   signed-in client can join presence channels without `channel_data`, as its user.
 - `POST /apps/<app_id>/users/<user_id>/terminate_connections` closes the connections signed in as
   a user on every node (D-251).
+- [Pusher cache channels](docs/pusher.md#cache-channels) with `--pusher_cache_channels`
+  (`CABBY_PUSHER_CACHE_CHANNELS`, `cache_channels` in `[pusher]`), off by default (D-252). A new
+  subscriber of a `cache-`, `private-cache-`, `private-encrypted-cache-` or `presence-cache-`
+  channel gets the channel's last event from the broker's history right after the confirmation,
+  or `pusher:cache_miss`. Add `cache_miss` to `--pusher_webhook_events` to receive a webhook for
+  each miss. It requires a broker that keeps history. Without the setting these subscriptions are
+  refused as before (D-204).
+- For embedders, `Broker::latest_message` returns the newest unexpired message of a stream, which
+  need not be subscribed to. The default implementation reads it from `history_since`. It fails
+  on a broker without a history. `Broker::stream_incarnation` tells a stream from a later one of
+  the same name in the same epoch; the default leaves it to the epoch.
 
 ### Changed
 

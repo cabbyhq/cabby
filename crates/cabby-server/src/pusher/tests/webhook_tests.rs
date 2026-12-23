@@ -258,6 +258,117 @@ fn deviation_d247_queue_drops_without_waiting() {
     r.finish(2, 0);
 }
 
+/// D-252: a cache miss is reported when `cache_miss` is selected, and only
+/// then; an event that is there to replay is no miss.
+#[test]
+fn deviation_d252_cache_miss_webhook() {
+    let r = Receiver::of(cache_tests::app(|_| {}), |c| c.webhook_events = "cache_miss".into());
+    let (mut ws, sid) = r.app.connect();
+    r.subscribe(&mut ws, &sid, "orders");
+    for channel in ["cache-orders", "private-cache-orders", "presence-cache-room"] {
+        r.subscribe(&mut ws, &sid, channel);
+        assert_eq!(cache_tests::miss(channel), recv(&mut ws));
+        assert_eq!(r.batch(), [json!({"name":"cache_miss","channel":channel})]);
+    }
+    r.app.trigger("cache-hit", "e");
+    r.subscribe(&mut ws, &sid, "cache-hit");
+    assert_eq!(r#"{"event":"e","data":"{}","channel":"cache-hit"}"#, recv(&mut ws));
+    r.finish(3, 0);
+
+    let r = Receiver::of(cache_tests::app(|_| {}), |_| {});
+    let (mut ws, sid) = r.app.connect();
+    r.subscribe(&mut ws, &sid, "cache-orders");
+    assert_eq!(cache_tests::miss("cache-orders"), recv(&mut ws));
+    assert_eq!(r.batch(), [json!({"name":"channel_occupied","channel":"cache-orders"})]);
+    r.finish(1, 0);
+}
+
+/// The warnings written about `channel`.
+fn warnings(channel: &str) -> Vec<String> {
+    let written = crate::metrics::written_warnings();
+    written.into_iter().filter(|line| line.contains(&format!("channel={channel} "))).collect()
+}
+
+/// D-252: a broker that panics while the last event is read, here when it is
+/// asked for the stream afterwards, is one that could not be read: the client
+/// gets the confirmation, `pusher:cache_miss` and the held events.
+#[test]
+fn deviation_d252_a_read_that_panics_is_a_failed_read() {
+    crate::metrics::install_logger();
+    let r = Receiver::of(cache_tests::panicking_app("cache-panics"), |c| c.webhook_events = "cache_miss".into());
+    let (mut ws, sid) = r.app.connect();
+    r.subscribe(&mut ws, &sid, "cache-panics");
+    assert_eq!(cache_tests::miss("cache-panics"), recv(&mut ws));
+    r.app.trigger("cache-panics", "next");
+    for name in ["live", "next"] {
+        assert_eq!(format!(r#"{{"event":"{name}","data":"{{}}","channel":"cache-panics"}}"#), recv(&mut ws));
+    }
+    let [warning] = &warnings("cache-panics")[..] else { panic!("one warning") };
+    assert!(warning.contains(r#"error="the broker panicked""#), "{warning}");
+    r.finish(0, 0);
+}
+
+/// D-252: when the broker cannot be read, the subscription stands: the client
+/// gets `pusher:cache_miss` and the live events. The failure is logged as a
+/// warning, and no webhook tells the application that the cache is empty.
+#[test]
+fn deviation_d252_a_failed_read_is_logged_and_sends_no_webhook() {
+    crate::metrics::install_logger();
+    let (app, recover) = cache_tests::unreadable_app();
+    let r = Receiver::of(app, |c| c.webhook_events = "cache_miss".into());
+    let (mut ws, sid) = r.app.connect();
+    r.subscribe(&mut ws, &sid, "cache-unreadable");
+    assert_eq!(cache_tests::miss("cache-unreadable"), recv(&mut ws));
+    r.app.trigger("cache-unreadable", "live");
+    assert_eq!(r#"{"event":"live","data":"{}","channel":"cache-unreadable"}"#, recv(&mut ws));
+    let [warning] = &warnings("cache-unreadable")[..] else { panic!("one warning") };
+    assert!(warning.contains("WRN failed to read the last event of a cache channel"), "{warning}");
+    assert!(warning.contains(r#"error="the broker is away""#), "{warning}");
+
+    recover();
+    r.subscribe(&mut ws, &sid, "cache-empty");
+    assert_eq!(cache_tests::miss("cache-empty"), recv(&mut ws));
+    assert_eq!(r.batch(), [json!({"name":"cache_miss","channel":"cache-empty"})]);
+    assert!(warnings("cache-empty").is_empty());
+    r.finish(1, 0);
+}
+
+/// D-252: each subscription that finds no last event sends its webhook.
+#[test]
+fn deviation_d252_every_miss_sends_a_webhook() {
+    let r = Receiver::of(cache_tests::app(|_| {}), |c| c.webhook_events = "cache_miss".into());
+    let mut clients = [(); 3].map(|()| r.app.connect());
+    for (ws, sid) in &mut clients {
+        r.subscribe(ws, sid, "cache-orders");
+        assert_eq!(cache_tests::miss("cache-orders"), recv(ws));
+    }
+    assert_eq!(r.events(3), vec![json!({"name":"cache_miss","channel":"cache-orders"}); 3]);
+    r.finish(3, 0);
+}
+
+/// D-252: a full webhook queue drops a miss without holding up the client.
+#[test]
+fn deviation_d252_cache_miss_webhooks_never_wait() {
+    let r = Receiver::of(cache_tests::app(|_| {}), |c| {
+        c.webhook_events = "cache_miss".into();
+        c.webhook_max_queue = 1;
+        c.webhook_timeout = 30;
+    });
+    let (mut ws, sid) = r.app.connect();
+    let miss = |ws: &mut Client, channel: &str| {
+        r.subscribe(ws, &sid, channel);
+        assert_eq!(cache_tests::miss(channel), recv(ws));
+    };
+    miss(&mut ws, "cache-blocked");
+    let (mut held, _) = r.read();
+    miss(&mut ws, "cache-queued");
+    miss(&mut ws, "cache-dropped");
+    wait(|| r.app.counter(DROPPED) == 1);
+    held.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+    assert_eq!(r.batch()[0]["channel"], "cache-queued");
+    r.finish(2, 0);
+}
+
 #[test]
 fn deviation_d247_shutdown_flushes_signed_batch() {
     let r = Receiver::new(|c| c.webhook_batch_window = 60_000);

@@ -6,12 +6,16 @@ import Pusher from 'pusher';
 import { member, startAuthEndpoint } from './app.js';
 import { APP_ID, APP_KEY, APP_SECRET, Cabby, HOST } from './cabby.js';
 
+// Derives the shared secrets of `private-encrypted-` channels; only the app has it.
+const ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
+
 /** A fresh app whose authorization endpoint and REST calls use pusher-http-node. */
 export async function startApp(t, ...args) {
   const cabby = await Cabby.start(...args);
   t.after(() => cabby.stop());
   const pusher = new Pusher({
     appId: APP_ID, key: APP_KEY, secret: APP_SECRET, host: HOST, port: cabby.port, useTLS: false,
+    encryptionMasterKeyBase64: ENCRYPTION_KEY,
   });
   const auth = await startAuthEndpoint((socketId, channel, user) =>
     pusher.authorizeChannel(socketId, channel, channel.startsWith('presence-') ? member(user) : undefined),

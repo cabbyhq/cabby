@@ -130,6 +130,7 @@
 --pusher_api_port Int(0)
 --pusher_app_id Str("")
 --pusher_app_key Str("")
+--pusher_cache_channels Bool(false) no-form=none
 --pusher_public_channel_prefix Str("")
 --pusher_secret Str("")
 --pusher_webhook_allow_private_ips Bool(false) no-form=none

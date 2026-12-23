@@ -138,6 +138,7 @@ $pusher->getChannelInfo('orders', ['info' => 'subscription_count']);
   [Grafana dashboard](monitoring/README.md) instead of Laravel Pulse recorders.
 - **Client events:** subscribed clients on `private-` and `presence-` channels can always send
   `client-*` events (Reverb's per-app `enable_client_messages` toggle is not needed).
-- **Connection recovery:** Pusher clients receive live events only. If you want automatic message
+- **Connection recovery:** Pusher clients receive live events only, except for the last
+  event of an opt-in [cache channel](pusher.md#cache-channels). If you want automatic message
   replay after reconnects in Laravel, you can use `anycable/laravel-broadcaster` with
   `@anycable/echo` instead of the Pusher protocol.

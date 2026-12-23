@@ -20,7 +20,7 @@ use cabby_core::common::StreamMessage;
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::nats::NatsServer;
 use cabby_testkit::reference::broker::*;
-use cabby_testkit::{revocations, session_take, session_touch};
+use cabby_testkit::{latest_message, revocations, session_take, session_touch};
 
 /// Upstream `jetstreamReadyTimeout` (unexported, broker/nats.go).
 const JETSTREAM_READY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -230,6 +230,69 @@ mod test_nats_broker_history_from {
         let history = f.broker.history_from("test", "unknown", f.offsets[1]);
         assert!(history.is_err(), "{history:?}");
     }
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
+/// note: Deviation D-252: `Broker::latest_message` on a real JetStream, read without a consumer: a node that has not subscribed to a stream reads its newest stored message with its position, not a transient one, and none once it is older than `history_ttl` (2 s here). A name JetStream refuses is an error. Cabby only.
+#[test]
+fn deviation_d252_nats_latest_message() {
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: AnyCable's broker has no such read (D-252)");
+    }
+    let _serial = serial();
+    let server = NatsServer::start();
+    let started = |history_ttl| {
+        let broker = Nats::new(None, &Config { history_ttl, ..new_config() }, &nats_config(&server));
+        broker.start().expect("start");
+        broker.ready(Duration::from_secs(10)).expect("ready");
+        broker
+    };
+    let (a, b) = (started(300), started(300));
+    latest_message::newest_without_a_subscription(&a, &b, "latest");
+    let refused = b.latest_message("cache-orders.42").unwrap_err().message;
+    assert!(refused.starts_with("failed to read the last message from JetStream"), "{refused}");
+    // The stream keeps the longer age it was made with.
+    a.handle_broadcast(&msg("expiring", "0")).expect("broadcast");
+    latest_message::gone_once_expired(&started(2), "expiring", Duration::from_secs(2));
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
+/// note: Deviation D-252: `Broker::stream_incarnation` on a real JetStream: a stream deleted and made again by the next broadcast starts at offset 1 in the same epoch, and the brokers on the server tell it from the one before; the number stays while the stream does, and is 0 without a stream. Cabby only.
+#[test]
+fn deviation_d252_nats_a_stream_made_again_is_another_incarnation() {
+    if cabby_testkit::backend() == cabby_testkit::Backend::Go {
+        unimplemented!("not_observable: AnyCable's broker has no such read (D-252)");
+    }
+    let _serial = serial();
+    let server = NatsServer::start();
+    let [a, b] = [(); 2].map(|()| {
+        let broker = Nats::new(None, &new_config(), &nats_config(&server));
+        broker.start().expect("start");
+        broker.ready(Duration::from_secs(10)).expect("ready");
+        broker
+    });
+    let position = |broker: &Nats| broker.latest_message("s").expect("latest").map(|last| (last.epoch, last.offset));
+    let incarnation = |broker: &Nats| broker.stream_incarnation("s").expect("incarnation").expect("a number");
+    assert_eq!(0, incarnation(&a));
+    for data in ["a", "b"] {
+        a.handle_broadcast(&msg("s", data)).expect("broadcast");
+    }
+    let first = incarnation(&a);
+    assert_ne!(0, first);
+    assert_eq!(first, incarnation(&b), "the same on every node");
+    let (epoch, offset) = position(&b).expect("a message");
+    assert_eq!(2, offset);
+
+    server.delete_history_stream("s");
+    assert_eq!([0, 0], [incarnation(&a), incarnation(&b)]);
+    a.handle_broadcast(&msg("s", "c")).expect("broadcast");
+    assert_eq!(Some((epoch, 1)), position(&b), "the same epoch");
+    let second = incarnation(&b);
+    assert!(![0, first].contains(&second), "{first} {second}");
+    a.handle_broadcast(&msg("s", "d")).expect("broadcast");
+    assert_eq!([second; 2], [incarnation(&a), incarnation(&b)]);
+    let refused = b.stream_incarnation("cache-orders.42").unwrap_err().message;
+    assert!(refused.starts_with("failed to read the stream from JetStream"), "{refused}");
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Sessions

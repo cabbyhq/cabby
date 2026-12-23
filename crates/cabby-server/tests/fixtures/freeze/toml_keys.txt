@@ -135,6 +135,7 @@ pusher table
 pusher.api_port integer
 pusher.app_id string
 pusher.app_key string
+pusher.cache_channels boolean
 pusher.max_body_size integer
 pusher.public_channel_prefix string
 pusher.secret string

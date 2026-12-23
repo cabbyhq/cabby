@@ -307,6 +307,10 @@ impl Loopback {
         self.nodes.lock().unwrap().push(Arc::downgrade(node));
     }
 
+    fn node(&self) -> Option<Arc<Node>> {
+        self.nodes().into_iter().next()
+    }
+
     fn nodes(&self) -> Vec<Arc<Node>> {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
             return Vec::new();
@@ -388,11 +392,36 @@ fn app_on(
     presence_ttl: i64,
     broker: impl FnOnce(Arc<Loopback>, &Arc<Node>, &core_broker::Config) -> (Arc<dyn Broker>, Option<Arc<cluster::Cluster>>),
 ) -> App {
+    let prefix = |conf: &mut Config| conf.public_channel_prefix = public_channel_prefix.into();
+    app_on_configured(ws_config, pubsub, node_config, presence_ttl, prefix, broker)
+}
+
+/// [`configured_app`] on the broker that `broker` makes, with the Pusher
+/// settings that `configure` changes.
+fn app_with_broker(
+    ws_config: &ws::Config,
+    pubsub: Option<&cabby_core::streams::Config>,
+    node_config: crate::node::Config,
+    presence_ttl: i64,
+    configure: impl FnOnce(&mut Config),
+    broker: impl FnOnce(&Arc<Node>) -> Arc<dyn Broker>,
+) -> App {
+    app_on_configured(ws_config, pubsub, node_config, presence_ttl, configure, |_, node, _| (broker(node), None))
+}
+
+fn app_on_configured(
+    ws_config: &ws::Config,
+    pubsub: Option<&cabby_core::streams::Config>,
+    node_config: crate::node::Config,
+    presence_ttl: i64,
+    configure: impl FnOnce(&mut Config),
+    broker: impl FnOnce(Arc<Loopback>, &Arc<Node>, &core_broker::Config) -> (Arc<dyn Broker>, Option<Arc<cluster::Cluster>>),
+) -> App {
     let mut conf = Config::new();
-    conf.public_channel_prefix = public_channel_prefix.into();
     conf.app_id = "my-test-id".into();
     conf.app_key = "278d425bdf160c739803".into();
     conf.secret = "7ad3773142a6692b25b8".into();
+    configure(&mut conf);
 
     let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
     let node = Node::new(node_config, vec![crate::node::NodeOption::Instrumenter(metrics.clone())]);
@@ -1923,6 +1952,7 @@ fn deviation_d246_live_channels() {
     assert_eq!(json!({"channels":{}}), get("", &counts));
 }
 
+mod cache_tests;
 mod cluster_tests;
 mod user_tests;
 mod webhook_tests;

@@ -2239,6 +2239,14 @@ impl Broker for RedisBroker {
         Ok(Some(StreamMessage { offset: snapshot.latest, epoch: snapshot.epoch, ..Default::default() }))
     }
 
+    /// [`READ_LUA`] asked for one entry: the newest kept, in whichever epoch
+    /// it was written.
+    fn latest_message(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        let limit = self.conf.history_limit.min(1);
+        let mut snapshot = self.snapshot(stream, ReadMode::Since, limit, 0, i64::MIN, "")?;
+        Ok(snapshot.entries.pop().map(|item| Self::message(stream, item)))
+    }
+
     fn shares_history(&self) -> bool {
         true
     }
