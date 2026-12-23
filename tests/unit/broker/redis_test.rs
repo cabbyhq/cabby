@@ -25,7 +25,7 @@ use cabby_testkit::redis_broker::{self as rb, Recorder, RedisBroker};
 use cabby_testkit::redis_topology::Topology;
 use cabby_testkit::reference::broker::{MockPresenter, PresenterMethod, TestCacheable, new_memory_broker};
 use cabby_testkit::services::{self, RedisScope};
-use cabby_testkit::{revocations, session_take};
+use cabby_testkit::{latest_message, revocations, session_take};
 
 /// The longest a test waits for Redis to expire a key.
 const EXPIRY_DEADLINE: Duration = Duration::from_secs(10);
@@ -355,6 +355,18 @@ fn sessions() {
     assert_eq!(Ok(()), broker.delete_session("test567"));
     assert_eq!(Ok(()), broker.delete_session("unknown"));
     assert_eq!(Ok(None), another_broker.restore_session("test567"));
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
+/// note: Deviation D-252: `Broker::latest_message` on a real Redis: a node that has not subscribed to a stream reads its newest stored message with its position, not a transient one, and none once it is older than `history_ttl` (2 s here). not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn deviation_d252_redis_latest_message() {
+    rb::rust_only();
+    let scope = scope();
+    let config = Config { history_ttl: 2, ..Config::new() };
+    let (a, b) = (started(&scope, &Config::new()), started(&scope, &Config::new()));
+    latest_message::newest_without_a_subscription(&a, &b, "latest");
+    latest_message::gone_once_expired(&started(&scope, &config), "expiring", Duration::from_secs(2));
 }
 
 /// regression-for: broker/memory_test.go#TestMemory_RestoreSession

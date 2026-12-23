@@ -622,6 +622,14 @@ impl Broker for SqliteBroker {
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         self.memory.peak(stream)
     }
+
+    fn latest_message(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        self.memory.latest_message(stream)
+    }
+
+    fn stream_incarnation(&self, stream: &str) -> Result<Option<i128>, BrokerError> {
+        self.memory.stream_incarnation(stream)
+    }
 }
 
 /// Helpers shared by the module's tests.
@@ -765,19 +773,64 @@ mod tests {
     }
 
     fn open(dir: &TempDir, clock: &Arc<TestClock>) -> SqliteBroker {
-        SqliteBroker::open(
-            None,
-            None,
-            &Config::new(),
-            &SqliteOptions::new(dir.db()),
-            clock.clone(),
-            Arc::new(NoopObserver),
-        )
-        .unwrap()
+        open_with(dir, clock, &Config::new())
+    }
+
+    fn open_with(dir: &TempDir, clock: &Arc<TestClock>, config: &Config) -> SqliteBroker {
+        let options = SqliteOptions::new(dir.db());
+        SqliteBroker::open(None, None, config, &options, clock.clone(), Arc::new(NoopObserver)).unwrap()
     }
 
     fn history(broker: &SqliteBroker, stream: &str) -> Vec<(u64, String)> {
         broker.history_since(stream, 0).unwrap().unwrap_or_default().into_iter().map(|m| (m.offset, m.data)).collect()
+    }
+
+    /// D-252: the latest message is there after a restart, for as long as the
+    /// TTL allows, also before the expiry pass removes it.
+    #[test]
+    fn deviation_d252_latest_message_survives_a_restart_until_it_expires() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let broker = open(&dir, &clock);
+        broker.start().unwrap();
+        assert_eq!(None, broker.latest_message("s").unwrap());
+        for data in ["a", "b"] {
+            broker.handle_broadcast(&msg("s", data, false)).unwrap();
+        }
+        broker.handle_broadcast(&msg("s", "whisper", true)).unwrap();
+        let expected = StreamMessage { offset: 2, epoch: broker.epoch(), ..msg("s", "b", false) };
+        assert_eq!(Some(&expected), broker.latest_message("s").unwrap().as_ref());
+        assert!(broker.shutdown_within(SHUTDOWN_BUDGET));
+        drop(broker);
+
+        let broker = open(&dir, &clock);
+        assert_eq!(Some(expected), broker.latest_message("s").unwrap());
+        clock.advance(Duration::from_secs(Config::new().history_ttl.unsigned_abs() + 1));
+        assert_eq!(None, broker.latest_message("s").unwrap());
+    }
+
+    /// D-252: a restored stream keeps the deadline it was written with. Past
+    /// it the last message is gone, though the entry is within a longer
+    /// `history_ttl` and no expiry pass has run.
+    #[test]
+    fn deviation_d252_a_restored_stream_past_its_deadline_has_no_latest_message() {
+        let dir = TempDir::new();
+        let clock = TestClock::new();
+        let with_ttl = |history_ttl| {
+            let config = Config { history_ttl, ..Config::new() };
+            open_with(&dir, &clock, &config)
+        };
+        let broker = with_ttl(1);
+        broker.start().unwrap();
+        broker.handle_broadcast(&msg("s", "a", false)).unwrap();
+        assert!(broker.shutdown_within(SHUTDOWN_BUDGET));
+        drop(broker);
+
+        let broker = with_ttl(300);
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(Some("a"), broker.latest_message("s").unwrap().as_ref().map(|m| m.data.as_str()), "at the deadline");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(None, broker.latest_message("s").unwrap());
     }
 
     const AT: i64 = T0 * 1_000_000;

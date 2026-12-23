@@ -304,6 +304,54 @@ fn deviation_d247_server_and_doctor_validate_enabled_webhooks() {
     }
 }
 
+/// Pins D-252: cache channels need a broker that keeps history, checked only
+/// when Pusher and cache channels are on.
+#[test]
+fn deviation_d252_server_and_doctor_require_history_for_cache_channels() {
+    const PUSHER: &[&str] = &["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s"];
+    const CACHE: &str = "--pusher_cache_channels";
+    const BROKER: &str = "--pusher_cache_channels requires a broker that keeps history";
+    let run = |doctor: bool, args: &[&[&str]]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cabby"));
+        if doctor {
+            cmd.arg("doctor");
+        }
+        // A later check prevents a regression from starting a server.
+        let common = ["--ignore-config-path", "--rpc_impl=none", "--pubsub=none", "--broadcast_adapter=http"];
+        let out = cmd.env_clear().args(common).arg("--disconnect_rate=0").args(args.concat()).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for doctor in [false, true] {
+        let prefix = if doctor { "fail  config: flags and environment: " } else { "" };
+        for (args, expected) in [
+            (&[][..], BROKER),
+            (&["--broker=none"], BROKER),
+            (
+                &["--broker=memory", "--history_limit=0"],
+                "--pusher_cache_channels requires --history_limit of at least 1",
+            ),
+            (
+                &["--broker=memory", "--history_limit=-1"],
+                "--pusher_cache_channels requires --history_limit of at least 1",
+            ),
+            (
+                &["--broker=memory", "--history_ttl=0"],
+                "--pusher_cache_channels requires --history_ttl of at least 1 second",
+            ),
+        ] {
+            let out = run(doctor, &[PUSHER, &[CACHE], args]);
+            assert!(out.starts_with(&format!("{prefix}{expected}")), "{args:?}: {out}");
+            for ignored in [&[PUSHER, args][..], &[&[CACHE], args]] {
+                let out = run(doctor, ignored);
+                assert!(out.contains("disconnect rate") && !out.contains(CACHE), "{ignored:?}: {out}");
+            }
+        }
+        let out = run(doctor, &[PUSHER, &[CACHE, "--broker=memory"]]);
+        assert!(out.contains("disconnect rate") && !out.contains(CACHE), "{out}");
+    }
+}
+
 #[test]
 fn deviation_d249_server_and_doctor_validate_graphql() {
     for flag in [

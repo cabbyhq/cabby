@@ -2169,6 +2169,7 @@ pub(crate) fn check_before_start(c: &Config, built: BuiltAdapters) -> Result<(),
             _ => {}
         }
     }
+    check_pusher_cache_channels(c, built.broker)?;
     check_disconnector(c)?;
     if built.broadcasters {
         let context = BROADCASTERS_FAILED;
@@ -2233,6 +2234,27 @@ fn check_pusher_secret(c: &Config) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Pusher cache channels are served from the broker's history (D-252). One
+/// the runner does not build (`built_broker`) has none for the node, which
+/// only publishes through it ([`NodeBroker`]).
+fn check_pusher_cache_channels(c: &Config, built_broker: bool) -> Result<(), CliError> {
+    if !c.pusher.enabled() || !c.pusher.cache_channels {
+        return Ok(());
+    }
+    let missing = if !built_broker {
+        "a broker that keeps history: a custom broker (RunnerOption::Broker) has none"
+    } else if matches!(c.broker.adapter.as_str(), "" | "none") {
+        "a broker that keeps history (--broker=memory, sqlite, redis, postgres or nats)"
+    } else if c.broker.history_limit == 0 {
+        "--history_limit of at least 1"
+    } else if c.broker.history_ttl <= 0 {
+        "--history_ttl of at least 1 second"
+    } else {
+        return Ok(());
+    };
+    Err(CliError(format!("--pusher_cache_channels requires {missing}")))
+}
+
 /// A subscriber that refuses streams, given to the node too.
 fn refusing<S: core_pubsub::Subscriber + 'static>(node: &Node, subscriber: S) -> Arc<dyn core_pubsub::Subscriber> {
     let subscriber: Arc<dyn core_pubsub::Subscriber> = Arc::new(subscriber);
@@ -2255,6 +2277,34 @@ mod tests {
     fn cli_config(args: &[&str]) -> Config {
         let (c, _) = super::super::options::new_config_from_cli(args, &EnvMap::new(), Vec::new()).expect("valid flags");
         c
+    }
+
+    /// Pins D-252: the node only publishes through a custom broker, which has
+    /// no last event for cache channels: the runner refuses the setting before
+    /// it makes the broker, whatever `--broker` says.
+    #[test]
+    fn deviation_d252_a_custom_broker_has_no_cache_channels() {
+        let start = |args: &[&str]| {
+            let c = cli_config(
+                &[&["cabby", "--ignore-config-path", "--port=0", "--rpc_impl=none", "--broker=memory"], args].concat(),
+            );
+            let options = vec![
+                RunnerOption::Name("Cabby".into()),
+                RunnerOption::Logger(LogSink::Default),
+                RunnerOption::DefaultRpcController,
+                RunnerOption::DefaultSubscriber,
+                RunnerOption::Broker(Box::new(|_, _| Err(CliError("the broker is made".into())))),
+            ];
+            Runner::new(c, options).expect("a runner").start_serving().unwrap_err().0
+        };
+        let pusher = ["--pusher_app_id=a", "--pusher_app_key=k", "--pusher_secret=s"];
+        let refused = start(&[&pusher[..], &["--pusher_cache_channels"]].concat());
+        assert!(refused.starts_with("--pusher_cache_channels requires a broker that keeps history"), "{refused}");
+        assert!(refused.contains("RunnerOption::Broker"), "{refused}");
+        for args in [&pusher[..], &["--pusher_cache_channels"]] {
+            let made = start(args);
+            assert!(made.contains("the broker is made"), "{args:?}: {made}");
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ use cabby_server::postgres::{Metrics, PostgresBroadcaster, PostgresBroker, Postg
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::postgres::{PgScope, rust_only};
 use cabby_testkit::reference::broker::{TestCacheable, new_config};
-use cabby_testkit::{revocations, session_take, session_touch};
+use cabby_testkit::{latest_message, revocations, session_take, session_touch};
 
 /// Lets time pass on the database clock.
 fn let_server_ttl_elapse(d: Duration) {
@@ -286,6 +286,17 @@ fn deviation_d071_postgres_sessions() {
     broker.delete_session("test567").expect("delete");
     broker.delete_session("missing").expect("delete");
     assert_eq!(None, another_broker.restore_session("test567").expect("restore"));
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
+/// note: Deviation D-252: `Broker::latest_message` on a real PostgreSQL: a node that has not subscribed to a stream reads its newest stored message with its position, not a transient one, and none once it is older than `history_ttl` (2 s here). Cabby only (D-071).
+#[test]
+fn deviation_d252_postgres_latest_message() {
+    let scope = scope();
+    let config = Config { history_ttl: 2, ..new_config() };
+    let (a, b) = (broker(&scope, &new_config(), None), broker(&scope, &new_config(), None));
+    latest_message::newest_without_a_subscription(&a, &b, "latest");
+    latest_message::gone_once_expired(&broker(&scope, &config, None), "expiring", Duration::from_secs(2));
 }
 
 /// regression-for: broker/memory_test.go#TestMemory_RestoreSession

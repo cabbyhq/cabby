@@ -769,3 +769,45 @@ fn deviation_d143_pusher_reconnect_on_another_server_keeps_the_member() {
     assert_eq!(vec!["alice", "bob"], sorted_users(&one, channel));
     assert_eq!(vec!["alice", "bob"], sorted_users(&two, channel));
 }
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_expiration
+/// note: Deviation D-252: two servers with the NATS broker and `--pusher_cache_channels`. A client that got the channel's last event (offset 3) stays subscribed while the JetStream stream is deleted, twice; the next event makes it again at offset 1 in the same epoch, and the client gets every event of the new stream, in order, whichever server it is published through. A new client gets the last one. not_observable on Go: AnyCable has no cache channels.
+#[test]
+fn deviation_d252_a_cache_channel_subscriber_gets_every_event_of_a_nats_stream_made_again() {
+    if !cabby() {
+        unimplemented!("not_observable: AnyCable has no cache channels (D-252)");
+    }
+    let nats = cabby_testkit::nats::NatsServer::start();
+    let url = format!("--nats_servers={}", nats.url());
+    let args = ["--broker=nats", "--pubsub=nats", "--pusher_cache_channels", url.as_str()];
+    let servers = [start(&args), start(&args)];
+    let channel = "cache-orders";
+    let publish = |server: usize, name: &str| {
+        let payload = json!({"name": name, "channel": channel, "data": "{}"}).to_string().into_bytes();
+        let target = signed_target("POST", &events_path(), KEY, SECRET, &now_timestamp(), Some(&payload));
+        assert_eq!(200, api(&servers[server], "POST", &target, &payload).status);
+    };
+    let event = |name: &str| format!(r#"{{"event":"{name}","data":"{{}}","channel":"{channel}"}}"#);
+    let join = || {
+        let (mut ws, _) = connect(&servers[0]);
+        subscribe(&mut ws, json!({"channel": channel}));
+        let confirmed = recv(&mut ws);
+        assert!(confirmed.contains("pusher_internal:subscription_succeeded"), "{confirmed}");
+        ws
+    };
+
+    for name in ["one", "two", "three"] {
+        publish(0, name);
+    }
+    let mut ws = join();
+    assert_eq!(event("three"), recv(&mut ws));
+    for round in ["a", "b"] {
+        nats.delete_history_stream(channel);
+        for n in 1..=4 {
+            let name = format!("{round}{n}");
+            publish(n % 2, &name);
+            assert_eq!(event(&name), recv(&mut ws));
+        }
+    }
+    assert_eq!(event("b4"), recv(&mut join()), "the last event");
+}

@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -333,6 +334,25 @@ pub trait Broker: Send + Sync {
     }
     /// Current stream position, `None` when the stream is unknown or empty.
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError>;
+    /// The newest message of the stream's history, with its data and position;
+    /// `None` when the stream is unknown or empty, or when that message is
+    /// older than `history_ttl` (D-252). It fails on a broker without a
+    /// history. The stream need not be subscribed to. Metadata is not part of
+    /// the history. The default reads the whole history; a broker that can
+    /// reads this one message.
+    fn latest_message(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        Ok(self.history_since(stream, 0)?.and_then(|mut history| history.pop()))
+    }
+    /// Which of the streams that had this name one after another the broker
+    /// holds now (D-252). A stream that was dropped (idle for long enough, or
+    /// deleted from the store) starts again at offset 1. A broker that keeps
+    /// its epoch then returns another number for the new stream, and 0 while
+    /// it holds none: with the number read before and after, a caller can tell
+    /// whether two positions are of one stream. `None` (the default): each
+    /// start has an epoch of its own, so the epoch tells.
+    fn stream_incarnation(&self, _stream: &str) -> Result<Option<i128>, BrokerError> {
+        Ok(None)
+    }
     /// Whether every server reads the same history from this broker (one
     /// store over the network), so a server can read what its pub/sub
     /// connection missed (D-146). The memory and SQLite brokers keep each
@@ -572,6 +592,8 @@ pub struct Memstream {
     clock: Arc<dyn Clock>,
     /// The key of the stream in its broker's map (empty for a standalone stream).
     name: Arc<str>,
+    /// Another number for each stream made, from 1 ([`Broker::stream_incarnation`]).
+    incarnation: u64,
 }
 
 struct MemstreamState {
@@ -600,6 +622,7 @@ impl Memstream {
     }
 
     fn named(name: Arc<str>, ttl: i64, limit: usize, clock: Arc<dyn Clock>) -> Self {
+        static MADE: AtomicU64 = AtomicU64::new(0);
         Self {
             state: RwLock::new(MemstreamState {
                 offset: 0,
@@ -613,6 +636,7 @@ impl Memstream {
             limit,
             clock,
             name,
+            incarnation: MADE.fetch_add(1, Ordering::Relaxed) + 1,
         }
     }
 
@@ -700,6 +724,18 @@ impl Memstream {
     /// The latest stored offset, 0 when the stream holds no entries.
     fn peak(&self) -> u64 {
         read(&self.state).data.back().map_or(0, |e| e.offset)
+    }
+
+    /// The newest entry, unless an expiry pass would drop it or the stream
+    /// now: it is older than the TTL, or the stream is past its deadline (a
+    /// restored one keeps the deadline of the TTL it was written with).
+    fn latest(&self) -> Option<Entry> {
+        let st = read(&self.state);
+        let now = unix_secs(self.clock.now());
+        if st.removed || st.deadline < now {
+            return None;
+        }
+        st.data.back().filter(|e| e.timestamp >= now - self.ttl).cloned()
     }
 
     /// Installs restored state: the last assigned offset, the deadline (unix
@@ -1560,6 +1596,21 @@ impl Broker for Memory {
             0 => Ok(None),
             offset => Ok(Some(StreamMessage { offset, epoch: self.epoch(), ..Default::default() })),
         }
+    }
+
+    fn latest_message(&self, name: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        let entry = self.inner.get(name).and_then(|stream| stream.latest());
+        Ok(entry.map(|e| StreamMessage {
+            stream: name.to_owned(),
+            data: e.data,
+            offset: e.offset,
+            epoch: self.epoch(),
+            meta: None,
+        }))
+    }
+
+    fn stream_incarnation(&self, name: &str) -> Result<Option<i128>, BrokerError> {
+        Ok(Some(self.inner.get(name).map_or(0, |stream| stream.incarnation.into())))
     }
 }
 
@@ -2791,5 +2842,67 @@ mod tests {
         assert_eq!(5, read, "every result is read");
         assert_eq!(Ok(vec![]), TouchFailures::of(&[""; 2].map(String::from), [Ok(()), Ok(())]));
         assert_eq!(Ok(vec![]), TouchFailures::of(&[], []));
+    }
+
+    /// D-252: the newest stored message with its position, not a transient
+    /// one; none once it is older than the TTL, though no expiry pass has run.
+    #[test]
+    fn deviation_d252_latest_message_is_the_newest_unexpired_one() {
+        let clock = TestClock::new();
+        let config = Config { history_ttl: 10, history_limit: 2, ..Config::new() };
+        let broker = Memory::new(None, None, &config, clock.clone());
+        let message = |data: &str| StreamMessage { stream: "s".into(), data: data.into(), ..Default::default() };
+        assert_eq!(None, broker.latest_message("s").unwrap());
+
+        for data in ["a", "b", "c"] {
+            let meta = StreamMessageMetadata { exclude_socket: "1.2".into(), ..Default::default() };
+            broker.handle_broadcast(&StreamMessage { meta: Some(meta), ..message(data) }).unwrap();
+        }
+        let meta = StreamMessageMetadata { transient: true, ..Default::default() };
+        broker.handle_broadcast(&StreamMessage { meta: Some(meta), ..message("whisper") }).unwrap();
+        let expected = StreamMessage { offset: 3, epoch: broker.epoch(), ..message("c") };
+        assert_eq!(Some(&expected), broker.latest_message("s").unwrap().as_ref());
+        assert_eq!(None, broker.latest_message("other").unwrap());
+
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(Some(expected), broker.latest_message("s").unwrap(), "at the TTL");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(None, broker.latest_message("s").unwrap(), "past the TTL");
+
+        let unkept = Memory::new(None, None, &Config { history_limit: 0, ..config }, clock);
+        unkept.handle_broadcast(&message("a")).unwrap();
+        assert_eq!(None, unkept.latest_message("s").unwrap(), "nothing is kept");
+        let legacy = Legacy::new(Arc::new(Recorder::default()));
+        assert_eq!(Err(unsupported("history")), legacy.latest_message("s"), "no history to read");
+    }
+
+    /// D-252: a stream dropped after its deadline starts again at offset 1 in
+    /// the same epoch, as another incarnation; until then its number stays,
+    /// with or without entries.
+    #[test]
+    fn deviation_d252_a_stream_that_starts_again_is_another_incarnation() {
+        let clock = TestClock::new();
+        let config = Config { history_ttl: 10, ..Config::new() };
+        let broker = Memory::new(None, None, &config, clock.clone());
+        let incarnation = |stream: &str| broker.stream_incarnation(stream).unwrap().unwrap();
+        let add = || {
+            let message = StreamMessage { stream: "s".into(), data: "a".into(), ..Default::default() };
+            broker.handle_broadcast_recorded(&message).unwrap().unwrap().offset
+        };
+        assert_eq!((0, 1), (incarnation("s"), add()));
+        let (first, epoch) = (incarnation("s"), broker.epoch());
+        assert_ne!(0, first);
+        clock.advance(Duration::from_secs(100));
+        broker.expire();
+        assert_eq!((first, None), (incarnation("s"), broker.latest_message("s").unwrap()), "at its deadline");
+        assert_eq!((2, first), (add(), incarnation("s")));
+
+        clock.advance(Duration::from_secs(101));
+        broker.expire();
+        assert_eq!((0, 1), (incarnation("s"), add()));
+        assert!(![0, first].contains(&incarnation("s")));
+        assert_eq!(epoch, broker.epoch());
+        let legacy = Legacy::new(Arc::new(Recorder::default()));
+        assert_eq!(Ok(None), legacy.stream_incarnation("s"));
     }
 }

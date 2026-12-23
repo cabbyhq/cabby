@@ -23,6 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use super::cache::CACHE_MISS_WEBHOOK;
 use super::cluster::{Cluster, Events};
 use super::{Config, PusherIdentifierMatcher, Verifier};
 use crate::client_tls::{self, ClientStream, TlsOptions};
@@ -39,9 +40,8 @@ fn events(config: &Config) -> Result<HashSet<&str>, String> {
     names
         .split(',')
         .map(|name| match name.trim() {
-            name @ ("channel_occupied" | "channel_vacated" | "member_added" | "member_removed" | "client_event") => {
-                Ok(name)
-            }
+            name @ ("channel_occupied" | "channel_vacated" | "member_added" | "member_removed" | "client_event"
+            | CACHE_MISS_WEBHOOK) => Ok(name),
             _ => Err("--pusher_webhook_events contains an empty or unknown event name".into()),
         })
         .collect()
@@ -179,6 +179,13 @@ impl Hooks {
     fn subscription(&self, stream: &str, id: &str, transition: Transition) {
         if self.names.contains(occupancy_name(transition)) && PusherIdentifierMatcher::new(stream).matches(id) {
             self.occupancy(stream, transition);
+        }
+    }
+
+    /// A subscriber of the cache channel `channel` found no last event (D-252).
+    pub(super) fn cache_miss(&self, channel: &str) {
+        if self.names.contains(CACHE_MISS_WEBHOOK) {
+            self.enqueue(Event { name: CACHE_MISS_WEBHOOK, channel: channel.into(), user_id: None, client: None });
         }
     }
 

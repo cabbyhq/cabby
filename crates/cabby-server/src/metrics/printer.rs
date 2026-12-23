@@ -158,11 +158,24 @@ fn write_record(r: &cabby_core::logger::Record<'_>) {
         &all
     };
     let (level, msg) = (r.level, r.msg);
+    #[cfg(test)]
+    if level == Level::Warn {
+        WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).push(format_tint(level, msg, attrs));
+    }
     match l.format {
         None => eprint!("{}", format_text(level, msg, attrs)),
         Some(LogFormat::Json) => write_stdout(&format_json(level, msg, attrs)),
         Some(LogFormat::Text) => write_stdout(&format_tint(level, msg, attrs)),
     }
+}
+
+/// The warnings this test process has written, of every test.
+#[cfg(test)]
+static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn written_warnings() -> Vec<String> {
+    WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn write_stdout(line: &str) {

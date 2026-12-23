@@ -30,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_nats::connection::State;
 use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::context::{GetStreamErrorKind, PublishErrorKind};
+use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use async_nats::jetstream::{self, consumer, kv, stream};
 use async_nats::{Client, jetstream::ErrorCode};
 use serde_json::Value;
@@ -2083,6 +2084,57 @@ impl Broker for Nats {
 
     fn peak(&self, _stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         Ok(None)
+    }
+
+    /// Read from JetStream (one `STREAM.MSG.GET` request), not from the copy:
+    /// a stream not subscribed to here has none, and a copy may be a message
+    /// behind one already broadcast. A stream made with a longer `max_age`
+    /// than `history_ttl` may still hold a message that is too old.
+    fn latest_message(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        let js = self.inner.js_ready()?;
+        if self.inner.conf.history_limit == 0 {
+            return Ok(None);
+        }
+        let failed = |e: &dyn std::fmt::Display| decorate("failed to read the last message from JetStream", e);
+        let subject = format!("{STREAM_PREFIX}{stream}");
+        let last = block_on(async move {
+            let stream = js.js.get_stream_no_info(&subject).await.map_err(|e| failed(&e))?;
+            match stream.get_last_raw_message_by_subject(&subject).await {
+                Ok(message) => Ok(Some(message)),
+                Err(e) => match e.kind() {
+                    LastRawMessageErrorKind::NoMessageFound => Ok(None),
+                    LastRawMessageErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND => {
+                        Ok(None)
+                    }
+                    _ => Err(failed(&e)),
+                },
+            }
+        })?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let oldest = i64::try_from(now.as_secs()).unwrap_or(i64::MAX).saturating_sub(self.inner.conf.history_ttl);
+        Ok(last.filter(|message| message.time.unix_timestamp() >= oldest).map(|message| StreamMessage {
+            stream: stream.to_owned(),
+            data: String::from_utf8_lossy(&message.payload).into_owned(),
+            offset: message.sequence,
+            epoch: self.epoch(),
+            meta: None,
+        }))
+    }
+
+    /// When NATS created the JetStream stream (one `STREAM.INFO` request): a
+    /// stream deleted and made again keeps the shared epoch.
+    fn stream_incarnation(&self, stream: &str) -> Result<Option<i128>, BrokerError> {
+        let js = self.inner.js_ready()?;
+        let name = format!("{STREAM_PREFIX}{stream}");
+        block_on(async move {
+            match js.js.get_stream(&name).await {
+                Ok(found) => Ok(Some(created(found.cached_info()))),
+                Err(e) => match e.kind() {
+                    GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND => Ok(Some(0)),
+                    _ => Err(decorate("failed to read the stream from JetStream", e)),
+                },
+            }
+        })
     }
 
     fn shares_history(&self) -> bool {

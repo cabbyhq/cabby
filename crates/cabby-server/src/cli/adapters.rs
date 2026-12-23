@@ -385,6 +385,12 @@ impl core_broker::Broker for NodeBroker {
     fn peak(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         self.legacy.peak(stream)
     }
+    fn latest_message(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        self.legacy.latest_message(stream)
+    }
+    fn stream_incarnation(&self, stream: &str) -> Result<Option<i128>, BrokerError> {
+        self.legacy.stream_incarnation(stream)
+    }
 }
 
 // --- Broadcasters -------------------------------------------------------------

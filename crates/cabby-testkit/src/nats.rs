@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use cabby_core::nats::HISTORY_STREAM_PREFIX;
 
 use crate::process::Supervised;
 use crate::workspace_root;
@@ -42,6 +43,15 @@ fn wait_jetstream_ready(addr: SocketAddr, deadline: Duration) -> Result<()> {
 
 /// One `$JS.API.INFO` request: `Ok(true)` for an account info response.
 fn jetstream_info(addr: SocketAddr) -> Result<bool> {
+    let response = jetstream_request(addr, "INFO")?;
+    Ok(response.is_some_and(|text| {
+        text.contains("io.nats.jetstream.api.v1.account_info_response") && !text.contains("\"error\"")
+    }))
+}
+
+/// The response to a JetStream API request without a body; `None` while
+/// JetStream does not answer requests.
+fn jetstream_request(addr: SocketAddr, operation: &str) -> Result<Option<String>> {
     const INBOX: &str = "_CABBY_JS_PROBE";
     let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -54,7 +64,7 @@ fn jetstream_info(addr: SocketAddr) -> Result<bool> {
     write!(
         writer,
         "CONNECT {{\"verbose\":false,\"pedantic\":false,\"headers\":true,\"no_responders\":true}}\r\n\
-         SUB {INBOX} 1\r\nPUB $JS.API.INFO {INBOX} 0\r\n\r\nPING\r\n"
+         SUB {INBOX} 1\r\nPUB $JS.API.{operation} {INBOX} 0\r\n\r\nPING\r\n"
     )?;
     loop {
         line.clear();
@@ -66,15 +76,12 @@ fn jetstream_info(addr: SocketAddr) -> Result<bool> {
             Some("PING") => write!(writer, "PONG\r\n")?,
             Some("PONG") | Some("+OK") | Some("INFO") => {}
             Some("-ERR") => bail!("server error: {}", line.trim()),
-            Some("HMSG") => return Ok(false), // no responders yet
+            Some("HMSG") => return Ok(None), // no responders yet
             Some("MSG") => {
                 let len: usize = fields.last().and_then(|n| n.parse().ok()).context("MSG size")?;
                 let mut payload = vec![0; len + 2];
                 reader.read_exact(&mut payload)?;
-                let text = String::from_utf8_lossy(&payload[..len]);
-                return Ok(
-                    text.contains("io.nats.jetstream.api.v1.account_info_response") && !text.contains("\"error\"")
-                );
+                return Ok(Some(String::from_utf8_lossy(&payload[..len]).into_owned()));
             }
             _ => bail!("unexpected protocol line {:?}", line.trim()),
         }
@@ -145,6 +152,15 @@ impl NatsServer {
     /// `nats://127.0.0.1:<port>`.
     pub fn url(&self) -> String {
         format!("nats://127.0.0.1:{}", self.port)
+    }
+
+    /// Deletes the JetStream stream that keeps the history of `stream`, as an
+    /// administrator would.
+    pub fn delete_history_stream(&self, stream: &str) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let response = jetstream_request(addr, &format!("STREAM.DELETE.{HISTORY_STREAM_PREFIX}{stream}"));
+        let response = response.expect("a request").expect("JetStream answers");
+        assert!(response.contains("\"success\":true"), "{response}");
     }
 }
 

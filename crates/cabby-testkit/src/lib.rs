@@ -13,6 +13,7 @@
 //! * [`ports`]: isolated local ports.
 //! * [`services`]: required external Redis/NATS services with per-test scopes.
 //! * [`sut`]: the server under test as an external process.
+//! * [`latest_message`]: a stream's last message, the same cases on every broker nodes share (Cabby only, D-252).
 //! * [`session_take`]: a session restored once, the same cases on every broker that keeps sessions (Cabby only).
 //! * [`session_touch`]: a batch of session cache touches, the same case on every broker that shares sessions (Cabby only).
 //! * [`sqlite_broker`]: the SQLite broker through the binary (Cabby only, D-065).
@@ -71,6 +72,7 @@ pub fn unique_suffix() -> String {
 }
 pub mod clock;
 pub mod jwt;
+pub mod latest_message;
 mod loopback_server;
 pub mod nats;
 

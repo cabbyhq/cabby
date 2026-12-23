@@ -122,23 +122,78 @@ reports this frame as an `error` of the connection (`pusher.connection.bind('err
 as the channel's `pusher:subscription_error`, so Laravel Echo's `.error()` callback does not run
 for it. `pusher:subscription_error` comes from the client when the application's authorization
 endpoint refuses the subscription (a 403, for example), before anything reaches Cabby, and from
-Cabby for a [cache channel](#cache-channels) or a per-connection limit.
+Cabby for a [cache channel](#cache-channels) when they are off, or a per-connection limit.
 
 ## Cache channels
 
-Cabby does not keep the last event of a channel, so it has no
-[cache channels](https://pusher.com/docs/channels/using_channels/cache-channels/). A subscription
-to a name starting with `cache-`, `private-cache-`, `private-encrypted-cache-` or `presence-cache-`
-is refused, signed or not, with
+A [cache channel](https://pusher.com/docs/channels/using_channels/cache-channels/) gives each new
+subscriber the channel's last event. Its name starts with `cache-`, `private-cache-`,
+`private-encrypted-cache-` or `presence-cache-`. Turn cache channels on with
+`--pusher_cache_channels` (deviation D-252) and a [broker that keeps
+history](configuration.md#pusher-cache-channels):
+
+```sh
+cabby --broker=memory --history_ttl=1800 --pusher_cache_channels \
+  --pusher_app_id=123 --pusher_app_key=demo-key --pusher_secret=demo-secret
+```
+
+Right after `pusher:subscription_succeeded`, the subscriber gets one of these:
+
+- the last event published to the channel, with its own name and data, as live subscribers got it;
+- `pusher:cache_miss`, without data, when there is no event to send. Load the state from your
+  application then.
+
+```js
+const channel = pusher.subscribe('cache-orders');
+channel.bind('updated', (order) => render(order));
+channel.bind('pusher:cache_miss', () => fetchOrders().then(render));
+```
+
+- **Authorization:** `private-cache-`, `private-encrypted-cache-` and `presence-cache-` channels
+  need the same signature as other [private and presence channels](#private-and-presence-subscriptions).
+  `cache-` channels are public, `cache-private-` and `cache-presence-` names included, and follow
+  [`--pusher_public_channel_prefix`](configuration.md#pusher-public-channels).
+- **Encrypted channels:** Cabby replays the encrypted payload, and the client decrypts it.
+- **Presence:** `presence-cache-` channels need a broker with presence (memory, SQLite or Redis),
+  like other presence channels.
+- **How long an event is kept:** `--history_ttl` seconds (default 300). An older event is a miss.
+  The memory broker loses its history when Cabby restarts.
+- **What is kept:** the last message of the channel's history. Client events are not kept. If the
+  last message is a broadcast without a Pusher event name, as sent to Action Cable clients of the
+  same stream, the answer is `pusher:cache_miss`.
+- **Excluded sockets:** `socket_id` (Laravel's `toOthers()`) keeps an event from its sender when it
+  is published. A later subscription gets it as the last event, the sender's too.
+- **Events published while a client subscribes** arrive once and in order. The last event is read
+  before the confirmation is sent: later events follow it, and those up to it are not sent again,
+  even when they reach the server late. A subscriber that stays connected also gets every event
+  after the broker dropped the channel's idle stream, or after its NATS stream was deleted.
+- **Broker failures:** if the broker cannot be read, the subscription stands, the client gets
+  `pusher:cache_miss` and Cabby logs a warning. No webhook is sent.
+
+Add `cache_miss` to `--pusher_webhook_events` to receive a [webhook](#webhooks) for each miss, and
+publish the channel's state in response.
+
+Cabby's cache channels differ from Pusher's in these ways:
+
+- `info=cache` is not supported on the channel queries: `GET /apps/<app_id>/channels/<channel>?info=cache`
+  answers `400`.
+- Every subscription that finds no last event sends a `cache_miss` webhook. When many clients
+  subscribe to an empty channel at once, the application gets one for each of them.
+- With `--broker=nats`, a channel name with a dot, such as `cache-orders.42`, does not work:
+  JetStream refuses the name. The REST API answers `200`, but Cabby logs an error and the event
+  is neither kept nor delivered. Subscribers get `pusher:cache_miss`. Use another separator, such
+  as `cache-orders-42`.
+
+Without `--pusher_cache_channels`, the default, a subscription to one of these names is refused,
+signed or not (deviation D-204), with
 
 ```json
 {"event":"pusher:subscription_error","data":"{\"type\":\"UnsupportedChannel\",\"error\":\"cache channels are not supported\",\"status\":400}","channel":"cache-orders"}
 ```
 
 pusher-js emits it on the channel (`channel.bind('pusher:subscription_error', ...)`, Laravel Echo's
-`.error()`); the channel is not subscribed. Use other names for these channels. Events sent over
-the REST API to a cache channel name are accepted and reach no one, as no client can subscribe to
-it.
+`.error()`); the channel is not subscribed. Events sent over the REST API to a cache channel name are
+accepted and reach no one, as no client can subscribe to it.
 
 ## Presence user ids
 
@@ -266,6 +321,8 @@ By default Cabby sends four events. Each event includes `name` and `channel`.
 To choose events, set `--pusher_webhook_events` to a comma-separated list. Include
 `client_event` explicitly to forward accepted client events. For example,
 `--pusher_webhook_events=member_added,member_removed,client_event` selects three events.
+Include `cache_miss` to learn when a subscriber of a [cache channel](#cache-channels) found no
+last event; it has only `name` and `channel`, and each such subscription sends one.
 A client event includes `event`, `socket_id` and `data`. Only presence channels include
 `user_id`. String data passes through unchanged. Other values become JSON text, with an
 empty string for null or missing data.

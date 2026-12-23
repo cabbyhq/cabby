@@ -31,7 +31,8 @@ cabby --norpc --host=127.0.0.1 --port=8080 --allowed_origins=https://app.example
 - The examples run your backend on that host too. Signed Pusher REST calls go to
   `http://127.0.0.1:8080/apps/<app_id>/`. Port 8090 is Cabby's separate HTTP broadcast
   endpoint. Keep it private.
-- SQLite keeps durable stream history on one node. Pusher clients receive live events only.
+- SQLite keeps durable stream history on one node. Pusher clients receive live events
+  only, except for the last event of a [cache channel](pusher.md#cache-channels).
   For several nodes replace both SQLite flags with `--broker=redis --redis_url=redis://redis.internal:6379/0`
   on each node for [shared presence and pub/sub](redis-broker.md). Channel queries and webhooks
   then cover [all nodes](pusher.md#several-nodes).
@@ -336,7 +337,7 @@ Two differences to note before switching:
 - Cabby always allows `client-*` events on authorized `private-` and `presence-` channels (there
   is no toggle corresponding to `SOKETI_DEFAULT_APP_ENABLE_CLIENT_MESSAGES=false`).
 - `--pusher_webhook_events` accepts only `channel_occupied`, `channel_vacated`, `member_added`,
-  `member_removed` and `client_event`; other Soketi webhook event names such as
+  `member_removed`, `client_event` and `cache_miss`; other Soketi webhook event names such as
   `subscription_count` are refused at startup.
 
 After the switch, reconnect clients and check one public and one authorized subscription.
@@ -349,10 +350,11 @@ for response shapes, limits and retry behavior.
 | Feature | Cabby behavior |
 |---|---|
 | Channels | Public, signed `private-` and `presence-`. For `private-encrypted-`, the SDKs handle encryption and decryption. Cabby relays the payload. |
+| Cache channels | Off by default. Start Cabby with `--pusher_cache_channels` and a broker that keeps history. A new subscriber gets the last event, kept for `--history_ttl` seconds (default 300), or `pusher:cache_miss`. Each subscription that finds no event sends a `cache_miss` webhook when selected; they are not deduplicated. With `--broker=nats`, channel names cannot contain dots (`cache-orders.42`). See [Cache channels](pusher.md#cache-channels). |
 | Client events | Subscribed sockets can send `client-*` to other subscribers on private and presence channels. |
 | Publishing | `POST /events` and `POST /batch_events` accept `info` and return per-channel or positional attributes. |
 | Queries | `GET /channels` lists occupied channels. `GET /channels/<ch>` reports occupancy. Both accept `info`. `GET /channels/<ch>/users` lists distinct presence user IDs. |
 | Counts | With `--broker=redis`, occupancy, `subscription_count` and `user_count` cover all nodes. With any other broker, occupancy and `subscription_count` are those of the answering node. For queries, use a `presence-` channel or `filter_by_prefix=presence-`. |
-| Webhooks | `channel_occupied`, `channel_vacated`, `member_added` and `member_removed`. With `--broker=redis`, one of the nodes sends each event. With any other broker, each node reports its own subscriptions, so run one node. Include `client_event` explicitly in the event list to receive it. |
+| Webhooks | `channel_occupied`, `channel_vacated`, `member_added` and `member_removed`. With `--broker=redis`, one of the nodes sends each event. With any other broker, each node reports its own subscriptions, so run one node. Include `client_event` or `cache_miss` explicitly in the event list to receive it. |
 | Users | `pusher.signin()`, `pusher.user` events, `sendToUser` and `POST /users/<id>/events`. `POST /users/<id>/terminate_connections` closes the user's connections on every node. See [User authentication](pusher.md#user-authentication). |
-| Unavailable | Cache channels and watchlist events (`watchlist` in `user_data` is ignored) are unimplemented. |
+| Unavailable | `info=cache` on channel queries (`400`) and watchlist events (`watchlist` in `user_data` is ignored) are unimplemented. |

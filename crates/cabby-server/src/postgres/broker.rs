@@ -150,6 +150,8 @@ struct Sql {
     broadcast: String,
     from: String,
     since: String,
+    /// The newest retained entry, if its `seq` is past `$4`.
+    latest: String,
     epoch_get: String,
     epoch_ensure: String,
     /// `$1`: stream names. The shared epoch, and `[stream, max_seq, epoch]`
@@ -225,15 +227,16 @@ impl Sql {
         let revocations = n.table(REVOCATIONS);
         let [expired_history, expired_streams, expired_sessions, expired_revocations] = expired_rows(n);
         // $1 stream, $2 history_ttl, $3 history_limit; `kept` is the retained
-        // history (rows past `max_seq` are left from an earlier run).
-        let state = |filter: &str| {
+        // history (rows past `max_seq` are left from an earlier run), or the
+        // part of it that `newest` leaves.
+        let state = |filter: &str, newest: &str| {
             format!(
                 "WITH clock AS (SELECT {NOW_S} AS now), \
                  st AS (SELECT s.max_seq, s.epoch FROM {streams} s, clock \
                         WHERE s.stream = $1 AND s.deadline_sec >= clock.now), \
                  kept AS (SELECT h.seq, h.ts_sec, h.data FROM {history} h, st, clock \
                           WHERE h.stream = $1 AND h.ts_sec >= clock.now - $2 AND h.seq > st.max_seq - $3 \
-                          AND h.seq <= st.max_seq) \
+                          AND h.seq <= st.max_seq{newest}) \
                  SELECT (SELECT value FROM {meta} WHERE key = 'epoch'), (SELECT max_seq FROM st), \
                         (SELECT min(seq) FROM kept), (SELECT max(seq) FROM kept), \
                         (SELECT COALESCE(json_agg(json_build_array(seq, data) ORDER BY seq), '[]'::json) \
@@ -262,8 +265,10 @@ impl Sql {
                  SELECT ins.seq, (SELECT value FROM {meta} WHERE key = 'epoch'), \
                         (SELECT epoch FROM next_seq) FROM ins"
             ),
-            from: state("seq > $4"),
-            since: state("ts_sec >= $4"),
+            from: state("seq > $4", ""),
+            since: state("ts_sec >= $4", ""),
+            // The primary key gives the newest entry without reading others.
+            latest: state("seq > $4", " ORDER BY h.seq DESC LIMIT 1"),
             epoch_get: format!("SELECT value FROM {meta} WHERE key = 'epoch'"),
             positions: format!(
                 "SELECT (SELECT value FROM {meta} WHERE key = 'epoch'), \
@@ -993,6 +998,11 @@ impl Broker for PostgresBroker {
         }
     }
 
+    fn latest_message(&self, stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
+        let st = self.state(|s| &s.latest, stream, 0)?;
+        Ok(Inner::messages(stream, &st.epoch, st.entries).pop())
+    }
+
     fn shares_history(&self) -> bool {
         true
     }
@@ -1092,6 +1102,15 @@ mod tests {
         assert_eq!(Ok("abcd".to_owned()), observed, "observing an unchanged epoch waits for no writer lock");
         assert_eq!("wxyz", inner.observe_epoch("wxyz"));
         assert_eq!("wxyz", inner.epoch());
+    }
+
+    /// D-252: the newest entry is read alone, within the TTL and the limit
+    /// the history has.
+    #[test]
+    fn deviation_d252_the_latest_message_is_read_alone() {
+        let sql = Sql::new(&Names::from_config(&PostgresConfig::new()).unwrap());
+        assert_eq!(sql.from, sql.latest.replace(" ORDER BY h.seq DESC LIMIT 1", ""));
+        assert_ne!(sql.from, sql.latest);
     }
 
     #[test]

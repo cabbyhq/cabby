@@ -30,6 +30,8 @@ pub use counter::{Counter, LabeledCounter};
 pub use custom_printer::RubyPrinter;
 pub use gauge::Gauge;
 pub use printer::BasePrinter;
+#[cfg(test)]
+pub(crate) use printer::written_warnings;
 pub use printer::{LogFormat, discard_logs, format_tint, init_logger, install_logger, log_enabled, set_log_attrs};
 pub(crate) use printer::{log, log_settings};
 pub use statsd::StatsdWriter;

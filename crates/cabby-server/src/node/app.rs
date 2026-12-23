@@ -36,6 +36,7 @@ use super::*;
 use crate::cli::SubscriberHandler;
 use crate::debug_console::{DebugTape, Kind, NewEvent};
 use crate::metrics::{Instrumenter, NoopMetrics};
+use crate::pusher::cache::Replay;
 use crate::pusher::users::{self, SignedIn, USER_COMMAND, UserSubscription};
 use crate::rpc::Context;
 
@@ -586,6 +587,8 @@ pub struct Node {
     /// `$pusher` is routed to the Pusher controller: subscriptions to it are
     /// refused for sessions outside the Pusher endpoint.
     pusher_channel_reserved: AtomicBool,
+    /// Pusher sessions get the last event of cache channels (D-252).
+    pusher_cache_channels: AtomicBool,
     /// Pub/sub subscriptions not active yet (D-105).
     activations: Arc<Activations>,
     /// Identifiers disconnected remotely: their earlier sessions are not
@@ -666,6 +669,7 @@ impl Node {
             draining: InFlight::default(),
             drain_left: Mutex::default(),
             pusher_channel_reserved: AtomicBool::new(false),
+            pusher_cache_channels: AtomicBool::new(false),
             activations: Arc::new(Activations::new()),
             revocations: Revocations::new(),
             revocation_writes: InFlight::default(),
@@ -1079,6 +1083,11 @@ impl Node {
 
     pub(crate) fn set_webhooks(&self, hooks: Arc<crate::pusher::webhooks::Hooks>) {
         assert!(self.webhooks.set(hooks).is_ok(), "webhooks already installed");
+    }
+
+    /// The Pusher webhooks, when they are delivered.
+    pub(crate) fn webhooks(&self) -> Option<&Arc<crate::pusher::webhooks::Hooks>> {
+        self.webhooks.get()
     }
 
     /// The node's hub (upstream unexported field `hub`).
@@ -1817,7 +1826,7 @@ impl Node {
         s.subscriptions().add_channel(id);
         let msg = Message { identifier: id.into(), ..Default::default() };
         let reply = CommandResult { streams: vec![stream], ..Default::default() };
-        self.handle_command_reply(s, &msg, &reply, Subscription::Held);
+        self.handle_command_reply(s, &msg, &reply, Subscription::Held, None);
         !s.is_closed()
     }
 
@@ -2018,11 +2027,16 @@ impl Node {
             _ => {}
         }
 
-        // D-106: live messages wait until the requested history is sent.
-        let _hold = (confirmed && (msg.history.since > 0 || !msg.history.streams.is_empty())).then(|| s.hold_live(id));
+        let replay = (confirmed && s.is_pusher() && self.pusher_cache_channels.load(Ordering::Acquire))
+            .then(|| Replay::of(id))
+            .flatten();
+        // Live messages wait until the requested history (D-106) or the last
+        // event of a cache channel (D-252) is sent.
+        let _hold = (confirmed && (msg.history.since > 0 || !msg.history.streams.is_empty() || replay.is_some()))
+            .then(|| s.hold_live(id));
 
         if let Some(res) = &result {
-            self.handle_command_reply(s, msg, res, Subscription::held_if(confirmed));
+            self.handle_command_reply(s, msg, res, Subscription::held_if(confirmed), replay);
             self.mark_disconnectable(s, res.disconnect_interest);
         }
 
@@ -2110,6 +2124,12 @@ impl Node {
         self.pusher_channel_reserved.store(true, Ordering::Release);
     }
 
+    /// From now on, a Pusher session that subscribes to a cache channel gets
+    /// its last event from the broker (D-252).
+    pub(crate) fn serve_pusher_cache_channels(&self) {
+        self.pusher_cache_channels.store(true, Ordering::Release);
+    }
+
     /// Whether subscribing `s` to `identifier` must be refused: the identifier's
     /// channel (decoded as the channels router does) is `$pusher`, it is
     /// reserved, and `s` is not a Pusher session.
@@ -2190,12 +2210,13 @@ impl Node {
 
         // The subscription ends unless its unsubscribe failed.
         if let Some(res) = &result {
-            self.handle_command_reply(s, msg, res, Subscription::held_if(error.is_some()));
+            self.handle_command_reply(s, msg, res, Subscription::held_if(error.is_some()), None);
         }
 
         // The closed session needs its channels to correctly unsubscribe pub/sub on disconnect
         if error.is_none() && !s.is_closed() {
             s.subscriptions().remove_channel(id);
+            s.forget_replay(id);
         }
 
         self.commit_session(s);
@@ -2252,7 +2273,7 @@ impl Node {
         }
 
         if let Some(res) = &result
-            && self.handle_command_reply(s, msg, res, Subscription::Held)
+            && self.handle_command_reply(s, msg, res, Subscription::Held, None)
         {
             self.commit_session(s);
         }
@@ -2386,7 +2407,7 @@ impl Node {
         match self.broker().handle_broadcast(&broadcast) {
             Err(e) => log_error!(s.logger(), "failed to whisper", "stream" => &broadcast.stream, "err" => e.message),
             Ok(()) => {
-                if let Some(hooks) = self.webhooks.get()
+                if let Some(hooks) = self.webhooks()
                     && s.is_pusher()
                 {
                     hooks.client_event(s, msg, &broadcast.stream);
@@ -2695,7 +2716,7 @@ impl Node {
         } else {
             JOINING_PUSHER_SOCKET.take().unwrap_or_default()
         };
-        if let Some(hooks) = self.webhooks.get() {
+        if let Some(hooks) = self.webhooks() {
             // handle_presence_reply marks the joining Pusher socket until the broker announces it.
             hooks.announcement(stream, msg, !exclude_socket.is_empty());
         }
@@ -2717,14 +2738,16 @@ impl Node {
     /// registration lock), channel and connection state, broadcasts,
     /// transmissions and presence. The channel state and presence apply only
     /// to a [`Subscription::Held`]: a rejected subscription, or one the
-    /// command ended, keeps neither. Returns whether any cached state changed
-    /// (upstream unexported `handleCommandReply`).
+    /// command ended, keeps neither. A `replay` (of a subscription whose live
+    /// messages are held) follows the transmissions. Returns whether any cached
+    /// state changed (upstream unexported `handleCommandReply`).
     fn handle_command_reply(
         &self,
         s: &Arc<Session>,
         msg: &Message,
         reply: &CommandResult,
         subscription: Subscription,
+        replay: Option<Replay>,
     ) -> bool {
         let held = subscription == Subscription::Held;
         let id = &msg.identifier;
@@ -2769,6 +2792,12 @@ impl Node {
             super::activation::wait_for_streams(&self.activations, s, &streams);
         }
 
+        // D-252: read before the confirmation, so whatever is published after
+        // the client has it is later than the last event, and is delivered.
+        let had_replay = replay.is_some();
+        let last_event = replay.filter(|_| !s.is_closed()).map(|replay| replay.read(&self.broker(), s, id));
+        let closed = closed || (had_replay && s.is_closed());
+
         if !closed {
             if let Some(istate) = reply.istate.as_ref().filter(|_| held) {
                 dirty = true;
@@ -2778,6 +2807,10 @@ impl Node {
             let connection_dirty =
                 self.handle_call_reply(s, reply.cstate.as_ref(), &reply.broadcasts, &reply.transmissions);
             dirty = dirty || connection_dirty;
+
+            if let Some(last_event) = last_event {
+                last_event.send(s, id, self.webhooks().map(|hooks| &**hooks));
+            }
 
             // A session that closed meanwhile (the wait above) joins no
             // presence: no member for a session gone. A leave still goes.

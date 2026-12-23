@@ -35,10 +35,12 @@ use crate::node::{Executor as NodeExecutor, Node, NodeError, Session, SessionOpt
 use crate::server::{self, HttpServer, ServerError};
 use crate::ws::{self, SharedHeadersExtractor, WebsocketHandler};
 
+pub(crate) mod cache;
 pub(crate) mod cluster;
 pub(crate) mod users;
 pub(crate) mod webhooks;
 
+pub use cache::CACHE_MISS_TYPE;
 pub use users::{PusherSigninData, SIGNIN_SUCCESS_TYPE, SIGNIN_TYPE, USER_CHANNEL_PREFIX};
 
 /// Default REST API body limit (upstream `defaultMaxBodySize`, 1 MB).
@@ -74,6 +76,9 @@ pub struct Config {
     /// subscribed to only when its name starts with this prefix; empty, the
     /// default, allows every name (D-168).
     pub public_channel_prefix: String,
+    /// Cabby only: serve cache channels ([`CACHE_CHANNEL_PREFIXES`]) from the
+    /// broker's history (D-252). Off, they are refused (D-204).
+    pub cache_channels: bool,
     pub webhook_url: String,
     pub webhook_events: String,
     pub webhook_timeout: i64,
@@ -89,7 +94,7 @@ cabby_core::redacted_debug!(
     Config,
     show [
         app_id, app_key, api_port, add_cors_headers, cors_hosts, max_body_size, public_channel_prefix,
-        webhook_events, webhook_timeout, webhook_batch_window, webhook_max_queue, webhook_max_retries, webhook_max_rate, webhook_allow_private_ips, webhook_max_client_event_size
+        cache_channels, webhook_events, webhook_timeout, webhook_batch_window, webhook_max_queue, webhook_max_retries, webhook_max_rate, webhook_allow_private_ips, webhook_max_client_event_size
     ],
     hide [secret, webhook_url]
 );
@@ -105,6 +110,7 @@ impl Default for Config {
             cors_hosts: String::new(),
             max_body_size: 0,
             public_channel_prefix: String::new(),
+            cache_channels: false,
             webhook_url: String::new(),
             webhook_events: String::new(),
             webhook_timeout: 5,
@@ -180,6 +186,10 @@ impl Config {
             "# Public channels clients may subscribe to: names that start with this prefix (empty = any name) (Cabby only)\n",
         );
         optional(&mut out, "public_channel_prefix", &self.public_channel_prefix);
+        out.push_str(
+            "# Send the last event of cache channels to new subscribers, from the broker's history (Cabby only)\n",
+        );
+        out.push_str(&format!("cache_channels = {}\n", self.cache_channels));
         out.push_str("# HTTP or HTTPS webhook destination (empty disables delivery)\n");
         optional(&mut out, "webhook_url", &self.webhook_url);
         out.push_str("# Comma-separated webhook events (default occupancy and membership changes)\n");
@@ -219,6 +229,7 @@ cabby_core::toml_section!(Config, "pusher.Config" {
     "CORSHosts" => cors_hosts,
     "max_body_size" => max_body_size,
     "public_channel_prefix" => public_channel_prefix,
+    "cache_channels" => cache_channels,
     "webhook_url" => webhook_url,
     "webhook_events" => webhook_events,
     "webhook_timeout" => webhook_timeout,
@@ -366,8 +377,9 @@ pub fn requires_authorization(channel: &str) -> bool {
 }
 
 /// Prefixes of Pusher cache channels, which send their last event to new
-/// subscribers. Cabby keeps no such event: subscriptions to them are refused
-/// (D-204).
+/// subscribers: served with [`Config::cache_channels`] (D-252), refused
+/// without (D-204). As in pusher-js, any other name that starts with `cache-`
+/// (`cache-private-x`) is a public channel.
 pub const CACHE_CHANNEL_PREFIXES: [&str; 4] =
     ["cache-", "private-cache-", "private-encrypted-cache-", "presence-cache-"];
 
@@ -392,7 +404,7 @@ pub const ERROR_GENERIC: i64 = 4200;
 pub const ERROR_CLIENT_EVENT_RATE_LIMITED: i64 = 4301;
 
 /// The event a subscription refused by a per-connection limit (D-200) or for
-/// a cache channel (D-204) gets.
+/// a cache channel that is not served (D-204) gets.
 pub const SUBSCRIPTION_LIMIT_ERROR_TYPE: &str = "pusher:subscription_error";
 /// The HTTP-like status of [`SUBSCRIPTION_LIMIT_ERROR_TYPE`] for a limit.
 pub const SUBSCRIPTION_LIMIT_STATUS: u16 = 429;
@@ -1324,7 +1336,7 @@ impl NodeController for Controller {
             return Outcome { result: Some(rejection()), error: None };
         }
 
-        if is_cache_channel(&stream) {
+        if !self.conf.cache_channels && is_cache_channel(&stream) {
             log_authorization_failed(sid, &format!("cache channel {stream:?} is not supported"));
             let refusal = CommandResult {
                 status: Status::Failure,
@@ -1438,11 +1450,18 @@ impl NodeController for Controller {
 pub struct Executor {
     app: Arc<dyn NodeExecutor>,
     verifier: Verifier,
+    /// Cache channels are served (D-252).
+    cache_channels: bool,
 }
 
 impl Executor {
     pub fn new(app: Arc<dyn NodeExecutor>, verifier: Verifier) -> Self {
-        Self { app, verifier }
+        Self { app, verifier, cache_channels: false }
+    }
+
+    /// Whether the node serves cache channels (D-252).
+    fn cache_channels(self, cache_channels: bool) -> Self {
+        Self { cache_channels, ..self }
     }
 
     /// Checks the signature of a `private-`/`presence-` subscription and
@@ -1451,8 +1470,9 @@ impl Executor {
     fn verify_private_channel(&self, s: &Session, msg: &Message) -> Result<Option<StringMap>, String> {
         let channel = identifier_to_channel(&msg.identifier).map_err(|e| e.0)?;
 
-        // The controller refuses cache channels, signed or not (D-204).
-        if !requires_authorization(&channel) || is_cache_channel(&channel) {
+        // Cache channels that are not served are refused by the controller,
+        // signed or not (D-204); served ones need their signature (D-252).
+        if !requires_authorization(&channel) || (!self.cache_channels && is_cache_channel(&channel)) {
             return Ok(None);
         }
 
@@ -1570,8 +1590,13 @@ pub fn session_handler(
     ws_config: &ws::Config,
     presence_ttl: i64,
 ) -> ws::SessionHandler {
-    let executor: Arc<dyn NodeExecutor> =
-        Arc::new(Executor::new(node.weak() as Arc<dyn NodeExecutor>, Verifier::new(&conf.app_key, &conf.secret)));
+    if conf.cache_channels {
+        node.serve_pusher_cache_channels();
+    }
+    let executor: Arc<dyn NodeExecutor> = Arc::new(
+        Executor::new(node.weak() as Arc<dyn NodeExecutor>, Verifier::new(&conf.app_key, &conf.secret))
+            .cache_channels(conf.cache_channels),
+    );
     let presence_interval = Duration::from_millis(u64::try_from(presence_ttl.saturating_mul(500)).unwrap_or(0));
     let ws_config = ws_config.clone();
     static ENCODER: std::sync::LazyLock<Arc<Encoder>> = std::sync::LazyLock::new(|| Arc::new(Encoder::new()));
