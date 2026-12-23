@@ -9,6 +9,29 @@ commitment in [`docs/stability.md`](docs/stability.md).
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Added
+
+- With `--broker=redis`, the Pusher channel queries (`GET /channels`, `GET /channels/<channel>`) and
+  the `info` attributes of `POST /events` and `POST /batch_events` cover the subscriptions of every
+  node (D-250). A node that shuts down is no longer counted; one that stops without a shutdown is
+  removed after its lease. Other brokers count the answering node's subscriptions, as before. No new
+  settings. The Redis user needs no additional commands.
+
+### Changed
+
+- With `--broker=redis`, one node sends each `channel_occupied`, `channel_vacated`, `member_added`
+  and `member_removed` webhook, for the first and last subscription or user on any node (D-250).
+  Before, each node reported its own. Set the same webhook options on every node.
+- When a subscription count can't be read from Redis, a channel query returns `500`, and a published
+  event returns without the attribute.
+
+### Fixed
+
+- `member_removed` is sent when a user joined on one node and the last socket left on another
+  (Redis broker).
+
 ## [1.2.0] - 2026-12-21
 
 Cabby 1.2.0 halves per-connection memory (`57.5 MB` for 10,000 idle connections, `4.5 KB` per

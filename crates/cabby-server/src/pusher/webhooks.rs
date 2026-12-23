@@ -1,4 +1,5 @@
-//! Local Pusher notifications (D-247). Producers never wait for delivery.
+//! Pusher notifications (D-247): of this node's channels, or of those of every
+//! node that shares the broker (D-250). Producers never wait for delivery.
 //! The worker owns the receiver and HTTP connection, with no reference to the node.
 
 use std::borrow::Cow;
@@ -22,6 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use super::cluster::{Cluster, Events};
 use super::{Config, PusherIdentifierMatcher, Verifier};
 use crate::client_tls::{self, ClientStream, TlsOptions};
 use crate::debug_console::DebugTape;
@@ -123,6 +125,9 @@ pub(crate) struct Hooks {
     max_data: u64,
     // A leave may come from the expiry timer long after the socket left the hub.
     members: Mutex<HashMap<String, HashSet<String>>>,
+    /// Occupancy and members come from the cluster ([`Events`]) and not from
+    /// this node's hub and presence announcements.
+    clustered: bool,
     tape: Option<Arc<DebugTape>>,
 }
 
@@ -134,7 +139,30 @@ fn drop_event(dropped: &Counter, tape: Option<&Arc<DebugTape>>, channel: &str, n
     }
 }
 
+fn occupancy_name(transition: Transition) -> &'static str {
+    match transition {
+        Transition::Occupied => "channel_occupied",
+        Transition::Vacated => "channel_vacated",
+    }
+}
+
+impl Events for Hooks {
+    fn occupancy(&self, channel: &str, transition: Transition) {
+        self.notify(occupancy_name(transition), channel, None);
+    }
+
+    fn member(&self, channel: &str, user: &str, added: bool) {
+        self.notify(if added { "member_added" } else { "member_removed" }, channel, Some(user));
+    }
+}
+
 impl Hooks {
+    fn notify(&self, name: &'static str, channel: &str, user: Option<&str>) {
+        if self.names.contains(name) {
+            self.enqueue(Event { name, channel: channel.into(), user_id: user.map(str::to_owned), client: None });
+        }
+    }
+
     fn enqueue(&self, event: Event) {
         if let Err(e) = self.queue.try_send(event) {
             let event = e.into_inner();
@@ -143,17 +171,14 @@ impl Hooks {
     }
 
     fn subscription(&self, stream: &str, id: &str, transition: Transition) {
-        let name = match transition {
-            Transition::Occupied => "channel_occupied",
-            Transition::Vacated => "channel_vacated",
-        };
-        if self.names.contains(name) && PusherIdentifierMatcher::new(stream).matches(id) {
-            self.enqueue(Event { name, channel: stream.into(), user_id: None, client: None });
+        if self.names.contains(occupancy_name(transition)) && PusherIdentifierMatcher::new(stream).matches(id) {
+            self.occupancy(stream, transition);
         }
     }
 
     pub(crate) fn announcement(&self, stream: &str, msg: &PresenceEvent, joining_pusher: bool) {
-        if !stream.starts_with("presence-")
+        if self.clustered
+            || !stream.starts_with("presence-")
             || !(self.names.contains("member_added") || self.names.contains("member_removed"))
         {
             return;
@@ -181,9 +206,7 @@ impl Hooks {
             }
             _ => return,
         };
-        if self.names.contains(name) {
-            self.enqueue(Event { name, channel: stream.into(), user_id: Some(msg.id.clone()), client: None });
-        }
+        self.notify(name, stream, Some(&msg.id));
     }
 
     pub(crate) fn client_event(&self, session: &Session, msg: &Message, stream: &str) {
@@ -226,6 +249,7 @@ impl Worker {
     pub(crate) fn start(
         c: &Config,
         node: &Node,
+        cluster: Option<&Cluster>,
         metrics: &Metrics,
         runtime: &tokio::runtime::Handle,
     ) -> Result<Self, String> {
@@ -252,9 +276,12 @@ impl Worker {
             dropped: dropped.clone(),
             max_data: c.webhook_max_client_event_size as u64,
             members: Mutex::default(),
+            clustered: cluster.is_some(),
             tape: node.debug_tape().cloned(),
         });
-        if hooks.names.contains("channel_occupied") || hooks.names.contains("channel_vacated") {
+        if let Some(cluster) = cluster {
+            cluster.set_events(hooks.clone());
+        } else if hooks.names.contains("channel_occupied") || hooks.names.contains("channel_vacated") {
             let observer = hooks.clone();
             node.hub().observe_subscriptions(move |stream, id, change| observer.subscription(stream, id, change));
         }

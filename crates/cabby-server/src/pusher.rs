@@ -12,13 +12,13 @@
 //!   [`Server`].
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cabby_core::broadcast::{BroadcastError, Handler as BroadcastHandler};
-use cabby_core::broker::{Broker, PresenceInfoOptions};
+use cabby_core::broker::{Broker, BrokerError, PresenceInfoOptions};
 use cabby_core::common::{
     self, CommandResult, ConnectResult, Controller as NodeController, ControllerError, Message, MessageData, Outcome,
     PresenceEvent, Reply, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap,
@@ -34,6 +34,7 @@ use crate::node::{Executor as NodeExecutor, Node, NodeError, Session, SessionOpt
 use crate::server::{self, HttpServer, ServerError};
 use crate::ws::{self, SharedHeadersExtractor, WebsocketHandler};
 
+pub(crate) mod cluster;
 pub(crate) mod webhooks;
 
 /// Default REST API body limit (upstream `defaultMaxBodySize`, 1 MB).
@@ -1795,30 +1796,44 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Local Pusher subscriptions available to the HTTP Query API.
+/// Pusher subscriptions available to the HTTP Query API: those of this node
+/// ([`NodeChannelQuery`]), or of every node that shares the broker (D-250).
 pub trait ChannelQuery: Send + Sync {
     /// Occupied channels starting with `prefix` and their subscription counts.
-    fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)>;
+    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, BrokerError>;
     /// Number of Pusher subscriptions to this channel.
-    fn channel_subscription_count(&self, channel: &str) -> usize;
+    fn channel_subscription_count(&self, channel: &str) -> Result<usize, BrokerError>;
+    /// [`ChannelQuery::channel_subscription_count`] of several channels.
+    fn channel_subscription_counts(&self, channels: &[&str]) -> Result<Vec<usize>, BrokerError> {
+        channels.iter().map(|channel| self.channel_subscription_count(channel)).collect()
+    }
+    /// Number of present users per presence channel, when they can be read
+    /// together. `None`: the broker is asked about each channel.
+    fn user_counts(&self, _channels: &[&str]) -> Option<Result<Vec<usize>, BrokerError>> {
+        None
+    }
+    /// Whether an answer may wait for the network.
+    fn may_wait(&self) -> bool {
+        false
+    }
 }
 
 /// Reads Pusher subscriptions from a single node.
 pub struct NodeChannelQuery(pub Arc<Node>);
 
 impl ChannelQuery for NodeChannelQuery {
-    fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)> {
-        self.0.hub().matching_stream_counts(
+    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, BrokerError> {
+        Ok(self.0.hub().matching_stream_counts(
             |stream| stream.starts_with(prefix),
             |stream| {
                 let matcher = PusherIdentifierMatcher::new(stream);
                 move |id: &str| matcher.matches(id)
             },
-        )
+        ))
     }
 
-    fn channel_subscription_count(&self, channel: &str) -> usize {
-        self.0.hub().stream_identifier_count(channel, &channel_to_identifier(channel))
+    fn channel_subscription_count(&self, channel: &str) -> Result<usize, BrokerError> {
+        Ok(self.0.hub().stream_identifier_count(channel, &channel_to_identifier(channel)))
     }
 }
 
@@ -1935,6 +1950,14 @@ impl ApiResponse {
     }
 }
 
+/// Logs a failed read. It fails the request, unless `omit_errors`.
+fn failed_read(message: &str, channel: Option<&str>, err: BrokerError, omit_errors: bool) -> Result<(), ApiResponse> {
+    let channel = channel.map(|ch| Attr::new("channel", LogValue::String(ch.to_owned())));
+    let attrs: Vec<_> = channel.into_iter().chain([Attr::new("error", LogValue::String(err.message))]).collect();
+    log(Level::Debug, message, &attrs);
+    if omit_errors { Ok(()) } else { Err(ApiResponse::status(500)) }
+}
+
 /// Pusher HTTP API for events, channels and presence users.
 #[derive(Clone)]
 pub struct RestApi {
@@ -1958,7 +1981,7 @@ impl RestApi {
         Self { query: None, handler, broker, conf, verifier, cors_hosts, body_timeout: server::BODY_READ_TIMEOUT }
     }
 
-    /// Sets the source of local subscriptions. Without one, all channels are unoccupied.
+    /// Sets the source of subscriptions. Without one, all channels are unoccupied.
     pub fn with_channel_query(mut self, query: Arc<dyn ChannelQuery>) -> Self {
         self.query = Some(query);
         self
@@ -2192,10 +2215,6 @@ impl RestApi {
         Ok(body)
     }
 
-    fn subscription_count(&self, channel: &str) -> usize {
-        self.query.as_ref().map_or(0, |query| query.channel_subscription_count(channel))
-    }
-
     fn query_info(&self, raw: &[u8], name: &str, field: &str) -> Result<Info, ApiResponse> {
         let info = Info::parse(std::str::from_utf8(raw).map_err(|_| ApiResponse::bad_request("Invalid info".into()))?)?;
         if info.user_count {
@@ -2211,38 +2230,67 @@ impl RestApi {
         Ok(info)
     }
 
+    /// The attributes `info` asks for, per channel. `counts` are the
+    /// subscription counts when they are known. What cannot be read is a 500,
+    /// or left out with `omit_errors`.
     fn attributes(
         &self,
-        channel: &str,
+        channels: &[&str],
         info: Info,
-        count: Option<usize>,
-        fail_on_presence_error: bool,
-    ) -> Result<ChannelAttributes, ApiResponse> {
-        let subscription_count =
-            info.subscription_count.then(|| count.unwrap_or_else(|| self.subscription_count(channel)));
-        let user_count = if info.user_count && channel.starts_with("presence-") {
-            let options = PresenceInfoOptions { return_records: false, include_info: false };
-            match self.broker.presence_info(channel, Some(&options)) {
-                Ok(presence) => Some(presence.total),
-                Err(err) => {
-                    log(
-                        Level::Debug,
-                        "failed to get presence info",
-                        &[
-                            Attr::new("channel", LogValue::String(channel.to_owned())),
-                            Attr::new("error", LogValue::String(err.message)),
-                        ],
-                    );
-                    if fail_on_presence_error {
-                        return Err(ApiResponse::status(500));
+        counts: Option<&[usize]>,
+        omit_errors: bool,
+    ) -> Result<Vec<ChannelAttributes>, ApiResponse> {
+        let mut all: Vec<_> = channels.iter().map(|_| ChannelAttributes::default()).collect();
+        if info.subscription_count {
+            let read = match (counts, &self.query) {
+                (Some(counts), _) => Ok(Cow::Borrowed(counts)),
+                (None, Some(query)) => query.channel_subscription_counts(channels).map(Cow::Owned),
+                (None, None) => Ok(Cow::Owned(vec![0; channels.len()])),
+            };
+            match read {
+                Ok(counts) => {
+                    for (attrs, &count) in all.iter_mut().zip(counts.iter()) {
+                        attrs.subscription_count = Some(count);
                     }
-                    None
+                }
+                Err(err) => failed_read("failed to count subscriptions", None, err, omit_errors)?,
+            }
+        }
+        if info.user_count {
+            let (mut presence, names): (Vec<_>, Vec<_>) =
+                all.iter_mut().zip(channels.iter().copied()).filter(|(_, ch)| ch.starts_with("presence-")).unzip();
+            if !names.is_empty() {
+                self.count_users(&names, &mut presence, omit_errors)?;
+            }
+        }
+        Ok(all)
+    }
+
+    fn count_users(
+        &self,
+        channels: &[&str],
+        attributes: &mut [&mut ChannelAttributes],
+        omit_errors: bool,
+    ) -> Result<(), ApiResponse> {
+        const FAILED: &str = "failed to get presence info";
+        match self.query.as_ref().and_then(|query| query.user_counts(channels)) {
+            Some(Ok(counts)) => {
+                for (attrs, count) in attributes.iter_mut().zip(counts) {
+                    attrs.user_count = Some(count);
                 }
             }
-        } else {
-            None
-        };
-        Ok(ChannelAttributes { occupied: None, subscription_count, user_count })
+            Some(Err(err)) => failed_read(FAILED, None, err, omit_errors)?,
+            None => {
+                let options = PresenceInfoOptions { return_records: false, include_info: false };
+                for (attrs, channel) in attributes.iter_mut().zip(channels) {
+                    match self.broker.presence_info(channel, Some(&options)) {
+                        Ok(presence) => attrs.user_count = Some(presence.total),
+                        Err(err) => failed_read(FAILED, Some(channel), err, omit_errors)?,
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn get_channels(
@@ -2251,30 +2299,38 @@ impl RestApi {
         raw: &[u8],
         closed: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<Channels, ApiResponse> {
+        /// Channels whose users are counted between two checks for a client
+        /// that went away.
+        const CHUNK: usize = 1000;
+
         let prefix =
             std::str::from_utf8(prefix).map_err(|_| ApiResponse::bad_request("Invalid filter_by_prefix".into()))?;
         let info = self.query_info(raw, prefix, "filter_by_prefix")?;
         let mut result = Channels::default();
-        if let Some(query) = &self.query {
-            for (channel, count) in query.occupied_channels(prefix) {
-                if info.user_count && closed.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                    return Err(ApiResponse::status(499));
-                }
-                if count > 0 {
-                    let attrs = self.attributes(&channel, info, Some(count), true)?;
-                    result.channels.insert(channel, attrs);
-                }
+        let Some(query) = &self.query else { return Ok(result) };
+        let mut occupied = query
+            .occupied_channels(prefix)
+            .or_else(|err| failed_read("failed to list channels", None, err, false).map(|()| Vec::new()))?;
+        occupied.retain(|&(_, count)| count > 0);
+        for chunk in occupied.chunks(CHUNK) {
+            if info.user_count && closed.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                return Err(ApiResponse::status(499));
             }
+            let (names, counts): (Vec<_>, Vec<_>) = chunk.iter().map(|(ch, count)| (ch.as_str(), *count)).unzip();
+            let attributes = self.attributes(&names, info, Some(&counts), false)?;
+            result.channels.extend(names.into_iter().map(str::to_owned).zip(attributes));
         }
         Ok(result)
     }
 
     fn get_channel(&self, channel: &[u8], raw: &[u8]) -> Result<ChannelAttributes, ApiResponse> {
         let channel = std::str::from_utf8(channel).map_err(|_| ApiResponse::bad_request("Invalid channel".into()))?;
-        let info = self.query_info(raw, channel, "channel")?;
-        let count = self.subscription_count(channel);
-        let mut attrs = self.attributes(channel, info, Some(count), true)?;
-        attrs.occupied = Some(count > 0);
+        let mut info = self.query_info(raw, channel, "channel")?;
+        // `occupied` needs the count too.
+        let wanted = std::mem::replace(&mut info.subscription_count, true);
+        let mut attrs = self.attributes(&[channel], info, None, false)?.pop().unwrap_or_default();
+        attrs.occupied = Some(attrs.subscription_count.is_some_and(|count| count > 0));
+        attrs.subscription_count = attrs.subscription_count.filter(|_| wanted);
         Ok(attrs)
     }
 
@@ -2291,14 +2347,16 @@ impl RestApi {
 
     fn publish_validated_event(&self, event: &PusherEvent, info: Info) -> Channels {
         self.broadcast_event(event);
-        let mut result = Channels::default();
-        for channel in event.targets() {
-            if !result.channels.contains_key(channel) {
-                let attrs = self.attributes(channel, info, None, false).unwrap_or_default();
-                result.channels.insert(channel.clone(), attrs);
-            }
-        }
-        result
+        let distinct: BTreeSet<&str> = event.targets().iter().map(String::as_str).collect();
+        let channels: Vec<_> = distinct.into_iter().collect();
+        let attributes = self.attributes(&channels, info, None, true).unwrap_or_default();
+        Channels { channels: channels.into_iter().map(str::to_owned).zip(attributes).collect() }
+    }
+
+    /// Whether answering `info` for `channels` may wait for the network.
+    fn info_may_wait<'a>(&self, info: Info, channels: impl IntoIterator<Item = &'a String>) -> bool {
+        (info.subscription_count && self.query.as_ref().is_some_and(|query| query.may_wait()))
+            || (info.user_count && channels.into_iter().any(|ch| ch.starts_with("presence-")))
     }
 
     fn decode_event(&self, body: &[u8]) -> Result<PusherEvent, ApiResponse> {
@@ -2376,12 +2434,19 @@ impl RestApi {
         for event in events {
             self.broadcast_event(event);
         }
-        let mut batch = Vec::with_capacity(events.len());
-        for (event, &info) in events.iter().zip(infos) {
-            batch.push(match event.targets().first() {
-                Some(channel) => self.attributes(channel, info, None, false).unwrap_or_default(),
-                None => ChannelAttributes::default(),
-            });
+        // One read for the batch: each event then keeps what it asked for.
+        let channels: Vec<&str> =
+            events.iter().map(|event| event.targets().first().map_or("", String::as_str)).collect();
+        let all = Info {
+            user_count: infos.iter().any(|info| info.user_count),
+            subscription_count: infos.iter().any(|info| info.subscription_count),
+        };
+        let mut batch = self.attributes(&channels, all, None, true).unwrap_or_default();
+        batch.resize_with(events.len(), ChannelAttributes::default);
+        for ((attrs, info), event) in batch.iter_mut().zip(infos).zip(events) {
+            let named = !event.targets().is_empty();
+            attrs.subscription_count = attrs.subscription_count.filter(|_| named && info.subscription_count);
+            attrs.user_count = attrs.user_count.filter(|_| info.user_count);
         }
         Batch { batch }
     }
@@ -2554,7 +2619,7 @@ impl RestApi {
                     Ok(info) => info,
                     Err(res) => return res,
                 };
-                if info.user_count && event.targets().iter().any(|ch| ch.starts_with("presence-")) {
+                if self.info_may_wait(info, event.targets()) {
                     return self
                         .run_blocking(move |api| ApiResponse::json(Ok(api.publish_validated_event(&event, info))))
                         .await;
@@ -2576,10 +2641,9 @@ impl RestApi {
                     Ok(infos) => infos,
                     Err(res) => return res,
                 };
-                let needs_presence = decoded.iter().zip(&infos).any(|(event, info)| {
-                    info.user_count && event.targets().first().is_some_and(|ch| ch.starts_with("presence-"))
-                });
-                if needs_presence {
+                let waits =
+                    decoded.iter().zip(&infos).any(|(event, &info)| self.info_may_wait(info, event.targets().first()));
+                if waits {
                     return self
                         .run_blocking(move |api| ApiResponse::json(Ok(api.publish_validated_batch(&decoded, &infos))))
                         .await;

@@ -13,6 +13,8 @@
 //! * `<prefix>:rev:<sha256>`: the latest remote disconnect of the
 //!   identifiers whose SHA-256 (hex) it names (unix microseconds), kept for
 //!   the sessions TTL and 30 s (D-084).
+//! * `<prefix>:{pusher:occ}:...`: the Pusher subscriptions of every node, when
+//!   Pusher is enabled (D-250, see [`pusher_cluster`]).
 //!
 //! The hash tag keeps a stream's keys in one Redis Cluster slot, so one Lua
 //! script assigns the offset, appends and sets the expiries atomically.
@@ -65,12 +67,14 @@ use redis::Value;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo, Slot as ClusterSlot};
 
 mod presence;
+mod pusher_cluster;
 
 /// The join script, for tests that run it directly.
 #[doc(hidden)]
 pub use presence::JOIN_LUA;
 
 use crate::metrics::Instrumenter;
+use crate::pusher::cluster::Cluster;
 use crate::redis::connect::{self, Commands, ConnectSpec};
 use crate::redis::{ChannelPrefix, RedisConfig};
 
@@ -429,9 +433,10 @@ fn token() -> String {
 }
 
 /// The broker's Lua scripts. Each touches the keys of one stream, those of
-/// the presence index, or one session's key (one Redis Cluster slot). Every call gets the Redis
-/// instance as its last argument; [`ADD_LUA`] and [`READ_LUA`] use it (an
-/// empty one, on a cluster connection, makes them read it on their node).
+/// the presence index, those of the Pusher channel counts, or one session's
+/// key (one Redis Cluster slot). Every call gets the Redis instance as its
+/// last argument; [`ADD_LUA`] and [`READ_LUA`] use it (an empty one, on a
+/// cluster connection, makes them read it on their node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lua {
     /// See [`ADD_LUA`].
@@ -456,6 +461,14 @@ enum Lua {
     Claim,
     /// See [`presence::RECORD_LUA`].
     Record,
+    /// See [`pusher_cluster::ACK_MEMBERS_LUA`].
+    AckMembers,
+    /// See [`pusher_cluster::SYNC_LUA`].
+    PusherSync,
+    /// See [`pusher_cluster::SWEEP_LUA`].
+    PusherSweep,
+    /// See [`pusher_cluster::CHANNELS_LUA`].
+    PusherChannels,
     CommitSession,
     MoveSession,
     TouchSession,
@@ -637,7 +650,7 @@ return 1
 "#;
 
 impl Lua {
-    const ALL: [Lua; 15] = [
+    const ALL: [Lua; 19] = [
         Lua::Add,
         Lua::Read,
         Lua::Join,
@@ -649,6 +662,10 @@ impl Lua {
         Lua::Index,
         Lua::Claim,
         Lua::Record,
+        Lua::AckMembers,
+        Lua::PusherSync,
+        Lua::PusherSweep,
+        Lua::PusherChannels,
         Lua::CommitSession,
         Lua::MoveSession,
         Lua::TouchSession,
@@ -668,6 +685,10 @@ impl Lua {
             Lua::Index => presence::INDEX_LUA,
             Lua::Claim => presence::CLAIM_LUA,
             Lua::Record => presence::RECORD_LUA,
+            Lua::AckMembers => pusher_cluster::ACK_MEMBERS_LUA,
+            Lua::PusherSync => pusher_cluster::SYNC_LUA,
+            Lua::PusherSweep => pusher_cluster::SWEEP_LUA,
+            Lua::PusherChannels => pusher_cluster::CHANNELS_LUA,
             Lua::CommitSession => COMMIT_LUA,
             Lua::MoveSession => MOVE_LUA,
             Lua::TouchSession => TOUCH_LUA,
@@ -1719,6 +1740,8 @@ impl Mode {
 pub struct RedisBroker {
     inner: Arc<Inner>,
     presence: Arc<presence::Presence>,
+    /// Set when Pusher is enabled ([`RedisBroker::pusher_cluster`]).
+    pusher: OnceLock<Arc<Cluster>>,
     broadcaster: Option<Arc<dyn Broadcaster>>,
     /// Hands stored broadcasts to the broadcaster in offset order, unless
     /// the script publishes them (D-144).
@@ -1789,6 +1812,7 @@ impl RedisBroker {
                 pause: Mutex::new(Vec::new()),
             }),
             presence: Arc::new(presence::Presence::new(presenter, presence::Timing::new(config.presence_ttl, timeout))),
+            pusher: OnceLock::new(),
             delivery: DeliveryOrder::new(broadcaster.clone()),
             broadcaster,
             publishing: false,
@@ -1821,6 +1845,27 @@ impl RedisBroker {
     pub fn channel_prefix(mut self, prefix: &str) -> Self {
         self.channels = ChannelPrefix::new(prefix);
         self
+    }
+
+    /// Shares this node's Pusher channel occupancy with the other nodes on
+    /// the same Redis (D-250), from the first call on. Presence then reports
+    /// the members of Pusher channels there too, once for all nodes.
+    pub(crate) fn pusher_cluster(&self) -> Result<Arc<Cluster>, BrokerError> {
+        if let Some(cluster) = self.pusher.get() {
+            return Ok(cluster.clone());
+        }
+        let timing = crate::pusher::cluster::Timing::new(self.conf.presence_ttl, self.inner.timeout);
+        let node = token();
+        let store = pusher_cluster::RedisStore::new(self.inner.clone(), node.clone(), timing);
+        let cluster = Cluster::start(Arc::new(store), timing)
+            .map_err(|e| err(format!("failed to start the Pusher cluster thread: {e}")))?;
+        let kept = self.pusher.get_or_init(|| cluster.clone());
+        if Arc::ptr_eq(kept, &cluster) {
+            self.presence.report_members(cluster, node);
+        } else {
+            cluster.stop();
+        }
+        Ok(kept.clone())
     }
 
     /// Counts a rotated epoch; warns at most once a minute.
@@ -1892,6 +1937,9 @@ impl RedisBroker {
 impl Drop for RedisBroker {
     fn drop(&mut self) {
         self.presence.stop();
+        if let Some(cluster) = self.pusher.get() {
+            cluster.stop();
+        }
     }
 }
 
@@ -1950,8 +1998,14 @@ impl Broker for RedisBroker {
     }
 
     fn shutdown_within(&self, remaining: Duration) -> Result<(), BrokerError> {
+        let deadline = Instant::now() + remaining;
         // The acknowledgements still queued go first (within one operation).
         self.presence.finish(remaining.min(self.inner.timeout + REPORT_GRACE));
+        // Then this node's Pusher subscriptions, which no longer count.
+        if let Some(cluster) = self.pusher.get() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            cluster.finish(left.min(self.inner.timeout + REPORT_GRACE));
+        }
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.close();
         log_debug!(log(), "Redis broker is shut down");

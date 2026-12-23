@@ -228,8 +228,38 @@ fn deviation_d247_webhook_worker_does_not_own_the_node() {
     };
     let runtime = crate::server::runtime_handle();
     let metrics = crate::metrics::Metrics::new(Vec::new(), 0);
-    let worker = crate::pusher::webhooks::Worker::start(&config, &node, &metrics, &runtime).unwrap();
+    let worker = crate::pusher::webhooks::Worker::start(&config, &node, None, &metrics, &runtime).unwrap();
     node.start().unwrap();
     stop(node);
+    runtime.block_on(worker.shutdown(WAIT)).unwrap();
+}
+
+/// D-250: neither the thread that shares the node's Pusher channels nor the
+/// hub's observer keeps the node, and the node keeps no finished cluster.
+#[test]
+fn deviation_d250_a_pusher_cluster_does_not_own_the_node() {
+    use crate::pusher::cluster::Cluster;
+    use crate::pusher::cluster::tests::{Backend, Memory, TIMING};
+
+    let node = Node::new(Config::new(), vec![]);
+    let config = crate::pusher::Config {
+        app_id: "app".into(),
+        app_key: "key".into(),
+        secret: "secret".into(),
+        webhook_url: "http://example.org".into(),
+        ..crate::pusher::Config::new()
+    };
+    let runtime = crate::server::runtime_handle();
+    let metrics = crate::metrics::Metrics::new(Vec::new(), 0);
+    let cluster = Cluster::start(Arc::<Memory>::default().store("a"), TIMING).unwrap();
+    cluster.observe(node.hub());
+    let worker = crate::pusher::webhooks::Worker::start(&config, &node, Some(&cluster), &metrics, &runtime).unwrap();
+    node.start().unwrap();
+    // The cluster still runs.
+    stop(node);
+    cluster.finish(WAIT);
+    let weak = Arc::downgrade(&cluster);
+    drop(cluster);
+    wait_until("the cluster to drop", || weak.upgrade().is_none());
     runtime.block_on(worker.shutdown(WAIT)).unwrap();
 }

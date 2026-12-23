@@ -328,6 +328,8 @@ struct App {
     node: Arc<Node>,
     /// The node's metrics.
     metrics: Arc<crate::metrics::Metrics>,
+    /// Set for a node that shares its channels with others (D-250).
+    cluster: Option<Arc<cluster::Cluster>>,
 }
 
 /// What `cli.Runner` mounts when Pusher is enabled, on a fresh server.
@@ -361,6 +363,22 @@ fn configured_app(
     node_config: crate::node::Config,
     presence_ttl: i64,
 ) -> App {
+    app_on(ws_config, pubsub, public_channel_prefix, node_config, presence_ttl, |loopback, node, config| {
+        let clock = Arc::new(core_broker::SystemClock);
+        let presenter = Some(node.weak_presenter());
+        (Arc::new(core_broker::Memory::new(Some(loopback), presenter, config, clock)), None)
+    })
+}
+
+/// [`configured_app`] on the broker, and in the cluster, that `broker` gives.
+fn app_on(
+    ws_config: &ws::Config,
+    pubsub: Option<&cabby_core::streams::Config>,
+    public_channel_prefix: &str,
+    node_config: crate::node::Config,
+    presence_ttl: i64,
+    broker: impl FnOnce(Arc<Loopback>, &Arc<Node>, &core_broker::Config) -> (Arc<dyn Broker>, Option<Arc<cluster::Cluster>>),
+) -> App {
     let mut conf = Config::new();
     conf.public_channel_prefix = public_channel_prefix.into();
     conf.app_id = "my-test-id".into();
@@ -371,12 +389,8 @@ fn configured_app(
     let node = Node::new(node_config, vec![crate::node::NodeOption::Instrumenter(metrics.clone())]);
     let loopback = Arc::new(Loopback::default());
     loopback.0.set(Arc::downgrade(&node)).ok();
-    let broker: Arc<dyn Broker> = Arc::new(core_broker::Memory::new(
-        Some(loopback),
-        Some(node.weak_presenter()),
-        &core_broker::Config { presence_ttl, ..core_broker::Config::new() },
-        Arc::new(core_broker::SystemClock),
-    ));
+    let config = core_broker::Config { presence_ttl, ..core_broker::Config::new() };
+    let (broker, cluster) = broker(loopback, &node, &config);
     broker.start().unwrap();
     node.set_broker(broker.clone());
 
@@ -391,14 +405,20 @@ fn configured_app(
 
     let server = HttpServer::new("127.0.0.1", "0", None, 0).unwrap();
     server.setup_handler(&conf.websocket_path(), websocket_handler(node.clone(), &conf, ws_config, None, presence_ttl));
+    let query: Arc<dyn ChannelQuery> = match &cluster {
+        Some(cluster) => {
+            cluster.observe(node.hub());
+            cluster.clone()
+        }
+        None => Arc::new(NodeChannelQuery(node.clone())),
+    };
     let api = Arc::new(
-        RestApi::new(Arc::new(NodeBroadcastHandler(node.clone())), broker, conf.clone())
-            .with_channel_query(Arc::new(NodeChannelQuery(node.clone()))),
+        RestApi::new(Arc::new(NodeBroadcastHandler(node.clone())), broker, conf.clone()).with_channel_query(query),
     );
     server.setup_handler(&conf.api_path(), api.into_handler());
     let addr = start(&server);
 
-    App { conf, addr, _server: server, node, metrics }
+    App { conf, addr, _server: server, node, metrics, cluster }
 }
 
 /// A node session (not a Pusher one) that drops what it is sent.
@@ -1672,13 +1692,13 @@ tokio::task_local! {
 }
 
 impl ChannelQuery for TestChannels {
-    fn occupied_channels(&self, prefix: &str) -> Vec<(String, usize)> {
+    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, core_broker::BrokerError> {
         assert!(HTTP_REQUEST.try_with(|_| ()).is_err(), "query ran in the HTTP request task");
         assert_eq!("presence-", prefix);
-        vec![("presence-z".into(), 2), ("presence-a".into(), 1)]
+        Ok(vec![("presence-z".into(), 2), ("presence-a".into(), 1)])
     }
 
-    fn channel_subscription_count(&self, _: &str) -> usize {
+    fn channel_subscription_count(&self, _: &str) -> Result<usize, core_broker::BrokerError> {
         panic!("a list query should reuse the counts from occupied_channels")
     }
 }
@@ -1854,6 +1874,7 @@ fn deviation_d246_live_channels() {
     assert_eq!(json!({"channels":{}}), get("", &counts));
 }
 
+mod cluster_tests;
 mod webhook_tests;
 
 #[test]

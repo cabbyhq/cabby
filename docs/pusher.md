@@ -31,18 +31,41 @@ returns `401`. Cabby checks for the digest before reading the body.
 - `GET /apps/<app_id>/channels/<channel>/users` lists the user IDs on a presence channel.
 
 The first two queries accept `info=subscription_count`, `info=user_count` or both separated by
-a comma. `occupied` and `subscription_count` reflect Pusher subscriptions on **this node**.
+a comma. `occupied` and `subscription_count` reflect Pusher subscriptions on every node with the
+[Redis broker](#several-nodes), and on the answering node with any other broker.
 Other subscriptions to the same stream are excluded. `user_count` counts distinct users in the
 configured broker's presence data. For example, two sockets for one user can give
-`{"occupied":true,"subscription_count":2,"user_count":1}`. Because presence expires on
-`--presence_ttl` and is shared across nodes in a cluster, a channel can report
-`{"occupied":false,"user_count":1}` when no socket is subscribed on this node, and multi-node
-counts depend on which node handled the request. An unfiltered `GET /apps/<app_id>/channels`
-scans all local subscriptions on this node.
+`{"occupied":true,"subscription_count":2,"user_count":1}`. Because the presence of a disconnected
+user expires after `--presence_ttl`, a channel can report `{"occupied":false,"user_count":1}` for
+that long. An unfiltered `GET /apps/<app_id>/channels` lists every occupied channel, so prefer
+`filter_by_prefix` when there are many.
 
 To query `user_count`, the channel name or the list's `filter_by_prefix` must start with
 `presence-`. Otherwise the response is `400`. Reading presence without a broker that supports
 it returns `501`.
+
+### Several nodes
+
+With `--broker=redis`, the nodes on one Redis with one key prefix keep their channel counts there,
+in every topology (standalone, Sentinel, Redis Cluster). There is nothing else to set. Every node
+gives the same answer to a query, and to `info` on an event: the sum over all nodes.
+
+- A subscription is counted as soon as its node has told Redis, usually within milliseconds. A node
+  waits up to one second for its own latest changes before it answers. Subscribing never waits for
+  Redis.
+- A node that shuts down is no longer counted. One that stops without a shutdown is counted until
+  its lease ends, `--presence_ttl` seconds (default 15) after its last contact with Redis, or
+  `--redis_broker_timeout` + 3 seconds if that is longer. Another node then removes its counts,
+  within about 5 seconds.
+- When Redis loses its data, every node reports its counts again within seconds. Until then the
+  counts can be too low.
+- While Redis is unavailable, a query returns `500`. An event that was published returns without
+  the attributes that could not be read.
+
+Give every node the same Pusher, presence and Redis broker settings. A node of an earlier version
+is not counted, so finish an upgrade before relying on the sums.
+
+Every other broker counts the answering node's subscriptions only.
 
 ### Publishing events
 
@@ -57,8 +80,8 @@ Both endpoints return `{}` when all `info` fields are absent or empty. The same 
 are available as for channel queries. Only `presence-` targets include a requested `user_count`.
 Cabby checks the entire request before broadcasting. Unknown attributes, empty segments in a
 comma-separated list and exceeded event or channel limits return `400`. A request that needs
-unsupported presence returns `501`. If a presence read fails after events have already been
-broadcast, Cabby logs the error and omits `user_count` rather than returning `500`.
+unsupported presence returns `501`. If a count can't be read after events have already been
+broadcast, Cabby logs the error and omits the attribute rather than returning `500`.
 
 Other paths, including `POST /apps/<app_id>/users/<user_id>/terminate_connections`, return `404`.
 
@@ -131,14 +154,15 @@ presence expires: the disconnect is its last touch, so the others get `member_re
 
 ## Webhooks
 
-Set `--pusher_webhook_url=https://example.org/hooks/pusher` to receive events from a single
-Cabby node. An empty URL disables delivery. Each node observes its own subscriptions and sends
-its own requests. There is no cluster-wide count or deduplication.
+Set `--pusher_webhook_url=https://example.org/hooks/pusher` to receive events from Cabby. An empty
+URL disables delivery. With the Redis broker, channel and member events cover
+[all nodes](#webhooks-from-several-nodes). With any other broker, each node reports its own
+subscriptions.
 
 By default Cabby sends four events. Each event includes `name` and `channel`.
 
-- `channel_occupied` reports the first local Pusher subscription to a channel.
-- `channel_vacated` reports the last local Pusher unsubscribe or disconnect.
+- `channel_occupied` reports the first Pusher subscription to a channel.
+- `channel_vacated` reports the last Pusher unsubscribe or disconnect.
 - `member_added` includes `user_id` when a user's first socket joins a presence channel.
 - `member_removed` includes `user_id` when that user's last socket leaves or its presence
   [expires](#leaving-a-presence-channel).
@@ -149,6 +173,27 @@ To choose events, set `--pusher_webhook_events` to a comma-separated list. Inclu
 A client event includes `event`, `socket_id` and `data`. Only presence channels include
 `user_id`. String data passes through unchanged. Other values become JSON text, with an
 empty string for null or missing data.
+
+### Webhooks from several nodes
+
+With `--broker=redis`, one node sends each event, whichever nodes the clients are on:
+
+- `channel_occupied` for the first subscription on any node, and `channel_vacated` once no node has
+  one. When the last node with subscribers stops without a shutdown, another node sends
+  `channel_vacated` after [its lease](#several-nodes).
+- `member_added` when a user's first socket joins on any node, and `member_removed` when the user's
+  last socket on any node leaves or expires.
+- `client_event` from the node the client is connected to.
+
+Set the same webhook options on every node, since any of them can be the one that sends an event.
+Nodes send their batches independently, so use the state from a query when the order of events
+matters. A channel's `channel_vacated` can arrive before the `member_removed` of its users, whose
+presence expires later.
+
+An event is not sent again when its node stops before delivering it. After Redis loses its data,
+channels that stayed occupied are not reported again, but `member_added` can repeat for users who
+are still present. If a node stops before it has reported its counts again, the channels only it
+had get no `channel_vacated`.
 
 ### Verifying a request
 
@@ -175,9 +220,9 @@ a response can be lost after processing. Cabby never follows redirects.
 The queue is in memory. New events are dropped when it fills, and events too large to fit
 a batch are skipped. On shutdown Cabby waits up to one second (within the remaining shutdown
 deadline) to flush queued batches; unsent events can be lost after that or after retries run out.
-Presence membership tracking for `member_added` and `member_removed` also lives in memory on
-this node, so presence carried across a restart in an external broker does not emit
-`member_removed`, and sharing a `presence-*` stream name with an already-joined non-Pusher
+Without the Redis broker, membership tracking for `member_added` and `member_removed` also lives in
+memory, so presence carried across a restart in an external broker does not emit
+`member_removed`. With any broker, sharing a `presence-*` stream name with an already-joined non-Pusher
 session can suppress `member_added`.
 The [webhook counters](metrics.md#pusher-webhooks) track successful batches
 (`pusher_webhook_sent_total`), failed batches (`pusher_webhook_failed_total`) and dropped
