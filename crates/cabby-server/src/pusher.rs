@@ -17,11 +17,11 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cabby_core::broadcast::{BroadcastError, Handler as BroadcastHandler};
+use cabby_core::broadcast::{BroadcastError, Handler as BroadcastHandler, Undelivered};
 use cabby_core::broker::{Broker, BrokerError, PresenceInfoOptions};
 use cabby_core::common::{
     self, CommandResult, ConnectResult, Controller as NodeController, ControllerError, Message, MessageData, Outcome,
-    PresenceEvent, Reply, SessionEnv, Status, StreamMessage, StreamMessageMetadata, StringMap,
+    PresenceEvent, Reply, SessionEnv, Status, StreamMessage, StringMap,
 };
 use cabby_core::encoders::{EncodeError, EncodedMessageJson, Encoder as NodeEncoder, SentFrame};
 use cabby_core::gojson::{self, canonical};
@@ -36,7 +36,10 @@ use crate::server::{self, HttpServer, ServerError};
 use crate::ws::{self, SharedHeadersExtractor, WebsocketHandler};
 
 pub(crate) mod cluster;
+pub(crate) mod users;
 pub(crate) mod webhooks;
+
+pub use users::{PusherSigninData, SIGNIN_SUCCESS_TYPE, SIGNIN_TYPE, USER_CHANNEL_PREFIX};
 
 /// Default REST API body limit (upstream `defaultMaxBodySize`, 1 MB).
 pub const DEFAULT_MAX_BODY_SIZE: i64 = 1_048_576;
@@ -992,7 +995,8 @@ impl Encoder {
     }
 
     /// Upstream `Decode`. `Message::data` is a typed `PusherSubscriptionData`
-    /// (subscribe and unsubscribe) or `PusherClientEvent` (client events).
+    /// (subscribe and unsubscribe), `PusherClientEvent` (client events) or
+    /// `PusherSigninData` (sign-ins).
     pub fn decode_message(&self, raw: &[u8]) -> Result<Message, EncodeError> {
         const TY: &str = "pusher.PusherMessage";
 
@@ -1001,6 +1005,13 @@ impl Encoder {
 
         let [event, channel, mut data] = take_fields(parse_json(raw)?, TY, ["event", "channel", "data"])?;
         let event = take_string(event, "event", TY)?;
+
+        // Never a decode error, after which the client would wait for an
+        // answer: a malformed sign-in is refused (D-251).
+        if event == SIGNIN_TYPE {
+            return Ok(PusherSigninData::message(&channel, data));
+        }
+
         let channel = take_string(channel, "channel", TY)?;
         gojson::to_go_interface(&mut data).map_err(encode_error)?;
 
@@ -1307,6 +1318,12 @@ impl NodeController for Controller {
             return Outcome { result: Some(rejection()), error: None };
         }
 
+        // The executor answers for the channel of the user signed in (D-251).
+        if users::is_reserved_stream(&stream) {
+            log_authorization_failed(sid, &format!("channel {stream:?} is for the user signed in"));
+            return Outcome { result: Some(rejection()), error: None };
+        }
+
         if is_cache_channel(&stream) {
             log_authorization_failed(sid, &format!("cache channel {stream:?} is not supported"));
             let refusal = CommandResult {
@@ -1416,8 +1433,8 @@ impl NodeController for Controller {
 
 // --- Executor (executor.go) ---
 
-/// Verifies `private-`/`presence-` subscription signatures before passing commands to
-/// the application executor (upstream `pusher.Executor`).
+/// Verifies the signatures of sign-ins and of `private-`/`presence-` subscriptions before
+/// passing commands to the application executor (upstream `pusher.Executor`).
 pub struct Executor {
     app: Arc<dyn NodeExecutor>,
     verifier: Verifier,
@@ -1447,7 +1464,10 @@ impl Executor {
 
         let sid = s.get_id();
         let presence = channel.starts_with("presence-");
-        let verified = if presence {
+        // Without `channel_data`, a client signed in joins as its user, and
+        // the signature covers the channel only (D-251).
+        let member = (presence && data.channel_data.is_empty()).then(|| s.presence_member()).flatten();
+        let verified = if presence && member.is_none() {
             self.verifier.verify_presence_channel(&sid, &channel, &data.channel_data, &data.auth)
         } else {
             self.verifier.verify_channel(&sid, &channel, &data.auth)
@@ -1461,7 +1481,7 @@ impl Executor {
         if presence {
             // The controller triggers the presence join event from this state
             // (there is no other way to pass the original Pusher payload through).
-            state.insert("channel_data".to_owned(), data.channel_data.clone());
+            state.insert("channel_data".to_owned(), member.unwrap_or_else(|| data.channel_data.clone()));
         }
         Ok(Some(state))
     }
@@ -1473,7 +1493,15 @@ impl NodeExecutor for Executor {
     }
 
     fn handle_command(&self, session: &Arc<Session>, msg: &Message) -> Result<(), NodeError> {
+        if let Some(signin) = msg.data.as_ref().and_then(|d| d.downcast_ref::<PusherSigninData>()) {
+            return users::sign_in(self.app.as_ref(), &self.verifier, session, signin);
+        }
+
         if msg.command == "subscribe" {
+            if let Some(confirm) = users::own_channel(session, &msg.identifier) {
+                return self.app.handle_command(session, &confirm);
+            }
+
             let mut subscribe =
                 Message { command: msg.command.clone(), identifier: msg.identifier.clone(), ..Default::default() };
 
@@ -1520,6 +1548,10 @@ impl NodeExecutor for Executor {
 
     fn admits_deep_message(&self, session: &Arc<Session>) -> bool {
         self.app.admits_deep_message(session)
+    }
+
+    fn remote_disconnect_of(&self, session: &Session, reconnect: bool) -> Option<bool> {
+        self.app.remote_disconnect_of(session, reconnect)
     }
 }
 
@@ -1758,14 +1790,19 @@ impl PusherEvent {
         if self.channel.is_empty() { &self.channels } else { std::slice::from_ref(&self.channel) }
     }
 
-    /// A 400 for an event with more than [`MAX_EVENT_CHANNELS`] channels (D-205).
+    /// A 400 for an event with more than [`MAX_EVENT_CHANNELS`] channels
+    /// (D-205), or one that no event may name (D-251).
     fn check_channels(&self) -> Result<(), ApiResponse> {
         let n = self.targets().len();
-        if n <= MAX_EVENT_CHANNELS {
-            return Ok(());
+        if n > MAX_EVENT_CHANNELS {
+            log(Level::Debug, "Pusher event has too many channels", &[Attr::new("size", LogValue::Int(n as i64))]);
+            return Err(ApiResponse::bad_request(format!("Too many channels ({n} > {MAX_EVENT_CHANNELS})")));
         }
-        log(Level::Debug, "Pusher event has too many channels", &[Attr::new("size", LogValue::Int(n as i64))]);
-        Err(ApiResponse::bad_request(format!("Too many channels ({n} > {MAX_EVENT_CHANNELS})")))
+        if self.targets().iter().any(|channel| users::is_invalid_target(channel)) {
+            log(Level::Debug, "Pusher event has an invalid channel", &[]);
+            return Err(ApiResponse::bad_request("Invalid channel".into()));
+        }
+        Ok(())
     }
 }
 
@@ -1938,12 +1975,16 @@ enum Endpoint {
     Channel(Vec<u8>),
     /// `GET /apps/<app_id>/channels/<channel>/users`, with the decoded channel.
     Users(Vec<u8>),
+    /// `POST /apps/<app_id>/users/<user_id>/events`, with the decoded user id (D-251).
+    UserEvents(Vec<u8>),
+    /// `POST /apps/<app_id>/users/<user_id>/terminate_connections`, with the decoded user id (D-251).
+    TerminateConnections(Vec<u8>),
 }
 
 impl Endpoint {
     /// Whether the endpoint's requests have a body (the `POST` endpoints).
     fn has_body(&self) -> bool {
-        matches!(self, Self::Events | Self::BatchEvents)
+        matches!(self, Self::Events | Self::BatchEvents | Self::UserEvents(_) | Self::TerminateConnections(_))
     }
 }
 
@@ -2195,7 +2236,16 @@ impl RestApi {
         match rest {
             b"/events" => Some(Endpoint::Events),
             b"/batch_events" => Some(Endpoint::BatchEvents),
-            _ => None,
+            _ => {
+                // The last segment is the action: a decoded user id may have slashes.
+                let rest = rest.strip_prefix(b"/users/")?;
+                let end = rest.iter().rposition(|&b| b == b'/').filter(|&end| end > 0)?;
+                match &rest[end..] {
+                    b"/events" => Some(Endpoint::UserEvents(rest[..end].to_vec())),
+                    b"/terminate_connections" => Some(Endpoint::TerminateConnections(rest[..end].to_vec())),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -2211,15 +2261,17 @@ impl RestApi {
             Endpoint::Channels => ApiResponse::json(self.get_channels(&filter_by_prefix, &info, closed)),
             Endpoint::Channel(channel) => ApiResponse::json(self.get_channel(&channel, &info, closed)),
             Endpoint::Users(channel) => self.handle_get_users(&channel, closed),
-            Endpoint::Events | Endpoint::BatchEvents => {
+            Endpoint::Events | Endpoint::BatchEvents | Endpoint::UserEvents(_) | Endpoint::TerminateConnections(_) => {
                 let body = match self.verify_post_body(&body_md5, body(self.body_limit())) {
                     Ok(body) => body,
                     Err(res) => return res,
                 };
-                if matches!(endpoint, Endpoint::BatchEvents) {
-                    return self.handle_batch_events(&body, closed);
+                match endpoint {
+                    Endpoint::BatchEvents => self.handle_batch_events(&body, closed),
+                    Endpoint::UserEvents(user) => self.handle_user_events(&user, &body),
+                    Endpoint::TerminateConnections(user) => self.handle_terminate_connections(&user),
+                    _ => self.handle_events(&body, closed),
                 }
-                self.handle_events(&body, closed)
             }
         }
     }
@@ -2551,16 +2603,45 @@ impl RestApi {
         let data = broadcast_data(&event.name, &event.data);
 
         for channel in channels {
-            let msg = StreamMessage {
-                stream: channel.clone(),
-                data: data.clone(),
-                meta: (!event.socket_id.is_empty())
-                    .then(|| StreamMessageMetadata { exclude_socket: event.socket_id.clone(), ..Default::default() }),
-                ..Default::default()
-            };
+            let (stream, meta) = users::publication(channel, &event.socket_id);
+            let msg = StreamMessage { stream, data: data.clone(), meta, ..Default::default() };
 
             // Upstream ignores the result.
             let _ = self.handler.handle_stream_message(msg);
+        }
+    }
+
+    /// `POST /apps/<id>/users/<user_id>/events` (D-251): `{"name", "data"}`,
+    /// an event for the user's channel.
+    fn handle_user_events(&self, user: &[u8], body: &[u8]) -> ApiResponse {
+        let Ok(user) = std::str::from_utf8(user) else { return ApiResponse::bad_request("Invalid user id".into()) };
+        let event = match self.decode_event(body) {
+            Ok(event) if !event.name.is_empty() => event,
+            Ok(_) => {
+                log(Level::Debug, "Pusher user event has no name", &[]);
+                return ApiResponse::status(422);
+            }
+            Err(res) => return res,
+        };
+        self.broadcast_event(&PusherEvent { channel: users::channel(user), ..event });
+        ApiResponse::broadcast()
+    }
+
+    /// `POST /apps/<id>/users/<user_id>/terminate_connections` (D-251): a
+    /// remote disconnect of the user's sessions, on every node. Waits for the
+    /// broker, which keeps it first. The body says nothing.
+    fn handle_terminate_connections(&self, user: &[u8]) -> ApiResponse {
+        let Ok(user) = std::str::from_utf8(user) else { return ApiResponse::bad_request("Invalid user id".into()) };
+        match self.handler.handle_acknowledged(&users::disconnect_command(user)) {
+            Ok(()) => ApiResponse::broadcast(),
+            Err(e) => {
+                log(
+                    Level::Error,
+                    "failed to terminate user connections",
+                    &[Attr::new("error", LogValue::String(e.to_string()))],
+                );
+                ApiResponse::status(e.status())
+            }
         }
     }
 
@@ -2712,6 +2793,10 @@ impl RestApi {
                 };
                 if waits { self.run_blocking(move |api| publish(&api)).await } else { publish(&self) }
             }
+            Endpoint::UserEvents(user) => self.handle_user_events(&user, &body),
+            Endpoint::TerminateConnections(user) => {
+                self.run_blocking(move |api| api.handle_terminate_connections(&user)).await
+            }
             _ => unreachable!("complete_post only handles POST endpoints"),
         }
     }
@@ -2774,6 +2859,10 @@ impl BroadcastHandler for NodeBroadcastHandler {
 
     fn handle_pubsub(&self, json: &[u8]) {
         self.0.handle_pub_sub(json);
+    }
+
+    fn handle_acknowledged(&self, json: &[u8]) -> Result<(), Undelivered> {
+        self.0.handle_acknowledged_broadcast(json)
     }
 }
 

@@ -64,7 +64,7 @@ use bytes::Bytes;
 use cabby_core::broker::{Broker, BrokerError, Cacheable};
 use cabby_core::common::{
     DisconnectMessage, Message, NO_PONG_REASON, REMOTE_DISCONNECT_REASON, Reply, SERVER_RESTART_REASON,
-    SLOW_CLIENT_REASON, SessionEnv, StringMap,
+    SLOW_CLIENT_REASON, SessionEnv, StringMap, UNAUTHORIZED_REASON,
 };
 use cabby_core::encoders::{EncodedMessageJson, Encoder, FrameType, Json, SentFrame};
 use cabby_core::gojson::deep::DeepNestingError;
@@ -86,6 +86,7 @@ use super::{
     SystemClock, Timer,
 };
 use crate::metrics::{Counter, Instrumenter, NoopMetrics};
+use crate::pusher::users::SignedIn;
 
 /// A connection write or read failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -196,6 +197,14 @@ pub trait Executor: Send + Sync {
     /// decode.
     fn admits_deep_message(&self, _session: &Arc<Session>) -> bool {
         true
+    }
+
+    /// Whether a remote disconnect of `session`'s identifiers that the hub
+    /// carries out ends it, and then whether its client may reconnect, as the
+    /// command says (`reconnect`) or otherwise. `None` for a session that
+    /// came after the command (D-251).
+    fn remote_disconnect_of(&self, _session: &Session, reconnect: bool) -> Option<bool> {
+        Some(reconnect)
     }
 }
 
@@ -536,6 +545,11 @@ struct Lifecycle {
     /// A remote disconnect closed the session: its cache entry is marked
     /// unrecoverable and deleted when it disconnects (AnyCable 1.6.23).
     unrecoverable: bool,
+    /// Where the node's record of remote disconnects stood when the session
+    /// connected: a later one of the user it signs in as refuses it (D-251).
+    revocations_seen: u64,
+    /// The user a Pusher session is signed in as (D-251).
+    signed_in: Option<Box<SignedIn>>,
     /// Why the server ends the session, once it has decided to (D-199).
     disconnect_reason: Option<DisconnectReason>,
     #[expect(clippy::box_collection, reason = "few applications keep any: a session holds a pointer, not a table")]
@@ -1175,7 +1189,7 @@ impl Session {
                 self.writer.store(WRITER_DONE, Ordering::Release);
                 if e.is_timeout() {
                     log_debug!(self.logger(), "write timed out",
-                        "error" => e.to_string(), "msg" => compact_value_bytes(&frame.payload).log_value());
+                        "error" => e.to_string(), "msg" => self.frame_log_value(&frame.payload));
                     metrics.counter_increment(METRICS_WRITE_TIMEOUT);
                 }
                 metrics.counter_increment(METRICS_FAILED_SENT);
@@ -1695,6 +1709,45 @@ impl Session {
         l.expires_at = expires_at;
     }
 
+    /// Where the node's record of remote disconnects stood when the session
+    /// connected (D-251).
+    pub(super) fn revocations_seen(&self) -> u64 {
+        lock(&self.lifecycle).revocations_seen
+    }
+
+    pub(super) fn set_revocations_seen(&self, mark: u64) {
+        lock(&self.lifecycle).revocations_seen = mark;
+    }
+
+    /// Whether the session is signed in as a Pusher user (D-251).
+    pub(super) fn is_signed_in(&self) -> bool {
+        lock(&self.lifecycle).signed_in.is_some()
+    }
+
+    pub(super) fn set_signed_in(&self, user: SignedIn) {
+        lock(&self.lifecycle).signed_in = Some(Box::new(user));
+    }
+
+    /// The `channel_data` of the user the session is signed in as.
+    pub(crate) fn presence_member(&self) -> Option<String> {
+        lock(&self.lifecycle).signed_in.as_ref().map(|user| user.member.clone())
+    }
+
+    /// Whether this is the first subscription to its user's channel since the
+    /// session signed in ([`SignedIn::unconfirmed`]).
+    pub(super) fn take_unconfirmed(&self) -> bool {
+        lock(&self.lifecycle).signed_in.as_mut().is_some_and(|user| std::mem::take(&mut user.unconfirmed))
+    }
+
+    /// `frame`, received or to be sent, as log records show it: a Pusher
+    /// sign-in and its answer hold a signature and the user's data (D-251).
+    fn frame_log_value(&self, frame: &[u8]) -> LogValue {
+        if self.is_pusher() && crate::pusher::users::may_show_sign_in(frame) {
+            return LogValue::String(format!("[not shown]...({})", frame.len()));
+        }
+        compact_value_bytes(frame).log_value()
+    }
+
     pub fn is_disconnectable(&self) -> bool {
         lock(&self.lifecycle).disconnect_interest
     }
@@ -1846,7 +1899,7 @@ impl Session {
                         // one is dropped and the session keeps reading.
                         metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
                         log_warn!(self.logger(), "failed to handle incoming message",
-                            "data" => compact_value_bytes(message).log_value(),
+                            "data" => self.frame_log_value(message),
                             "error" => DeepNestingError::Busy.to_string());
                         Ok(())
                     }
@@ -1903,7 +1956,7 @@ impl Session {
         {
             metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
             log_warn!(self.logger(), "failed to handle incoming message",
-                "data" => compact_value_bytes(message).log_value(), "error" => e.0);
+                "data" => self.frame_log_value(message), "error" => e.0);
         }
     }
 
@@ -2134,37 +2187,46 @@ impl Session {
     /// already (by another disconnect) gets neither: one disconnect message
     /// and one close frame at most. Whether this closed the session.
     fn close_with_message(&self, msg: &dyn EncodedMessageJson, code: &str) -> bool {
-        self.close_then(code, || self.send(msg))
+        self.close_then(code, self.is_final(msg), || self.send(msg))
     }
 
     /// Closes for the disconnect reason `code` and, when this closed the
     /// session, queues the message `send` queues, then the close frame. A
     /// remote disconnect marks the cache entry unrecoverable either way.
     /// Whether this closed the session.
-    fn close_then(&self, code: &str, send: impl FnOnce()) -> bool {
+    fn close_then(&self, code: &str, is_final: bool, send: impl FnOnce()) -> bool {
         // Closed before the message is queued, so whoever reads the message
         // sees a closed session (upstream closes right after queuing).
         let closed = self.close_for_message(code);
         if closed {
             send();
-            self.send_close_for(code);
+            self.send_close_for(code, is_final);
         } else if code == REMOTE_DISCONNECT_REASON {
             self.mark_unrecoverable_in_cache();
         }
         closed
     }
 
-    /// Queues the close frame for the disconnect reason `code`.
-    fn send_close_for(&self, code: &str) {
+    /// Whether `msg` tells a Pusher client not to reconnect. pusher-js goes by
+    /// the close code, not by the `pusher:error` before it, and reconnects
+    /// after one below 4000: such a close has the error's code (D-251).
+    fn is_final(&self, msg: &dyn EncodedMessageJson) -> bool {
+        self.is_pusher() && msg.as_disconnect().is_some_and(|d| !d.reconnect)
+    }
+
+    /// Queues the close frame for the disconnect reason `code`, of a
+    /// disconnect that `is_final` ([`Session::is_final`]) or not.
+    fn send_close_for(&self, code: &str, is_final: bool) {
         let (reason, ws_code) = match code {
             SERVER_RESTART_REASON => ("Server restart", CLOSE_GOING_AWAY),
             REMOTE_DISCONNECT_REASON => {
                 self.mark_unrecoverable_in_cache();
                 ("Closed remotely", CLOSE_NORMAL_CLOSURE)
             }
+            UNAUTHORIZED_REASON => ("Connection is unauthorized", CLOSE_NORMAL_CLOSURE),
             _ => ("", CLOSE_NORMAL_CLOSURE),
         };
-        self.send_close(reason, ws_code);
+        self.send_close(reason, if is_final { crate::pusher::ERROR_UNAUTHORIZED as i32 } else { ws_code });
     }
 
     /// A remote disconnect: the session's cache entry is rewritten marked
@@ -2748,10 +2810,25 @@ impl cabby_core::hub::HubSession for Session {
     }
 
     /// As [`Session::disconnect_with_message`]: a session closed already
-    /// gets no message nor close frame, and is detached all the same.
+    /// gets no message nor close frame, and is detached all the same. The
+    /// executor may spare the session, or change whether its client reconnects
+    /// ([`Executor::remote_disconnect_of`]).
     fn disconnect_with_message(&self, msg: &cabby_core::hub::EncodedMessage, code: &str) {
         let me = self.me();
-        me.close_then(code, || cabby_core::hub::HubSession::send(self, msg));
+        if code == REMOTE_DISCONNECT_REASON
+            && let Some(asked) = msg.as_disconnect().map(|d| d.reconnect)
+            && let Some(executor) = self.executor()
+        {
+            match executor.remote_disconnect_of(self, asked) {
+                None => return,
+                Some(reconnect) if reconnect != asked => {
+                    me.disconnect_with_message(&DisconnectMessage::new(code, reconnect), code);
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        me.close_then(code, self.is_final(msg), || cabby_core::hub::HubSession::send(self, msg));
         me.disconnect_from_node();
     }
 

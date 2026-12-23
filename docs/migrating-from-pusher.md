@@ -354,4 +354,5 @@ for response shapes, limits and retry behavior.
 | Queries | `GET /channels` lists occupied channels. `GET /channels/<ch>` reports occupancy. Both accept `info`. `GET /channels/<ch>/users` lists distinct presence user IDs. |
 | Counts | With `--broker=redis`, occupancy, `subscription_count` and `user_count` cover all nodes. With any other broker, occupancy and `subscription_count` are those of the answering node. For queries, use a `presence-` channel or `filter_by_prefix=presence-`. |
 | Webhooks | `channel_occupied`, `channel_vacated`, `member_added` and `member_removed`. With `--broker=redis`, one of the nodes sends each event. With any other broker, each node reports its own subscriptions, so run one node. Include `client_event` explicitly in the event list to receive it. |
-| Unavailable | `pusher:signin`, user connection termination and cache channels are unimplemented. |
+| Users | `pusher.signin()`, `pusher.user` events, `sendToUser` and `POST /users/<id>/events`. `POST /users/<id>/terminate_connections` closes the user's connections on every node. See [User authentication](pusher.md#user-authentication). |
+| Unavailable | Cache channels and watchlist events (`watchlist` in `user_data` is ignored) are unimplemented. |

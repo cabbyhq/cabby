@@ -18,6 +18,12 @@ Differences from the AnyCable Go server are listed by ID in
   node (D-250). A node that shuts down is no longer counted; one that stops without a shutdown is
   removed after its lease. Other brokers count the answering node's subscriptions, as before. No new
   settings. The Redis user needs no additional commands.
+- Pusher [user authentication](docs/pusher.md#user-authentication) (D-251): clients sign in with
+  `pusher:signin` and receive the events sent to their user through
+  `POST /apps/<app_id>/users/<user_id>/events` or `sendToUser` of the server libraries. A
+  signed-in client can join presence channels without `channel_data`, as its user.
+- `POST /apps/<app_id>/users/<user_id>/terminate_connections` closes the connections signed in as
+  a user on every node (D-251).
 
 ### Changed
 
@@ -30,6 +36,15 @@ Differences from the AnyCable Go server are listed by ID in
   event returns without the attribute.
 - `POST /batch_events` reads only the attributes each event asks for, and one that can't be read no
   longer leaves out those of other channels. A query stops reading when its client disconnects.
+- A Pusher connection that Cabby closes for good (a remote disconnect with `reconnect: false`)
+  gets close code 4009 instead of 1000, so pusher-js does not reconnect (D-251).
+- `pusher:signin` was an unsupported event: its decode error stopped Cabby from processing the
+  connection's later commands. It now signs the client in, or closes the connection with 4009 when
+  it does not verify or the connection has no subscription left under
+  `--max_subscriptions_per_session` (D-251).
+- Stream names starting with `_cabby_pusher_user:` or `#server-to-user-` are reserved: no client
+  can subscribe to them by name over any protocol, and events sent to them are not kept in history.
+  The Pusher REST API refuses the first as channels (D-251).
 
 ### Fixed
 

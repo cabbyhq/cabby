@@ -167,8 +167,9 @@ mod tests {
     use cabby_core::encoders::CachedEncodedMessage;
 
     use super::super::test_support::{Fixture, wait_until};
-    use super::super::{METRICS_DISCONNECTED_SLOW_CLIENTS, SessionOption};
+    use super::super::{Executor, METRICS_DISCONNECTED_SLOW_CLIENTS, SessionOption};
     use super::*;
+    use crate::pusher::users::{self, UserSubscription};
 
     /// D-106: a message published after the subscription is installed and
     /// before the history is read reaches the client once, in the history,
@@ -303,5 +304,29 @@ mod tests {
         assert!(!holds.is_active());
         assert_eq!(0, holds.held());
         holds.release("chat", &[], |_| panic!("nothing is held"));
+    }
+
+    /// D-251: an event of a user that arrives while the client signs in
+    /// follows the answer to the sign-in, before which pusher-js drops it.
+    #[test]
+    fn deviation_d251_the_users_events_follow_the_sign_in() {
+        let f = Fixture::new();
+        let s = f.session("a");
+        let command = UserSubscription::message("42", Some("{}".into()), SentFrame::text(r#"{"type":"signed_in"}"#));
+        let stream = users::stream("42");
+        let (node, session) = (f.node.clone(), s.clone());
+        let sign_in = std::thread::spawn(move || Executor::handle_command(node.as_ref(), &session, &command));
+        f.pubsub.wait_requested(&stream);
+        wait_until("the sign-in waits", || f.activations().waiting() > 0 || sign_in.is_finished());
+
+        // The hub has the subscription; the sign-in is not answered yet.
+        f.pubsub.deliver(&stream);
+        f.pubsub.publish(&stream, "early");
+        wait_until("the event is held", || s.held_live() == 1 || !f.conn("a").frames().is_empty());
+        f.pubsub.activate(&stream);
+        sign_in.join().unwrap().unwrap();
+        f.pubsub.publish(&stream, "late");
+        f.conn("a").wait_frames(3);
+        assert_eq!(["signed_in:", "message:early", "message:late"].map(String::from).to_vec(), f.conn("a").frames());
     }
 }

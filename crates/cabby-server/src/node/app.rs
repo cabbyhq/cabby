@@ -1,6 +1,7 @@
 //! The node itself (upstream `node/node.go` and `node/controller.go`) and its
 //! time abstraction.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +36,7 @@ use super::*;
 use crate::cli::SubscriberHandler;
 use crate::debug_console::{DebugTape, Kind, NewEvent};
 use crate::metrics::{Instrumenter, NoopMetrics};
+use crate::pusher::users::{self, SignedIn, USER_COMMAND, UserSubscription};
 use crate::rpc::Context;
 
 /// Sends `s` a `server_restart` disconnect (`reconnect: true`), unless it
@@ -1102,9 +1104,7 @@ impl Node {
         if msg.stream.is_empty() {
             return self.handle_broadcast(&cabby_core::gojson::to_vec(&msg));
         }
-        self.metrics.counter_increment(METRICS_PUBLICATIONS);
-        log_debug!(self.log, "handle broadcast message", "payload" => msg.log_value());
-        self.broker().handle_broadcast(&msg).map_err(broker_error)
+        self.publish_broadcast(PubSubMessage::Stream(msg))
     }
 
     /// Parses an application broadcast and passes it to the broker (upstream
@@ -1123,12 +1123,23 @@ impl Node {
     /// ([`Undelivered::NotKept`], answered 503): it is not kept across
     /// restarts. The failure is logged here, once, also when the delivery
     /// fails (answered 501).
+    ///
+    /// A Pusher user's connections to this node are closed before all that,
+    /// on this thread, whether pub/sub carries the command or not: they get no
+    /// event sent once this returns. The command tells the nodes when it was
+    /// asked for (D-251).
     pub fn handle_acknowledged_broadcast(&self, raw: &[u8]) -> Result<(), Undelivered> {
-        let Some(msg) = self.parse_broadcast(raw) else { return Ok(()) };
-        let not_kept = match &msg {
+        let Some(mut msg) = self.parse_broadcast(raw) else { return Ok(()) };
+        let not_kept = match &mut msg {
             PubSubMessage::RemoteCommand(c) if c.command == "disconnect" => {
                 c.to_remote_disconnect_message().ok().filter(|d| !d.identifier.is_empty()).and_then(|d| {
-                    keep_revocation(&*self.broker(), &*self.metrics, &d.identifier, self.clock.unix_micros()).err()
+                    let at = self.clock.unix_micros();
+                    if users::is_signed_in(&d.identifier) {
+                        c.payload = users::dated(&d, at);
+                        self.revocations.revoke(&d.identifier, at, d.reconnect, self.clock.now(), self.sessions_ttl());
+                        self.hub.remote_disconnect_now(&d);
+                    }
+                    keep_revocation(&*self.broker(), &*self.metrics, &d.identifier, at).err()
                 })
             }
             _ => None,
@@ -1177,11 +1188,13 @@ impl Node {
 
         let broker = self.broker();
         match msg {
-            PubSubMessage::Stream(m) => {
+            PubSubMessage::Stream(mut m) => {
+                users::keep_no_history(&mut m);
                 log_debug!(self.log, "handle broadcast message", "payload" => m.log_value());
                 broker.handle_broadcast(&m).map_err(broker_error)
             }
-            PubSubMessage::Batch(batch) => {
+            PubSubMessage::Batch(mut batch) => {
+                batch.iter_mut().for_each(users::keep_no_history);
                 log_debug!(self.log, "handle batch-broadcast message", "payload" => batch_log_value(&batch));
                 for el in &batch {
                     if let Err(e) = broker.handle_broadcast(el) {
@@ -1443,6 +1456,7 @@ impl Node {
     /// Marks the session authenticated and registers it with the hub unless it
     /// is already closed (upstream `Authenticated`).
     pub fn authenticated(&self, s: &Arc<Session>, identifiers: &str) {
+        s.set_revocations_seen(self.revocations.mark());
         self.authenticated_since(s, identifiers, self.clock.unix_micros(), None);
     }
 
@@ -1807,6 +1821,110 @@ impl Node {
         !s.is_closed()
     }
 
+    /// Carries out a [`UserSubscription`] (D-251): the Pusher session becomes
+    /// one of the user's, whom a remote disconnect names by its identifiers,
+    /// and gets the user's events, once however often it asks. The client is
+    /// told before the first of them, as pusher-js drops those that come
+    /// before it is signed in.
+    fn subscribe_user(&self, s: &Arc<Session>, msg: &Message, user: &UserSubscription) {
+        let id = &msg.identifier;
+        if !self.admit_user(s, id, user) {
+            return;
+        }
+        let _hold = s.hold_live(id);
+        if user.member.is_some()
+            && let Some(reconnect) = self.register_user(s, &user.identifiers)
+        {
+            log_debug!(s.logger(), "disconnected remotely before signing in");
+            s.disconnect_with_message(
+                &DisconnectMessage::new(REMOTE_DISCONNECT_REASON, reconnect),
+                REMOTE_DISCONNECT_REASON,
+            );
+            return;
+        }
+        {
+            let _reg = s.registration();
+            if s.is_closed() {
+                return;
+            }
+            if let Some(member) = &user.member {
+                s.set_signed_in(SignedIn { member: member.clone(), unconfirmed: true });
+            }
+            if !s.subscriptions().has_channel(id) {
+                s.subscriptions().add_channel(id);
+            }
+            self.start_channel_stream(s, self.broker().as_ref(), id, &user.stream);
+        }
+        super::activation::wait_for_streams(&self.activations, s, std::slice::from_ref(&user.stream));
+        if !s.is_closed() {
+            s.send_frame(user.reply.clone());
+        }
+    }
+
+    /// Whether the limits of the session let it carry out a
+    /// [`UserSubscription`] for the channel `id`. The first sign-in of a
+    /// connection costs no command token, nor does the subscription that
+    /// pusher-js makes after each sign-in, which the session holds already.
+    /// A first sign-in over the subscription cap closes the connection
+    /// ([`users::refuse`]); any other one refused is answered as a
+    /// subscription is.
+    fn admit_user(&self, s: &Arc<Session>, id: &str, user: &UserSubscription) -> bool {
+        if user.member.is_none() && s.subscriptions().has_channel(id) && s.take_unconfirmed() {
+            return true;
+        }
+        if user.member.is_none() || s.is_signed_in() {
+            return self.admit_subscription(s, id).is_ok();
+        }
+        let admitted = self.limits.max_subscriptions.is_none_or(|max| s.subscriptions().admits(id, max));
+        if !admitted {
+            users::refuse(s, Refusal::TooManySubscriptions.text());
+        }
+        admitted
+    }
+
+    /// Registers the session as one of the user's whose connection
+    /// `identifiers` these are. When a remote disconnect of the user ends it,
+    /// whether the client may reconnect: what the client signs in with was
+    /// made for its socket, before that disconnect or while it was carried
+    /// out.
+    ///
+    /// The session is registered first: a disconnect that neither this
+    /// node's record nor the broker tells of yet finds it in the hub (as in
+    /// [`Node::authenticate`]). The broker tells of those that pub/sub did not
+    /// bring here; when it cannot answer, the client connects again. It is
+    /// asked unless this node's record says that the client may not: it may
+    /// tell so of a later one.
+    fn register_user(&self, s: &Arc<Session>, identifiers: &str) -> Option<bool> {
+        {
+            let _reg = s.registration();
+            if !s.is_closed() && s.get_identifiers() != identifiers {
+                s.set_identifiers(identifiers);
+                self.hub.add_session(s.clone());
+            }
+        }
+        let here = self.ended_user(s, identifiers);
+        if here == Some(false) {
+            return here;
+        }
+        let kept = match self.broker().revoked_at(identifiers) {
+            Ok(at) => at
+                .filter(|at| !self.revocations.knew(identifiers, *at, s.revocations_seen()))
+                .and_then(|at| revocations::ends(at, s.authenticated_at())),
+            Err(e) => {
+                log_warn!(s.logger(), "failed to read the remote disconnects of a user", "error" => e.message);
+                Some(true)
+            }
+        };
+        here.into_iter().chain(kept).min()
+    }
+
+    /// Whether this node's record holds a remote disconnect of the user with
+    /// `identifiers` that ends the session, and then whether its client may
+    /// reconnect.
+    fn ended_user(&self, s: &Session, identifiers: &str) -> Option<bool> {
+        self.revocations.ended_since(identifiers, (s.revocations_seen(), s.authenticated_at()), self.clock.now())
+    }
+
     /// Stop local delivery even if the controller failed to unsubscribe. In
     /// that case retain the channel and its state for Disconnect.
     pub(crate) fn finish_operation(&self, s: &Arc<Session>, id: &str, direct: bool) {
@@ -1957,8 +2075,13 @@ impl Node {
     }
 
     /// Why the pub/sub subscriber cannot carry `stream`, if it cannot (D-178,
-    /// D-194); only a subscriber that refuses streams is asked.
+    /// D-194); only a subscriber that refuses streams is asked. No session
+    /// subscribes to a Pusher user's stream but by signing in (D-251), also
+    /// on a node that serves no Pusher clients.
     fn stream_refusal(&self, stream: &str) -> Option<&'static str> {
+        if users::is_reserved_stream(stream) {
+            return Some("the stream is for signed-in Pusher users");
+        }
         self.subscriber.get()?.stream_refusal(stream)
     }
 
@@ -1966,7 +2089,7 @@ impl Node {
     /// one (an action's reply started it) is logged at debug level, as a
     /// client repeating the action may repeat it, and left out; the channel
     /// keeps its other streams (D-178, D-194).
-    fn carried_streams<'a>(&self, s: &Session, streams: &'a [String]) -> std::borrow::Cow<'a, [String]> {
+    fn carried_streams<'a>(&self, s: &Session, streams: &'a [String]) -> Cow<'a, [String]> {
         if streams.iter().all(|stream| self.stream_refusal(stream).is_none()) {
             return streams.into();
         }
@@ -2356,7 +2479,10 @@ impl Node {
             match msg.to_remote_disconnect_message() {
                 Ok(dmsg) => {
                     log_debug!(self.log, "incoming remote command", "command" => dmsg.log_value());
-                    self.remote_disconnect(&dmsg);
+                    match users::asked_at(&dmsg, &msg.payload) {
+                        Some(at) => self.end_user(&dmsg, at),
+                        None => self.remote_disconnect(&dmsg),
+                    }
                 }
                 Err(e) => {
                     log_warn!(self.log, "failed to parse remote disconnect command",
@@ -2498,6 +2624,18 @@ impl Node {
         // a registration takes, so a session registered meanwhile either is
         // found here or finds the revocation (`Node::authenticate`).
         self.hub.remote_disconnect(msg.clone());
+    }
+
+    /// [`Node::remote_disconnect`] of a Pusher user, asked for at `at`
+    /// (D-251), unless this node has carried it out already, as the one asked
+    /// has. It may come late: it ends the connections made before it.
+    fn end_user(&self, msg: &RemoteDisconnectMessage, at: i64) {
+        self.metrics.counter_increment(METRICS_BROADCAST_MSG);
+        let (now, ttl) = (self.clock.now(), self.sessions_ttl());
+        if self.revocations.revoke_late(&msg.identifier, at, msg.reconnect, now, ttl) {
+            self.record_revocation_later(&msg.identifier, at);
+            self.hub.remote_disconnect(msg.clone());
+        }
     }
 
     /// Writes a remote disconnect of `identifiers` at `at` to the broker's
@@ -2726,13 +2864,14 @@ impl Node {
         if !broadcasts.is_empty() {
             let broker = self.broker();
             for broadcast in broadcasts {
+                let mut broadcast = Cow::Borrowed(broadcast);
                 if broadcast.meta.as_ref().is_some_and(|m| m.excluded_sid() != m.exclude_socket) {
-                    let mut clean = broadcast.clone();
-                    clean.strip_restore_token();
-                    let _ = broker.handle_broadcast(&clean);
-                } else {
-                    let _ = broker.handle_broadcast(broadcast);
+                    broadcast.to_mut().strip_restore_token();
                 }
+                if users::is_reserved_stream(&broadcast.stream) {
+                    users::keep_no_history(broadcast.to_mut());
+                }
+                let _ = broker.handle_broadcast(&broadcast);
             }
         }
 
@@ -2819,6 +2958,10 @@ impl Executor for Node {
         session.keepalive();
 
         let res = match msg.command.as_str() {
+            USER_COMMAND if let Some(user) = UserSubscription::of(msg) => {
+                self.subscribe_user(session, msg, user);
+                Ok(())
+            }
             "pong" => Ok(()),
             "ping" => {
                 session.handle_client_ping();
@@ -2845,6 +2988,13 @@ impl Executor for Node {
 
     fn disconnect(&self, session: &Arc<Session>) -> Result<(), NodeError> {
         Node::disconnect(self, session)
+    }
+
+    /// The record of a Pusher user's disconnects decides: the hub may carry
+    /// one out late, or have got it late (D-251).
+    fn remote_disconnect_of(&self, session: &Session, reconnect: bool) -> Option<bool> {
+        let identifiers = session.get_identifiers();
+        if users::is_signed_in(&identifiers) { self.ended_user(session, &identifiers) } else { Some(reconnect) }
     }
 
     /// The token taken is the one the message's command uses. A refusal
@@ -2956,6 +3106,10 @@ impl Executor for WeakNode {
 
     fn admits_deep_message(&self, session: &Arc<Session>) -> bool {
         self.0.upgrade().is_some_and(|node| node.admits_deep_message(session))
+    }
+
+    fn remote_disconnect_of(&self, session: &Session, reconnect: bool) -> Option<bool> {
+        self.0.upgrade().map_or(Some(reconnect), |node| node.remote_disconnect_of(session, reconnect))
     }
 }
 

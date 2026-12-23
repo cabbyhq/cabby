@@ -987,11 +987,11 @@ subscription is never refused, and still ends the presence. Each operation costs
 
 | Operation | Costs |
 |---|---|
-| `subscribe` (`pusher:subscribe`): each one, also each command of an SSE batch; a history request in it costs nothing more | a command token |
+| `subscribe` (`pusher:subscribe`), a `pusher:signin` of a connection signed in already: each one, also each command of an SSE batch; a history request in it costs nothing more | a command token |
 | `message`, `history`, `presence`, `join`, a command the server does not know; `unsubscribe` of a subscription the connection does not hold, `leave` with no presence its client joined | a command token |
 | `unsubscribe` (`pusher:unsubscribe`) of a subscription the connection holds, `leave` of a presence its client joined over this connection | a command token when there is one: they free what the connection holds, and are never refused |
 | `whisper`, a Pusher `client-*` event | a whisper token |
-| `ping`, `pong`, `pusher:ping`, `pusher:pong`, `pusher:signin` | nothing |
+| `ping`, `pong`, `pusher:ping`, `pusher:pong`; the first `pusher:signin` of a connection, and the subscription to the user's channel that pusher-js makes after each sign-in | nothing |
 | a message that needs a decode deeper than 128 levels (a value nested that deep in its `data`, say), whatever its command | a command token before it is decoded, which its command uses: a deep `message` or `subscribe` costs one token in all, a deep `ping` one, a deep `whisper` one with its whisper token; without one it is dropped before the decode (D-216) |
 
 What a client gets when a limit refuses an operation:
@@ -1002,7 +1002,9 @@ What a client gets when a limit refuses an operation:
   `{"type":"LimitReached","error":"too many subscriptions","status":429}` (`"rate limited"` when
   out of tokens); one whose signature does not verify gets `pusher:error` with code 4009, as with
   no limit. A client event gets `pusher:error` with code 4301 and counts in
-  `failed_client_msg_total`.
+  `failed_client_msg_total`. A first sign-in over the subscription cap gets `pusher:error` with
+  code 4009 and the connection is closed
+  ([User authentication](pusher.md#user-authentication)).
 - **SSE:** a subscription gets `reject_subscription`, and the request goes on with its other
   subscriptions; once the refusals disconnect it (below), the rest of its batch is not
   subscribed, and it is answered `429 Too Many Requests` with what it got, the disconnect last.

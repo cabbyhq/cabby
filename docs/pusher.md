@@ -87,7 +87,22 @@ comma-separated list and exceeded event or channel limits return `400`. A reques
 unsupported presence returns `501`. If a count can't be read after events have already been
 broadcast, Cabby logs the error and omits the attribute rather than returning `500`.
 
-Other paths, including `POST /apps/<app_id>/users/<user_id>/terminate_connections`, return `404`.
+### Users
+
+- `POST /apps/<app_id>/users/<user_id>/events` sends `{"name": "...", "data": "..."}` to the
+  connections [signed in](#user-authentication) as the user. A missing or empty `name` returns `422`.
+- `POST /apps/<app_id>/users/<user_id>/terminate_connections` closes them, on every node. The
+  body is not used, but still needs a signed `body_md5`.
+
+Both return `{}`, also when the user has no connection. The path holds the user id percent-encoded
+or as it is; a slash in it is part of the id. An id that is not valid UTF-8 returns `400`. A
+termination returns `503` when the broker could not keep it: send it again. A `200` does not tell
+that every other node [got it](#terminating-a-users-connections).
+
+`sendToUser` of pusher-http-node posts to `/events` with the channel `#server-to-user-<user_id>`
+instead, and has the same effect.
+
+Other paths return `404`.
 
 ## Private and presence subscriptions
 
@@ -134,6 +149,83 @@ sign as written, trailing zeros included: `1.50` is `"1.50"`, another member tha
 not `10`, and `-0` is not `0`. An exponent is written as `e` followed by its sign (`1E3` and
 `1e+3` are both `"1e+3"`). A `user_id` that is missing, `null` or `""`, or of another type
 (`true`, an array, an object), fails the subscription, and the client is sent nothing.
+
+## User authentication
+
+A client signs in with `pusher.signin()`. The application's user authentication endpoint returns
+`user_data`, a JSON object with a non-empty string `id`, and `auth`, its signature of
+`<socket_id>::user::<user_data>` (`authenticateUser` in the server libraries). Cabby verifies the
+signature, subscribes the connection to the user's events and answers `pusher:signin_success` with
+the same `user_data`. No setting is needed.
+
+```js
+const pusher = new Pusher("app-key", { userAuthentication: { endpoint: "/pusher/user-auth" }, /* ... */ });
+pusher.signin();
+pusher.user.bind("invoice-paid", (data) => { /* ... */ });
+```
+
+Events for a user reach every connection signed in as that user, on every node, from the
+[REST API](#users). They are not kept in the stream history: a client that is not connected
+misses them. Their frames name the channel `#server-to-user-<user_id>`, which pusher-js uses for
+`pusher.user`. Only the connections signed in as the user can subscribe to it. Its stream has an
+internal name (starting with `_cabby_pusher_user:`), which the REST API refuses as a channel
+(`400`). Both prefixes are reserved: no client can subscribe to a stream with such a name over
+Action Cable, SSE, Durable Streams or GraphQL.
+
+A sign-in that is malformed or whose signature does not verify gets a `pusher:error` with the
+reason, and Cabby closes the connection with code 4009. pusher-js does not reconnect after it.
+When the [broker](configuration.md#presence-and-the-broker) cannot tell whether the user's
+connections were terminated, Cabby closes the connection with code 1000, and pusher-js connects
+and signs in again.
+
+```json
+{"event":"pusher:error","data":{"message":"Connection is unauthorized: invalid signature","code":4009}}
+```
+
+A connection has one user. Signing in again as the same user is confirmed again; as another user
+it is refused in the same way.
+
+Under the [per-connection limits](configuration.md#per-connection-limits), being signed in holds
+one subscription. When a connection that holds `--max_subscriptions_per_session` signs in, it gets
+`pusher:error` with `Connection is unauthorized: too many subscriptions` and a close with code
+4009: pusher-js waits for an answer to its sign-in, so the connection does not stay open without
+one. A connection's first sign-in costs no command token, and neither does the subscription to the
+user's channel that pusher-js makes after each sign-in. Signing in again costs one; without a token
+left it gets `pusher:subscription_error` with status 429 on the user's channel, and the connection
+stays open.
+
+### Presence channels of a signed-in client
+
+A signed-in client can subscribe to a presence channel without `channel_data`, with a signature of
+`<socket_id>:<channel>` only, as for a private channel (`authorizeChannel(socketId, channel)` in
+pusher-http-node). It joins as its user: the `id` of `user_data` is the member's `user_id`, and
+`user_info`, if there is one, its `user_info`. When `channel_data` is given, it says who joins and
+is part of the signature, signed in or not.
+
+### Terminating a user's connections
+
+A termination is a [remote disconnect](configuration.md#remote-disconnects) of the user. The
+user's connections get `pusher:error` and a close with code 4009, so pusher-js does not reconnect
+by itself. Connections that are not signed in, or are signed in as another user, are unaffected.
+
+A connection opened before the termination that signs in as the user after it is closed too, for
+as long as Cabby keeps remote disconnects. A connection opened later can sign in: to keep the user
+out, have the authentication endpoint refuse them before you terminate their connections.
+
+What the answer tells depends on the node:
+
+- **The node asked** closes the user's connections to it and writes the termination to the broker
+  before it answers, whether pub/sub works or not. They get no event sent after the answer. When the broker does not keep it,
+  the answer is `503`: the connections to this node end all the same, so repeat the request.
+- **Other nodes** get the termination over pub/sub, as they get events. That is best
+  effort: a `200` does not tell that they got it, and while pub/sub is down the user's connections
+  to them stay open. Those not signed in yet cannot sign in, since a node also asks the broker
+  whenever a client signs in unless its own record already refuses it with 4009. This needs a broker that the nodes share: Redis, Postgres or NATS.
+
+A termination that reaches a node late ends only the connections opened before it was asked for.
+Nodes compare their clocks for this. A connection to another node opened within one second after
+the termination, which may have come before it, is closed with code 1000 instead: pusher-js
+connects again, and can then sign in.
 
 ## Client events
 

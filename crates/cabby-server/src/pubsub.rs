@@ -1180,6 +1180,10 @@ mod stream_name_tests {
             assert_eq!(super::refused_subject(name), s.stream_refusal(name), "{name}");
         }
         assert_eq!(None, s.stream_refusal("chat"));
+        // D-251: a Pusher user's events, whatever the user id.
+        for id in ["42", "a b", "..", "*", ">", "$x", "\u{e9}\n"] {
+            assert_eq!(None, s.stream_refusal(&crate::pusher::users::stream(id)), "{id:?}");
+        }
 
         let config = NatsConfig { channel: "commands".into(), ..NatsConfig::new() };
         let s = NatsSubscriber::new(node, &config).unwrap().with_broadcast_channel("broadcasts");

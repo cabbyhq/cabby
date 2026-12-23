@@ -29,6 +29,11 @@
 //! authentication was in flight when one arrived can tell
 //! ([`Revocations::mark`], [`Revocations::revoked_since`]) without comparing
 //! clocks.
+//!
+//! The end of a Pusher user's connections (D-251) carries the time it was
+//! asked for, so that a node it reaches late ([`Revocations::revoke_late`])
+//! leaves the connections made since alone: they are told apart by the clocks
+//! ([`ends`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,7 +67,28 @@ pub(super) fn covers(at: i64, authenticated_at: Option<i64>) -> bool {
     authenticated_at.is_none_or(|t| t <= at.saturating_add(CLOCK_MARGIN_MICROS))
 }
 
+/// Whether a revocation at `at` ends a connection made at `connected_at`,
+/// and then whether its client may reconnect: within
+/// [`CLOCK_MARGIN_MICROS`] after `at`, which of the two came first is
+/// unknown, so the client connects again and is later than both.
+pub(super) fn ends(at: i64, connected_at: Option<i64>) -> Option<bool> {
+    covers(at, connected_at).then(|| connected_at.is_some_and(|t| t > at))
+}
+
+/// A remote disconnect that reached this node some time after it was asked
+/// for ([`Revocations::revoke_late`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Late {
+    seq: u64,
+    at: i64,
+    reconnect: bool,
+}
+
+/// How many [`Late`] ones a record keeps apart. More that arrive in the
+/// reverse order count as the earliest of them does, at its later time.
+const MAX_LATE: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Revocation {
     /// Wall-clock time of the remote disconnect (unix microseconds).
     at: i64,
@@ -78,6 +104,13 @@ struct Revocation {
     /// let its clients reconnect.
     seq: u64,
     reconnect: bool,
+    /// The latest one that this node was asked for or carried out at once:
+    /// it ends the connections made before it was recorded, which makes the
+    /// earlier ones, late or not, redundant.
+    prompt: Option<Late>,
+    /// The late ones recorded since, each at an earlier time than the one
+    /// before it: a later time covers more connections.
+    late: Vec<Late>,
 }
 
 impl Revocation {
@@ -94,6 +127,35 @@ impl Revocation {
         if other.seq > self.seq {
             (self.seq, self.reconnect) = (other.seq, other.reconnect);
         }
+        if other.prompt.is_some() {
+            (self.prompt, self.late) = (other.prompt, other.late);
+        } else {
+            other.late.into_iter().for_each(|late| self.add_late(late));
+        }
+    }
+
+    fn add_late(&mut self, late: Late) {
+        self.late.retain(|l| l.at > late.at);
+        match self.late.get_mut(MAX_LATE - 1) {
+            Some(last) => last.seq = late.seq,
+            None => self.late.push(late),
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Late> {
+        self.prompt.iter().chain(&self.late)
+    }
+
+    /// Whether one recorded after `mark` ends a connection made at
+    /// `connected_at`, and then whether its client may reconnect: not if any
+    /// of them says so.
+    fn ends(&self, mark: u64, connected_at: Option<i64>, now: Instant) -> Option<bool> {
+        if now >= self.until {
+            return None;
+        }
+        let prompt = self.prompt.iter().filter(|p| p.seq > mark).map(|p| p.reconnect);
+        let late = self.late.iter().filter(|l| l.seq > mark);
+        prompt.chain(late.filter_map(|l| ends(l.at, connected_at).map(|unsure| unsure || l.reconnect))).min()
     }
 
     /// Its `reconnect` flag, when it was recorded after `mark` and is still
@@ -118,7 +180,7 @@ impl State {
             self.by_identifiers.retain(|_, r| r.until > now);
             self.next_expiry = self.by_identifiers.values().map(|r| r.until).min();
         }
-        if self.overflow.is_some_and(|r| r.until <= now) {
+        if self.overflow.as_ref().is_some_and(|r| r.until <= now) {
             self.overflow = None;
         }
     }
@@ -127,9 +189,15 @@ impl State {
         self.by_identifiers.is_empty() && self.overflow.is_none()
     }
 
+    /// The overflow record stands for any identifiers, so it lets clients
+    /// reconnect.
+    fn overflow_since(&self, mark: u64, now: Instant) -> Option<bool> {
+        self.overflow.as_ref()?.since(mark, now).map(|_| true)
+    }
+
     fn covers(&self, identifiers: &str, authenticated_at: Option<i64>, now: Instant) -> bool {
         self.by_identifiers.get(identifiers).is_some_and(|r| r.covers(authenticated_at, now))
-            || self.overflow.is_some_and(|r| r.covers(authenticated_at, now))
+            || self.overflow.as_ref().is_some_and(|r| r.covers(authenticated_at, now))
     }
 }
 
@@ -171,10 +239,35 @@ impl Revocations {
     /// (unix microseconds) that lets its clients `reconnect` or not, kept for
     /// the sessions TTL `ttl` (plus [`EXPIRY_MARGIN`]) from `now`.
     pub(super) fn revoke(&self, identifiers: &str, at: i64, reconnect: bool, now: Instant, ttl: Duration) {
-        let mut st = lock(&self.state);
+        self.record(lock(&self.state), identifiers, (at, false), reconnect, now, ttl);
+    }
+
+    /// [`Revocations::revoke`] for a remote disconnect that another node, or
+    /// this one, was asked for at `at`. False, and nothing recorded, when it
+    /// is known already. In whatever order they come, none undoes another.
+    pub(super) fn revoke_late(&self, identifiers: &str, at: i64, reconnect: bool, now: Instant, ttl: Duration) -> bool {
+        let st = lock(&self.state);
+        let new = st.by_identifiers.get(identifiers).is_none_or(|r| r.all().all(|known| known.at != at));
+        if new {
+            self.record(st, identifiers, (at, true), reconnect, now, ttl);
+        }
+        new
+    }
+
+    fn record(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        identifiers: &str,
+        (at, late): (i64, bool),
+        reconnect: bool,
+        now: Instant,
+        ttl: Duration,
+    ) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         let until = expiry(now, ttl);
-        let revocation = Revocation { at, until, written_until: until, seq, reconnect };
+        let one = Late { seq, at, reconnect };
+        let (prompt, late) = if late { (None, vec![one]) } else { (Some(one), Vec::new()) };
+        let revocation = Revocation { at, until, written_until: until, seq, reconnect, prompt, late };
         st.prune(now);
         if let Some(existing) = st.by_identifiers.get_mut(identifiers) {
             existing.merge(revocation);
@@ -182,12 +275,15 @@ impl Revocations {
             if st.by_identifiers.len() >= self.capacity {
                 let oldest = st.by_identifiers.iter().min_by_key(|(_, r)| (r.at, r.until)).map(|(k, _)| k.clone());
                 if let Some(evicted) = oldest.and_then(|k| st.by_identifiers.remove(&k)) {
-                    st.overflow.get_or_insert(evicted).merge(evicted);
+                    match &mut st.overflow {
+                        Some(overflow) => overflow.merge(evicted),
+                        overflow => *overflow = Some(evicted),
+                    }
                 }
             }
             st.by_identifiers.insert(identifiers.to_owned(), revocation);
         }
-        st.next_expiry = Some(st.next_expiry.map_or(revocation.until, |at| at.min(revocation.until)));
+        st.next_expiry = Some(st.next_expiry.map_or(until, |at| at.min(until)));
         self.active.store(true, Ordering::Release);
     }
 
@@ -222,8 +318,36 @@ impl Revocations {
             return None;
         }
         let st = lock(&self.state);
-        let overflow = || st.overflow?.since(mark, now).map(|_| true);
+        let overflow = || st.overflow_since(mark, now);
         st.by_identifiers.get(identifiers).and_then(|r| r.since(mark, now)).or_else(overflow)
+    }
+
+    /// [`Revocations::revoked_since`] for a connection made at
+    /// `connected_at`, when the record stood at `mark`: a remote disconnect
+    /// recorded late ends it only if the connection is the older one
+    /// ([`ends`]).
+    pub(super) fn ended_since(
+        &self,
+        identifiers: &str,
+        (mark, connected_at): (u64, Option<i64>),
+        now: Instant,
+    ) -> Option<bool> {
+        if self.mark() == mark {
+            return None;
+        }
+        let st = lock(&self.state);
+        let recorded = st.by_identifiers.get(identifiers).and_then(|r| r.ends(mark, connected_at, now));
+        recorded.or_else(|| st.overflow_since(mark, now))
+    }
+
+    /// Whether a remote disconnect of `identifiers` at `at`, or a later one,
+    /// was recorded here before `mark`: a connection made then came after it,
+    /// whatever the clocks say.
+    pub(super) fn knew(&self, identifiers: &str, at: i64, mark: u64) -> bool {
+        lock(&self.state)
+            .by_identifiers
+            .get(identifiers)
+            .is_some_and(|r| r.all().any(|known| known.seq <= mark && known.at >= at))
     }
 
     /// After a cache write of such a session that raced with a remote
@@ -324,6 +448,69 @@ mod tests {
         r.revoke("x", T0 - SEC, true, now, TTL);
         assert_eq!(Some(true), r.revoked_since("x", after, now), "the latest one, whatever its time");
         assert_eq!(None, r.revoked_since("x", before, now + KEPT), "expired");
+    }
+
+    #[test]
+    fn deviation_d251_a_late_revocation_ends_the_connections_older_than_it() {
+        let r = Revocations::new();
+        let now = Instant::now();
+        let mark = r.mark();
+        let ended = |mark, at| r.ended_since("x", (mark, Some(at)), now);
+        assert!(r.revoke_late("x", T0, false, now, TTL));
+        assert!(!r.revoke_late("x", T0, false, now, TTL), "the same one again");
+        assert_eq!(Some(false), ended(mark, T0));
+        assert_eq!(Some(true), ended(mark, T0 + CLOCK_MARGIN_MICROS), "unsure: the client connects again");
+        assert_eq!(None, ended(mark, T0 + CLOCK_MARGIN_MICROS + 1), "made while it was on its way");
+        assert_eq!(Some(false), r.ended_since("x", (mark, None), now));
+        assert_eq!(None, ended(r.mark(), T0), "made once it was known");
+        assert!(r.knew("x", T0, r.mark()) && !r.knew("x", T0, mark) && !r.knew("x", T0 + 1, r.mark()));
+
+        // An earlier one that a node with a slower clock asked for later.
+        let mark = r.mark();
+        assert!(r.revoke_late("x", T0 - SEC / 2, false, now, TTL));
+        assert_eq!(Some(false), ended(mark, T0 - SEC));
+        assert!(r.knew("x", T0, r.mark()), "the later time stays");
+
+        // One asked for here: whatever is older than the record is older.
+        let mark = r.mark();
+        r.revoke("x", T0 + SEC, false, now, TTL);
+        assert_eq!(Some(false), ended(mark, T0 + 60 * SEC), "the clock was set back meanwhile");
+        assert!(!r.revoke_late("x", T0 + SEC, false, now, TTL), "it came back to this node");
+        assert_eq!(None, r.ended_since("y", (mark, Some(T0)), now), "other identifiers");
+    }
+
+    /// Remote disconnects that arrive in another order than they were asked
+    /// for: each ends the connections it would have ended alone.
+    #[test]
+    fn deviation_d251_a_late_revocation_does_not_undo_a_newer_one() {
+        let r = Revocations::new();
+        let now = Instant::now();
+        let ended = |mark, at| r.ended_since("x", (mark, Some(at)), now);
+        let first = r.mark();
+        r.revoke("x", T0, false, now, TTL);
+        let since = r.mark();
+        assert!(r.revoke_late("x", T0 - 10 * SEC, false, now, TTL));
+        assert_eq!(Some(false), ended(first, T0 - 5 * SEC), "older than the one asked for here");
+        assert_eq!(None, ended(since, T0), "newer than both");
+        assert!(r.knew("x", T0, since), "known before the late one came");
+
+        // Late ones only, the latest first, and more than are kept apart.
+        let before = r.mark();
+        assert!(r.revoke_late("x", T0 + 100 * SEC, false, now, TTL));
+        let between = r.mark();
+        for i in 1..=2 * MAX_LATE as i64 {
+            assert!(r.revoke_late("x", T0 + (100 - 10 * i) * SEC, false, now, TTL));
+            assert_eq!(Some(false), ended(before, T0 + 95 * SEC));
+            assert_eq!(None, ended(between, T0 + 95 * SEC), "made once the latest one was known");
+            assert_eq!(Some(false), ended(between, T0 + 5 * SEC));
+        }
+        assert!(lock(&r.state).by_identifiers["x"].late.len() <= MAX_LATE);
+
+        // One that lets the client reconnect does not soften a final one.
+        r.revoke("x", T0 + 200 * SEC, true, now, TTL);
+        assert_eq!(Some(true), ended(before, T0));
+        assert!(r.revoke_late("x", T0 + 150 * SEC, false, now, TTL));
+        assert_eq!(Some(false), ended(before, T0));
     }
 
     #[test]

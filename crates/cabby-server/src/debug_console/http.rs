@@ -29,6 +29,7 @@ use super::auth::{self, Attempt, Credentials, Failures, HostPort, HostRule, SESS
 use super::{Config, Cursor, DebugEvent, DebugTape, Followed};
 use crate::metrics::Metrics;
 use crate::node::Node;
+use crate::pusher::users;
 use crate::server::{self, BODY_READ_TIMEOUT, BodyError, HttpServer, Request, Response, conn_info, full};
 use crate::sse::node_call;
 
@@ -447,7 +448,9 @@ impl Console {
         let prefix = server::query_param_utf8(target, "prefix").map_err(|e| refuse(400, e.to_string()))?;
         let limit = limit(target, STREAMS)?;
         let node = Arc::clone(&self.node);
-        let list = move || node.hub().active_streams(&prefix, limit, crate::pusher::is_pusher_identifier);
+        // The streams of Pusher users take no event by their name (D-251).
+        let listed = move |stream: &str| stream.starts_with(prefix.as_str()) && !users::is_user_stream(stream);
+        let list = move || node.hub().active_streams(listed, limit, crate::pusher::is_pusher_identifier);
         let (streams, total) = read_within(&closed(req), READ_TIMEOUT, None, list).await?;
         let streams: Vec<_> = streams
             .into_iter()
@@ -510,13 +513,20 @@ impl Console {
         let body = read(body, MAX_PUBLISH_BODY).await?;
         let event = TestEvent::parse(&body).map_err(|e| refuse(400, e))?;
         let msg = match event {
+            TestEvent::Pusher { channel, .. } if users::is_invalid_target(&channel) => {
+                return Err(refuse(400, "the channel is reserved"));
+            }
+            TestEvent::Stream { stream, .. } if users::is_reserved_stream(&stream) => {
+                return Err(refuse(400, "the stream is reserved: send events to a user as Pusher events"));
+            }
             TestEvent::Pusher { .. } if !self.facts.pusher => {
                 return Err(refuse(400, "Pusher is not configured on this server"));
             }
             TestEvent::Pusher { channel, event, data } => {
                 let data = canonical::string_content(&data).map(std::borrow::Cow::into_owned).unwrap_or(data);
                 let data = crate::pusher::broadcast_data(&event, &data);
-                StreamMessage { stream: channel, data, ..Default::default() }
+                let (stream, meta) = users::publication(&channel, "");
+                StreamMessage { stream, data, meta, ..Default::default() }
             }
             TestEvent::Stream { stream, data } => StreamMessage { stream, data, ..Default::default() },
         };

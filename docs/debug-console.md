@@ -104,7 +104,8 @@ Everything is about the node that serves the page. With several nodes, open each
   Pusher webhook deliveries.
 - **Active streams:** each stream with its number of subscribed sessions, and whether it has
   Pusher subscribers or only direct and Action Cable ones. Select one to see who is present. This
-  needs a [broker](configuration.md#presence-and-the-broker) that supports presence.
+  needs a [broker](configuration.md#presence-and-the-broker) that supports presence. The internal
+  streams of [signed-in Pusher users](pusher.md#user-authentication) are not listed.
 - **Live events:** the tape below, with filters by kind, protocol and text. *Pause* holds new
   events back until you resume, and *Clear view* empties the page but not the tape.
 
@@ -132,7 +133,10 @@ them in the stream's history if it has one, and to every node.
 - **Stream** sends JSON data to the Action Cable, SSE and Durable Streams subscribers of a stream.
   Durable Streams clients need a broker with history, as for any broadcast.
 - **Pusher** sends an event to a channel the way the [Pusher REST API](pusher.md) does. It needs
-  Pusher to be configured.
+  Pusher to be configured. The channel `#server-to-user-<user_id>` reaches a signed-in user.
+
+Events for a user are never kept in history. The names reserved for them are refused with `400`:
+`_cabby_pusher_user:...` in both modes, and `#server-to-user-...` as a stream.
 
 ## HTTP API
 

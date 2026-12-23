@@ -4,10 +4,10 @@
 
 use std::io::Cursor;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 
 use cabby_core::broker::{self as core_broker, Broadcaster};
-use cabby_core::common::{RemoteCommandMessage, StreamMessage};
+use cabby_core::common::{RemoteCommandMessage, StreamMessage, StreamMessageMetadata};
 use cabby_core::router::RouterController;
 use serde_json::json;
 use tungstenite::{ClientRequestBuilder, WebSocket};
@@ -293,27 +293,35 @@ fn signed_target_with(conf: &Config, method: &str, path: &str, body: Option<&[u8
     format!("{path}?{query}&auth_signature={signature}")
 }
 
-/// Hands broadcasts straight back to the node (a single-node pub/sub).
+/// Hands broadcasts straight back to its nodes: the one it was made for, and
+/// those that [`App::join`]ed it.
 #[derive(Default)]
-struct Loopback(OnceLock<Weak<Node>>);
+struct Loopback {
+    nodes: std::sync::Mutex<Vec<Weak<Node>>>,
+    /// Whether what is published gets lost, as while Redis is unreachable.
+    down: std::sync::atomic::AtomicBool,
+}
 
 impl Loopback {
-    fn node(&self) -> Option<Arc<Node>> {
-        self.0.get().and_then(Weak::upgrade)
+    fn add(&self, node: &Arc<Node>) {
+        self.nodes.lock().unwrap().push(Arc::downgrade(node));
+    }
+
+    fn nodes(&self) -> Vec<Arc<Node>> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.nodes.lock().unwrap().iter().filter_map(Weak::upgrade).collect()
     }
 }
 
 impl Broadcaster for Loopback {
     fn broadcast(&self, msg: &StreamMessage) {
-        if let Some(node) = self.node() {
-            node.broadcast(msg);
-        }
+        self.nodes().iter().for_each(|node| node.broadcast(msg));
     }
 
     fn broadcast_command(&self, msg: &RemoteCommandMessage) {
-        if let Some(node) = self.node() {
-            node.execute_remote_command(msg);
-        }
+        self.nodes().iter().for_each(|node| node.execute_remote_command(msg));
     }
 
     fn subscribe(&self, _: &str) {}
@@ -330,6 +338,7 @@ struct App {
     metrics: Arc<crate::metrics::Metrics>,
     /// Set for a node that shares its channels with others (D-250).
     cluster: Option<Arc<cluster::Cluster>>,
+    pubsub: Arc<Loopback>,
 }
 
 /// What `cli.Runner` mounts when Pusher is enabled, on a fresh server.
@@ -388,9 +397,9 @@ fn app_on(
     let metrics = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
     let node = Node::new(node_config, vec![crate::node::NodeOption::Instrumenter(metrics.clone())]);
     let loopback = Arc::new(Loopback::default());
-    loopback.0.set(Arc::downgrade(&node)).ok();
+    loopback.add(&node);
     let config = core_broker::Config { presence_ttl, ..core_broker::Config::new() };
-    let (broker, cluster) = broker(loopback, &node, &config);
+    let (broker, cluster) = broker(loopback.clone(), &node, &config);
     broker.start().unwrap();
     node.set_broker(broker.clone());
 
@@ -418,7 +427,7 @@ fn app_on(
     server.setup_handler(&conf.api_path(), api.into_handler());
     let addr = start(&server);
 
-    App { conf, addr, _server: server, node, metrics, cluster }
+    App { conf, addr, _server: server, node, metrics, cluster, pubsub: loopback }
 }
 
 impl App {
@@ -463,6 +472,12 @@ impl crate::node::Connection for Discard {
 type Client = WebSocket<TcpStream>;
 
 impl App {
+    /// Puts the two apps' nodes in one cluster.
+    fn link(&self, other: &App) {
+        self.pubsub.add(&other.node);
+        other.pubsub.add(&self.node);
+    }
+
     /// Connects; returns the client and its socket id.
     fn connect(&self) -> (Client, String) {
         self.open(&[])
@@ -1909,6 +1924,7 @@ fn deviation_d246_live_channels() {
 }
 
 mod cluster_tests;
+mod user_tests;
 mod webhook_tests;
 
 #[test]
