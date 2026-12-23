@@ -112,6 +112,10 @@ jobs:
         env:
           CABBY_REQUIRE_POSTGRES_TESTS: "1"
         run: cargo test --locked -p cabby-server --lib -- postgres::upgrade_tests
+      # These skip without the two URLs in the unit-test step above.
+      - name: Pusher tests across nodes against Redis and Redis Cluster
+        if: ${{ !cancelled() && steps.services.outcome == 'success' && env.CABBY_TEST_REDIS_URL != '' && env.CABBY_TEST_REDIS_CLUSTER_URL != '' }}
+        run: cargo test --locked -p cabby-server --lib -- deviation_d250_
       # Green while cases are pending; fails on any regression, crash or
       # abnormal exit of a test binary, missing or unmapped test, ignore, or
       # unreviewed pass (docs/implementing.md, "Workflow").

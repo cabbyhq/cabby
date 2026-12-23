@@ -51,19 +51,23 @@ in every topology (standalone, Sentinel, Redis Cluster). There is nothing else t
 gives the same answer to a query, and to `info` on an event: the sum over all nodes.
 
 - A subscription is counted as soon as its node has told Redis, usually within milliseconds. A node
-  waits up to one second for its own latest changes before it answers. Subscribing never waits for
-  Redis.
+  waits up to one second for its own latest changes before it answers.
+- Counting a subscription never makes the client wait for Redis. Joining a presence channel does,
+  as with any subscription that has presence: the broker stores the member and reads the member
+  list for the reply.
 - A node that shuts down is no longer counted. One that stops without a shutdown is counted until
   its lease ends, `--presence_ttl` seconds (default 15) after its last contact with Redis, or
   `--redis_broker_timeout` + 3 seconds if that is longer. Another node then removes its counts,
   within about 5 seconds.
-- When Redis loses its data, every node reports its counts again within seconds. Until then the
-  counts can be too low.
-- While Redis is unavailable, a query returns `500`. An event that was published returns without
-  the attributes that could not be read.
+- When Redis loses its data or goes back to older data (a restart from a snapshot, a failover),
+  every node reports its counts again within seconds. Until then the counts can be too low.
+- While Redis is unavailable, `GET .../channels` and `GET .../channels/<channel>` return `500`, and
+  `GET .../channels/<channel>/users` returns `400`, as it does for any failed read. An event that was
+  published returns without the attributes that could not be read; the others are still there.
+- When the client of a query disconnects, Cabby stops reading. A published event is always sent.
 
-Give every node the same Pusher, presence and Redis broker settings. A node of an earlier version
-is not counted, so finish an upgrade before relying on the sums.
+Give every node the same Pusher, presence and Redis broker settings, with Pusher enabled on all of
+them. A node of an earlier version is not counted, so finish an upgrade before relying on the sums.
 
 Every other broker counts the answering node's subscriptions only.
 
@@ -190,10 +194,43 @@ Nodes send their batches independently, so use the state from a query when the o
 matters. A channel's `channel_vacated` can arrive before the `member_removed` of its users, whose
 presence expires later.
 
-An event is not sent again when its node stops before delivering it. After Redis loses its data,
-channels that stayed occupied are not reported again, but `member_added` can repeat for users who
-are still present. If a node stops before it has reported its counts again, the channels only it
-had get no `channel_vacated`.
+Every change is reported, also when a channel or a user comes and goes several times in a moment.
+Changes wait in memory while Redis does not answer. Only when more than 16,384 come at once, or more
+than 100,000 are waiting, a node sends just the latest state of a channel. The `channel_occupied` and
+`channel_vacated` events this leaves out count in `pusher_webhook_dropped_total`, as an estimate.
+
+The first nodes on an empty Redis, and all nodes after Redis lost its data, first wait for each other:
+`channel_occupied` and `channel_vacated` are kept back for `--redis_broker_timeout` + 1 second plus the
+time between two contacts (a fifth of the lease, at most 5 seconds). That is 9 seconds by default. No
+event is lost, and the counts are not held back. Member events do not wait.
+
+- Channels that stayed occupied are not reported again. Those that were left meanwhile get their
+  `channel_vacated`.
+- A node that comes back only after that time counts as new: a channel that no other node had gets
+  another `channel_occupied`. When clients on the other nodes were on it too and left before that,
+  its `channel_vacated` was sent already.
+- The same goes for a node that was cut off from Redis for longer than its lease while others were
+  not: they send `channel_vacated` for the channels only it had, and it sends `channel_occupied` when
+  it is back.
+- If a node stops before it has reported its counts again, the channels only it had get no
+  `channel_vacated`.
+- `member_added` can repeat for users who are still present.
+
+An event is not sent again when its node stops before delivering it.
+
+#### Channels shared with other clients
+
+Presence belongs to the stream, whatever protocol a client speaks. When a user is on the same
+`presence-*` stream with a Pusher socket and with another client (an Action Cable session, for
+example), under the same user ID, they are one member:
+
+- If the other client joined first, the Pusher socket's join sends no `member_added`, and so there is
+  no `member_removed` for that user either.
+- If the Pusher socket joined first, `member_removed` comes when the last of both has left, not with
+  the last Pusher socket.
+
+`subscription_count` and `channel_occupied` only follow Pusher subscriptions, while `user_count` and
+`/users` include every member. To keep them apart, use different stream names or user IDs.
 
 ### Verifying a request
 
@@ -222,8 +259,8 @@ a batch are skipped. On shutdown Cabby waits up to one second (within the remain
 deadline) to flush queued batches; unsent events can be lost after that or after retries run out.
 Without the Redis broker, membership tracking for `member_added` and `member_removed` also lives in
 memory, so presence carried across a restart in an external broker does not emit
-`member_removed`. With any broker, sharing a `presence-*` stream name with an already-joined non-Pusher
-session can suppress `member_added`.
+`member_removed`. With any broker, sharing a `presence-*` stream name with other clients
+[changes the member events](#channels-shared-with-other-clients).
 The [webhook counters](metrics.md#pusher-webhooks) track successful batches
 (`pusher_webhook_sent_total`), failed batches (`pusher_webhook_failed_total`) and dropped
 events (`pusher_webhook_dropped_total`).

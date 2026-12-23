@@ -461,19 +461,23 @@ enum Lua {
     Claim,
     /// See [`presence::RECORD_LUA`].
     Record,
-    /// See [`pusher_cluster::ACK_MEMBERS_LUA`].
-    AckMembers,
-    /// See [`pusher_cluster::SYNC_LUA`].
-    PusherSync,
-    /// See [`pusher_cluster::SWEEP_LUA`].
-    PusherSweep,
-    /// See [`pusher_cluster::CHANNELS_LUA`].
-    PusherChannels,
     CommitSession,
     MoveSession,
     TouchSession,
     /// See [`REVOKE_LUA`].
     Revoke,
+    /// See [`pusher_cluster::ACK_MEMBERS_LUA`].
+    AckMembers,
+    /// See [`pusher_cluster::REGISTER_LUA`].
+    PusherRegister,
+    /// See [`pusher_cluster::SYNC_LUA`].
+    PusherSync,
+    /// See [`pusher_cluster::SWEEP_LUA`].
+    PusherSweep,
+    /// See [`pusher_cluster::CLEAN_LUA`].
+    PusherClean,
+    /// See [`pusher_cluster::CHANNELS_LUA`].
+    PusherChannels,
 }
 
 /// The node's instance, read in a script. Two single-section `INFO` calls:
@@ -650,7 +654,8 @@ return 1
 "#;
 
 impl Lua {
-    const ALL: [Lua; 19] = [
+    /// The scripts every broker uses, loaded when it starts.
+    const CORE: [Lua; 15] = [
         Lua::Add,
         Lua::Read,
         Lua::Join,
@@ -662,15 +667,21 @@ impl Lua {
         Lua::Index,
         Lua::Claim,
         Lua::Record,
-        Lua::AckMembers,
-        Lua::PusherSync,
-        Lua::PusherSweep,
-        Lua::PusherChannels,
         Lua::CommitSession,
         Lua::MoveSession,
         Lua::TouchSession,
         Lua::Revoke,
     ];
+    /// Those only a node with Pusher uses, loaded when it first does.
+    const PUSHER: [Lua; 6] = [
+        Lua::AckMembers,
+        Lua::PusherRegister,
+        Lua::PusherSync,
+        Lua::PusherSweep,
+        Lua::PusherClean,
+        Lua::PusherChannels,
+    ];
+    const COUNT: usize = Self::CORE.len() + Self::PUSHER.len();
 
     fn body(self) -> &'static str {
         match self {
@@ -685,15 +696,24 @@ impl Lua {
             Lua::Index => presence::INDEX_LUA,
             Lua::Claim => presence::CLAIM_LUA,
             Lua::Record => presence::RECORD_LUA,
-            Lua::AckMembers => pusher_cluster::ACK_MEMBERS_LUA,
-            Lua::PusherSync => pusher_cluster::SYNC_LUA,
-            Lua::PusherSweep => pusher_cluster::SWEEP_LUA,
-            Lua::PusherChannels => pusher_cluster::CHANNELS_LUA,
             Lua::CommitSession => COMMIT_LUA,
             Lua::MoveSession => MOVE_LUA,
             Lua::TouchSession => TOUCH_LUA,
             Lua::Revoke => REVOKE_LUA,
+            Lua::AckMembers => pusher_cluster::ACK_MEMBERS_LUA,
+            Lua::PusherRegister => pusher_cluster::REGISTER_LUA,
+            Lua::PusherSync => pusher_cluster::SYNC_LUA,
+            Lua::PusherSweep => pusher_cluster::SWEEP_LUA,
+            Lua::PusherClean => pusher_cluster::CLEAN_LUA,
+            Lua::PusherChannels => pusher_cluster::CHANNELS_LUA,
         }
+    }
+
+    /// Loads the script on a node, which answers with its digest.
+    fn load_call(self) -> Call {
+        let mut c = redis::cmd("SCRIPT");
+        c.arg("LOAD").arg(self.body());
+        Call::AnyNode(c)
     }
 
     fn index(self) -> usize {
@@ -1165,7 +1185,7 @@ struct Inner {
     /// A connection was lost or failed since the last one opened.
     lost: AtomicBool,
     /// `SCRIPT LOAD` digests by [`Lua::index`]; unknown ones are sent with `EVAL`.
-    digests: [OnceLock<String>; Lua::ALL.len()],
+    digests: [OnceLock<String>; Lua::COUNT],
     metrics: Option<Arc<dyn Instrumenter>>,
     closed: AtomicBool,
     /// When the last back-off failure was logged, and how many were not.
@@ -1700,6 +1720,21 @@ impl Inner {
         Ok(result.into_iter().map(|r| r.map_err(|e| self.failed(&what, Failure::Redis(e)))).collect())
     }
 
+    /// Loads `scripts` on a node.
+    fn load(self: &Arc<Self>, scripts: &[Lua]) -> Result<(), BrokerError> {
+        let calls = scripts.iter().map(|lua| lua.load_call()).collect();
+        let what = || "failed to load scripts into Redis".to_owned();
+        self.op(what, calls, Mode::RETRY, |digests| self.loaded(scripts, digests))
+    }
+
+    /// Keeps the digests `SCRIPT LOAD` answered for `scripts`.
+    fn loaded(&self, scripts: &[Lua], digests: &[Value]) -> Result<(), BrokerError> {
+        for (lua, digest) in scripts.iter().zip(digests) {
+            let _ = self.digests[lua.index()].set(text(digest).ok_or_else(|| unexpected("SCRIPT LOAD", digest))?);
+        }
+        Ok(())
+    }
+
     /// Logs a failure during the back-off at most once a second, with the
     /// number of those not logged since.
     fn log_unavailable(&self, message: &str) {
@@ -1855,13 +1890,12 @@ impl RedisBroker {
             return Ok(cluster.clone());
         }
         let timing = crate::pusher::cluster::Timing::new(self.conf.presence_ttl, self.inner.timeout);
-        let node = token();
-        let store = pusher_cluster::RedisStore::new(self.inner.clone(), node.clone(), timing);
+        let store = pusher_cluster::RedisStore::new(self.inner.clone(), timing);
         let cluster = Cluster::start(Arc::new(store), timing)
             .map_err(|e| err(format!("failed to start the Pusher cluster thread: {e}")))?;
         let kept = self.pusher.get_or_init(|| cluster.clone());
         if Arc::ptr_eq(kept, &cluster) {
-            self.presence.report_members(cluster, node);
+            self.presence.report_members(cluster, token());
         } else {
             cluster.stop();
         }
@@ -1953,14 +1987,7 @@ impl Broker for RedisBroker {
         // On a cluster, the version and the instance check come from one
         // node, and the scripts are loaded there: the other nodes get them
         // with `EVAL` when `EVALSHA` finds them missing.
-        let mut calls: Vec<Call> = Lua::ALL
-            .iter()
-            .map(|lua| {
-                let mut c = redis::cmd("SCRIPT");
-                c.arg("LOAD").arg(lua.body());
-                Call::AnyNode(c)
-            })
-            .collect();
+        let mut calls: Vec<Call> = Lua::CORE.iter().map(|lua| lua.load_call()).collect();
         for section in ["server", "replication"] {
             let mut info = redis::cmd("INFO");
             info.arg(section);
@@ -1969,17 +1996,11 @@ impl Broker for RedisBroker {
         let what = || "failed to start the Redis broker".to_owned();
         let opening = self.inner.spec.open_timeout() + self.inner.timeout;
         self.inner.open(opening).map_err(|failure| self.inner.failed(what, failure))?;
-        let (digests, info) = self.inner.op(what, calls, Mode::RETRY, |v| {
-            let digests = v[..Lua::ALL.len()]
-                .iter()
-                .map(|d| text(d).ok_or_else(|| unexpected("SCRIPT LOAD", d)))
-                .collect::<Result<Vec<String>, _>>()?;
-            let info: String = v[Lua::ALL.len()..].iter().filter_map(text).collect();
-            Ok((digests, info))
+        let info = self.inner.op(what, calls, Mode::RETRY, |v| {
+            let (digests, info) = v.split_at(Lua::CORE.len());
+            self.inner.loaded(&Lua::CORE, digests)?;
+            Ok(info.iter().filter_map(text).collect::<String>())
         })?;
-        for (slot, digest) in self.inner.digests.iter().zip(digests) {
-            let _ = slot.set(digest);
-        }
         let version = info.lines().find_map(|l| l.strip_prefix("redis_version:")).unwrap_or("unknown").trim();
         if !parse_instance(&info).1 {
             log_warn!(
@@ -2351,13 +2372,14 @@ mod tests {
         );
     }
 
-    /// Each script's digest slot is its position in [`Lua::ALL`].
+    /// Each script's digest slot is its position in [`Lua::CORE`], then
+    /// [`Lua::PUSHER`].
     #[test]
     fn every_script_is_listed_in_order() {
-        for (i, lua) in Lua::ALL.iter().enumerate() {
+        for (i, lua) in Lua::CORE.iter().chain(&Lua::PUSHER).enumerate() {
             assert_eq!(i, lua.index(), "{lua:?}");
         }
-        assert_eq!(Lua::ALL.len(), Lua::Revoke.index() + 1);
+        assert_eq!(Lua::COUNT, Lua::PusherChannels.index() + 1);
     }
 
     #[test]
@@ -2414,7 +2436,7 @@ mod tests {
         let _ = broker.shutdown();
 
         assert_eq!(Ok(()), result);
-        assert_eq!(Lua::ALL.len(), master.count("SCRIPT LOAD"));
+        assert_eq!(Lua::CORE.len(), master.count("SCRIPT LOAD"));
         // Longer than the operation timeout plus one dial timeout: the
         // stalled master held up both steps.
         assert!(elapsed > Duration::from_millis(2500), "{elapsed:?}");
@@ -3227,7 +3249,7 @@ mod tests {
     /// `KEYS[n]`, and the commands they use are in [`ACL_COMMANDS`].
     #[test]
     fn scripts_touch_only_their_keys_with_the_documented_commands() {
-        for lua in Lua::ALL {
+        for lua in Lua::CORE.iter().chain(&Lua::PUSHER) {
             let calls: Vec<&str> = lua.body().split("redis.call(").skip(1).collect();
             assert!(!calls.is_empty(), "{lua:?}");
             for call in calls {

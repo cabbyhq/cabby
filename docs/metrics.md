@@ -47,7 +47,7 @@ These counters appear when [webhooks](pusher.md#webhooks) are enabled.
 |---|---|---|---|
 | `pusher_webhook_sent_total` | counter | batches | Deliveries acknowledged with HTTP 2xx |
 | `pusher_webhook_failed_total` | counter | batches | Deliveries refused or unsuccessful after retries |
-| `pusher_webhook_dropped_total` | counter | events | Events too large to send or dropped when the queue was full |
+| `pusher_webhook_dropped_total` | counter | events | Events too large to send, dropped when the queue was full, or left out when a node had [too many changes waiting](pusher.md#webhooks-from-several-nodes) |
 
 ## Disconnects and rejections
 

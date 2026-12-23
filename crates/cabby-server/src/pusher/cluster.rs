@@ -3,44 +3,61 @@
 //! the totals and tells exactly one node about each change of a total from 0
 //! or to 0.
 //!
-//! The hub's observer only notes a channel's new count in memory: it never
-//! waits for the store. A thread of the node (`cabby-pusher-cluster`) takes
-//! the noted counts, several changes of one channel as one, and sends them.
-//! It holds no reference to the node.
+//! The hub's observer only puts a channel's new count in a bounded queue: it
+//! takes no lock and never waits. A thread of the node
+//! (`cabby-pusher-cluster`) takes the counts from the queue and sends them. It
+//! holds no reference to the node. When the queue is full, the thread reads
+//! the hub's counts again ([`SubscriptionCounts`]).
 //!
-//! A node renews its lease with every call, and at least every
-//! [`Timing::beat`]. Once the lease of a node that stopped has run out, the
-//! others take its counts back, [`SWEEP_LIMIT`] channels at a time.
+//! Every change of a count from 0 or to 0 is sent, in order; other changes of
+//! a channel are combined. Only when more than [`MAX_STEPS`] wait, or the
+//! queue was full, changes from and to 0 are combined too, and counted
+//! ([`Events::combined`]).
 //!
-//! A node numbers its calls, and sends one again under its number until it is
-//! answered. The store applies it once and repeats its answer, so a lost
-//! answer loses no change. Each call also names the last one answered: a
-//! store that does not know it went back to older data.
+//! A node registers under a new name, its generation, and holds a lease that
+//! every call renews, at least every [`Timing::beat`]. Once the lease of a
+//! generation has run out, the others take its counts back, at most
+//! [`SWEEP_LIMIT`] channels at a time. The first of these calls ends the
+//! generation: a node that was only cut off registers its channels again under
+//! another name, whatever is left of the old one.
+//!
+//! A generation numbers its calls, and sends one again under its number until
+//! it is answered. The store applies it once and repeats its answer, so a lost
+//! answer loses no change. Each call also names the last one answered: a store
+//! that does not know it went back to older data.
 //!
 //! The totals belong to an epoch, which the store starts when it has none (at
-//! first use, or once it lost its data). A node that knew another epoch
-//! reports again what it had reported before ([`Batch::restore`]), which
-//! changes no occupancy, and only then what changed since. The store holds
-//! other reports back for [`Timing::hold`], until every node has done so. A
-//! node whose lease ran out while it was cut off reports its channels as new,
-//! since the others reported them as vacated.
+//! first use, or once it lost its data). The nodes then register again and
+//! report what they had reported before ([`Batch::restore`]), which changes no
+//! occupancy, and only then what changed since. Whatever node starts an
+//! epoch, the store counts every report at once, but tells about no change
+//! before [`Timing::hold`] has passed: it keeps the changes in order, and
+//! applies them to the restored totals afterwards.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::BrokerError;
-use cabby_core::hub::{Hub, HubSession, Transition};
+use cabby_core::hub::{Hub, HubSession, SubscriptionCounts, Transition};
 use cabby_core::logger::Logger;
-use cabby_core::utils::blocking;
+use cabby_core::utils::{blocking, nanoid};
 use cabby_core::{log_info, log_warn};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use super::{ChannelQuery, PusherIdentifierMatcher, is_pusher_identifier};
+use super::{ChannelQuery, PusherIdentifierMatcher, QueryError, is_pusher_identifier};
 
-/// The most channels one [`Batch`] reports.
-const BATCH_LIMIT: usize = 250;
+/// The most counts one [`Batch`] reports.
+pub(crate) const BATCH_LIMIT: usize = 250;
 /// The most channels one [`Sweep`] takes back.
 pub(crate) const SWEEP_LIMIT: usize = 250;
+/// Counts waiting for the thread.
+const QUEUE: usize = 16_384;
+/// Counts waiting for the store before changes from and to 0 are combined.
+const MAX_STEPS: usize = 100_000;
 /// How long a query waits for this node's own latest changes to be stored.
 const SETTLE_WAIT: Duration = Duration::from_secs(1);
 /// The first wait after a failed call. It doubles up to [`Timing::beat`].
@@ -64,124 +81,146 @@ pub(crate) struct Timing {
     /// nodes whose lease ran out.
     pub beat: Duration,
     /// When no node renewed its lease for this long, the store was out of
-    /// reach for all of them: every lease then starts again.
+    /// reach for all of them: no lease runs out for one more lease.
     pub gap: Duration,
-    /// How long the nodes have to report again after a loss of data.
+    /// How long after the start of an epoch the store tells about no change.
     pub hold: Duration,
 }
 
 impl Timing {
     /// The lease is the presence TTL, so the members and the subscriptions of
     /// a node that stopped go at about the same time, but long enough for an
-    /// operation that times out to be sent again.
+    /// operation that times out to be sent again. The hold lasts until a node
+    /// that was in such an operation when the store came back has registered.
     pub(crate) fn new(presence_ttl: i64, timeout: Duration) -> Self {
         let ttl = Duration::from_secs(u64::try_from(presence_ttl).unwrap_or(0));
         let lease = ttl.max(timeout + Duration::from_secs(3));
         let beat = (lease / 5).min(Duration::from_secs(5));
-        Self { lease, beat, gap: beat * 2, hold: beat + Duration::from_secs(1) }
+        Self { lease, beat, gap: beat * 2, hold: timeout + beat + Duration::from_secs(1) }
     }
 }
 
-/// The new counts of some of the node's channels.
+/// Who makes a call, and which.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Batch {
-    /// The call's number, and the last one answered.
+pub(crate) struct Caller {
+    /// The epoch it registered in.
+    pub epoch: Arc<str>,
+    /// The generation of the node.
+    pub node: Arc<str>,
+    /// The call's number, from 1, and the last one answered (0: none).
     pub call: u64,
     pub last: u64,
-    /// The epoch the node knows; empty when it has to register.
-    pub epoch: String,
+}
+
+/// New counts of some of the node's channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub from: Caller,
     /// The counts are those from before a loss of data.
     pub restore: bool,
     /// Look for nodes whose lease ran out.
     pub beat: bool,
-    /// Channels and their counts, in order. A channel can be named twice.
+    /// Channels and their counts, in order. A channel can be named again.
     pub updates: Vec<(Arc<str>, usize)>,
 }
 
-/// What became of a [`Batch`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Synced {
-    Applied {
-        epoch: String,
-        changes: Vec<(String, Transition)>,
-        /// Nodes whose lease ran out.
-        expired: Vec<String>,
-    },
-    /// Not applied: other nodes have this long to report again.
-    Held { epoch: String, left: Duration },
-    /// Not applied: the store lost its data since the node's last call.
-    Lost { left: Duration },
-    /// Not applied: the node's lease ran out and its counts were taken back.
-    Expired,
-}
-
-/// Takes back the counts of a node.
+/// Takes back the counts of a generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sweep {
-    /// The call's number, and the last one answered.
-    pub call: u64,
-    pub epoch: String,
-    /// The node whose lease ran out; `None` for this node, which stops.
+    pub from: Caller,
+    /// The generation whose lease ran out; `None` for the caller, which stops.
     pub dead: Option<String>,
 }
 
-/// What a [`Sweep`] changed, and whether channels of the node are left.
+/// What became of a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Answer<T> {
+    Done(T),
+    /// Not applied: the store lost its data since the node's last call.
+    Lost,
+    /// Not applied: the generation's lease ran out.
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Synced {
+    pub changes: Vec<(String, Transition)>,
+    /// Generations whose lease ran out.
+    pub expired: Vec<String>,
+    /// When the changes that are kept back can be asked for, if there are any.
+    pub kept: Option<Duration>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Swept {
     pub changes: Vec<(String, Transition)>,
+    pub kept: Option<Duration>,
+    /// Something is left of the generation.
     pub more: bool,
 }
 
-/// What a query read, and the epoch of the totals (empty without any).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Read<T> {
-    pub epoch: String,
-    pub value: T,
-}
-
-/// Where the nodes keep their counts. Each call is atomic, and applied once
-/// per node and number.
+/// Where the nodes keep their counts. Each call is atomic; a numbered one is
+/// applied once.
 pub(crate) trait Store: Send + Sync {
-    fn sync(&self, batch: &Batch) -> Result<Synced, BrokerError>;
-    fn sweep(&self, sweep: &Sweep) -> Result<Swept, BrokerError>;
-    /// The occupied channels that start with `prefix`.
-    fn occupied(&self, prefix: &str) -> Result<Read<Vec<(String, usize)>>, BrokerError>;
-    fn counts(&self, channels: &[&str]) -> Result<Read<Vec<usize>>, BrokerError>;
-    /// The number of present users per channel.
-    fn user_counts(&self, channels: &[&str]) -> Result<Vec<usize>, BrokerError>;
+    /// The current epoch; `proposed` once it starts one.
+    fn register(&self, proposed: &str) -> Result<String, BrokerError>;
+    fn sync(&self, batch: &Batch) -> Result<Answer<Synced>, BrokerError>;
+    fn sweep(&self, sweep: &Sweep) -> Result<Answer<Swept>, BrokerError>;
+    /// Deletes part of what is left of a former epoch and of the generation
+    /// `node` in it. True when there is more.
+    fn clean(&self, epoch: &str, node: &str) -> Result<bool, BrokerError>;
+    /// The occupied channels that start with `prefix`; `None` once `epoch` is
+    /// not the current one.
+    fn occupied(
+        &self,
+        epoch: &str,
+        prefix: &str,
+        closed: Option<&CancellationToken>,
+    ) -> Result<Option<Vec<(String, usize)>>, QueryError>;
+    /// The totals of `channels`; `None` as for [`Store::occupied`].
+    fn counts(
+        &self,
+        epoch: &str,
+        channels: &[&str],
+        closed: Option<&CancellationToken>,
+    ) -> Result<Option<Vec<usize>>, QueryError>;
+    /// The number of present users per channel, each read on its own.
+    fn user_counts(
+        &self,
+        channels: &[&str],
+        closed: Option<&CancellationToken>,
+    ) -> Result<Vec<Result<usize, BrokerError>>, QueryError>;
 }
 
 /// Told about the changes this node has to report.
 pub(crate) trait Events: Send + Sync {
     fn occupancy(&self, channel: &str, change: Transition);
     fn member(&self, channel: &str, user: &str, added: bool);
+    /// So many times a channel was vacated and occupied again, or the
+    /// reverse, without a report.
+    fn combined(&self, times: u64);
 }
 
-/// The latest count of a channel, and whether it was 0 or above meanwhile.
-#[derive(Debug, Clone, Copy, Default)]
-struct Change {
-    count: usize,
-    was_empty: bool,
-    was_occupied: bool,
-}
-
-impl Change {
-    fn of(count: usize) -> Self {
-        Self { count, was_empty: count == 0, was_occupied: count > 0 }
-    }
-
-    /// Whether the channel was vacated and occupied again, or the reverse,
-    /// since its count was `reported`.
-    fn returned(self, reported: usize) -> bool {
-        (self.count > 0) == (reported > 0) && if reported > 0 { self.was_empty } else { self.was_occupied }
-    }
-}
-
-/// Changed channels, first changed first, each once.
+/// Changed channels, first changed first. Each has the counts to report in
+/// order: every 0, and the latest count between two of them.
 #[derive(Debug, Default)]
 struct Changes {
     order: VecDeque<Arc<str>>,
-    channels: HashMap<Arc<str>, Change>,
+    channels: HashMap<Arc<str>, Vec<usize>>,
+    /// The counts of all channels.
+    steps: usize,
+    /// When to combine more ([`Changes::combine`]); 0 for [`MAX_STEPS`].
+    limit: usize,
+}
+
+/// How often `counts` go from 0 or to 0, starting from `count`.
+fn crossings(mut count: usize, counts: &[usize]) -> u64 {
+    let mut n = 0;
+    for &next in counts {
+        n += u64::from((count == 0) != (next == 0));
+        count = next;
+    }
+    n
 }
 
 impl Changes {
@@ -190,64 +229,97 @@ impl Changes {
     }
 
     fn note(&mut self, channel: &str, count: usize) {
-        if let Some(change) = self.channels.get_mut(channel) {
-            change.count = count;
-            change.was_empty |= count == 0;
-            change.was_occupied |= count > 0;
+        if let Some(counts) = self.channels.get_mut(channel) {
+            match counts.last_mut() {
+                Some(last) if (*last == 0) == (count == 0) => *last = count,
+                _ => {
+                    counts.push(count);
+                    self.steps += 1;
+                }
+            }
         } else {
-            self.push(channel.into(), Change::of(count));
+            let channel: Arc<str> = channel.into();
+            self.order.push_back(channel.clone());
+            self.channels.insert(channel, vec![count]);
+            self.steps += 1;
         }
-    }
-
-    fn push(&mut self, channel: Arc<str>, change: Change) {
-        self.order.push_back(channel.clone());
-        self.channels.insert(channel, change);
     }
 
     /// Adds `later` changes.
     fn merge(&mut self, mut later: Self) {
         for channel in later.order {
-            let Some(change) = later.channels.remove(&channel) else { continue };
-            if let Some(known) = self.channels.get_mut(&channel) {
-                known.count = change.count;
-                known.was_empty |= change.was_empty;
-                known.was_occupied |= change.was_occupied;
-            } else {
-                self.push(channel, change);
+            for count in later.channels.remove(&channel).unwrap_or_default() {
+                self.note(&channel, count);
             }
         }
     }
 
-    fn pop(&mut self) -> Option<(Arc<str>, Change)> {
-        let channel = self.order.pop_front()?;
-        let change = self.channels.remove(&channel)?;
-        Some((channel, change))
+    fn full(&self) -> bool {
+        self.steps >= self.limit.max(MAX_STEPS)
     }
 
-    /// Keeps the latest counts only, of the channels `keep` picks.
-    fn compact(&mut self, keep: impl Fn(&str, usize) -> bool) {
-        self.channels.retain(|channel, change| {
-            *change = Change::of(change.count);
-            keep(channel, change.count)
+    /// Keeps each channel's latest count only, and none that is the one
+    /// `reported`, except for the channels of a call without an answer
+    /// (`open`). Returns how many reports of a channel that was vacated and
+    /// occupied again, or the reverse, this saves.
+    fn combine(&mut self, reported: &HashMap<Arc<str>, usize>, open: &HashSet<&str>) -> u64 {
+        let mut saved = 0;
+        self.channels.retain(|channel, counts| {
+            let before = reported.get(channel).copied().unwrap_or(0);
+            let latest = counts.last().copied().unwrap_or(before);
+            saved += crossings(before, counts) - crossings(before, &[latest]);
+            *counts = vec![latest];
+            latest != before || open.contains(&**channel)
         });
         self.order.retain(|channel| self.channels.contains_key(channel));
-        self.channels.shrink_to_fit();
-        self.order.shrink_to_fit();
+        self.steps = self.channels.len();
+        self.limit = self.steps * 2;
+        saved / 2
+    }
+
+    /// Takes at most [`BATCH_LIMIT`] counts that differ from what was
+    /// `reported`.
+    fn take(&mut self, reported: &HashMap<Arc<str>, usize>) -> Vec<(Arc<str>, usize)> {
+        let mut updates = Vec::new();
+        while updates.len() < BATCH_LIMIT
+            && let Some(channel) = self.order.front()
+            && let Some(counts) = self.channels.get_mut(channel)
+        {
+            let mut known = reported.get(channel).copied().unwrap_or(0);
+            let mut used = 0;
+            for &count in counts.iter() {
+                if updates.len() == BATCH_LIMIT {
+                    break;
+                }
+                used += 1;
+                if count != known {
+                    updates.push((channel.clone(), count));
+                    known = count;
+                }
+            }
+            self.steps -= used;
+            if used < counts.len() {
+                counts.drain(..used);
+                break;
+            }
+            self.channels.remove(channel);
+            self.order.pop_front();
+        }
+        if self.is_empty() {
+            *self = Self::default();
+        }
+        updates
     }
 }
 
+/// What the thread tells the queries.
 #[derive(Default)]
-struct Shared {
-    changes: Changes,
-    /// Numbers the changes and the requests for a call.
-    noted: u64,
-    /// Everything up to this number is stored.
+struct Progress {
+    /// Every change up to this number ([`Cluster::noted`]) is stored.
     stored: u64,
-    /// A call was asked for ([`Cluster::renew`]).
-    wanted: bool,
-    /// The store fails or holds reports back: queries do not wait for it.
+    /// The store fails: queries do not wait for it.
     stuck: bool,
-    epoch: String,
+    epoch: Option<Arc<str>>,
     /// Until when the thread may report before it ends.
     stop: Option<Instant>,
     finished: bool,
@@ -257,52 +329,75 @@ struct Shared {
 pub(crate) struct Cluster {
     store: Arc<dyn Store>,
     timing: Timing,
-    shared: Mutex<Shared>,
-    /// Signals work, and the stop, to the thread.
-    work: Condvar,
+    /// The counts for the thread, from the hub's observer.
+    queue: mpsc::Sender<(Box<str>, usize)>,
+    /// Numbers the counts queued, and the requests for a call.
+    noted: AtomicU64,
+    /// The queue was full: the hub's counts have to be read.
+    missed: AtomicBool,
+    /// How often a count of 0 was missed.
+    missed_zeros: AtomicU64,
+    /// A call was asked for ([`Cluster::renew`]).
+    wanted: AtomicBool,
+    counts: OnceLock<SubscriptionCounts>,
+    thread: OnceLock<Thread>,
+    /// Never taken by the hub's observer.
+    progress: Mutex<Progress>,
     /// Signals progress of the thread.
-    progress: Condvar,
+    progressed: Condvar,
     events: OnceLock<Arc<dyn Events>>,
 }
 
 impl Cluster {
     /// Joins the nodes that share `store`.
     pub(crate) fn start(store: Arc<dyn Store>, timing: Timing) -> std::io::Result<Arc<Self>> {
+        let (queue, queued) = mpsc::channel(QUEUE);
         let cluster = Arc::new(Self {
             store,
             timing,
-            shared: Mutex::default(),
-            work: Condvar::new(),
-            progress: Condvar::new(),
+            queue,
+            noted: AtomicU64::new(0),
+            missed: AtomicBool::new(false),
+            missed_zeros: AtomicU64::new(0),
+            wanted: AtomicBool::new(false),
+            counts: OnceLock::new(),
+            thread: OnceLock::new(),
+            progress: Mutex::default(),
+            progressed: Condvar::new(),
             events: OnceLock::new(),
         });
-        let reporter = Reporter::new(cluster.clone());
-        std::thread::Builder::new().name("cabby-pusher-cluster".into()).spawn(move || reporter.run())?;
+        let reporter = Reporter::new(cluster.clone(), queued);
+        let thread = std::thread::Builder::new().name("cabby-pusher-cluster".into()).spawn(move || reporter.run())?;
+        let _ = cluster.thread.set(thread.thread().clone());
         Ok(cluster)
     }
 
     /// Follows the Pusher subscriptions of `hub`, before it has any.
-    pub(crate) fn observe<S: HubSession + ?Sized>(self: &Arc<Self>, hub: &Hub<S>) {
+    pub(crate) fn observe<S: HubSession + ?Sized + 'static>(self: &Arc<Self>, hub: &Hub<S>) {
         let cluster = self.clone();
-        hub.observe_subscription_counts(move |stream, id, count| {
-            if is_pusher_identifier(id) && PusherIdentifierMatcher::new(stream).matches(id) {
+        let counts = hub.observe_subscription_counts(move |stream, id, count| {
+            if is_channel(stream, id) {
                 cluster.note(stream, count);
             }
         });
+        assert!(self.counts.set(counts).is_ok(), "a hub is observed already");
     }
 
-    /// Notes the node's new number of subscriptions to `channel`. Called
-    /// under a lock of the hub: it does not wait for the store.
+    /// Queues the node's new number of subscriptions to `channel`. Called
+    /// under a lock of the hub: it takes no other lock and never waits.
     fn note(&self, channel: &str, count: usize) {
-        // The store has its own use for the empty name.
-        if channel.is_empty() {
-            return;
+        if self.queue.try_send((channel.into(), count)).is_err() {
+            self.missed_zeros.fetch_add(u64::from(count == 0), Ordering::Relaxed);
+            self.missed.store(true, Ordering::Release);
         }
-        let mut shared = lock(&self.shared);
-        shared.changes.note(channel, count);
-        shared.noted += 1;
-        drop(shared);
-        self.work.notify_one();
+        self.noted.fetch_add(1, Ordering::Release);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
     }
 
     /// Reports the changes this node is told about to `events`.
@@ -325,6 +420,12 @@ impl Cluster {
         }
     }
 
+    fn combined(&self, times: u64) {
+        if let Some(events) = self.events.get().filter(|_| times > 0) {
+            events.combined(times);
+        }
+    }
+
     /// Ends the thread without a report: the node's counts stay until its
     /// lease runs out.
     pub(crate) fn stop(&self) {
@@ -332,9 +433,9 @@ impl Cluster {
     }
 
     fn stop_at(&self, deadline: Instant) {
-        lock(&self.shared).stop.get_or_insert(deadline);
-        self.work.notify_all();
-        self.progress.notify_all();
+        lock(&self.progress).stop.get_or_insert(deadline);
+        self.wake();
+        self.progressed.notify_all();
     }
 
     /// Reports the latest changes, takes back the node's counts and ends the
@@ -342,62 +443,81 @@ impl Cluster {
     pub(crate) fn finish(&self, within: Duration) {
         self.stop_at(Instant::now() + within);
         blocking::wait(|| {
-            let _ = self.progress.wait_timeout_while(lock(&self.shared), within, |s| !s.finished);
+            let _ = self.progressed.wait_timeout_while(lock(&self.progress), within, |p| !p.finished);
         });
     }
 
     /// Waits until the changes noted so far are stored, for at most
     /// [`SETTLE_WAIT`], and not while the store fails.
     fn settle(&self) {
+        let noted = self.noted.load(Ordering::Acquire);
         blocking::wait(|| {
-            let shared = lock(&self.shared);
-            let noted = shared.noted;
-            let _ = self
-                .progress
-                .wait_timeout_while(shared, SETTLE_WAIT, |s| s.stored < noted && !s.stuck && s.stop.is_none());
+            let _ = self.progressed.wait_timeout_while(lock(&self.progress), SETTLE_WAIT, |p| {
+                (p.stored < noted || p.epoch.is_none()) && !p.stuck && p.stop.is_none()
+            });
         });
     }
 
     /// Has the thread call the store now, and waits as [`Cluster::settle`].
     fn renew(&self) {
-        {
-            let mut shared = lock(&self.shared);
-            shared.wanted = true;
-            shared.noted += 1;
-        }
-        self.work.notify_one();
+        self.wanted.store(true, Ordering::Release);
+        self.noted.fetch_add(1, Ordering::Release);
+        self.wake();
         self.settle();
     }
 
     /// Runs `read` once this node's changes are stored, and again when the
-    /// store has lost its data since this node's last call.
-    fn read<T>(&self, read: impl Fn() -> Result<Read<T>, BrokerError>) -> Result<T, BrokerError> {
+    /// epoch is not the one this node registered in.
+    fn read<T>(&self, read: impl Fn(&str) -> Result<Option<T>, QueryError>) -> Result<T, QueryError> {
         self.settle();
-        let found = read()?;
-        let known = lock(&self.shared).epoch.clone();
-        if known.is_empty() || known == found.epoch {
-            return Ok(found.value);
+        for renewed in [false, true] {
+            let epoch = lock(&self.progress).epoch.clone();
+            if let Some(epoch) = epoch
+                && let Some(found) = read(&epoch)?
+            {
+                return Ok(found);
+            }
+            if !renewed {
+                self.renew();
+            }
         }
-        self.renew();
-        Ok(read()?.value)
+        Err(BrokerError { message: "the shared Pusher channel counts are not ready".into() }.into())
     }
 }
 
+/// Whether a subscription of the hub is to a Pusher channel. The store has its
+/// own use for the empty name.
+fn is_channel(stream: &str, id: &str) -> bool {
+    !stream.is_empty() && is_pusher_identifier(id) && PusherIdentifierMatcher::new(stream).matches(id)
+}
+
 impl ChannelQuery for Cluster {
-    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, BrokerError> {
-        self.read(|| self.store.occupied(prefix))
+    fn occupied_channels(
+        &self,
+        prefix: &str,
+        closed: Option<&CancellationToken>,
+    ) -> Result<Vec<(String, usize)>, QueryError> {
+        self.read(|epoch| self.store.occupied(epoch, prefix, closed))
     }
 
-    fn channel_subscription_count(&self, channel: &str) -> Result<usize, BrokerError> {
-        self.channel_subscription_counts(&[channel]).map(|counts| counts.first().copied().unwrap_or(0))
+    fn channel_subscription_count(&self, channel: &str) -> Result<usize, QueryError> {
+        self.channel_subscription_counts(&[channel], None).map(|counts| counts.first().copied().unwrap_or(0))
     }
 
-    fn channel_subscription_counts(&self, channels: &[&str]) -> Result<Vec<usize>, BrokerError> {
-        self.read(|| self.store.counts(channels))
+    fn channel_subscription_counts(
+        &self,
+        channels: &[&str],
+        closed: Option<&CancellationToken>,
+    ) -> Result<Vec<usize>, QueryError> {
+        self.read(|epoch| self.store.counts(epoch, channels, closed))
     }
 
-    fn user_counts(&self, channels: &[&str]) -> Option<Result<Vec<usize>, BrokerError>> {
-        Some(self.store.user_counts(channels))
+    fn user_counts(
+        &self,
+        channels: &[&str],
+        closed: Option<&CancellationToken>,
+    ) -> Option<Result<Vec<Result<usize, BrokerError>>, QueryError>> {
+        Some(self.store.user_counts(channels, closed))
     }
 
     fn may_wait(&self) -> bool {
@@ -407,53 +527,69 @@ impl ChannelQuery for Cluster {
 
 /// A call to the store, kept until it is answered.
 enum Call {
+    Register(Arc<str>),
     Sync(Batch),
     Sweep(Sweep),
 }
 
-enum Answer {
-    Synced(Synced),
-    Swept(Swept),
+/// The node's name in an epoch, and its calls.
+struct Registration {
+    epoch: Arc<str>,
+    node: Arc<str>,
+    /// The number of the latest call, and of the last one answered.
+    calls: u64,
+    answered: u64,
+}
+
+impl Registration {
+    fn call(&mut self) -> Caller {
+        self.calls += 1;
+        Caller { epoch: self.epoch.clone(), node: self.node.clone(), call: self.calls, last: self.answered }
+    }
 }
 
 /// The thread's state.
 struct Reporter {
     cluster: Arc<Cluster>,
-    epoch: String,
-    /// The counts the store has from this node (none that is 0).
+    queued: mpsc::Receiver<(Box<str>, usize)>,
+    registration: Option<Registration>,
+    /// The counts the store has from this node (none that is 0), or had
+    /// before it lost its data.
     reported: HashMap<Arc<str>, usize>,
     pending: Changes,
     /// What `pending` holds goes up to this number.
     taken: u64,
-    /// The number of the latest call, and of the last one answered.
-    calls: u64,
-    answered: u64,
-    /// Counts to report again after a loss of data.
-    restore: Vec<(Arc<str>, usize)>,
+    /// Channels in `reported` to report again after a loss of data.
+    restore: Vec<Arc<str>>,
     /// A call without an answer yet.
     unanswered: Option<Call>,
-    /// Nodes whose lease ran out.
+    /// Generations whose lease ran out.
     dead: Vec<String>,
+    /// Former epochs, and this node's generation in each, to delete.
+    former: Vec<(Arc<str>, Arc<str>)>,
     next_beat: Instant,
-    /// No call before then: the store failed, or holds reports back.
+    /// When the store tells about the changes it keeps back.
+    next_kept: Option<Instant>,
+    /// No call before then: the store failed.
     wait_until: Option<Instant>,
     failures: u32,
 }
 
 impl Reporter {
-    fn new(cluster: Arc<Cluster>) -> Self {
+    fn new(cluster: Arc<Cluster>, queued: mpsc::Receiver<(Box<str>, usize)>) -> Self {
         Self {
             cluster,
-            epoch: String::new(),
+            queued,
+            registration: None,
             reported: HashMap::new(),
             pending: Changes::default(),
             taken: 0,
-            calls: 0,
-            answered: 0,
             restore: Vec::new(),
             unanswered: None,
             dead: Vec::new(),
+            former: Vec::new(),
             next_beat: Instant::now(),
+            next_kept: None,
             wait_until: None,
             failures: 0,
         }
@@ -466,228 +602,279 @@ impl Reporter {
             }
             if let Some(call) = self.next_call() {
                 self.send(call);
+            } else if let Some((epoch, node)) = self.former.pop() {
+                // What a failure leaves expires.
+                if self.cluster.store.clean(&epoch, &node).unwrap_or(false) {
+                    self.former.push((epoch, node));
+                }
             }
             self.publish();
         };
         self.leave(deadline);
-        lock(&self.cluster.shared).finished = true;
-        self.cluster.progress.notify_all();
+        lock(&self.cluster.progress).finished = true;
+        self.cluster.progressed.notify_all();
     }
 
-    fn has_work(&self) -> bool {
-        self.unanswered.is_some() || !self.restore.is_empty() || !self.pending.is_empty() || !self.dead.is_empty()
+    /// Whether counts are not stored yet.
+    fn reports(&self) -> bool {
+        self.unanswered.is_some() || !self.restore.is_empty() || !self.pending.is_empty()
     }
 
-    /// Waits for something to send, and takes the changes noted once the
-    /// earlier ones are sent. Returns the deadline of a stop.
+    /// Waits for something to send, and takes the counts queued meanwhile.
+    /// Returns the deadline of a stop.
     fn wait_for_work(&mut self) -> Option<Instant> {
-        let cluster = self.cluster.clone();
-        let mut shared = lock(&cluster.shared);
         loop {
-            if shared.stop.is_some() {
-                return shared.stop;
+            let stop = lock(&self.cluster.progress).stop;
+            if stop.is_some() {
+                return stop;
+            }
+            self.take();
+            if self.cluster.wanted.swap(false, Ordering::AcqRel) {
+                self.next_beat = Instant::now();
             }
             let now = Instant::now();
+            let next = self.next_kept.map_or(self.next_beat, |at| at.min(self.next_beat));
             let until = match self.wait_until {
                 Some(at) if now < at => at,
-                _ if self.has_work() || !shared.changes.is_empty() || shared.wanted || now >= self.next_beat => break,
-                _ => self.next_beat,
+                _ if self.reports() || !self.dead.is_empty() || !self.former.is_empty() || now >= next => {
+                    self.wait_until = None;
+                    return None;
+                }
+                _ => next,
             };
-            shared = cluster.work.wait_timeout(shared, until - now).unwrap_or_else(PoisonError::into_inner).0;
+            std::thread::park_timeout(until - now);
         }
-        self.wait_until = None;
-        if std::mem::take(&mut shared.wanted) {
-            self.next_beat = Instant::now();
-        }
-        if self.pending.is_empty() {
-            self.pending = std::mem::take(&mut shared.changes);
-            self.taken = shared.noted;
-        }
-        None
     }
 
-    /// Adds the changes noted so far to those pending. The hub never waits
-    /// for more than the hand-over.
+    /// Takes what the queue has, at most as much as it holds, so everything
+    /// noted before.
     fn take(&mut self) {
-        let later = {
-            let mut shared = lock(&self.cluster.shared);
-            self.taken = shared.noted;
-            std::mem::take(&mut shared.changes)
-        };
-        self.pending.merge(later);
+        let noted = self.cluster.noted.load(Ordering::Acquire);
+        for _ in 0..QUEUE {
+            let Ok((channel, count)) = self.queued.try_recv() else { break };
+            self.note(&channel, count);
+        }
+        if self.cluster.missed.swap(false, Ordering::AcqRel) {
+            self.count_again();
+        }
+        self.taken = noted;
+    }
+
+    fn note(&mut self, channel: &str, count: usize) {
+        self.pending.note(channel, count);
+        if self.pending.full() {
+            // Whether a channel's sent count is stored is not known: it stays.
+            let open: HashSet<&str> = match &self.unanswered {
+                Some(Call::Sync(batch)) => batch.updates.iter().map(|(channel, _)| &**channel).collect(),
+                _ => HashSet::new(),
+            };
+            let times = self.pending.combine(&self.reported, &open);
+            self.cluster.combined(times);
+        }
+    }
+
+    /// Reads the hub's counts, gate by gate: the queue was full, and changes
+    /// were missed.
+    fn count_again(&mut self) {
+        let cluster = self.cluster.clone();
+        cluster.combined(cluster.missed_zeros.swap(0, Ordering::Relaxed));
+        let Some(source) = cluster.counts.get() else { return };
+        let mut counted: HashSet<Arc<str>> = HashSet::new();
+        for gate in 0..source.gates() {
+            let mut queued = Vec::new();
+            let mut counts: Vec<(Arc<str>, usize)> = Vec::new();
+            source.read_gate(gate, |current| {
+                // The gate changes nothing meanwhile: all it queued is older
+                // than its counts, and all it queues later is newer.
+                queued.extend((0..QUEUE).map_while(|_| self.queued.try_recv().ok()));
+                let channels = current.iter().filter(|(stream, id, _)| is_channel(stream, id));
+                counts.extend(channels.map(|(stream, _, count)| (stream.clone(), count)));
+            });
+            for (channel, count) in queued {
+                if source.gate_of(&channel) < gate {
+                    counted.insert((&*channel).into());
+                }
+                self.note(&channel, count);
+            }
+            for (channel, count) in counts {
+                self.note(&channel, count);
+                counted.insert(channel);
+            }
+        }
+        // The channels no gate has any more.
+        let pending = self.pending.channels.iter().filter(|(_, counts)| counts.last().is_some_and(|&n| n > 0));
+        let known = self.reported.keys().filter(|channel| !self.pending.channels.contains_key(*channel));
+        let gone: Vec<_> =
+            pending.map(|(channel, _)| channel).chain(known).filter(|ch| !counted.contains(*ch)).cloned().collect();
+        for channel in gone {
+            self.note(&channel, 0);
+        }
     }
 
     /// Tells the queries how far this node's changes are stored.
     fn publish(&self) {
-        let mut shared = lock(&self.cluster.shared);
-        shared.stuck = self.wait_until.is_some();
-        if shared.epoch != self.epoch {
-            shared.epoch.clone_from(&self.epoch);
+        let mut progress = lock(&self.cluster.progress);
+        progress.stuck = self.wait_until.is_some();
+        progress.epoch = self.registration.as_ref().filter(|r| r.answered > 0).map(|r| r.epoch.clone());
+        if !self.reports() && progress.epoch.is_some() {
+            progress.stored = self.taken;
         }
-        if self.unanswered.is_none() && self.restore.is_empty() && self.pending.is_empty() {
-            shared.stored = self.taken;
-        }
-        drop(shared);
-        self.cluster.progress.notify_all();
+        drop(progress);
+        self.cluster.progressed.notify_all();
     }
 
-    fn batch(&mut self, restore: bool, beat: bool, updates: Vec<(Arc<str>, usize)>) -> Call {
-        self.calls += 1;
-        Call::Sync(Batch { call: self.calls, last: self.answered, epoch: self.epoch.clone(), restore, beat, updates })
-    }
-
-    fn sweep(&mut self, dead: Option<String>) -> Sweep {
-        self.calls += 1;
-        Sweep { call: self.calls, epoch: self.epoch.clone(), dead }
-    }
-
-    /// The next call: the one without an answer, then what a loss of data
-    /// left to restore, the lease when it is due, the nodes that stopped, and
-    /// the changes.
+    /// The next call: the one without an answer, the registration, what a
+    /// loss of data left to restore, the lease when it is due, the
+    /// generations that ended, and the changes.
     fn next_call(&mut self) -> Option<Call> {
         if let Some(call) = self.unanswered.take() {
             return Some(call);
         }
+        let Some(registration) = &mut self.registration else {
+            return Some(Call::Register(nanoid(21).into()));
+        };
         if !self.restore.is_empty() {
             let rest = self.restore.len().saturating_sub(BATCH_LIMIT);
-            let updates = self.restore.split_off(rest);
-            return Some(self.batch(true, false, updates));
+            let channels = self.restore.split_off(rest);
+            let counts = channels.into_iter().filter_map(|channel| {
+                let count = *self.reported.get(&channel)?;
+                Some((channel, count))
+            });
+            let updates = counts.collect();
+            return Some(Call::Sync(Batch { from: registration.call(), restore: true, beat: false, updates }));
         }
-        let beat = Instant::now() >= self.next_beat;
+        let now = Instant::now();
+        let beat = now >= self.next_beat;
         if !beat && let Some(dead) = self.dead.last().cloned() {
-            return Some(Call::Sweep(self.sweep(Some(dead))));
+            return Some(Call::Sweep(Sweep { from: registration.call(), dead: Some(dead) }));
         }
-        let updates = self.updates();
-        (beat || !updates.is_empty()).then(|| self.batch(false, beat, updates))
+        let updates = self.pending.take(&self.reported);
+        let kept = self.next_kept.is_some_and(|at| now >= at);
+        (beat || kept || !updates.is_empty())
+            .then(|| Call::Sync(Batch { from: registration.call(), restore: false, beat, updates }))
     }
 
-    /// The next pending changes. A channel that was vacated and occupied
-    /// again meanwhile, or the reverse, is reported with both.
-    fn updates(&mut self) -> Vec<(Arc<str>, usize)> {
-        let mut updates = Vec::new();
-        while updates.len() < BATCH_LIMIT
-            && let Some((channel, change)) = self.pending.pop()
-        {
-            let reported = self.reported.get(&channel).copied().unwrap_or(0);
-            if change.returned(reported) {
-                updates.push((channel.clone(), usize::from(reported == 0)));
-            } else if change.count == reported {
-                continue;
-            }
-            updates.push((channel, change.count));
-        }
-        updates
-    }
-
-    /// Sends `call`. False when it has to wait.
+    /// Sends `call`. False when it failed.
     fn send(&mut self, call: Call) -> bool {
-        let answered = match &call {
-            Call::Sync(batch) => self.cluster.store.sync(batch).map(Answer::Synced),
-            Call::Sweep(sweep) => self.cluster.store.sweep(sweep).map(Answer::Swept),
-        };
+        let store = self.cluster.store.clone();
         // The store logs its failures.
-        let Ok(answer) = answered else {
-            self.unanswered = Some(call);
-            self.failed();
-            return false;
+        let sent = match &call {
+            Call::Register(proposed) => store.register(proposed).map(|epoch| self.registered(epoch.into())),
+            Call::Sync(batch) => store.sync(batch).map(|answer| self.synced(batch, answer)),
+            Call::Sweep(sweep) => store.sweep(sweep).map(|answer| {
+                self.swept(sweep, answer);
+            }),
         };
-        self.failures = 0;
-        match (call, answer) {
-            (Call::Sync(batch), Answer::Synced(synced)) => self.synced(batch, synced),
-            (Call::Sweep(sweep), Answer::Swept(swept)) => {
-                self.answered = sweep.call;
-                self.cluster.report(swept.changes);
-                if !swept.more {
-                    self.dead.pop();
-                }
-            }
-            _ => unreachable!("an answer belongs to its call"),
+        if sent.is_ok() {
+            self.failures = 0;
+            return true;
         }
-        self.wait_until.is_none()
-    }
-
-    /// After a failed call, the changes are kept as the latest count of each
-    /// channel, so that a long outage takes no more memory than the channels.
-    fn failed(&mut self) {
         let wait = RETRY_WAIT.saturating_mul(1 << self.failures.min(8)).min(self.cluster.timing.beat.max(RETRY_WAIT));
         self.failures += 1;
         self.wait_until = Some(Instant::now() + wait);
-        self.take();
-        let sent = match &self.unanswered {
-            Some(Call::Sync(batch)) => batch.updates.as_slice(),
-            _ => &[],
-        };
-        let reported = &self.reported;
-        // Whether a channel's sent count is stored is not known: it stays.
-        let sent: HashSet<&str> = sent.iter().map(|(channel, _)| &**channel).collect();
-        self.pending
-            .compact(|channel, count| sent.contains(channel) || reported.get(channel).copied().unwrap_or(0) != count);
+        self.unanswered = Some(call);
+        false
     }
 
-    fn synced(&mut self, batch: Batch, synced: Synced) {
-        match synced {
-            Synced::Applied { epoch, changes, expired } => {
-                self.epoch = epoch;
-                self.answered = batch.call;
-                for (channel, count) in batch.updates {
-                    if count == 0 {
-                        self.reported.remove(&channel);
+    fn registered(&mut self, epoch: Arc<str>) {
+        self.registration = Some(Registration { epoch, node: nanoid(21).into(), calls: 0, answered: 0 });
+        self.next_beat = Instant::now();
+    }
+
+    fn answered(&mut self, from: &Caller, kept: Option<Duration>) {
+        if let Some(registration) = &mut self.registration {
+            registration.answered = from.call;
+        }
+        self.next_kept = kept.map(|wait| Instant::now() + wait);
+    }
+
+    fn synced(&mut self, batch: &Batch, answer: Answer<Synced>) {
+        match answer {
+            Answer::Done(synced) => {
+                self.answered(&batch.from, synced.kept);
+                for (channel, count) in &batch.updates {
+                    if *count == 0 {
+                        self.reported.remove(channel);
                     } else {
-                        self.reported.insert(channel, count);
+                        self.reported.insert(channel.clone(), *count);
                     }
                 }
                 if batch.beat {
                     self.next_beat = Instant::now() + self.cluster.timing.beat;
-                    self.dead = expired;
+                    self.dead = synced.expired;
                 }
-                self.cluster.report(changes);
+                self.cluster.report(synced.changes);
             }
-            Synced::Held { epoch, left } => {
-                self.epoch = epoch;
-                self.wait_until = Some(Instant::now() + left);
-                self.unanswered = Some(Call::Sync(Batch { epoch: self.epoch.clone(), ..batch }));
-            }
-            Synced::Lost { left } => {
-                log_warn!(log(), "the shared Pusher channel counts were lost; reporting this node's again",
-                    "channels" => self.reported.len(), "hold_ms" => left.as_millis() as u64);
-                // A restore that was cut short starts over with it.
+            Answer::Lost => {
                 self.put_back(batch);
-                self.restore = std::mem::take(&mut self.reported).into_iter().collect();
-                self.forget();
+                self.lost();
             }
-            Synced::Expired => {
-                log_info!(log(), "this node's Pusher channel counts had expired; reporting them again",
-                    "channels" => self.reported.len());
+            Answer::Expired => {
                 self.put_back(batch);
-                self.take();
-                for (channel, count) in std::mem::take(&mut self.reported) {
-                    if !self.pending.channels.contains_key(&channel) {
-                        self.pending.push(channel, Change::of(count));
-                    }
-                }
-                self.pending.compact(|_, count| count > 0);
-                self.forget();
+                self.expired();
             }
         }
     }
 
-    /// Registers afresh with the next call.
-    fn forget(&mut self) {
-        self.epoch.clear();
-        self.dead.clear();
+    /// Returns whether something is left of the generation.
+    fn swept(&mut self, sweep: &Sweep, answer: Answer<Swept>) -> bool {
+        match answer {
+            Answer::Done(swept) => {
+                self.answered(&sweep.from, swept.kept);
+                self.cluster.report(swept.changes);
+                if !swept.more {
+                    self.dead.pop();
+                }
+                return swept.more;
+            }
+            Answer::Lost => self.lost(),
+            Answer::Expired => self.expired(),
+        }
+        false
     }
 
-    /// Makes the counts of a batch that was not applied pending again.
-    fn put_back(&mut self, batch: Batch) {
+    /// The store lost its data: everything reported before is reported again,
+    /// a restore that was cut short from its start.
+    fn lost(&mut self) {
+        log_warn!(log(), "the shared Pusher channel counts were lost; reporting this node's again",
+            "channels" => self.reported.len());
+        self.restore = self.reported.keys().cloned().collect();
+        if let Some(former) = self.forget() {
+            self.former.push((former.epoch, former.node));
+        }
+    }
+
+    /// The others take this generation's counts back and report what that
+    /// vacates: the channels are new for the next generation.
+    fn expired(&mut self) {
+        log_info!(log(), "this node's Pusher channel counts had expired; reporting them again",
+            "channels" => self.reported.len());
+        for (channel, count) in std::mem::take(&mut self.reported) {
+            if !self.pending.channels.contains_key(&channel) {
+                self.pending.note(&channel, count);
+            }
+        }
+        self.restore.clear();
+        self.forget();
+    }
+
+    fn forget(&mut self) -> Option<Registration> {
+        self.dead.clear();
+        self.next_kept = None;
+        self.next_beat = Instant::now();
+        self.registration.take()
+    }
+
+    /// Makes the counts of a batch that was not applied pending again. Those
+    /// of a restore are still in `reported`.
+    fn put_back(&mut self, batch: &Batch) {
+        self.take();
         if batch.restore {
-            // Those not restored yet are still counted as reported.
-            self.reported.extend(batch.updates);
-            self.reported.extend(std::mem::take(&mut self.restore));
             return;
         }
         let mut earlier = Changes::default();
-        for (channel, count) in batch.updates {
-            earlier.note(&channel, count);
+        for (channel, count) in &batch.updates {
+            earlier.note(channel, *count);
         }
         earlier.merge(std::mem::take(&mut self.pending));
         self.pending = earlier;
@@ -700,18 +887,21 @@ impl Reporter {
         self.dead.clear();
         // Everything goes with the node: its lease needs no more calls.
         self.next_beat = deadline;
-        while Instant::now() < deadline {
+        self.next_kept = None;
+        while self.reports() && Instant::now() < deadline {
             let Some(call) = self.next_call() else { break };
             if !self.send(call) {
-                // Held back: the store takes the counts back all the same.
-                break;
+                return;
             }
+            self.next_beat = deadline;
+            self.next_kept = None;
         }
-        while self.failures == 0 && !self.epoch.is_empty() && Instant::now() < deadline {
-            let sweep = self.sweep(None);
-            let Ok(swept) = self.cluster.store.sweep(&sweep) else { return };
-            self.cluster.report(swept.changes);
-            if !swept.more {
+        while Instant::now() < deadline
+            && let Some(registration) = self.registration.as_mut().filter(|r| r.answered > 0)
+        {
+            let sweep = Sweep { from: registration.call(), dead: None };
+            let Ok(answer) = self.cluster.store.sweep(&sweep) else { return };
+            if !self.swept(&sweep, answer) {
                 return;
             }
         }

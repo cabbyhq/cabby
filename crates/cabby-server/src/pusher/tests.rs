@@ -421,6 +421,15 @@ fn app_on(
     App { conf, addr, _server: server, node, metrics, cluster }
 }
 
+impl Drop for App {
+    /// Ends the cluster's thread, also when a test fails.
+    fn drop(&mut self) {
+        if let Some(cluster) = &self.cluster {
+            cluster.stop();
+        }
+    }
+}
+
 /// A node session (not a Pusher one) that drops what it is sent.
 struct Discard;
 
@@ -1692,13 +1701,17 @@ tokio::task_local! {
 }
 
 impl ChannelQuery for TestChannels {
-    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, core_broker::BrokerError> {
+    fn occupied_channels(
+        &self,
+        prefix: &str,
+        _: Option<&CancellationToken>,
+    ) -> Result<Vec<(String, usize)>, QueryError> {
         assert!(HTTP_REQUEST.try_with(|_| ()).is_err(), "query ran in the HTTP request task");
         assert_eq!("presence-", prefix);
         Ok(vec![("presence-z".into(), 2), ("presence-a".into(), 1)])
     }
 
-    fn channel_subscription_count(&self, _: &str) -> Result<usize, core_broker::BrokerError> {
+    fn channel_subscription_count(&self, _: &str) -> Result<usize, QueryError> {
         panic!("a list query should reuse the counts from occupied_channels")
     }
 }
@@ -1765,11 +1778,21 @@ fn deviation_d246_presence_read_errors() {
     let params = [("filter_by_prefix", "presence-"), ("info", "user_count")];
     assert_eq!(500, query(&api, "/apps/app/channels", &params).status());
 
-    // A cancelled token stops `get_channels` before calling the broker.
-    let cancelled = tokio_util::sync::CancellationToken::new();
+    // A client that is gone stops a query before it calls the broker.
+    let cancelled = CancellationToken::new();
     cancelled.cancel();
     let err = api.get_channels(b"presence-", b"user_count", Some(&cancelled)).err().expect("cancelled");
     assert_eq!(499, err.status);
+    let err = api.get_channel(b"presence-room", b"subscription_count", Some(&cancelled)).err().expect("cancelled");
+    assert_eq!(499, err.status);
+    assert_eq!(499, api.handle_get_users(b"presence-room", Some(&cancelled)).status);
+
+    // It does not stop a publication, only the reads for the answer.
+    let event = json!({"channel":"presence-room","info":"subscription_count,user_count"});
+    assert_eq!(200, api.handle_events(&serde_json::to_vec(&event).unwrap(), Some(&cancelled)).status);
+    let batch = serde_json::to_vec(&json!({"batch":[event]})).unwrap();
+    assert_eq!(200, api.handle_batch_events(&batch, Some(&cancelled)).status);
+    assert_eq!(4, recorded.0.lock().unwrap().len());
 }
 
 #[test]

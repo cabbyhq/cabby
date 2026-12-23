@@ -22,10 +22,13 @@
 //!   the restored session (see [`MOVE_LUA`]), so a touch that reaches Redis
 //!   later does not bring it back.
 //!
-//! A `presence-` stream has more keys while Pusher is enabled, `pmem` and
-//! `pack:<node>` (D-250, see [`super::pusher_cluster::ACK_MEMBERS_LUA`]): the
-//! acknowledgement of its announcements then also decides which of them the
-//! node reports as a Pusher user's `member_added` or `member_removed`.
+//! A `presence-` stream has more keys while Pusher is enabled, `pmem`, `pmev`
+//! and `pack:<node>` (D-250, see [`Keys::presence_members`]): the script that
+//! announces the join of a Pusher socket's user, or the leave of such a user,
+//! also puts it in `pmev`, where none replaces another, and the
+//! acknowledgements hand each to one node, which reports it as `member_added`
+//! or `member_removed`
+//! ([`ACK_MEMBERS_LUA`](super::pusher_cluster::ACK_MEMBERS_LUA)).
 //!
 //! A join or touch gives the keys a TTL of `2 x presence_ttl + 60 s`, and
 //! Redis deletes them when they are empty.
@@ -74,7 +77,7 @@
 //! script changes nothing once it has run. After a failed call, a node
 //! touches all its sessions before its next expiry pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -105,8 +108,26 @@ local function next_seq()
   redis.call('SET', KEYS[7], seq, 'PX', 3600000)
   return seq
 end
+-- For a Pusher channel, a member to report (D-250): one that a Pusher socket
+-- added (the join names the socket), or the leave of one.
+local function member(seq, pid, kind, socket)
+  local sign = nil
+  if kind == 'leave' then
+    sign = redis.call('HDEL', KEYS[9], pid) == 1 and '-'
+  elseif socket ~= '' then
+    sign = redis.call('HSETNX', KEYS[9], pid, '1') == 1 and '+'
+  end
+  if sign then
+    redis.call('ZADD', KEYS[10], seq, seq .. sign .. pid)
+    redis.call('PEXPIRE', KEYS[10], 3600000)
+  end
+end
 local function announce(pid, kind, socket, info, grace)
-  local ev = next_seq() .. '\n' .. kind .. '\n' .. socket .. '\n' .. info
+  local seq = next_seq()
+  if KEYS[10] then
+    member(seq, pid, kind, socket)
+  end
+  local ev = seq .. '\n' .. kind .. '\n' .. socket .. '\n' .. info
   redis.call('HSET', KEYS[5], pid, ev)
   redis.call('ZADD', KEYS[6], string.format('%d', now + grace), pid)
   redis.call('PEXPIRE', KEYS[5], 3600000)
@@ -470,8 +491,61 @@ const BATCH_CALLS: usize = 1024;
 /// Streams per index call.
 const INDEX_STREAMS: usize = 256;
 
+/// Announcements per acknowledgement, and members per answer.
+const ACK_LIMIT: usize = 250;
+/// The wait before an acknowledgement without an answer is sent again.
+const ACK_RETRY: Duration = Duration::from_secs(1);
+
 /// Delivered announcements to acknowledge: stream -> (presence ID, announcement).
 type Acks = HashMap<String, Vec<(String, String)>>;
+
+/// A call of [`ACK_MEMBERS_LUA`](super::pusher_cluster::ACK_MEMBERS_LUA). It
+/// takes members out of Redis, so it is sent, under its number, until it is
+/// answered.
+struct MemberAck {
+    call: u64,
+    made: Instant,
+    pairs: Vec<(String, String)>,
+}
+
+/// The acknowledgements of Pusher channels without an answer, by channel, in
+/// order.
+#[derive(Default)]
+struct MemberAcks {
+    channels: HashMap<String, VecDeque<MemberAck>>,
+    /// The number of the latest call.
+    calls: u64,
+    /// When to send them again.
+    retry: Option<Instant>,
+}
+
+impl MemberAcks {
+    fn next(&mut self, pairs: Vec<(String, String)>) -> MemberAck {
+        self.calls += 1;
+        MemberAck { call: self.calls, made: Instant::now(), pairs }
+    }
+
+    fn push(&mut self, channel: &str, pairs: &[(String, String)]) {
+        for pairs in pairs.chunks(ACK_LIMIT) {
+            let ack = self.next(pairs.to_vec());
+            self.channels.entry(channel.to_owned()).or_default().push_back(ack);
+        }
+    }
+
+    /// The first call of `channel` was answered with this many members: with
+    /// a full answer there may be more, which another call takes.
+    fn answered(&mut self, channel: &str, members: usize) {
+        let more = (members == ACK_LIMIT).then(|| self.next(Vec::new()));
+        let Some(acks) = self.channels.get_mut(channel) else { return };
+        acks.pop_front();
+        if let Some(ack) = more {
+            acks.push_front(ack);
+        }
+        if acks.is_empty() {
+            self.channels.remove(channel);
+        }
+    }
+}
 
 /// The body of one of the presence threads.
 type Loop = fn(&Presence, &Arc<Inner>);
@@ -1240,7 +1314,8 @@ impl Presence {
 
     /// The next sessions to touch and announcements to acknowledge; once
     /// stopped, the acknowledgements still queued, then `None`.
-    fn next_work(&self) -> Option<(Vec<String>, Acks)> {
+    /// Nothing at `retry`, when unanswered acknowledgements are sent again.
+    fn next_work(&self, retry: Option<Instant>) -> Option<(Vec<String>, Acks)> {
         let mut queue = lock(&self.queue);
         loop {
             if queue.stopped {
@@ -1254,15 +1329,25 @@ impl Presence {
                 }
                 return Some((sids, std::mem::take(&mut queue.acks)));
             }
-            queue = self.queued.wait(queue).unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue = if let Some(at) = retry {
+                let wait = at.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    return Some(Default::default());
+                }
+                self.queued.wait_timeout(queue, wait).unwrap_or_else(std::sync::PoisonError::into_inner).0
+            } else {
+                self.queued.wait(queue).unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
         }
     }
 
     fn touch_loop(&self, inner: &Arc<Inner>) {
-        while let Some((sids, acks)) = self.next_work() {
-            self.acknowledge(inner, acks);
+        let mut unanswered = MemberAcks::default();
+        while let Some((sids, acks)) = self.next_work(unanswered.retry) {
+            self.acknowledge(inner, acks, &mut unanswered);
             self.touch_batch(inner, &sids);
         }
+        self.acknowledge(inner, Acks::default(), &mut unanswered);
         lock(&self.queue).finished = true;
         self.finished.notify_all();
     }
@@ -1278,35 +1363,66 @@ impl Presence {
         let _ = self.finished.wait_timeout_while(queue, within, |q| !q.finished);
     }
 
-    /// Acknowledges delivered announcements, one call per stream. One that
-    /// fails is delivered again after its lease. For a Pusher channel, the
-    /// answer names the members this node reports (D-250).
-    fn acknowledge(&self, inner: &Arc<Inner>, acks: Acks) {
-        if acks.is_empty() {
-            return;
-        }
-        let keys = &inner.keys;
-        let calls: Vec<Call> = acks
-            .iter()
-            .map(|(stream, list)| {
-                let pairs = list.iter().flat_map(|(pid, stored)| [pid.as_bytes().to_vec(), stored.as_bytes().to_vec()]);
-                if let Some(members) = self.members_of(stream) {
-                    let mut a = vec![super::token().into_bytes(), arg(self.timing.lifetime_ms)];
-                    a.extend(pairs);
-                    Self::script(Lua::AckMembers, keys.ack_members(stream, &members.node), a)
-                } else {
-                    Self::script(Lua::Ack, keys.presence(stream), pairs.collect())
-                }
-            })
-            .collect();
+    /// Acknowledges delivered announcements. One whose call fails is delivered
+    /// again after its lease. For a Pusher channel, the answers name the
+    /// members this node reports (D-250): its calls are sent one after the
+    /// other, those without an answer again later.
+    fn acknowledge(&self, inner: &Arc<Inner>, acks: Acks, unanswered: &mut MemberAcks) {
+        let bytes = |pairs: &[(String, String)]| -> Vec<Vec<u8>> {
+            pairs.iter().flat_map(|(pid, stored)| [pid.as_bytes().to_vec(), stored.as_bytes().to_vec()]).collect()
+        };
         let what = || "failed to acknowledge presence announcements in Redis".to_owned();
-        let Ok(replies) = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true }) else { return };
-        for (stream, reply) in acks.keys().zip(replies) {
-            let Some(members) = self.members_of(stream) else { continue };
-            for (added, user) in reply.ok().as_ref().and_then(signed).unwrap_or_default() {
-                members.cluster.member(stream, &user, added);
+        let mode = Mode { idempotent: true, parallel: true };
+        let mut calls = Vec::new();
+        for (stream, pairs) in &acks {
+            if self.members_of(stream).is_some() {
+                unanswered.push(stream, pairs);
+            } else {
+                let keys = inner.keys.presence(stream);
+                calls.extend(pairs.chunks(ACK_LIMIT).map(|p| Self::script(Lua::Ack, keys.clone(), bytes(p))));
             }
         }
+        while !calls.is_empty() {
+            let rest = calls.split_off(calls.len().min(BATCH_CALLS));
+            let _ = self.batch(inner, what, std::mem::replace(&mut calls, rest), mode);
+        }
+
+        let Some(members) = self.members.get() else { return };
+        unanswered.retry = None;
+        let mut channels: Vec<String> = unanswered.channels.keys().cloned().collect();
+        while !channels.is_empty() {
+            let batch = channels.split_off(channels.len().saturating_sub(BATCH_CALLS));
+            let calls = batch.iter().filter_map(|channel| {
+                let ack = unanswered.channels.get(channel)?.front()?;
+                let mut a = vec![ack.call.to_string().into_bytes(), ACK_LIMIT.to_string().into_bytes()];
+                a.push(arg(self.timing.lifetime_ms));
+                a.extend(bytes(&ack.pairs));
+                Some(Self::script(Lua::AckMembers, inner.keys.ack_members(channel, &members.node), a))
+            });
+            let replies = self.batch(inner, what, calls.collect(), mode).unwrap_or_default();
+            let answers =
+                replies.into_iter().map(|reply| reply.ok().as_ref().and_then(signed)).chain(std::iter::repeat(None));
+            for (channel, answer) in batch.into_iter().zip(answers) {
+                let Some(changes) = answer else {
+                    unanswered.retry = Some(Instant::now() + ACK_RETRY);
+                    continue;
+                };
+                for (added, user) in &changes {
+                    members.cluster.member(&channel, user, *added);
+                }
+                unanswered.answered(&channel, changes.len());
+                if unanswered.channels.contains_key(&channel) {
+                    channels.push(channel);
+                }
+            }
+        }
+        // Redis no longer has the answer either. The members it did not take
+        // go with the next acknowledgement.
+        let lifetime = Duration::from_millis(u64::try_from(self.timing.lifetime_ms).unwrap_or(0));
+        unanswered.channels.retain(|_, acks| {
+            acks.retain(|ack| ack.made.elapsed() < lifetime);
+            !acks.is_empty()
+        });
     }
 
     /// Touches the sessions' presence in every stream they joined, records
@@ -1638,6 +1754,80 @@ mod tests {
 
     fn bulk(s: &str) -> Value {
         Value::BulkString(s.as_bytes().to_vec())
+    }
+
+    /// Members a call took out of Redis are reported although its answer was
+    /// lost, once, and before those of later calls.
+    #[test]
+    fn deviation_d250_redis_members_survive_a_lost_answer() {
+        use crate::broker::redis::pusher_cluster::tests::on_redis;
+        use crate::pusher::cluster::tests::{Backend as _, Memory, TIMING};
+        use cabby_core::broker::{Broker as _, Config};
+
+        struct Members(Mutex<Vec<String>>);
+        impl crate::pusher::cluster::Events for Members {
+            fn occupancy(&self, _: &str, _: cabby_core::hub::Transition) {}
+            fn member(&self, _: &str, user: &str, added: bool) {
+                lock(&self.0).push(format!("{}{user}", if added { '+' } else { '-' }));
+            }
+            fn combined(&self, _: u64) {}
+        }
+
+        on_redis(|server| {
+            let inner = &server.broker.inner;
+            let closed = crate::broker::RedisBroker::new(
+                None,
+                None,
+                &Config::new(),
+                &crate::redis::RedisConfig::new(),
+                &crate::broker::RedisBrokerConfig::new(),
+                None,
+            )
+            .unwrap();
+            closed.shutdown().unwrap();
+            let cluster = Cluster::start(Arc::<Memory>::default().store("a"), TIMING).unwrap();
+            let members = Arc::new(Members(Mutex::default()));
+            cluster.set_events(members.clone());
+            let presence = Presence::new(None, Timing::new(15, Duration::from_secs(5)));
+            presence.report_members(cluster.clone(), "a".into());
+
+            let room = "presence-room";
+            let keys = inner.keys.ack_members(room, "a");
+            let run = |call| inner.op(|| "a test".into(), vec![call], Mode::ONCE, |v| Ok(v[0].clone())).unwrap();
+            // More users than one answer names.
+            let announced = |users: std::ops::Range<usize>| -> Acks {
+                let acks = users.map(|i| {
+                    let user = format!("{i:03}");
+                    let joined =
+                        Joined { pid: user.clone(), info: "null".into(), exclude: Some("1.1".into()), replace: false };
+                    let reply = run(presence.join_call(&inner.keys, room, &user, &joined, false, false));
+                    let stored = parse_join(room, &user, &reply).unwrap().1.unwrap().stored;
+                    (user, stored)
+                });
+                HashMap::from([(room.to_owned(), acks.collect())])
+            };
+            let mut unanswered = MemberAcks::default();
+            presence.acknowledge(&closed.inner, announced(0..ACK_LIMIT + 10), &mut unanswered);
+            assert!(unanswered.retry.is_some());
+            assert_eq!([1, 2], *unanswered.channels[room].iter().map(|ack| ack.call).collect::<Vec<_>>());
+
+            // Redis had run the first call.
+            let first = &unanswered.channels[room][0];
+            let mut a = args(&["1", &ACK_LIMIT.to_string(), "60000"]);
+            a.extend(first.pairs.iter().flat_map(|(user, stored)| args(&[user, stored])));
+            run(Presence::script(Lua::AckMembers, keys.clone(), a));
+            presence.acknowledge(&closed.inner, announced(300..301), &mut unanswered);
+            assert!(lock(&members.0).is_empty());
+
+            presence.acknowledge(inner, Acks::default(), &mut unanswered);
+            assert!(unanswered.retry.is_none() && unanswered.channels.is_empty());
+            let expected: Vec<_> = (0..ACK_LIMIT + 10).chain([300]).map(|i| format!("+{i:03}")).collect();
+            assert_eq!(expected, *lock(&members.0));
+            for key in keys {
+                run(Call::keyed("DEL", key).into());
+            }
+            cluster.stop();
+        });
     }
 
     /// Deviation D-143: an expiry call refused as a stale claim returns the
