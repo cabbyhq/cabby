@@ -13,10 +13,18 @@ const COUNTS: (&str, &str) = ("info", "subscription_count");
 const ALL_COUNTS: (&str, &str) = ("info", "subscription_count,user_count");
 const MEMBER: Option<&str> = Some(r#"{"user_id":42}"#);
 
-/// A node with its own memory broker, whose channels are in `memory`.
+impl App {
+    /// The node, without webhooks, once it has joined the others.
+    fn joined(self) -> Self {
+        self.join();
+        self
+    }
+}
+
+/// A node with its own memory broker, whose channels are in `memory` once it
+/// has joined.
 fn memory_app(memory: &Arc<Memory>, name: &str) -> App {
-    let cluster = Cluster::start(memory.store(name), TIMING).unwrap();
-    cluster.wait_for_the_hold();
+    let cluster = Cluster::new(memory.store(name), TIMING);
     app_on(&ws::Config::new(), None, "", crate::node::Config::new(), 15, |loopback, node, config| {
         let clock = Arc::new(core_broker::SystemClock);
         let presenter = Some(node.weak_presenter());
@@ -24,7 +32,8 @@ fn memory_app(memory: &Arc<Memory>, name: &str) -> App {
     })
 }
 
-/// A node on the Redis of the tests, with the keys of `prefix`.
+/// A node on the Redis of the tests, with the keys of `prefix`, that has not
+/// joined the others yet.
 fn redis_app(url: &str, prefix: &str) -> (App, Arc<RedisBroker>) {
     let mut redis = RedisConfig::new();
     redis.url = url.into();
@@ -33,12 +42,11 @@ fn redis_app(url: &str, prefix: &str) -> (App, Arc<RedisBroker>) {
     let app = app_on(&ws::Config::new(), None, "", crate::node::Config::new(), 1, |loopback, node, config| {
         let presenter = Some(node.weak_presenter());
         let broker = Arc::new(RedisBroker::new(Some(loopback), presenter, config, &redis, &options, None).unwrap());
-        let cluster = broker.pusher_cluster().unwrap();
-        assert!(Arc::ptr_eq(&cluster, &broker.pusher_cluster().unwrap()));
+        let cluster = broker.pusher_cluster();
+        assert!(Arc::ptr_eq(&cluster, &broker.pusher_cluster()));
         kept = Some(broker.clone());
         (broker, Some(cluster))
     });
-    app.cluster.as_ref().expect("a cluster").wait_for_the_hold();
     (app, kept.expect("a broker"))
 }
 
@@ -132,7 +140,7 @@ fn both_nodes_answer_for_all(a: &App, b: &App, users: impl FnOnce()) {
 #[test]
 fn deviation_d250_channel_queries_cover_both_nodes() {
     let memory = Arc::<Memory>::default();
-    let (a, b) = (memory_app(&memory, "a"), memory_app(&memory, "b"));
+    let (a, b) = (memory_app(&memory, "a").joined(), memory_app(&memory, "b").joined());
     both_nodes_answer_for_all(&a, &b, || {
         memory.users.lock().unwrap().insert("presence-room".into(), 2);
     });
@@ -143,6 +151,7 @@ fn deviation_d250_redis_channel_queries_cover_both_nodes() {
     let Some(url) = redis_url() else { return };
     let prefix = unique_prefix();
     let ((a, a_broker), (b, b_broker)) = (redis_app(&url, &prefix), redis_app(&url, &prefix));
+    let (a, b) = (a.joined(), b.joined());
     both_nodes_answer_for_all(&a, &b, || a.wait_for_users("presence-room", &["42", "43"]));
     a_broker.shutdown().unwrap();
     b_broker.shutdown().unwrap();
@@ -153,7 +162,7 @@ fn deviation_d250_redis_channel_queries_cover_both_nodes() {
 #[test]
 fn deviation_d250_failed_reads_do_not_undo_a_publication() {
     let memory = Arc::<Memory>::default();
-    let app = memory_app(&memory, "a");
+    let app = memory_app(&memory, "a").joined();
     let (mut ws, sid) = app.connect();
     assert!(app.subscribe(&mut ws, &sid, "orders", None).contains("subscription_succeeded"));
     wait_for_count(&app, "orders", 1);
@@ -173,7 +182,7 @@ fn deviation_d250_failed_reads_do_not_undo_a_publication() {
 #[test]
 fn deviation_d250_a_batch_reads_what_each_event_asks_for() {
     let memory = Arc::<Memory>::default();
-    let app = memory_app(&memory, "a");
+    let app = memory_app(&memory, "a").joined();
     let rooms = ["presence-one", "presence-broken", "presence-two"];
     memory.users.lock().unwrap().extend(rooms.map(|room| (room.to_owned(), 7)));
     memory.broken.lock().unwrap().insert(rooms[1].into());

@@ -1883,23 +1883,19 @@ impl RedisBroker {
     }
 
     /// Shares this node's Pusher channel occupancy with the other nodes on
-    /// the same Redis (D-250), from the first call on. Presence then reports
-    /// the members of Pusher channels there too, once for all nodes.
-    pub(crate) fn pusher_cluster(&self) -> Result<Arc<Cluster>, BrokerError> {
-        if let Some(cluster) = self.pusher.get() {
-            return Ok(cluster.clone());
-        }
-        let timing = crate::pusher::cluster::Timing::new(self.conf.presence_ttl, self.inner.timeout);
-        let store = pusher_cluster::RedisStore::new(self.inner.clone(), timing);
-        let cluster = Cluster::start(Arc::new(store), timing)
-            .map_err(|e| err(format!("failed to start the Pusher cluster thread: {e}")))?;
-        let kept = self.pusher.get_or_init(|| cluster.clone());
-        if Arc::ptr_eq(kept, &cluster) {
-            self.presence.report_members(cluster, token());
-        } else {
-            cluster.stop();
-        }
-        Ok(kept.clone())
+    /// the same Redis (D-250), once the result is started. Presence then
+    /// reports the members of Pusher channels there too, once for all nodes.
+    /// Its scripts record these members from the first call on, which
+    /// therefore comes before the broker starts.
+    pub(crate) fn pusher_cluster(&self) -> Arc<Cluster> {
+        let cluster = self.pusher.get_or_init(|| {
+            let timing = crate::pusher::cluster::Timing::new(self.conf.presence_ttl, self.inner.timeout);
+            let store = pusher_cluster::RedisStore::new(self.inner.clone(), timing);
+            let cluster = Cluster::new(Arc::new(store), timing);
+            self.presence.report_members(cluster.clone(), token());
+            cluster
+        });
+        cluster.clone()
     }
 
     /// Counts a rotated epoch; warns at most once a minute.

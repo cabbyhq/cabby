@@ -66,9 +66,13 @@ const PAGE: usize = 1000;
 const CLEAN_LIMIT: usize = 250;
 
 /// The Redis clock, and the current epoch in `head` (KEYS[1]).
+///
+/// Redis 6.2 with `lua-replicate-commands no` refuses a write after `TIME`
+/// unless the script replicates its commands, as Redis 7 always does.
 macro_rules! head_lua {
     () => {
         r#"
+redis.replicate_commands()
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function whole(n)
@@ -101,10 +105,33 @@ return ARGV[1]
 "#
 );
 
+/// Whether `list` is a list of strings that each match `pattern`, as in an
+/// answer a script kept.
+macro_rules! listed_lua {
+    () => {
+        r#"
+local function listed(list, pattern)
+  if type(list) ~= 'table' then
+    return false
+  end
+  local n = 0
+  for _, name in pairs(list) do
+    if type(name) ~= 'string' or not string.find(name, pattern) then
+      return false
+    end
+    n = n + 1
+  end
+  return n == #list
+end
+"#
+    };
+}
+
 /// Shared by [`SYNC_LUA`] and [`SWEEP_LUA`]. KEYS: head, nodes, counts, index,
 /// log, lag, the node's channels, its latest call. ARGV: epoch, node, call,
 /// the last call answered, key lifetime (ms), the most changes to report of
-/// those kept back.
+/// those kept back. These come on top of the changes the call itself makes,
+/// so an answer names at most twice [`BATCH_LIMIT`].
 ///
 /// `run` has the script's body read and check everything before `begin`,
 /// which is the first write. An error after it, or data that does not add up,
@@ -113,6 +140,7 @@ macro_rules! cluster_lua {
     () => {
         concat!(
             head_lua!(),
+            listed_lua!(),
             r#"
 local me, call, last, life, most = ARGV[2], ARGV[3], ARGV[4], ARGV[5], tonumber(ARGV[6])
 local dirty = false
@@ -130,16 +158,19 @@ local function run(body)
   end
   error(result, 0)
 end
+-- A whole number as Redis writes it: HINCRBY takes no other.
 local function number(value, least)
-  local n = tonumber(value)
-  if not n or n ~= math.floor(n) or n < least or n > 9007199254740991 then
+  local digits = tostring(value)
+  local n = (digits == '0' or string.find(digits, '^%-?[1-9]%d*$')) and tonumber(digits)
+  if not n or n < least or n > 9007199254740991 then
     error('corrupt number')
   end
   return n
 end
 local epoch, hold, grace = nil, 0, 0
--- The answer to a call that is not to be applied.
-local function refusal()
+-- The answer to a call that is not to be applied. `rest`: whether the last
+-- part of an answer kept for this kind of call is good.
+local function refusal(rest)
   local latest = redis.call('GET', KEYS[8])
   local ended = latest and string.sub(latest, 1, 8) == 'expired\n'
   if ended then
@@ -151,9 +182,11 @@ local function refusal()
   end
   if previous == call then
     local read, reply = pcall(cjson.decode, answer)
-    if not read or type(reply) ~= 'table' then
+    if not read or type(reply) ~= 'table' or #reply ~= 4 or reply[1] ~= 'done' or not listed(reply[2], '^[+-]')
+      or not rest(reply[4]) then
       error('corrupt answer')
     end
+    number(reply[3], -1)
     return reply
   elseif previous and tonumber(previous) > tonumber(call) then
     return redis.error_reply('ERR a later call was answered already')
@@ -193,6 +226,10 @@ local function kept_back(report)
   logged = #redis.call('ZRANGE', KEYS[5], '0', '0') > 0
   if logged ~= (redis.call('EXISTS', KEYS[6]) == 1) then
     error('corrupt log')
+  end
+  if logged then
+    -- The latest number is in use.
+    number(redis.call('HGET', KEYS[6], ''), number(redis.call('ZRANGE', KEYS[5], '-1', '-1', 'WITHSCORES')[2], 1))
   end
   local entries, channels = {}, {}
   if report and logged then
@@ -293,7 +330,9 @@ pub(crate) const SYNC_LUA: &str = concat!(
     cluster_lua!(),
     r#"
 return run(function()
-  local refused = refusal()
+  local refused = refusal(function(expired)
+    return listed(expired, '')
+  end)
   if refused then
     return refused
   end
@@ -359,7 +398,9 @@ pub(crate) const SWEEP_LUA: &str = concat!(
     cluster_lua!(),
     r#"
 return run(function()
-  local refused = refusal()
+  local refused = refusal(function(more)
+    return more == 0 or more == 1
+  end)
   if refused then
     return refused
   end
@@ -475,20 +516,23 @@ return {1, page}
 /// Whichever node acknowledges next reports a member, once for all nodes.
 /// Returns the presence IDs after `+` (joined) or `-` (left), in order: the
 /// changes from no session to one, and back. A call sent again returns the
-/// same; one older than the latest, nothing.
-pub(crate) const ACK_MEMBERS_LUA: &str = r#"
+/// same; one older than the latest, nothing, and it acknowledges nothing.
+pub(crate) const ACK_MEMBERS_LUA: &str = concat!(
+    listed_lua!(),
+    r#"
 local latest = redis.call('GET', KEYS[11])
 if latest then
   local call, answer = string.match(latest, '^(%d+)\n(.*)$')
   if call == ARGV[1] then
     local read, members = pcall(cjson.decode, answer)
-    if read and type(members) == 'table' then
+    if read and listed(members, '^[+-]') then
       return members
     end
   elseif call and tonumber(call) > tonumber(ARGV[1]) then
     return {}
   end
 end
+local entries = redis.call('ZRANGE', KEYS[10], '0', string.format('%d', tonumber(ARGV[2]) - 1))
 for i = 4, #ARGV, 2 do
   if redis.call('HGET', KEYS[5], ARGV[i]) == ARGV[i + 1] then
     redis.call('HDEL', KEYS[5], ARGV[i])
@@ -496,7 +540,6 @@ for i = 4, #ARGV, 2 do
   end
 end
 local members = {}
-local entries = redis.call('ZRANGE', KEYS[10], '0', string.format('%d', tonumber(ARGV[2]) - 1))
 for i, entry in ipairs(entries) do
   members[i] = string.match(entry, '^%d+(.*)$')
 end
@@ -505,7 +548,8 @@ if #entries > 0 then
 end
 redis.call('SET', KEYS[11], ARGV[1] .. '\n' .. cjson.encode(members), 'PX', ARGV[3])
 return members
-"#;
+"#
+);
 
 impl Keys {
     fn pusher_head(&self) -> String {

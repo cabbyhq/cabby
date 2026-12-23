@@ -210,7 +210,8 @@ The `{s:<stream>}` hash tag puts a stream's keys in one Redis Cluster slot: a br
 a leave, a touch or an expiry is one Lua script on one node, in every topology, and different
 streams spread over the cluster. The presence index (`{presence}`) and the
 [Pusher channel counts](pusher.md#several-nodes) (`{pusher:occ}`) have a slot each; no script
-touches keys in two slots. A script handles at most 250 changed channels, or lists 1000.
+touches keys in two slots. A script for the channel counts takes at most 250 changes, or lists 1000
+channels; its answer can also name up to 250 earlier changes that were kept back.
 
 The offset and epoch outlive the history: a stream that is quiet for longer than `history_ttl`
 loses its messages but keeps counting from where it was, so offsets never repeat for a client
