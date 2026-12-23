@@ -672,7 +672,8 @@ For subscriptions, client events and presence, see [`pusher.md`](pusher.md).
 
 These settings use only `CABBY_*` environment variables. Startup and `cabby doctor` check
 them when Pusher is enabled and `webhook_url` is set. See [Webhooks](pusher.md#webhooks) for
-the event fields and signature verification.
+the event fields and signature verification. With the Redis broker, give every node the same
+values: [any of them](pusher.md#webhooks-from-several-nodes) can be the one that sends an event.
 
 | Flag | Environment variable | Key in `[pusher]` | Default | Meaning |
 |---|---|---|---|---|

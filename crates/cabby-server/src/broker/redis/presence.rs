@@ -22,6 +22,11 @@
 //!   the restored session (see [`MOVE_LUA`]), so a touch that reaches Redis
 //!   later does not bring it back.
 //!
+//! A `presence-` stream has more keys while Pusher is enabled, `pmem` and
+//! `pack:<node>` (D-250, see [`super::pusher_cluster::ACK_MEMBERS_LUA`]): the
+//! acknowledgement of its announcements then also decides which of them the
+//! node reports as a Pusher user's `member_added` or `member_removed`.
+//!
 //! A join or touch gives the keys a TTL of `2 x presence_ttl + 60 s`, and
 //! Redis deletes them when they are empty.
 //!
@@ -71,7 +76,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use cabby_core::broker::{BrokerError, PresenceInfoOptions, Presenter};
@@ -79,7 +84,9 @@ use cabby_core::common::{PRESENCE_INFO_TYPE, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_
 use cabby_core::{log_debug, log_warn};
 use redis::Value;
 
+use super::pusher_cluster::signed;
 use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, unexpected};
+use crate::pusher::cluster::Cluster;
 
 /// The current time on the Redis clock, in unix milliseconds; the stream's
 /// next announcement number (see the module docs); recording an
@@ -133,6 +140,9 @@ end
 local function keep(lifetime)
   for i = 1, 6 do
     redis.call('PEXPIRE', KEYS[i], lifetime)
+  end
+  if KEYS[9] then
+    redis.call('PEXPIRE', KEYS[9], lifetime)
   end
 end
 "#
@@ -611,9 +621,18 @@ impl Announcement {
     }
 }
 
+/// Who reports the members of Pusher channels.
+struct Members {
+    cluster: Arc<Cluster>,
+    /// The node, as the cluster names it.
+    node: String,
+}
+
 /// The node's presence: its sessions, the touch queue and the expiry loop.
 pub(crate) struct Presence {
     presenter: Option<Arc<dyn Presenter>>,
+    /// Where the members of Pusher channels are reported (D-250).
+    members: OnceLock<Members>,
     timing: Timing,
     sessions: Mutex<HashMap<String, Arc<Local>>>,
     queue: Mutex<Queue>,
@@ -751,6 +770,7 @@ impl Presence {
     pub(crate) fn new(presenter: Option<Arc<dyn Presenter>>, timing: Timing) -> Self {
         Self {
             presenter,
+            members: OnceLock::new(),
             timing,
             sessions: Mutex::new(HashMap::new()),
             queue: Mutex::new(Queue::default()),
@@ -762,6 +782,22 @@ impl Presence {
             stale_logged: Mutex::new(None),
             started: AtomicBool::new(false),
         }
+    }
+
+    /// Reports the members of Pusher channels to `cluster`, as `node`, from
+    /// now on.
+    pub(crate) fn report_members(&self, cluster: Arc<Cluster>, node: String) {
+        let _ = self.members.set(Members { cluster, node });
+    }
+
+    /// Where the members of `stream` are reported, for a Pusher channel.
+    fn members_of(&self, stream: &str) -> Option<&Members> {
+        self.members.get().filter(|_| stream.starts_with("presence-"))
+    }
+
+    /// The keys of a presence script for `stream`.
+    fn keys(&self, keys: &Keys, stream: &str) -> Vec<String> {
+        if self.members_of(stream).is_some() { keys.presence_members(stream) } else { keys.presence(stream) }
     }
 
     fn script(lua: Lua, keys: Vec<String>, args: Vec<Vec<u8>>) -> Call {
@@ -776,7 +812,7 @@ impl Presence {
         a.push(joined.exclude.clone().unwrap_or_default().into_bytes());
         a.push(arg(self.timing.lease_ms));
         a.extend([arg(i64::from(replace)), arg(i64::from(back))]);
-        Self::script(Lua::Join, keys.presence(stream), a)
+        Self::script(Lua::Join, self.keys(keys, stream), a)
     }
 
     /// Records `streams` in the index, due within `within` ms.
@@ -961,7 +997,7 @@ impl Presence {
             a.extend([arg(self.timing.lease_ms), arg(self.timing.ttl_ms)]);
             let calls = vec![
                 self.index_call(keys, self.timing.lease_ms, &streams),
-                Self::script(Lua::Leave, keys.presence(stream), a),
+                Self::script(Lua::Leave, self.keys(keys, stream), a),
             ];
             let what = || format!("failed to remove presence from Redis: stream={stream}");
             let reply = self
@@ -1086,7 +1122,7 @@ impl Presence {
             calls.extend(restore.streams.iter().map(|stream| {
                 let mut a = args(&[&restore.prev, sid]);
                 a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)]);
-                Self::script(Lua::Move, keys.presence(stream), a)
+                Self::script(Lua::Move, self.keys(keys, stream), a)
             }));
         }
         let what = || "failed to restore presence in Redis".to_owned();
@@ -1243,7 +1279,8 @@ impl Presence {
     }
 
     /// Acknowledges delivered announcements, one call per stream. One that
-    /// fails is delivered again after its lease.
+    /// fails is delivered again after its lease. For a Pusher channel, the
+    /// answer names the members this node reports (D-250).
     fn acknowledge(&self, inner: &Arc<Inner>, acks: Acks) {
         if acks.is_empty() {
             return;
@@ -1252,15 +1289,24 @@ impl Presence {
         let calls: Vec<Call> = acks
             .iter()
             .map(|(stream, list)| {
-                let a = list
-                    .iter()
-                    .flat_map(|(pid, stored)| [pid.as_bytes().to_vec(), stored.as_bytes().to_vec()])
-                    .collect();
-                Self::script(Lua::Ack, keys.presence(stream), a)
+                let pairs = list.iter().flat_map(|(pid, stored)| [pid.as_bytes().to_vec(), stored.as_bytes().to_vec()]);
+                if let Some(members) = self.members_of(stream) {
+                    let mut a = vec![super::token().into_bytes(), arg(self.timing.lifetime_ms)];
+                    a.extend(pairs);
+                    Self::script(Lua::AckMembers, keys.ack_members(stream, &members.node), a)
+                } else {
+                    Self::script(Lua::Ack, keys.presence(stream), pairs.collect())
+                }
             })
             .collect();
         let what = || "failed to acknowledge presence announcements in Redis".to_owned();
-        let _ = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true });
+        let Ok(replies) = self.batch(inner, what, calls, Mode { idempotent: true, parallel: true }) else { return };
+        for (stream, reply) in acks.keys().zip(replies) {
+            let Some(members) = self.members_of(stream) else { continue };
+            for (added, user) in reply.ok().as_ref().and_then(signed).unwrap_or_default() {
+                members.cluster.member(stream, &user, added);
+            }
+        }
     }
 
     /// Touches the sessions' presence in every stream they joined, records
@@ -1300,7 +1346,7 @@ impl Presence {
         calls.extend(touches.iter().map(|(sid, stream)| {
             let mut a = args(&[sid]);
             a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)]);
-            Self::script(Lua::Touch, keys.presence(stream), a)
+            Self::script(Lua::Touch, self.keys(keys, stream), a)
         }));
         let mut ok = true;
         let mut replies = Vec::with_capacity(calls.len());
@@ -1536,7 +1582,7 @@ impl Presence {
                         arg(claimed_at),
                         arg(self.timing.claim_age_ms),
                     ];
-                    Self::script(Lua::Expire, keys.presence(stream), a)
+                    Self::script(Lua::Expire, self.keys(keys, stream), a)
                 })
                 .collect();
             let what = || "failed to expire presence in Redis".to_owned();

@@ -114,6 +114,8 @@ pub struct Runner {
     runtime: Handle,
     node: Option<Arc<Node>>,
     node_broker: Option<Arc<dyn core_broker::Broker>>,
+    /// The Redis broker, through which nodes share their Pusher channels (D-250).
+    redis_broker: Option<Arc<crate::broker::RedisBroker>>,
     /// The router route for the Pusher channel, attached once the broker exists.
     pusher_controller: Option<Arc<DeferredController>>,
     /// Shut down when [`Runner::run`], [`Runner::run_node`] or [`Runner::embed`]
@@ -172,6 +174,7 @@ impl Runner {
             runtime: server::runtime_handle(),
             node: None,
             node_broker: None,
+            redis_broker: None,
             pusher_controller: None,
             startup_cleanup: None,
             startup_warnings: Vec::new(),
@@ -831,11 +834,13 @@ impl Runner {
                         // Redis pub/sub on the same Redis: the broadcast script
                         // publishes (D-144), what pub/sub carries only (D-194).
                         let same_redis = subscriber.redis.as_ref() == Some(&c.redis);
-                        Arc::new(if same_redis {
+                        let broker = Arc::new(if same_redis {
                             broker.publishing().channel_prefix(&c.redis_pubsub.channel_prefix)
                         } else {
                             broker
-                        })
+                        });
+                        self.redis_broker = Some(broker.clone());
+                        broker
                     }
                     // Cabby only (D-071).
                     "postgres" => Arc::new(
@@ -939,7 +944,18 @@ impl Runner {
 
         let handler: Arc<dyn cabby_core::broadcast::Handler> =
             Arc::new(crate::pusher::NodeBroadcastHandler(node.clone()));
-        let query = Arc::new(crate::pusher::NodeChannelQuery(node.clone()));
+        // Nodes that share a Redis broker share their channels too.
+        let cluster = match &self.redis_broker {
+            Some(broker) => Some(broker.pusher_cluster().map_err(|e| CliError(e.message))?),
+            None => None,
+        };
+        let query: Arc<dyn crate::pusher::ChannelQuery> = match &cluster {
+            Some(cluster) => {
+                cluster.observe(node.hub());
+                cluster.clone()
+            }
+            None => Arc::new(crate::pusher::NodeChannelQuery(node.clone())),
+        };
         if c.pusher.api_port == 0 {
             let api_path = c.pusher.api_path();
             let rest =
@@ -963,7 +979,8 @@ impl Runner {
         if !c.pusher.webhook_url.is_empty() {
             let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
             let worker =
-                crate::pusher::webhooks::Worker::start(&c.pusher, node, &self.metrics, &runtime).map_err(CliError)?;
+                crate::pusher::webhooks::Worker::start(&c.pusher, node, cluster.as_deref(), &self.metrics, &runtime)
+                    .map_err(CliError)?;
             // Drain after the node has detached its sockets and before metrics flush.
             let step = Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |left| worker.shutdown(left))));
             let tail = if c.embedded_nats.enabled { 2 } else { 1 };
@@ -3432,6 +3449,70 @@ mod tests {
         let mut text = String::new();
         let _ = stream.read_to_string(&mut text);
         assert!(text.starts_with("HTTP/1.1 401"), "{text}");
+    }
+
+    /// D-250: with `--broker=redis`, the REST API of one server counts the
+    /// Pusher subscriptions of another. Needs `CABBY_TEST_REDIS_URL`; skipped
+    /// without.
+    #[test]
+    fn deviation_d250_redis_servers_share_their_pusher_channels() {
+        let Some(url) = std::env::var("CABBY_TEST_REDIS_URL").ok().filter(|url| !url.is_empty()) else { return };
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let args = [
+            "cabby",
+            "--norpc",
+            "--broker=redis",
+            "--broadcast_adapter=redis",
+            &format!("--redis_url={url}"),
+            &format!("--redis_broker_key_prefix=cabby_test_{}_{}", std::process::id(), ts.as_nanos()),
+            "--pusher_app_id=app",
+            "--pusher_app_key=key",
+            "--pusher_secret=secret",
+        ];
+        let start = || {
+            let mut runner = Runner::new(cli_config(&args), null_runner_options()).expect("a runner");
+            let node = runner.build_node(Hosting::Served).expect("the node starts");
+            let server = HttpServer::new("127.0.0.1", "0", None, 0).expect("server");
+            runner.mount_pusher(&node, &server).expect("Pusher is mounted");
+            let addr = support::start(&server);
+            (runner, server, addr)
+        };
+        let [(one, _one_server, one_addr), (two, _two_server, two_addr)] = [start(), start()];
+        let channels = |addr| {
+            let path = "/apps/app/channels";
+            let params =
+                format!("auth_key=key&auth_timestamp={}&auth_version=1.0&info=subscription_count", ts.as_secs());
+            let signature = crate::pusher::Verifier::new("key", "secret").sign(&format!("GET\n{path}\n{params}"));
+            let response = support::get(addr, &format!("{path}?{params}&auth_signature={signature}"));
+            assert_eq!(200, response.status);
+            String::from_utf8(response.body).expect("UTF-8")
+        };
+        let wait_for = |addr, expected: &str| {
+            let deadline = std::time::Instant::now() + support::IO_DEADLINE;
+            while channels(addr) != expected {
+                assert!(std::time::Instant::now() < deadline, "{}, want {expected}", channels(addr));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let clients = [one_addr, two_addr].map(|addr| {
+            let (mut ws, _) = tungstenite::client(format!("ws://{addr}/app/key"), support::connect(addr)).unwrap();
+            ws.send(r#"{"event":"pusher:subscribe","data":{"channel":"room"}}"#.into()).unwrap();
+            ws
+        });
+        for addr in [one_addr, two_addr] {
+            wait_for(addr, r#"{"channels":{"room":{"subscription_count":2}}}"#);
+        }
+        // A server that shuts down is no longer counted.
+        for step in one.shutdownables() {
+            step.shutdown().expect("a shutdown step");
+        }
+        assert_eq!(r#"{"channels":{"room":{"subscription_count":1}}}"#, channels(two_addr));
+        drop(clients);
+        wait_for(two_addr, r#"{"channels":{}}"#);
+        for step in two.shutdownables() {
+            step.shutdown().expect("a shutdown step");
+        }
     }
 
     /// Pins D-060: an ignored configuration file is logged at debug level.

@@ -199,11 +199,17 @@ a leave is recorded for every listed member and the sessions still touched join 
 | `<prefix>:{presence}:due` | sorted set: stream -> when its next session may expire | 2 x `presence_ttl` + 60 s after the last join or expiry pass |
 | `<prefix>:{presence}:ver`, `<prefix>:{presence}:seq` | hash: stream -> version; counter | as `due` |
 | `<prefix>:{presence}:pass` | hash: when a pass last claimed, until when passes hold off | as `due` |
+| `<prefix>:{s:<stream>}:pmem` | hash: presence ID -> `1` for each Pusher user reported as added (`presence-` channels, with Pusher enabled) | as `pinfo` |
+| `<prefix>:{s:<stream>}:pack:<node>` | string: the users a node reported last | 60 s after they changed |
+| `<prefix>:{pusher:occ}:nodes` | sorted set: node -> when its lease ends (milliseconds, Redis clock); this and the keys below exist with Pusher enabled | an hour after a node's last contact |
+| `<prefix>:{pusher:occ}:counts`, `<prefix>:{pusher:occ}:index` | hash: Pusher channel -> its subscriptions on all nodes; sorted set: the same channels by name | as `nodes` |
+| `<prefix>:{pusher:occ}:n:<node>`, `<prefix>:{pusher:occ}:r:<node>` | sorted set: Pusher channel -> the node's subscriptions; string: the node's latest call and its answer | as `nodes`; `n:<node>` is deleted when the node leaves or its lease ends |
 
 The `{s:<stream>}` hash tag puts a stream's keys in one Redis Cluster slot: a broadcast, a join,
 a leave, a touch or an expiry is one Lua script on one node, in every topology, and different
-streams spread over the cluster. The presence index (`{presence}`) has a slot of its own; no
-script touches keys in two slots.
+streams spread over the cluster. The presence index (`{presence}`) and the
+[Pusher channel counts](pusher.md#several-nodes) (`{pusher:occ}`) have a slot each; no script
+touches keys in two slots. A script handles at most 250 changed channels, or lists 1000.
 
 The offset and epoch outlive the history: a stream that is quiet for longer than `history_ttl`
 loses its messages but keeps counting from where it was, so offsets never repeat for a client

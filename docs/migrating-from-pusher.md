@@ -33,7 +33,8 @@ cabby --norpc --host=127.0.0.1 --port=8080 --allowed_origins=https://app.example
   endpoint. Keep it private.
 - SQLite keeps durable stream history on one node. Pusher clients receive live events only.
   For several nodes replace both SQLite flags with `--broker=redis --redis_url=redis://redis.internal:6379/0`
-  on each node for [shared presence and pub/sub](redis-broker.md).
+  on each node for [shared presence and pub/sub](redis-broker.md). Channel queries and webhooks
+  then cover [all nodes](pusher.md#several-nodes).
 - Public channels require no per-channel authorization and share stream names with Action Cable
   and signed streams when both are enabled. Add `--pusher_public_channel_prefix=public-` to
   isolate [Pusher public channels](configuration.md#pusher-public-channels), and use
@@ -351,6 +352,6 @@ for response shapes, limits and retry behavior.
 | Client events | Subscribed sockets can send `client-*` to other subscribers on private and presence channels. |
 | Publishing | `POST /events` and `POST /batch_events` accept `info` and return per-channel or positional attributes. |
 | Queries | `GET /channels` lists occupied channels. `GET /channels/<ch>` reports occupancy. Both accept `info`. `GET /channels/<ch>/users` lists distinct presence user IDs. |
-| Counts | Occupancy and `subscription_count` are local to the answering node. `user_count` uses broker presence, shared with Redis. For queries, use a `presence-` channel or `filter_by_prefix=presence-`. |
-| Webhooks | Single-node delivery of `channel_occupied`, `channel_vacated`, `member_added` and `member_removed`. Each node sends its own batches. Include `client_event` explicitly in the event list to receive it. |
+| Counts | With `--broker=redis`, occupancy, `subscription_count` and `user_count` cover all nodes. With any other broker, occupancy and `subscription_count` are those of the answering node. For queries, use a `presence-` channel or `filter_by_prefix=presence-`. |
+| Webhooks | `channel_occupied`, `channel_vacated`, `member_added` and `member_removed`. With `--broker=redis`, one of the nodes sends each event. With any other broker, each node reports its own subscriptions, so run one node. Include `client_event` explicitly in the event list to receive it. |
 | Unavailable | `pusher:signin`, user connection termination and cache channels are unimplemented. |

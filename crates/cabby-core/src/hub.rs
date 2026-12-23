@@ -272,18 +272,26 @@ pub enum Transition {
 }
 
 type Observer = Arc<dyn Fn(&str, &str, Transition) + Send + Sync>;
+type CountObserver = Arc<dyn Fn(&str, &str, usize) + Send + Sync>;
 
 #[derive(Default)]
 struct ObservedCounts {
     counts: HashMap<Arc<str>, CompactMap<Arc<str>, usize>>,
     /// Called in the order they were installed.
     observers: Vec<Observer>,
+    count_observers: Vec<CountObserver>,
 }
 
 impl ObservedCounts {
     fn notify(&self, stream: &str, identifier: &str, transition: Transition) {
         for observer in &self.observers {
             observer(stream, identifier, transition);
+        }
+    }
+
+    fn notify_count(&self, stream: &str, identifier: &str, count: usize) {
+        for observer in &self.count_observers {
+            observer(stream, identifier, count);
         }
     }
 }
@@ -489,12 +497,15 @@ impl<S: ?Sized + HubSession> Gate<S> {
         let identifier = subs.interned(identifier).unwrap_or_else(|| Arc::clone(identifier));
         if let Some(observed) = counts {
             let entry = observed.counts.entry(Arc::clone(&stream)).or_default();
-            if let Some(count) = entry.get_mut(&*identifier) {
+            let count = if let Some(count) = entry.get_mut(&*identifier) {
                 *count += 1;
+                *count
             } else {
                 entry.insert(Arc::clone(&identifier), 1);
                 observed.notify(&stream, &identifier, Transition::Occupied);
-            }
+                1
+            };
+            observed.notify_count(&stream, &identifier, count);
         }
         if let Some(sub) = subs.sessions.get_mut(&key) {
             sub.identifiers.insert(Arc::clone(&identifier), ());
@@ -526,7 +537,8 @@ impl<S: ?Sized + HubSession> Gate<S> {
             let entry = observed.counts.get_mut(stream).expect("observed stream");
             let count = entry.get_mut(identifier).expect("subscribed identifier");
             *count -= 1;
-            if *count == 0 {
+            let count = *count;
+            if count == 0 {
                 entry.remove(identifier);
                 if entry.is_empty() {
                     observed.counts.remove(stream);
@@ -534,6 +546,7 @@ impl<S: ?Sized + HubSession> Gate<S> {
                 }
                 observed.notify(stream, identifier, Transition::Vacated);
             }
+            observed.notify_count(stream, identifier, count);
         }
         let stream_entry = if subs.sessions.is_empty() { streams.remove(stream) } else { None };
         if stream_entry.is_some() {
@@ -1053,10 +1066,22 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// must not block or call back into the hub.
     pub fn observe_subscriptions(&self, observer: impl Fn(&str, &str, Transition) + Send + Sync + 'static) {
         let observer: Observer = Arc::new(observer);
+        self.install_observer(|counts| counts.observers.push(Arc::clone(&observer)));
+    }
+
+    /// Adds an observer of the number of sessions subscribed to a stream under
+    /// an identifier, called with the new number after every change. The rules
+    /// of [`Hub::observe_subscriptions`] apply.
+    pub fn observe_subscription_counts(&self, observer: impl Fn(&str, &str, usize) + Send + Sync + 'static) {
+        let observer: CountObserver = Arc::new(observer);
+        self.install_observer(|counts| counts.count_observers.push(Arc::clone(&observer)));
+    }
+
+    fn install_observer(&self, install: impl Fn(&mut ObservedCounts)) {
         for gate in &self.inner.gates {
             let mut state = write(&gate.shared.state);
             assert!(state.streams.is_empty(), "install observer before subscribing");
-            state.counts.get_or_insert_default().observers.push(Arc::clone(&observer));
+            install(state.counts.get_or_insert_default());
         }
     }
 
@@ -1617,6 +1642,42 @@ mod tests {
                 event("second", Transition::Occupied),
                 event("first", Transition::Vacated),
                 event("second", Transition::Vacated),
+            ]
+        );
+        hub.shutdown();
+    }
+
+    /// D-250: a count observer gets the new number after every change, and
+    /// nothing for a subscription the session has already.
+    #[test]
+    fn deviation_d250_count_observers_get_every_change() {
+        let (hub, first) = hub_with_a_session();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let second: SessionRef = Arc::new(Recorder { sid: "2".into(), frames: tx });
+        hub.add_session(Arc::clone(&second));
+        let (tx, rx) = std::sync::mpsc::channel();
+        hub.observe_subscription_counts(move |stream, id, count| {
+            tx.send((stream.to_owned(), id.to_owned(), count)).unwrap();
+        });
+        hub.subscribe_session(&first, "room", "chat");
+        hub.subscribe_session(&first, "room", "chat");
+        hub.subscribe_session(&second, "room", "chat");
+        hub.subscribe_session(&second, "room", "other");
+        hub.unsubscribe_session(&first, "room", "chat");
+        hub.remove_session(&second);
+        let mut changes: Vec<_> = rx.try_iter().collect();
+        // A departing session's subscriptions go in no particular order.
+        changes[4..].sort();
+        let change = |id: &str, count| ("room".to_owned(), id.to_owned(), count);
+        assert_eq!(
+            changes,
+            [
+                change("chat", 1),
+                change("chat", 2),
+                change("other", 1),
+                change("chat", 1),
+                change("chat", 0),
+                change("other", 0)
             ]
         );
         hub.shutdown();

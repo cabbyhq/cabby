@@ -18,24 +18,30 @@ fn wait(test: impl Fn() -> bool) {
     }
 }
 
-struct Receiver {
+pub(super) struct Receiver {
     listener: TcpListener,
     worker: Worker,
-    app: App,
+    pub(super) app: App,
 }
 
 impl Receiver {
     fn new(configure: impl FnOnce(&mut Config)) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let streams = cabby_core::streams::Config { public: true, ..cabby_core::streams::Config::new() };
         let node = crate::node::Config { whisper_rate: 1, whisper_burst: 6, ..crate::node::Config::new() };
-        let mut app = configured_app(&ws::Config::new(), Some(&streams), "", node, 1);
+        Self::of(configured_app(&ws::Config::new(), Some(&streams), "", node, 1), configure)
+    }
+
+    /// Receives the webhooks of `app`.
+    pub(super) fn of(mut app: App, configure: impl FnOnce(&mut Config)) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         app.conf.webhook_url = format!("http://{}/hook?q=1", listener.local_addr().unwrap());
         app.conf.webhook_allow_private_ips = true;
         app.conf.webhook_batch_window = 0;
         configure(&mut app.conf);
-        let worker = Worker::start(&app.conf, &app.node, &app.metrics, &server::runtime_handle()).unwrap();
+        let worker =
+            Worker::start(&app.conf, &app.node, app.cluster.as_deref(), &app.metrics, &server::runtime_handle())
+                .unwrap();
         Self { listener, worker, app }
     }
 
@@ -87,7 +93,7 @@ impl Receiver {
         value["events"].as_array().unwrap().clone()
     }
 
-    fn events(&self, n: usize) -> Vec<Value> {
+    pub(super) fn events(&self, n: usize) -> Vec<Value> {
         let mut events = Vec::new();
         while events.len() < n {
             events.extend(self.batch());
@@ -96,12 +102,12 @@ impl Receiver {
         events
     }
 
-    fn subscribe(&self, ws: &mut Client, sid: &str, channel: &str) {
+    pub(super) fn subscribe(&self, ws: &mut Client, sid: &str, channel: &str) {
         let member = channel.starts_with("presence-").then_some(r#"{"user_id":42}"#);
         assert!(self.app.subscribe(ws, sid, channel, member).contains("subscription_succeeded"));
     }
 
-    fn finish(&self, sent: u64, failed: u64) {
+    pub(super) fn finish(&self, sent: u64, failed: u64) {
         server::runtime_handle().block_on(self.worker.shutdown(IO_DEADLINE)).unwrap();
         assert_eq!(self.app.counter(SENT), sent);
         assert_eq!(self.app.counter(FAILED), failed);
@@ -328,10 +334,10 @@ fn deviation_d247_worker_requires_enabled_pusher_and_secret() {
     let mut no_secret = app.conf.clone();
     no_secret.secret.clear();
     no_secret.webhook_url = "https://example.org/hook".into();
-    assert!(webhooks::Worker::start(&no_secret, &app.node, &metrics, &rt).is_err());
+    assert!(webhooks::Worker::start(&no_secret, &app.node, None, &metrics, &rt).is_err());
 
     let mut disabled = app.conf.clone();
     disabled.app_id.clear();
     disabled.webhook_url = "https://example.org/hook".into();
-    assert!(webhooks::Worker::start(&disabled, &app.node, &metrics, &rt).is_err());
+    assert!(webhooks::Worker::start(&disabled, &app.node, None, &metrics, &rt).is_err());
 }
