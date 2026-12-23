@@ -498,7 +498,7 @@ impl Runner {
         let subscriber = self.new_subscriber(&node).map_err(|e| decorate(e, PUBSUB_FAILED))?;
 
         let (runner_broker, node_broker) =
-            self.new_broker(&node, &subscriber).map_err(|e| decorate(e, BROKER_FAILED))?;
+            self.new_broker(&node, &subscriber, hosting).map_err(|e| decorate(e, BROKER_FAILED))?;
         log_info(&runner_broker.announce());
         node.set_broker(node_broker.clone());
         node.set_sessions_ttl(Duration::from_secs(u64::try_from(self.config.broker.sessions_ttl).unwrap_or(0)));
@@ -786,7 +786,12 @@ impl Runner {
         }
     }
 
-    fn new_broker(&mut self, node: &Arc<Node>, subscriber: &RunnerSubscriber) -> Result<BrokerPair, CliError> {
+    fn new_broker(
+        &mut self,
+        node: &Arc<Node>,
+        subscriber: &RunnerSubscriber,
+        hosting: Hosting,
+    ) -> Result<BrokerPair, CliError> {
         match self.broker_factory.take() {
             Some(BrokerSource::Custom(factory)) => {
                 let broker = factory(subscriber.runner.clone(), &self.config)?;
@@ -839,7 +844,9 @@ impl Runner {
                         } else {
                             broker
                         });
-                        if c.pusher.enabled() {
+                        // Before the broker starts, see there. An embedded
+                        // node has no Pusher endpoint, and so no part in it.
+                        if c.pusher.enabled() && hosting == Hosting::Served {
                             broker.pusher_cluster();
                         }
                         self.redis_broker = Some(broker.clone());
@@ -3456,6 +3463,62 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 401"), "{text}");
     }
 
+    /// The arguments of a server with Pusher on the Redis at `url`, and the
+    /// prefix of its keys, which no other test has.
+    fn redis_pusher_args(url: &str) -> (Vec<String>, String) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let prefix = format!("cabby_test_{}_{nanos}", std::process::id());
+        let args = [
+            "cabby",
+            "--norpc",
+            "--broker=redis",
+            "--broadcast_adapter=redis",
+            &format!("--redis_url={url}"),
+            &format!("--redis_broker_key_prefix={prefix}"),
+            "--pusher_app_id=app",
+            "--pusher_app_key=key",
+            "--pusher_secret=secret",
+            // Refused without a connection: an address of this machine.
+            "--pusher_webhook_url=http://127.0.0.1:9/",
+        ];
+        (args.map(str::to_owned).into(), prefix)
+    }
+
+    /// D-250: an embedded node with Pusher configured has no Pusher endpoint
+    /// and does not join the others. It acknowledges its presence
+    /// announcements as a node without Pusher. Needs `CABBY_TEST_REDIS_URL`;
+    /// skipped without.
+    #[test]
+    fn deviation_d250_redis_an_embedded_node_acknowledges_presence() {
+        let Some(url) = std::env::var("CABBY_TEST_REDIS_URL").ok().filter(|url| !url.is_empty()) else { return };
+        let (args, prefix) = redis_pusher_args(&url);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let mut runner = Runner::new(cli_config(&args), null_runner_options()).expect("a runner");
+        runner.run_node().expect("the node starts");
+        let mut redis = redis::Client::open(url).unwrap().get_connection().unwrap();
+        let mut exists = |keys: &[&str]| -> usize {
+            let keys: Vec<_> = keys.iter().map(|key| format!("{prefix}:{{s:presence-room}}:{key}")).collect();
+            redis::cmd("EXISTS").arg(keys).query(&mut redis).unwrap()
+        };
+        let broker = runner.node().expect("the node").broker();
+        for joins in [true, false] {
+            if joins {
+                broker.presence_add("presence-room", "session", "42", serde_json::Value::Null).unwrap();
+            } else {
+                broker.presence_remove("presence-room", "session").unwrap();
+            }
+            let deadline = std::time::Instant::now() + support::IO_DEADLINE;
+            while exists(&["pout", "pdue"]) > 0 {
+                assert!(std::time::Instant::now() < deadline, "not acknowledged, a join: {joins}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((usize::from(joins), 0), (exists(&["pinfo"]), exists(&["pmem", "pmev"])));
+        }
+        for step in runner.shutdownables() {
+            step.shutdown().expect("a shutdown step");
+        }
+    }
+
     /// D-250: with `--broker=redis`, the REST API of one server counts the
     /// Pusher subscriptions of another. Each has its webhooks ready before it
     /// joins the other (`Cluster::set_events` checks it). Needs
@@ -3464,19 +3527,8 @@ mod tests {
     fn deviation_d250_redis_servers_share_their_pusher_channels() {
         let Some(url) = std::env::var("CABBY_TEST_REDIS_URL").ok().filter(|url| !url.is_empty()) else { return };
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-        let args = [
-            "cabby",
-            "--norpc",
-            "--broker=redis",
-            "--broadcast_adapter=redis",
-            &format!("--redis_url={url}"),
-            &format!("--redis_broker_key_prefix=cabby_test_{}_{}", std::process::id(), ts.as_nanos()),
-            "--pusher_app_id=app",
-            "--pusher_app_key=key",
-            "--pusher_secret=secret",
-            // Refused without a connection: an address of this machine.
-            "--pusher_webhook_url=http://127.0.0.1:9/",
-        ];
+        let (args, _) = redis_pusher_args(&url);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
         let start = || {
             let mut runner = Runner::new(cli_config(&args), null_runner_options()).expect("a runner");
             let node = runner.build_node(Hosting::Served).expect("the node starts");

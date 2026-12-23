@@ -189,21 +189,24 @@ With `--broker=redis`, one node sends each event, whichever nodes the clients ar
   last socket on any node leaves or expires.
 - `client_event` from the node the client is connected to.
 
-Set the same webhook options on every node, since any of them can be the one that sends an event.
+Set the same webhook options on every node, since any of them can be the one that sends an event. A
+node without Pusher on the same Redis keys, or one embedded with the Rust library, which has no Pusher
+endpoint, can expire a user's presence for the others, and then no `member_removed` is sent.
+
 Nodes send their batches independently, so use the state from a query when the order of events
 matters. A channel's `channel_vacated` can arrive before the `member_removed` of its users, whose
 presence expires later.
 
-Every change is reported, also when a channel or a user comes and goes several times in a moment.
-Changes wait in memory while Redis does not answer. Only when more than 16,384 come at once, or more
-than 100,000 are waiting, a node sends just the latest state of a channel. The `channel_occupied` and
-`channel_vacated` events this leaves out count in `pusher_webhook_dropped_total`, as an estimate.
+Every change is reported, also when a channel or a user comes and goes several times in a moment,
+unless Redis loses its data (see below). Changes wait in memory while Redis does not answer. Only when
+more than 16,384 come at once, or more than 100,000 are waiting, a node sends just the latest state of
+a channel. The `channel_occupied` and `channel_vacated` events this leaves out count in
+`pusher_webhook_dropped_total`, as an estimate.
 
 The first nodes on an empty Redis, and all nodes after Redis lost its data, first wait for each other:
 `channel_occupied` and `channel_vacated` are kept back for `--redis_broker_timeout` + 1 second plus the
 time between two contacts (a fifth of the lease, at most 5 seconds). That is 9 seconds by default. The
-counts are not held back, and member events do not wait. If Redis loses its data again in that time,
-each node reports its events that were kept back again, and the wait starts over.
+counts are not held back, and member events do not wait. After the wait:
 
 - Channels that stayed occupied are not reported again. Those that were left meanwhile get their
   `channel_vacated`.
@@ -214,10 +217,19 @@ each node reports its events that were kept back again, and the wait starts over
   not: they send `channel_vacated` for the channels only it had, and it sends `channel_occupied` when
   it is back.
 - If a node stops before it has reported its counts again, the channels only it had get no
-  `channel_vacated`. Its events that were still kept back when Redis lost its data again are not sent.
-- If Redis loses its data again at the moment the events that were kept back are handed out, one of
-  them can be sent twice, or not at all.
+  `channel_vacated`.
 - `member_added` can repeat for users who are still present.
+
+The counts are right again after any loss of data, however many there are, once every node has
+reported its own. The events that are still kept back are not as safe. If Redis loses its data before
+it has handed out all of them, also during the first wait on an empty Redis:
+
+- The rest is dropped, without a count in `pusher_webhook_dropped_total`. A channel can then get a
+  `channel_vacated` without a `channel_occupied` before it, or two of the same in a row.
+- A change that Redis had not confirmed to its node yet is sent again, maybe in another order with
+  those of other nodes. Its event can repeat. Other events that were handed out do not.
+
+When your application needs the state after such a loss, query the channels.
 
 An event is not sent again when its node stops before delivering it.
 
