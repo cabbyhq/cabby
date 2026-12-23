@@ -144,8 +144,8 @@ fn deviation_d250_redis_kept_changes_are_reported_in_order() {
 }
 
 #[test]
-fn deviation_d250_redis_changes_kept_back_survive_another_loss() {
-    on_redis(|server| scenarios::changes_kept_back_survive_another_loss(server));
+fn deviation_d250_redis_counts_survive_repeated_losses() {
+    on_redis(|server| scenarios::counts_survive_repeated_losses(server));
 }
 
 #[test]
@@ -165,12 +165,24 @@ fn kept_back(key: &dyn Fn(&str) -> String, lag: &[(&str, &str)]) -> Vec<super::s
     vec![Call::keyed("ZADD", key("log")).arg("7").arg("7:1:other"), lag]
 }
 
+type Damage = fn(&dyn Fn(&str) -> String) -> Vec<super::super::Keyed>;
+
+/// What does not add up in the changes kept back. In the last four, there is
+/// one, and all is good but its number: none, no number, one that Redis does
+/// not count on from, or too low a one.
+const BAD_LAG: [(&str, Damage); 5] = [
+    ("numbers without a log", |key| vec![Call::keyed("HSET", key("lag")).arg("room").arg("1")]),
+    ("no latest number", |key| kept_back(key, &[("other", "1")])),
+    ("a word for a number", |key| kept_back(key, &[("other", "1"), ("", "many")])),
+    ("an exponent", |key| kept_back(key, &[("other", "1"), ("", "1e3")])),
+    ("a former number", |key| kept_back(key, &[("other", "1"), ("", "6")])),
+];
+
 /// A key that is gone, of another type, or with a value that is no count, or
 /// too low a one, ends the epoch before anything else is changed.
 #[test]
 fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
-    type Damage = fn(&dyn Fn(&str) -> String) -> Vec<super::super::Keyed>;
-    let damages: [(&str, Damage); 14] = [
+    let damages: [(&str, Damage); 9] = [
         ("counts gone", |key| delete(&[key("counts")]).collect()),
         ("index gone", |key| delete(&[key("index")]).collect()),
         ("node gone", |key| delete(&[key("n:a")]).collect()),
@@ -178,20 +190,16 @@ fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
         ("no number", |key| vec![Call::keyed("HSET", key("counts")).arg("room").arg("many")]),
         ("a fraction", |key| vec![Call::keyed("HSET", key("counts")).arg("room").arg("2.5")]),
         ("too low", |key| vec![Call::keyed("HSET", key("counts")).arg("room").arg("1")]),
-        ("numbers without a log", |key| vec![Call::keyed("HSET", key("lag")).arg("room").arg("1")]),
         ("no entry", |key| {
             vec![Call::keyed("ZADD", key("log")).arg("1").arg("what"), Call::keyed("HSET", key("lag")).arg("").arg("1")]
         }),
-        // One change is kept back, and all is good but its number: none, no
-        // number, one that Redis does not count on from, or too low a one.
-        ("no latest number", |key| kept_back(key, &[("other", "1")])),
-        ("a word for a number", |key| kept_back(key, &[("other", "1"), ("", "many")])),
-        ("an exponent", |key| kept_back(key, &[("other", "1"), ("", "1e3")])),
-        ("a former number", |key| kept_back(key, &[("other", "1"), ("", "6")])),
         ("another type", |key| delete(&[key("n:a")]).chain([Call::keyed("SET", key("n:a")).arg("x")]).collect()),
     ];
+    // Also when the third call is a sweep that finds nothing to take back.
+    let synced = damages.iter().chain(&BAD_LAG).map(|damage| (damage, false));
+    let calls: Vec<_> = synced.chain(BAD_LAG.iter().map(|damage| (damage, true))).collect();
     on_redis(|server| {
-        for (what, damage) in damages {
+        for &(&(what, damage), sweeps) in &calls {
             let store = server.redis_store();
             let epoch = store.register(what.replace(' ', "-").as_str()).unwrap();
             store.sync(&batch(&epoch, 1, &[("room", 2)])).unwrap();
@@ -201,8 +209,14 @@ fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
             server.run(damage(&|name| server.keys().pusher(&epoch, &[name]).remove(1)));
             let dump = || server.run(keys[1..].iter().map(|key| Call::keyed("DUMP", key.clone())));
             let before = dump();
-            assert_eq!(Answer::Lost, store.sync(&batch(&epoch, 3, &[("room", 0), ("new", 1)])).unwrap(), "{what}");
-            assert_eq!((before, None), (dump(), server.epoch()), "{what}");
+            let third = batch(&epoch, 3, &[("room", 0), ("new", 1)]);
+            let lost = if sweeps {
+                store.sweep(&Sweep { from: third.from, dead: Some("gone".into()) }).unwrap() == Answer::Lost
+            } else {
+                store.sync(&third).unwrap() == Answer::Lost
+            };
+            assert!(lost, "{what}, a sweep: {sweeps}");
+            assert_eq!((before, None), (dump(), server.epoch()), "{what}, a sweep: {sweeps}");
             server.run(delete(&keys));
         }
 
@@ -216,10 +230,13 @@ fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
             r#"["lost",{},-1,{}]"#,
             r#"["done","+room",-1,{}]"#,
             r#"["done",["room"],-1,{}]"#,
+            r#"["done",["+"],-1,{}]"#,
             r#"["done",{"x":"+room"},-1,{}]"#,
             r#"["done",{},"soon",{}]"#,
+            r#"["done",{},"-1",{}]"#,
             r#"["done",{},0.5,{}]"#,
             r#"["done",{},-1,[1]]"#,
+            r#"["done",{},-1,[""]]"#,
         ];
         let good_sweep = r#"["done",{},-1,0]"#;
         for (n, answer) in bad.into_iter().chain([good_sweep]).enumerate() {
@@ -246,6 +263,39 @@ fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
             assert_eq!((Answer::Lost, None), (store.sweep(&sweep).unwrap(), server.epoch()), "{answer}");
             server.run(delete(&keys));
         }
+    });
+}
+
+/// While full batches keep the log of the changes kept back from emptying,
+/// Redis forgets the sums of the channels that have none in it any more.
+#[test]
+fn deviation_d250_redis_the_sums_of_changes_kept_back_go_with_them() {
+    on_redis(|server| {
+        let store = server.redis_store();
+        let epoch = store.register("sums").unwrap();
+        let keys = server.keys().pusher(&epoch, &["log", "lag"]);
+        let mut changes = 0;
+        for call in 1..=12 {
+            let names: Vec<_> = (0..BATCH_LIMIT / 2).map(|i| format!("{call}-{i}")).collect();
+            let updates: Vec<_> = names.iter().flat_map(|name| [(name.as_str(), 1), (name.as_str(), 0)]).collect();
+            // Two batches are kept back; from then on, each call takes as many
+            // changes out of the log as it adds.
+            if call == 3 {
+                std::thread::sleep(TIMING.hold);
+            }
+            let Answer::Done(synced) = store.sync(&batch(&epoch, call, &updates)).unwrap() else { panic!("not done") };
+            changes += synced.changes.len();
+            let sizes = [Call::keyed("ZCARD", keys[1].clone()), Call::keyed("HLEN", keys[2].clone())];
+            let batches = call.min(2) as i64;
+            let limit = BATCH_LIMIT as i64;
+            // Each channel has two changes; one more field has the latest number.
+            assert_eq!(
+                [Value::Int(batches * limit), Value::Int(batches * limit / 2 + 1)],
+                *server.run(sizes),
+                "{call}"
+            );
+        }
+        assert_eq!(10 * BATCH_LIMIT, changes);
     });
 }
 

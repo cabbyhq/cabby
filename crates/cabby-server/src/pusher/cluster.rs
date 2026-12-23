@@ -32,9 +32,9 @@
 //! occupancy, and only then what changed since. Whatever node starts an
 //! epoch, the store counts every report at once, but tells about no change
 //! before [`Timing::hold`] has passed: it keeps the changes in order, and
-//! applies them to the restored totals afterwards. A node remembers its own
-//! changes that are kept back ([`Held`]), and reports them again when they are
-//! lost with the epoch.
+//! applies them to the restored totals afterwards. The order of the changes of
+//! all nodes is known to the store alone, so those that it still keeps back
+//! when it loses its data again are never told; the counts are restored.
 //!
 //! A node takes part from [`Cluster::start`] on, once whoever is told about
 //! the changes is known: what the store hands out to a node is gone.
@@ -319,31 +319,6 @@ impl Changes {
     }
 }
 
-/// The node's changes that the store counts, but keeps back: they are lost
-/// with its data.
-#[derive(Debug, Default)]
-struct Held {
-    /// The count each channel had before its changes.
-    before: HashMap<Arc<str>, usize>,
-    changes: Changes,
-    /// The reports that are missing from `changes` ([`Events::combined`]).
-    combined: u64,
-}
-
-impl Held {
-    /// Adds the `updates` of a batch, before `reported` has them.
-    fn note(&mut self, reported: &HashMap<Arc<str>, usize>, updates: &[(Arc<str>, usize)]) {
-        for (channel, count) in updates {
-            self.before.entry(channel.clone()).or_insert_with(|| reported.get(channel).copied().unwrap_or(0));
-            self.changes.note(channel, *count);
-        }
-        if self.changes.full() {
-            self.combined += self.changes.combine(&self.before, &HashSet::new());
-            self.before.retain(|channel, _| self.changes.channels.contains_key(channel));
-        }
-    }
-}
-
 /// What the thread tells the queries.
 #[derive(Default)]
 struct Progress {
@@ -617,8 +592,6 @@ struct Reporter {
     /// before it lost its data.
     reported: HashMap<Arc<str>, usize>,
     pending: Changes,
-    /// What of `reported` the store has told nobody about yet.
-    held: Held,
     /// What `pending` holds goes up to this number.
     taken: u64,
     /// Channels in `reported` to report again after a loss of data.
@@ -645,7 +618,6 @@ impl Reporter {
             registration: None,
             reported: HashMap::new(),
             pending: Changes::default(),
-            held: Held::default(),
             taken: 0,
             restore: Vec::new(),
             unanswered: None,
@@ -855,32 +827,18 @@ impl Reporter {
             registration.answered = from.call;
         }
         self.next_kept = kept.map(|wait| Instant::now() + wait);
-        if kept.is_none() {
-            // All changes were handed out to some node.
-            self.held = Held::default();
-        }
-    }
-
-    /// The store has `count` of `channel`.
-    fn stored(&mut self, channel: Arc<str>, count: usize) {
-        if count == 0 {
-            self.reported.remove(&channel);
-        } else {
-            self.reported.insert(channel, count);
-        }
     }
 
     fn synced(&mut self, batch: &Batch, answer: Answer<Synced>) {
         match answer {
             Answer::Done(synced) => {
                 self.answered(&batch.from, synced.kept);
-                // While any change is kept back, all later ones are. Those of
-                // a restore were told before.
-                if synced.kept.is_some() && !batch.restore {
-                    self.held.note(&self.reported, &batch.updates);
-                }
                 for (channel, count) in &batch.updates {
-                    self.stored(channel.clone(), *count);
+                    if *count == 0 {
+                        self.reported.remove(channel);
+                    } else {
+                        self.reported.insert(channel.clone(), *count);
+                    }
                 }
                 if batch.beat {
                     self.next_beat = Instant::now() + self.cluster.timing.beat;
@@ -917,15 +875,9 @@ impl Reporter {
     }
 
     /// The store lost its data: everything reported before is reported again,
-    /// a restore that was cut short from its start. Changes nobody was told
-    /// about are changes again.
+    /// a restore that was cut short from its start. That includes changes the
+    /// store kept back: they are not told about any more.
     fn lost(&mut self) {
-        let held = std::mem::take(&mut self.held);
-        for (channel, count) in held.before {
-            self.stored(channel, count);
-        }
-        self.put_before(held.changes);
-        self.cluster.combined(held.combined);
         log_warn!(log(), "the shared Pusher channel counts were lost; reporting this node's again",
             "channels" => self.reported.len());
         self.restore = self.reported.keys().cloned().collect();
@@ -950,7 +902,6 @@ impl Reporter {
 
     fn forget(&mut self) -> Option<Registration> {
         self.dead.clear();
-        self.held = Held::default();
         self.next_kept = None;
         self.next_beat = Instant::now();
         self.registration.take()
@@ -960,20 +911,15 @@ impl Reporter {
     /// of a restore are still in `reported`.
     fn put_back(&mut self, batch: &Batch) {
         if !batch.restore {
-            let mut sent = Changes::default();
+            let mut earlier = Changes::default();
             for (channel, count) in &batch.updates {
-                sent.note(channel, *count);
+                earlier.note(channel, *count);
             }
-            self.put_before(sent);
+            earlier.merge(std::mem::take(&mut self.pending));
+            self.pending = earlier;
         }
         // The queue has later counts, and may have missed some.
         self.take();
-    }
-
-    /// Makes `earlier` changes pending before the others.
-    fn put_before(&mut self, mut earlier: Changes) {
-        earlier.merge(std::mem::take(&mut self.pending));
-        self.pending = earlier;
     }
 
     /// Reports the last changes, then takes back this node's counts, until

@@ -182,8 +182,8 @@ local function refusal(rest)
   end
   if previous == call then
     local read, reply = pcall(cjson.decode, answer)
-    if not read or type(reply) ~= 'table' or #reply ~= 4 or reply[1] ~= 'done' or not listed(reply[2], '^[+-]')
-      or not rest(reply[4]) then
+    if not read or type(reply) ~= 'table' or #reply ~= 4 or reply[1] ~= 'done' or not listed(reply[2], '^[+-].')
+      or type(reply[3]) ~= 'number' or not rest(reply[4]) then
       error('corrupt answer')
     end
     number(reply[3], -1)
@@ -275,7 +275,12 @@ local function drain(entries, changes)
     return
   end
   for _, entry in ipairs(entries) do
-    redis.call('HSET', KEYS[6], entry[3], whole(lag[entry[3]]))
+    local channel = entry[3]
+    if lag[channel] == 0 then
+      redis.call('HDEL', KEYS[6], channel)
+    else
+      redis.call('HSET', KEYS[6], channel, whole(lag[channel]))
+    end
   end
 end
 -- Changes a channel's total. `restored`: it had been counted before.
@@ -331,7 +336,7 @@ pub(crate) const SYNC_LUA: &str = concat!(
     r#"
 return run(function()
   local refused = refusal(function(expired)
-    return listed(expired, '')
+    return listed(expired, '.')
   end)
   if refused then
     return refused
@@ -409,7 +414,7 @@ return run(function()
   local lease = redis.call('ZSCORE', KEYS[2], node)
   local ended = lease and tonumber(lease) == 0
   if not lease or not (leaving or ended or (not held and now >= grace and tonumber(lease) < now)) then
-    logged = #redis.call('ZRANGE', KEYS[5], '0', '0') > 0
+    kept_back(false)
     begin()
     return finish({'done', {}, wait(), 0})
   end

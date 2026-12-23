@@ -240,8 +240,9 @@ pub(crate) fn lost_data_is_restored(backend: &dyn Backend) {
 }
 
 /// The data is lost again, twice, while the changes since the first loss are
-/// still kept back: in the end each is reported, once.
-pub(crate) fn changes_kept_back_survive_another_loss(backend: &dyn Backend) {
+/// still kept back: all counts are right in the end. Of those changes, each
+/// is reported once or not at all, and all later ones are.
+pub(crate) fn counts_survive_repeated_losses(backend: &dyn Backend) {
     let reports = Arc::default();
     let [a, b] = nodes(backend, ["a", "b"], &reports);
     for channel in ["left", "back", "stays"] {
@@ -265,11 +266,20 @@ pub(crate) fn changes_kept_back_survive_another_loss(backend: &dyn Backend) {
             backend.lose_data();
         }
     }
-    assert_eq!(["+back", "+new", "+short", "-back", "-left", "-short"], *reports.wait_any(6));
-    std::thread::sleep(TIMING.beat * 3);
-    assert!(reports.all().is_empty());
+    a.note("last", 1);
+    eventually("the last change", || reports.all().iter().any(|report| report.ends_with("+last")));
+    let mut possible = BTreeSet::from(["+back", "+last", "+new", "+short", "-back", "-left", "-short"]);
+    for report in reports.take() {
+        assert!(possible.remove(&report[2..]), "{report}, left: {possible:?}");
+    }
+
+    a.note("new", 0);
+    a.settle();
+    b.note("new", 0);
+    assert_eq!(["b -new"], *reports.wait(1));
     a.finish(WAIT);
     b.finish(WAIT);
+    assert_eq!(["-back", "-last", "-stays"], *reports.wait_any(3));
 }
 
 /// What was kept back for a node that is gone goes to one that starts, and
@@ -865,8 +875,40 @@ fn deviation_d250_kept_changes_are_reported_in_order() {
 }
 
 #[test]
-fn deviation_d250_changes_kept_back_survive_another_loss() {
-    changes_kept_back_survive_another_loss(&Arc::<Memory>::default());
+fn deviation_d250_counts_survive_repeated_losses() {
+    counts_survive_repeated_losses(&Arc::<Memory>::default());
+}
+
+/// The data is lost when a part of the changes kept back was handed out:
+/// those are not reported again, the others never, and the counts are right.
+#[test]
+fn deviation_d250_a_loss_drops_the_changes_kept_back() {
+    let memory = Arc::<Memory>::default();
+    let reports = Arc::<Reports>::default();
+    let (_cluster, mut reporter) = unthreaded(&memory, &reports);
+    let names: Vec<_> = (0..=BATCH_LIMIT).map(|i| format!("room-{i:03}")).collect();
+    for name in &names {
+        reporter.note(name, 1);
+    }
+    send_all(&mut reporter);
+    assert!(reports.all().is_empty());
+    std::thread::sleep(TIMING.hold);
+    let call = reporter.next_call().unwrap();
+    assert!(reporter.send(call));
+    let handed_out: Vec<_> = names[..BATCH_LIMIT].iter().map(|name| format!("a +{name}")).collect();
+    assert_eq!(handed_out, reports.take());
+
+    memory.lose_data();
+    let call = reporter.next_call().unwrap();
+    assert!(reporter.send(call));
+    send_all(&mut reporter);
+    std::thread::sleep(TIMING.hold);
+    let last = &names[BATCH_LIMIT];
+    assert!(names.iter().all(|name| lock(&memory.data).total(name) == 1));
+    // The next change is reported, although the one before it was not.
+    reporter.note(last, 0);
+    send_all(&mut reporter);
+    assert_eq!([format!("a -{last}")], *reports.take());
 }
 
 #[test]
@@ -1026,6 +1068,22 @@ fn deviation_d250_changes_keep_their_order() {
     assert!(changes.is_empty() && changes.steps == 0);
 }
 
+/// A node whose calls the test runs, as its thread would.
+fn unthreaded(memory: &Arc<Memory>, reports: &Arc<Reports>) -> (Arc<Cluster>, Reporter) {
+    let cluster = Cluster::new(memory.store("a"), TIMING);
+    cluster.set_events(Arc::new(ReportsOf("a", reports.clone())));
+    let queued = lock(&cluster.queued).take().unwrap();
+    (cluster.clone(), Reporter::new(cluster, queued))
+}
+
+/// Sends calls until the store has all counts.
+fn send_all(reporter: &mut Reporter) {
+    while reporter.registration.is_none() || reporter.reports() {
+        let call = reporter.next_call().unwrap();
+        assert!(reporter.send(call));
+    }
+}
+
 struct Client;
 
 impl HubSession for Client {
@@ -1121,10 +1179,7 @@ fn deviation_d250_a_full_queue_forgets_no_channel_of_an_open_sync() {
     }
     for outcome in [Outcome::Applied, Outcome::Failed, Outcome::Lost] {
         let memory = Arc::<Memory>::default();
-        // This test runs the calls that the thread would.
-        let cluster = Cluster::new(memory.store("a"), TIMING);
-        let queued = lock(&cluster.queued).take().unwrap();
-        let mut reporter = Reporter::new(cluster.clone(), queued);
+        let (cluster, mut reporter) = unthreaded(&memory, &Arc::default());
         let hub = Hub::new(1);
         cluster.observe(&hub);
         let client = Arc::new(Client);
@@ -1132,8 +1187,7 @@ fn deviation_d250_a_full_queue_forgets_no_channel_of_an_open_sync() {
         let subscribe = |name: &str| hub.subscribe_session(&client, name, &channel_to_identifier(name));
         let unsubscribe = |name: &str| hub.unsubscribe_session(&client, name, &channel_to_identifier(name));
 
-        let registration = reporter.next_call().unwrap();
-        assert!(reporter.send(registration));
+        send_all(&mut reporter);
         subscribe("room");
         subscribe("stays");
         reporter.take();
@@ -1155,34 +1209,11 @@ fn deviation_d250_a_full_queue_forgets_no_channel_of_an_open_sync() {
         reporter.take();
         assert!(!cluster.missed.load(Ordering::SeqCst), "the hub was read");
         memory.down.store(false, Ordering::SeqCst);
-        while reporter.registration.is_none() || reporter.reports() {
-            let call = reporter.next_call().unwrap();
-            assert!(reporter.send(call));
-        }
+        send_all(&mut reporter);
         let counts = ["room", "stays"].map(|channel| lock(&memory.data).total(channel));
         assert_eq!([0, 1], counts, "{outcome:?}");
         hub.shutdown();
     }
-}
-
-/// What a node remembers of the changes kept back is bounded: past the limit,
-/// only what differs from before them.
-#[test]
-fn deviation_d250_the_memory_of_changes_kept_back_is_bounded() {
-    let reported = HashMap::from([("was".into(), 2)]);
-    let mut held = Held::default();
-    held.note(&reported, &[("was".into(), 0), ("was".into(), 1), ("was".into(), 0), ("new".into(), 3)]);
-    assert_eq!([("was", &[0, 1, 0][..]), ("new", &[3])], *paths(&held.changes));
-    let gone: Vec<_> = (0..MAX_STEPS / 2).map(|i| Arc::<str>::from(format!("gone-{i}"))).collect();
-    for channel in &gone {
-        held.note(&reported, &[(channel.clone(), 1), (channel.clone(), 0)]);
-    }
-    held.note(&reported, &[("was".into(), 0)]);
-    let changes = &held.changes;
-    assert!(changes.steps < MAX_STEPS / 2 && changes.channels.len() == held.before.len(), "{}", changes.steps);
-    assert!(held.combined > gone.len() as u64 / 2);
-    assert_eq!((2, 0), (held.before["was"], held.before["new"]));
-    assert_eq!([("was", &[0][..]), ("new", &[3])], paths(changes)[..2]);
 }
 
 /// A node that is stopped before it started is not waited for, and does not
