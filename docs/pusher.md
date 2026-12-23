@@ -337,6 +337,8 @@ With `--broker=redis`, one node sends each event, whichever nodes the clients ar
 - `member_added` when a user's first socket joins on any node, and `member_removed` when the user's
   last socket on any node leaves or expires.
 - `client_event` from the node the client is connected to.
+- `cache_miss` from the node the subscribing client is connected to (one per subscription that finds
+  no last event).
 
 Set the same webhook options on every node, since any of them can be the one that sends an event. A
 node without Pusher on the same Redis keys, or one embedded with the Rust library, which has no Pusher

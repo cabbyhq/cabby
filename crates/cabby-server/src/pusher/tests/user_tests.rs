@@ -21,7 +21,7 @@ impl App {
     }
 
     /// A client signed in with `user_data`, and its socket id.
-    fn signed_in(&self, user_data: &str) -> (Client, String) {
+    pub(super) fn signed_in(&self, user_data: &str) -> (Client, String) {
         let (mut ws, sid) = self.connect();
         self.send_signin(&mut ws, &sid, user_data);
         assert_eq!(user_data, signed_in_as(&recv(&mut ws)));
