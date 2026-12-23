@@ -911,3 +911,26 @@ pub(super) fn unreadable_app() -> (App, impl Fn()) {
     steps.unreadable.store(true, Ordering::SeqCst);
     (app_on(|_| {}, steps.clone()), move || steps.unreadable.store(false, Ordering::SeqCst))
 }
+
+#[test]
+fn deviation_d251_d252_signed_in_user_joins_presence_cache_without_channel_data() {
+    let app = app(|_| {});
+    app.trigger("presence-cache-room", "last");
+
+    let (mut ws, sid) = app.signed_in(r#"{"id":"42","user_info":{"name":"Ada"}}"#);
+
+    let confirmed: Value = serde_json::from_str(&app.subscribe(&mut ws, &sid, "presence-cache-room", None)).unwrap();
+    assert_eq!("pusher_internal:subscription_succeeded", confirmed["event"]);
+    assert_eq!("presence-cache-room", confirmed["channel"]);
+    let presence: Value = serde_json::from_str(confirmed["data"].as_str().unwrap()).unwrap();
+    assert_eq!(json!(["42"]), presence["presence"]["ids"]);
+    assert_eq!(json!({"name": "Ada"}), presence["presence"]["hash"]["42"]);
+    assert_eq!(event("presence-cache-room", "last"), recv(&mut ws));
+
+    let empty_confirmed: Value =
+        serde_json::from_str(&app.subscribe(&mut ws, &sid, "presence-cache-empty", None)).unwrap();
+    assert_eq!("pusher_internal:subscription_succeeded", empty_confirmed["event"]);
+    let empty_presence: Value = serde_json::from_str(empty_confirmed["data"].as_str().unwrap()).unwrap();
+    assert_eq!(json!(["42"]), empty_presence["presence"]["ids"]);
+    assert_eq!(miss("presence-cache-empty"), recv(&mut ws));
+}

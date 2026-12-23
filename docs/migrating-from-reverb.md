@@ -32,7 +32,8 @@ cabby --norpc --host=127.0.0.1 --port=8080 --allowed_origins=https://app.example
   private.
 - On multiple Cabby nodes, replace the two SQLite flags with
   `--broker=redis --redis_url=redis://redis.internal:6379/0` for
-  [shared presence and pub/sub](redis-broker.md).
+  [shared presence and pub/sub](redis-broker.md); channel queries and webhooks then cover
+  [all nodes](pusher.md#several-nodes).
 - If your app also uses Action Cable or signed streams on the same Cabby instance, set
   `--pusher_public_channel_prefix=public-` so Pusher public channels cannot collide with internal
   stream names ([configuration](configuration.md#pusher-public-channels)).

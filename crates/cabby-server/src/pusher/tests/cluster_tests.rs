@@ -350,3 +350,81 @@ fn deviation_d250_redis_shutdown_takes_the_counts_back() {
     b_broker.shutdown().unwrap();
     assert_eq!([occupancy("channel_vacated", "both")], *b.events(1));
 }
+
+#[test]
+fn deviation_d250_d251_clustered_queries_and_webhooks_exclude_signed_in_user_streams() {
+    let memory = Arc::new(Memory::default());
+    let a = Receiver::of(memory_app(&memory, "a"), |c| c.webhook_events = "channel_occupied,channel_vacated".into());
+    let b = Receiver::of(memory_app(&memory, "b"), |c| c.webhook_events = "channel_occupied,channel_vacated".into());
+    a.app.link(&b.app);
+
+    let (mut wa, aid) = a.app.signed_in(r#"{"id":"42"}"#);
+    assert!(a.app.subscribe(&mut wa, &aid, "#server-to-user-42", None).contains("subscription_succeeded"));
+
+    let (mut wb, bid) = b.app.connect();
+    b.subscribe(&mut wb, &bid, "orders");
+    wait_for_count(&a.app, "orders", 1);
+
+    assert_eq!(json!({"channels":{"orders":{"subscription_count":1}}}), get(&a.app, "", &[COUNTS]));
+    assert_eq!(json!({"channels":{"orders":{"subscription_count":1}}}), get(&b.app, "", &[COUNTS]));
+    let encoded_user_channel = "/apps/my-test-id/channels/%23server-to-user-42";
+    let decoded_user_channel = "/apps/my-test-id/channels/#server-to-user-42";
+    let target = signed_target_with(&a.app.conf, "GET", decoded_user_channel, None, &[COUNTS]).replacen(
+        decoded_user_channel,
+        encoded_user_channel,
+        1,
+    );
+    let (status, body) = a.app.api("GET", &target, b"");
+    assert_eq!(200, status, "{body}");
+    assert_eq!(json!({"occupied":false,"subscription_count":0}), serde_json::from_str::<Value>(&body).unwrap());
+    let internal_stream = super::users::stream("42");
+    assert_eq!(
+        json!({"occupied":false,"subscription_count":0}),
+        get(&a.app, &format!("/{internal_stream}"), &[COUNTS])
+    );
+
+    // Only `orders` produces an occupancy webhook; the signed-in user's stream never appears.
+    assert_eq!([occupancy("channel_occupied", "orders")], *b.events(1));
+    unsubscribe(&mut wb, "orders");
+    wait_for_count(&a.app, "orders", 0);
+    assert_eq!([occupancy("channel_vacated", "orders")], *b.events(1));
+    drop(wa);
+    drop(wb);
+    a.finish(0, 0);
+    b.finish(2, 0);
+}
+
+#[test]
+fn deviation_d250_d252_clustered_webhooks_coexist_with_cache_miss() {
+    let memory = Arc::new(Memory::default());
+    let cluster = Cluster::new(memory.store("a"), TIMING);
+    let app = app_on_configured(
+        &ws::Config::new(),
+        None,
+        crate::node::Config::new(),
+        15,
+        |conf| conf.cache_channels = true,
+        |loopback, node, config| {
+            let clock = Arc::new(core_broker::SystemClock);
+            let presenter = Some(node.weak_presenter());
+            (Arc::new(core_broker::Memory::new(Some(loopback), presenter, config, clock)), Some(cluster))
+        },
+    );
+    let r = Receiver::of(app, |c| c.webhook_events = "channel_occupied,channel_vacated,cache_miss".into());
+
+    let (mut ws, sid) = r.app.connect();
+    r.subscribe(&mut ws, &sid, "cache-orders");
+    assert_eq!(cache_tests::miss("cache-orders"), recv(&mut ws));
+
+    let mut seen: Vec<Value> = r.events(2);
+    seen.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+    assert_eq!(
+        vec![json!({"name":"cache_miss","channel":"cache-orders"}), occupancy("channel_occupied", "cache-orders")],
+        seen
+    );
+
+    unsubscribe(&mut ws, "cache-orders");
+    assert_eq!([occupancy("channel_vacated", "cache-orders")], *r.events(1));
+    drop(ws);
+    r.finish(3, 0);
+}
