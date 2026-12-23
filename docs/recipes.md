@@ -232,6 +232,8 @@ before rendering.
 
 `broadcast(new MessageSent($message))->toOthers()` does the same: Echo sends the socket id with
 your requests, Laravel passes it to the Pusher REST API as `socket_id`, and Cabby skips that
-connection. Pusher clients have no stream history, so there is no replay to deduplicate; an id in
-the payload still helps a page that shows the message from its own response and also from a
-reconnect that reloads the state.
+connection. Ordinary Pusher channels have no stream history, so there is no replay to deduplicate;
+with opt-in [cache channels](pusher.md#cache-channels) (`--pusher_cache_channels`), a later
+subscription — including the excluded sender reconnecting — still receives the channel's last
+event, so an id in the payload still helps a page that shows the message from its own response and
+also from a reconnect or cached replay.

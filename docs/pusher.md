@@ -223,7 +223,7 @@ Events for a user reach every connection signed in as that user, on every node, 
 [REST API](#users). They are not kept in the stream history: a client that is not connected
 misses them. Their frames name the channel `#server-to-user-<user_id>`, which pusher-js uses for
 `pusher.user`. Only the connections signed in as the user can subscribe to it. Its stream has an
-internal name (starting with `_cabby_pusher_user:`), which the REST API refuses as a channel
+internal name (starting with `_cabby_pusher_user:`), which the REST API refuses as an event target
 (`400`). Both prefixes are reserved: no client can subscribe to a stream with such a name over
 Action Cable, SSE, Durable Streams or GraphQL.
 
