@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 471
+      "cases": 476
     },
     "translation": {
       "reviewed": 909,
@@ -28503,6 +28503,24 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::nats_test::deviation_d252_nats_a_stream_made_again_is_another_incarnation",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistorySince_expiration"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::nats_test::deviation_d252_nats_latest_message",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistorySince_expiration"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::deviation_d071_postgres_a_failing_pruning_step_does_not_stop_the_others",
       "relation": "regression",
       "links": [
@@ -28857,6 +28875,15 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::postgres_test::deviation_d252_postgres_latest_message",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistorySince_expiration"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::postgres_test::postgres_a_batch_of_touches_touches_every_session",
       "relation": "regression",
       "links": [
@@ -29091,6 +29118,15 @@
       "relation": "regression",
       "links": [
         "e93f02aa:node/node_test.go#TestRestoreSessionAfterRemoteDisconnect"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::deviation_d252_redis_latest_message",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistorySince_expiration"
       ],
       "reference_status": "not_observable",
       "rust_status": "pass"
@@ -30668,6 +30704,15 @@
         "e93f02aa:pusher/http_test.go#TestHttpHandler/Handles_broadcasts"
       ],
       "reference_status": "pass",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "conformance::pusher::deviation_d252_a_cache_channel_subscriber_gets_every_event_of_a_nats_stream_made_again",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistorySince_expiration"
+      ],
+      "reference_status": "not_observable",
       "rust_status": "pass"
     },
     {
