@@ -9,7 +9,13 @@ commitment in [`docs/stability.md`](docs/stability.md).
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-23
+
+Cabby 1.3.0 adds clustered Pusher channel queries and deduplicated webhooks across Redis nodes
+(D-250), Pusher user authentication (`pusher:signin`), server-to-user events and cross-node
+connection termination (D-251), and opt-in Pusher cache channels (`--pusher_cache_channels`,
+D-252). Configuration, wire protocols, Prometheus metrics, and storage schemas remain 1.x
+compatible.
 
 ### Added
 
