@@ -911,6 +911,95 @@ fn deviation_d250_a_loss_drops_the_changes_kept_back() {
     assert_eq!([format!("a -{last}")], *reports.take());
 }
 
+/// On a snapshot rollback after one node drained a kept-back batch, another
+/// node contacting Redis first can emit those restored events again; once the
+/// draining node detects the rollback and both nodes report, counts are right.
+#[test]
+fn deviation_d250_rollback_between_nodes_recovers_counts() {
+    let memory = Arc::<Memory>::default();
+    let reports = Arc::<Reports>::default();
+    let (_cluster_a, mut a) = unthreaded_named(&memory, "a", &reports);
+    let (_cluster_b, mut b) = unthreaded_named(&memory, "b", &reports);
+    let names: Vec<_> = (0..=BATCH_LIMIT).map(|i| format!("room-{i:03}")).collect();
+    for name in &names {
+        a.note(name, 1);
+    }
+    send_all(&mut a);
+    send_all(&mut b);
+    assert!(reports.all().is_empty());
+
+    let snapshot = lock(&memory.data).clone();
+    std::thread::sleep(TIMING.hold);
+
+    // Node B drains the first 250 kept-back events.
+    let call_b = b.next_call().unwrap();
+    assert!(b.send(call_b));
+    let first_batch = reports.take();
+    assert_eq!(BATCH_LIMIT, first_batch.len());
+
+    // Redis rolls back to the snapshot before B's drain; A contacts Redis first.
+    *lock(&memory.data) = snapshot;
+    let call_a = a.next_call().unwrap();
+    assert!(a.send(call_a));
+    assert_eq!(BATCH_LIMIT, reports.take().len(), "restored log events repeat when A runs before B");
+
+    // B then contacts Redis, detects the rollback and ends the epoch; both re-register and converge.
+    std::thread::sleep(TIMING.beat);
+    let call_b2 = b.next_call().unwrap();
+    assert!(b.send(call_b2));
+    send_all(&mut b);
+    // A learns the epoch ended on its next heartbeat and restores its counts.
+    let call_a2 = a.next_call().unwrap();
+    assert!(a.send(call_a2));
+    send_all(&mut a);
+    assert!(names.iter().all(|name| lock(&memory.data).total(name) == 1));
+}
+
+/// If Redis returns to a former epoch that a live node had already left, that
+/// node registers under a new generation and temporarily overcounts until the
+/// stale generation's lease expires and is swept, after which counts converge.
+#[test]
+fn deviation_d250_returning_to_a_former_epoch_converges_after_lease_expiry() {
+    let memory = Arc::<Memory>::default();
+    let reports = Arc::<Reports>::default();
+    let (_cluster, mut a) = unthreaded_named(&memory, "a", &reports);
+    a.note("room", 1);
+    send_all(&mut a);
+    assert_eq!(1, lock(&memory.data).total("room"));
+
+    // Save the original epoch with A's first generation, then lose data and recover in a new epoch.
+    let saved_epoch = lock(&memory.data).clone();
+    memory.lose_data();
+    std::thread::sleep(TIMING.beat);
+    let lost = a.next_call().unwrap();
+    assert!(a.send(lost));
+    send_all(&mut a);
+    assert_eq!(1, lock(&memory.data).total("room"));
+
+    // Restore the original epoch: A detects epoch mismatch and registers a fresh generation.
+    *lock(&memory.data) = saved_epoch;
+    std::thread::sleep(TIMING.beat);
+    let mismatch = a.next_call().unwrap();
+    assert!(a.send(mismatch));
+    send_all(&mut a);
+    assert_eq!(2, lock(&memory.data).total("room"), "temporarily includes stale generation");
+
+    // Keep A's new generation alive while the stale generation's lease expires and is swept.
+    let deadline = Instant::now() + WAIT;
+    while lock(&memory.data).total("room") != 1 {
+        assert!(Instant::now() < deadline, "stale generation did not expire and sweep");
+        std::thread::sleep(TIMING.beat);
+        while let Some(call) = a.next_call() {
+            assert!(a.send(call));
+        }
+    }
+    assert_eq!(1, lock(&memory.data).total("room"));
+
+    a.note("room", 0);
+    send_all(&mut a);
+    assert_eq!(0, lock(&memory.data).total("room"));
+}
+
 #[test]
 fn deviation_d250_a_starting_node_can_report() {
     a_starting_node_can_report(&Arc::<Memory>::default());
@@ -1070,8 +1159,12 @@ fn deviation_d250_changes_keep_their_order() {
 
 /// A node whose calls the test runs, as its thread would.
 fn unthreaded(memory: &Arc<Memory>, reports: &Arc<Reports>) -> (Arc<Cluster>, Reporter) {
-    let cluster = Cluster::new(memory.store("a"), TIMING);
-    cluster.set_events(Arc::new(ReportsOf("a", reports.clone())));
+    unthreaded_named(memory, "a", reports)
+}
+
+fn unthreaded_named(memory: &Arc<Memory>, name: &'static str, reports: &Arc<Reports>) -> (Arc<Cluster>, Reporter) {
+    let cluster = Cluster::new(memory.store(name), TIMING);
+    cluster.set_events(Arc::new(ReportsOf(name, reports.clone())));
     let queued = lock(&cluster.queued).take().unwrap();
     (cluster.clone(), Reporter::new(cluster, queued))
 }

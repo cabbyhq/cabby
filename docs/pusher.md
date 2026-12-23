@@ -220,16 +220,27 @@ counts are not held back, and member events do not wait. After the wait:
   `channel_vacated`.
 - `member_added` can repeat for users who are still present.
 
-The counts are right again after any loss of data, however many there are, once every node has
-reported its own. The events that are still kept back are not as safe. If Redis loses its data before
-it has handed out all of them, also during the first wait on an empty Redis:
+The counts are right again after any complete loss of data, however many there are, once every node
+has reported its own. The events that are still kept back are not as safe. If Redis loses its data
+before it has handed out all of them, also during the first wait on an empty Redis:
 
 - The rest is dropped, without a count in `pusher_webhook_dropped_total`. A channel can then get a
   `channel_vacated` without a `channel_occupied` before it, or two of the same in a row.
 - A change that Redis had not confirmed to its node yet is sent again, maybe in another order with
-  those of other nodes. Its event can repeat. Other events that were handed out do not.
+  those of other nodes. Its event can repeat. Other events that were handed out before a complete
+  loss do not.
 
-When your application needs the state after such a loss, query the channels.
+If Redis instead rolls back to an older snapshot (for example after an RDB/AOF restore or an
+asynchronous-replication failover to a stale replica):
+
+- Another node that contacts Redis before the node that had already drained kept-back events can
+  receive and emit those restored events again, so previously handed-out occupancy webhooks can
+  repeat.
+- If Redis returns to a former epoch that a live node had already left, that node registers under a
+  new generation and its counts can temporarily include both generations until the stale generation's
+  lease expires and is swept, after which the counts are right again.
+
+When your application needs the state after such a loss or rollback, query the channels.
 
 An event is not sent again when its node stops before delivering it.
 
