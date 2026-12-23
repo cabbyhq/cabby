@@ -63,8 +63,7 @@ impl Steps {
         let broker = self.broker.get().unwrap().upgrade().unwrap();
         assert_ne!(Ok(Some(0)), broker.stream_incarnation(channel));
         self.clock.0.fetch_add(core_broker::Config::new().history_ttl.unsigned_abs() * 10 + 2, Ordering::SeqCst);
-        // Its expiry pass runs every second.
-        broker.start().unwrap();
+        // The broker's expiry pass runs every second.
         let start = Instant::now();
         while broker.stream_incarnation(channel) != Ok(Some(0)) {
             assert!(start.elapsed() < IO_DEADLINE, "the stream is dropped");

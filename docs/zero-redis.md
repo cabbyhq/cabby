@@ -294,10 +294,12 @@ Compose network, or on loopback (`"127.0.0.1:8090:8090"`) when Laravel runs dire
 host outside Compose. Without `CABBY_PUSHER_API_PORT`, the REST
 API is on port 8080 with the WebSocket; it still requires a signature made with the app secret.
 
-Presence channels need a broker, and the SQLite broker keeps them for the one node. Pusher clients
-have no stream history, so for an app that only uses Pusher clients the file adds little over
-`--presets=broker` (the in-memory broker); SQLite is the better choice when the same Cabby also
-serves Action Cable or [`@cabby/web`](https://github.com/cabbyhq/cabby-web) clients.
+Presence channels need a broker, and the SQLite broker keeps them for the one node. Ordinary Pusher
+channels have no stream history, so for an app that only uses Pusher without opt-in
+[cache channels](pusher.md#cache-channels) (`--pusher_cache_channels`), the file adds little over
+`--presets=broker` (the in-memory broker); SQLite is the better choice when you enable cache
+channels and want the last event to survive restarts, or when the same Cabby also serves Action
+Cable or [`@cabby/web`](https://github.com/cabbyhq/cabby-web) clients.
 
 **2. Point Laravel at it.** From Reverb, these are the same values under the Pusher names; from
 Pusher, only the host, port and scheme change:
