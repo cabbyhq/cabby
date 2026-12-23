@@ -86,7 +86,7 @@ impl Receiver {
         raw
     }
 
-    fn batch(&self) -> Vec<Value> {
+    pub(super) fn batch(&self) -> Vec<Value> {
         let value: Value = serde_json::from_slice(&self.respond(200)).unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(now.abs_diff(value["time_ms"].as_u64().unwrap()) < 10_000);

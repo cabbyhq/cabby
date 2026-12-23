@@ -23,9 +23,13 @@ Differences from the AnyCable Go server are listed by ID in
 
 - With `--broker=redis`, one node sends each `channel_occupied`, `channel_vacated`, `member_added`
   and `member_removed` webhook, for the first and last subscription or user on any node (D-250).
-  Before, each node reported its own. Set the same webhook options on every node.
+  Before, each node reported its own. Set the same webhook options on every node. On an empty Redis,
+  the first `channel_occupied` and `channel_vacated` wait until every node had time to report, 9
+  seconds by default.
 - When a subscription count can't be read from Redis, a channel query returns `500`, and a published
   event returns without the attribute.
+- `POST /batch_events` reads only the attributes each event asks for, and one that can't be read no
+  longer leaves out those of other channels. A query stops reading when its client disconnects.
 
 ### Fixed
 

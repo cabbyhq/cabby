@@ -16,6 +16,7 @@ const MEMBER: Option<&str> = Some(r#"{"user_id":42}"#);
 /// A node with its own memory broker, whose channels are in `memory`.
 fn memory_app(memory: &Arc<Memory>, name: &str) -> App {
     let cluster = Cluster::start(memory.store(name), TIMING).unwrap();
+    cluster.wait_for_the_hold();
     app_on(&ws::Config::new(), None, "", crate::node::Config::new(), 15, |loopback, node, config| {
         let clock = Arc::new(core_broker::SystemClock);
         let presenter = Some(node.weak_presenter());
@@ -37,6 +38,7 @@ fn redis_app(url: &str, prefix: &str) -> (App, Arc<RedisBroker>) {
         kept = Some(broker.clone());
         (broker, Some(cluster))
     });
+    app.cluster.as_ref().expect("a cluster").wait_for_the_hold();
     (app, kept.expect("a broker"))
 }
 
@@ -166,6 +168,35 @@ fn deviation_d250_failed_reads_do_not_undo_a_publication() {
     assert!(recv(&mut ws).contains("sent"));
 }
 
+/// What each event of a batch asks for is read, and no more: the users of a
+/// presence channel only when its own event asks for them.
+#[test]
+fn deviation_d250_a_batch_reads_what_each_event_asks_for() {
+    let memory = Arc::<Memory>::default();
+    let app = memory_app(&memory, "a");
+    let rooms = ["presence-one", "presence-broken", "presence-two"];
+    memory.users.lock().unwrap().extend(rooms.map(|room| (room.to_owned(), 7)));
+    memory.broken.lock().unwrap().insert(rooms[1].into());
+    let event = |channel: &str, info: &str| json!({"name":"e","data":"{}","channel":channel,"info":info});
+    let batch = |events: &[Value]| post(&app, "batch_events", &json!({"batch":events}));
+
+    let answer = batch(&[event("chat", "user_count"), event(rooms[0], ""), event(rooms[0], "subscription_count")]);
+    assert_eq!(json!({"batch":[{},{},{"subscription_count":0}]}), answer);
+    assert!(memory.users_read.lock().unwrap().is_empty());
+
+    // One that can't be read leaves the others.
+    let answer = batch(&[
+        event("chat", "user_count,subscription_count"),
+        event(rooms[1], ALL_COUNTS.1),
+        event(rooms[2], "user_count"),
+    ]);
+    assert_eq!(json!({"batch":[{"subscription_count":0},{"subscription_count":0},{"user_count":7}]}), answer);
+    assert_eq!(rooms[1..], *memory.users_read.lock().unwrap());
+    let event = json!({"name":"e","data":"{}","channels":rooms,"info":"user_count"});
+    let counts = json!({"channels":{(rooms[0]):{"user_count":7},(rooms[1]):{},(rooms[2]):{"user_count":7}}});
+    assert_eq!(counts, post(&app, "events", &event));
+}
+
 fn occupancy(name: &str, channel: &str) -> Value {
     json!({"name":name,"channel":channel})
 }
@@ -251,6 +282,42 @@ fn deviation_d250_redis_one_node_reports_members() {
     a.finish(2, 0);
     b.finish(2, 0);
     b_broker.shutdown().unwrap();
+}
+
+/// Users who come and go faster than their announcements are acknowledged:
+/// every join and leave is reported once, in order.
+#[test]
+fn deviation_d250_redis_rapid_members_are_all_reported() {
+    const CYCLES: usize = 12;
+    let Some(url) = redis_url() else { return };
+    let prefix = unique_prefix();
+    let (app, broker) = redis_app(&url, &prefix);
+    let a = Receiver::of(app, |c| c.webhook_events = "member_added,member_removed".into());
+    let rooms: Vec<_> = (0..16).map(|i| format!("presence-{i:02}")).collect();
+    let (mut ws, sid) = a.app.connect();
+    for _ in 0..CYCLES {
+        for room in &rooms {
+            assert!(a.app.subscribe(&mut ws, &sid, room, MEMBER).contains("subscription_succeeded"));
+        }
+        for room in &rooms {
+            unsubscribe(&mut ws, room);
+        }
+    }
+    let mut changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut left = rooms.len() * CYCLES * 2;
+    while left > 0 {
+        for event in a.batch() {
+            assert_eq!("42", event["user_id"]);
+            let text = |name: &str| event[name].as_str().unwrap().to_owned();
+            changes.entry(text("channel")).or_default().push(text("name"));
+            left -= 1;
+        }
+    }
+    let expected = ["member_added", "member_removed"].repeat(CYCLES);
+    assert_eq!(rooms, changes.keys().cloned().collect::<Vec<_>>());
+    assert!(changes.values().all(|names| *names == expected), "{changes:?}");
+    broker.shutdown().unwrap();
+    assert!(a.app.metrics.counter("pusher_webhook_dropped_total").is_none_or(|dropped| dropped.value() == 0));
 }
 
 /// A broker's shutdown takes the node's counts back before it closes the

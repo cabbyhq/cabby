@@ -199,11 +199,12 @@ a leave is recorded for every listed member and the sessions still touched join 
 | `<prefix>:{presence}:due` | sorted set: stream -> when its next session may expire | 2 x `presence_ttl` + 60 s after the last join or expiry pass |
 | `<prefix>:{presence}:ver`, `<prefix>:{presence}:seq` | hash: stream -> version; counter | as `due` |
 | `<prefix>:{presence}:pass` | hash: when a pass last claimed, until when passes hold off | as `due` |
-| `<prefix>:{s:<stream>}:pmem` | hash: presence ID -> `1` for each Pusher user reported as added (`presence-` channels, with Pusher enabled) | as `pinfo` |
-| `<prefix>:{s:<stream>}:pack:<node>` | string: the users a node reported last | 60 s after they changed |
-| `<prefix>:{pusher:occ}:nodes` | sorted set: node -> when its lease ends (milliseconds, Redis clock); this and the keys below exist with Pusher enabled | an hour after a node's last contact |
-| `<prefix>:{pusher:occ}:counts`, `<prefix>:{pusher:occ}:index` | hash: Pusher channel -> its subscriptions on all nodes; sorted set: the same channels by name | as `nodes` |
-| `<prefix>:{pusher:occ}:n:<node>`, `<prefix>:{pusher:occ}:r:<node>` | sorted set: Pusher channel -> the node's subscriptions; string: the node's latest call and its answer | as `nodes`; `n:<node>` is deleted when the node leaves or its lease ends |
+| `<prefix>:{s:<stream>}:pmem`, `<prefix>:{s:<stream>}:pmev`, `<prefix>:{s:<stream>}:pack:<node>` | with Pusher enabled, for a `presence-` channel: hash: the users who joined over Pusher; sorted set: joins and leaves not yet reported as webhooks; string: the node's latest acknowledgement and its answer | `pmem`, `pack:<node>`: twice `presence_ttl` + 60 s; `pmev`: an hour |
+| `<prefix>:{pusher:occ}:head` | with Pusher enabled: string: the current epoch of the channel counts, until when it keeps changes back, and until when no lease ends (milliseconds, Redis clock) | an hour after a node's last contact |
+| `<prefix>:{pusher:occ}:<epoch>:nodes` | sorted set: node -> when its lease ends; 0 while its counts are being taken back | as `head` |
+| `<prefix>:{pusher:occ}:<epoch>:counts`, `<prefix>:{pusher:occ}:<epoch>:index` | hash: Pusher channel -> its subscriptions on all nodes; sorted set: the same channels by name | as `head`; deleted part by part after the epoch |
+| `<prefix>:{pusher:occ}:<epoch>:log`, `<prefix>:{pusher:occ}:<epoch>:lag` | sorted set: the changes kept back, in order; hash: Pusher channel -> their sum | as `head`; deleted once they are reported |
+| `<prefix>:{pusher:occ}:<epoch>:n:<node>`, `<prefix>:{pusher:occ}:<epoch>:r:<node>` | sorted set: Pusher channel -> the node's subscriptions; string: the node's latest call and its answer | as `head`; `n:<node>` is deleted when the node leaves or its lease ends, after which `r:<node>` stays for a day |
 
 The `{s:<stream>}` hash tag puts a stream's keys in one Redis Cluster slot: a broadcast, a join,
 a leave, a touch or an expiry is one Lua script on one node, in every topology, and different

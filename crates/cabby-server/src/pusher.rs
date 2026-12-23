@@ -29,6 +29,7 @@ use cabby_core::logger::{Attr, Level, LogValue};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::node::{Executor as NodeExecutor, Node, NodeError, Session, SessionOption};
 use crate::server::{self, HttpServer, ServerError};
@@ -1796,20 +1797,43 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Why a [`ChannelQuery`] has no answer.
+#[derive(Debug, thiserror::Error)]
+pub enum QueryError {
+    #[error("the client is gone")]
+    Cancelled,
+    #[error(transparent)]
+    Broker(#[from] BrokerError),
+}
+
 /// Pusher subscriptions available to the HTTP Query API: those of this node
-/// ([`NodeChannelQuery`]), or of every node that shares the broker (D-250).
+/// ([`NodeChannelQuery`]), or of every node that shares the broker (D-250). A
+/// read of several pages stops with [`QueryError::Cancelled`] once `closed`.
 pub trait ChannelQuery: Send + Sync {
     /// Occupied channels starting with `prefix` and their subscription counts.
-    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, BrokerError>;
+    fn occupied_channels(
+        &self,
+        prefix: &str,
+        closed: Option<&CancellationToken>,
+    ) -> Result<Vec<(String, usize)>, QueryError>;
     /// Number of Pusher subscriptions to this channel.
-    fn channel_subscription_count(&self, channel: &str) -> Result<usize, BrokerError>;
+    fn channel_subscription_count(&self, channel: &str) -> Result<usize, QueryError>;
     /// [`ChannelQuery::channel_subscription_count`] of several channels.
-    fn channel_subscription_counts(&self, channels: &[&str]) -> Result<Vec<usize>, BrokerError> {
+    fn channel_subscription_counts(
+        &self,
+        channels: &[&str],
+        _closed: Option<&CancellationToken>,
+    ) -> Result<Vec<usize>, QueryError> {
         channels.iter().map(|channel| self.channel_subscription_count(channel)).collect()
     }
-    /// Number of present users per presence channel, when they can be read
-    /// together. `None`: the broker is asked about each channel.
-    fn user_counts(&self, _channels: &[&str]) -> Option<Result<Vec<usize>, BrokerError>> {
+    /// Number of present users per presence channel, each read on its own,
+    /// when they can be read together. `None`: the broker is asked about each
+    /// channel.
+    fn user_counts(
+        &self,
+        _channels: &[&str],
+        _closed: Option<&CancellationToken>,
+    ) -> Option<Result<Vec<Result<usize, BrokerError>>, QueryError>> {
         None
     }
     /// Whether an answer may wait for the network.
@@ -1822,7 +1846,11 @@ pub trait ChannelQuery: Send + Sync {
 pub struct NodeChannelQuery(pub Arc<Node>);
 
 impl ChannelQuery for NodeChannelQuery {
-    fn occupied_channels(&self, prefix: &str) -> Result<Vec<(String, usize)>, BrokerError> {
+    fn occupied_channels(
+        &self,
+        prefix: &str,
+        _closed: Option<&CancellationToken>,
+    ) -> Result<Vec<(String, usize)>, QueryError> {
         Ok(self.0.hub().matching_stream_counts(
             |stream| stream.starts_with(prefix),
             |stream| {
@@ -1832,7 +1860,7 @@ impl ChannelQuery for NodeChannelQuery {
         ))
     }
 
-    fn channel_subscription_count(&self, channel: &str) -> Result<usize, BrokerError> {
+    fn channel_subscription_count(&self, channel: &str) -> Result<usize, QueryError> {
         Ok(self.0.hub().stream_identifier_count(channel, &channel_to_identifier(channel)))
     }
 }
@@ -1865,6 +1893,17 @@ impl Info {
         }
         Ok(info)
     }
+
+    /// What an event asks for about `channel`, one of those it names: only a
+    /// presence channel has users.
+    fn about(self, channel: &str) -> Self {
+        Self { user_count: self.user_count && channel.starts_with("presence-"), ..self }
+    }
+}
+
+/// Whether the client of a request is gone.
+fn is_closed(closed: Option<&CancellationToken>) -> bool {
+    closed.is_some_and(CancellationToken::is_cancelled)
 }
 
 #[derive(Default, Serialize)]
@@ -1950,10 +1989,14 @@ impl ApiResponse {
     }
 }
 
-/// Logs a failed read. It fails the request, unless `omit_errors`.
-fn failed_read(message: &str, channel: Option<&str>, err: BrokerError, omit_errors: bool) -> Result<(), ApiResponse> {
+/// Logs a failed read. It fails the request, unless `omit_errors` or the
+/// client is gone (which ends it).
+fn failed_read(message: &str, channel: Option<&str>, err: QueryError, omit_errors: bool) -> Result<(), ApiResponse> {
+    if matches!(err, QueryError::Cancelled) {
+        return Err(ApiResponse::status(499));
+    }
     let channel = channel.map(|ch| Attr::new("channel", LogValue::String(ch.to_owned())));
-    let attrs: Vec<_> = channel.into_iter().chain([Attr::new("error", LogValue::String(err.message))]).collect();
+    let attrs: Vec<_> = channel.into_iter().chain([Attr::new("error", LogValue::String(err.to_string()))]).collect();
     log(Level::Debug, message, &attrs);
     if omit_errors { Ok(()) } else { Err(ApiResponse::status(500)) }
 }
@@ -2161,22 +2204,22 @@ impl RestApi {
         &self,
         auth: Authorized,
         body: impl FnOnce(u64) -> BodyResult,
-        closed: Option<&tokio_util::sync::CancellationToken>,
+        closed: Option<&CancellationToken>,
     ) -> ApiResponse {
         let Authorized { endpoint, body_md5, filter_by_prefix, info } = auth;
         match endpoint {
             Endpoint::Channels => ApiResponse::json(self.get_channels(&filter_by_prefix, &info, closed)),
-            Endpoint::Channel(channel) => ApiResponse::json(self.get_channel(&channel, &info)),
-            Endpoint::Users(channel) => self.handle_get_users(&channel),
+            Endpoint::Channel(channel) => ApiResponse::json(self.get_channel(&channel, &info, closed)),
+            Endpoint::Users(channel) => self.handle_get_users(&channel, closed),
             Endpoint::Events | Endpoint::BatchEvents => {
                 let body = match self.verify_post_body(&body_md5, body(self.body_limit())) {
                     Ok(body) => body,
                     Err(res) => return res,
                 };
                 if matches!(endpoint, Endpoint::BatchEvents) {
-                    return self.handle_batch_events(&body);
+                    return self.handle_batch_events(&body, closed);
                 }
-                self.handle_events(&body)
+                self.handle_events(&body, closed)
             }
         }
     }
@@ -2230,38 +2273,50 @@ impl RestApi {
         Ok(info)
     }
 
-    /// The attributes `info` asks for, per channel. `counts` are the
-    /// subscription counts when they are known. What cannot be read is a 500,
-    /// or left out with `omit_errors`.
+    /// The attributes asked for, per channel. `counts` are the subscription
+    /// counts when they are known. What cannot be read is a 500, or left out
+    /// with `omit_errors`.
     fn attributes(
         &self,
-        channels: &[&str],
-        info: Info,
+        wanted: &[(&str, Info)],
         counts: Option<&[usize]>,
+        closed: Option<&CancellationToken>,
         omit_errors: bool,
     ) -> Result<Vec<ChannelAttributes>, ApiResponse> {
-        let mut all: Vec<_> = channels.iter().map(|_| ChannelAttributes::default()).collect();
-        if info.subscription_count {
+        /// The attributes to fill in of the channels that `wants` picks.
+        fn select<'a, 'b>(
+            all: &'a mut [ChannelAttributes],
+            wanted: &[(&'b str, Info)],
+            wants: impl Fn(Info) -> bool,
+        ) -> (Vec<&'b str>, Vec<&'a mut ChannelAttributes>) {
+            let picked = wanted.iter().zip(all).filter(|((_, info), _)| wants(*info));
+            picked.map(|((channel, _), attrs)| (*channel, attrs)).unzip()
+        }
+
+        let mut all: Vec<_> = wanted.iter().map(|_| ChannelAttributes::default()).collect();
+        let (channels, attributes) = select(&mut all, wanted, |info| info.subscription_count);
+        if is_closed(closed) {
+            return Err(ApiResponse::status(499));
+        }
+        if !channels.is_empty() {
             let read = match (counts, &self.query) {
-                (Some(counts), _) => Ok(Cow::Borrowed(counts)),
-                (None, Some(query)) => query.channel_subscription_counts(channels).map(Cow::Owned),
-                (None, None) => Ok(Cow::Owned(vec![0; channels.len()])),
+                (Some(counts), _) => {
+                    let counts = wanted.iter().zip(counts).filter(|((_, info), _)| info.subscription_count);
+                    Ok(counts.map(|(_, &count)| count).collect())
+                }
+                (None, Some(query)) => query.channel_subscription_counts(&channels, closed),
+                (None, None) => Ok(vec![0; channels.len()]),
             };
             match read {
                 Ok(counts) => {
-                    for (attrs, &count) in all.iter_mut().zip(counts.iter()) {
-                        attrs.subscription_count = Some(count);
-                    }
+                    attributes.into_iter().zip(counts).for_each(|(a, count)| a.subscription_count = Some(count))
                 }
                 Err(err) => failed_read("failed to count subscriptions", None, err, omit_errors)?,
             }
         }
-        if info.user_count {
-            let (mut presence, names): (Vec<_>, Vec<_>) =
-                all.iter_mut().zip(channels.iter().copied()).filter(|(_, ch)| ch.starts_with("presence-")).unzip();
-            if !names.is_empty() {
-                self.count_users(&names, &mut presence, omit_errors)?;
-            }
+        let (channels, attributes) = select(&mut all, wanted, |info| info.user_count);
+        if !channels.is_empty() {
+            self.count_users(&channels, attributes, closed, omit_errors)?;
         }
         Ok(all)
     }
@@ -2269,25 +2324,26 @@ impl RestApi {
     fn count_users(
         &self,
         channels: &[&str],
-        attributes: &mut [&mut ChannelAttributes],
+        attributes: Vec<&mut ChannelAttributes>,
+        closed: Option<&CancellationToken>,
         omit_errors: bool,
     ) -> Result<(), ApiResponse> {
         const FAILED: &str = "failed to get presence info";
-        match self.query.as_ref().and_then(|query| query.user_counts(channels)) {
-            Some(Ok(counts)) => {
-                for (attrs, count) in attributes.iter_mut().zip(counts) {
-                    attrs.user_count = Some(count);
-                }
-            }
-            Some(Err(err)) => failed_read(FAILED, None, err, omit_errors)?,
-            None => {
-                let options = PresenceInfoOptions { return_records: false, include_info: false };
-                for (attrs, channel) in attributes.iter_mut().zip(channels) {
-                    match self.broker.presence_info(channel, Some(&options)) {
-                        Ok(presence) => attrs.user_count = Some(presence.total),
-                        Err(err) => failed_read(FAILED, Some(channel), err, omit_errors)?,
-                    }
-                }
+        let mut together = match self.query.as_ref().and_then(|query| query.user_counts(channels, closed)) {
+            Some(Ok(counts)) => Some(counts.into_iter()),
+            Some(Err(err)) => return failed_read(FAILED, None, err, omit_errors),
+            None => None,
+        };
+        let options = PresenceInfoOptions { return_records: false, include_info: false };
+        for (attrs, channel) in attributes.into_iter().zip(channels) {
+            let count = match &mut together {
+                Some(counts) => counts.next().unwrap_or(Ok(0)).map_err(QueryError::from),
+                None if is_closed(closed) => Err(QueryError::Cancelled),
+                None => self.broker.presence_info(channel, Some(&options)).map(|p| p.total).map_err(QueryError::from),
+            };
+            match count {
+                Ok(count) => attrs.user_count = Some(count),
+                Err(err) => failed_read(FAILED, Some(channel), err, omit_errors)?,
             }
         }
         Ok(())
@@ -2297,7 +2353,7 @@ impl RestApi {
         &self,
         prefix: &[u8],
         raw: &[u8],
-        closed: Option<&tokio_util::sync::CancellationToken>,
+        closed: Option<&CancellationToken>,
     ) -> Result<Channels, ApiResponse> {
         /// Channels whose users are counted between two checks for a client
         /// that went away.
@@ -2309,26 +2365,29 @@ impl RestApi {
         let mut result = Channels::default();
         let Some(query) = &self.query else { return Ok(result) };
         let mut occupied = query
-            .occupied_channels(prefix)
+            .occupied_channels(prefix, closed)
             .or_else(|err| failed_read("failed to list channels", None, err, false).map(|()| Vec::new()))?;
         occupied.retain(|&(_, count)| count > 0);
         for chunk in occupied.chunks(CHUNK) {
-            if info.user_count && closed.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                return Err(ApiResponse::status(499));
-            }
-            let (names, counts): (Vec<_>, Vec<_>) = chunk.iter().map(|(ch, count)| (ch.as_str(), *count)).unzip();
-            let attributes = self.attributes(&names, info, Some(&counts), false)?;
-            result.channels.extend(names.into_iter().map(str::to_owned).zip(attributes));
+            let (wanted, counts): (Vec<_>, Vec<_>) =
+                chunk.iter().map(|(ch, count)| ((ch.as_str(), info), *count)).unzip();
+            let attributes = self.attributes(&wanted, Some(&counts), closed, false)?;
+            result.channels.extend(wanted.into_iter().map(|(ch, _)| ch.to_owned()).zip(attributes));
         }
         Ok(result)
     }
 
-    fn get_channel(&self, channel: &[u8], raw: &[u8]) -> Result<ChannelAttributes, ApiResponse> {
+    fn get_channel(
+        &self,
+        channel: &[u8],
+        raw: &[u8],
+        closed: Option<&CancellationToken>,
+    ) -> Result<ChannelAttributes, ApiResponse> {
         let channel = std::str::from_utf8(channel).map_err(|_| ApiResponse::bad_request("Invalid channel".into()))?;
         let mut info = self.query_info(raw, channel, "channel")?;
         // `occupied` needs the count too.
         let wanted = std::mem::replace(&mut info.subscription_count, true);
-        let mut attrs = self.attributes(&[channel], info, None, false)?.pop().unwrap_or_default();
+        let mut attrs = self.attributes(&[(channel, info)], None, closed, false)?.pop().unwrap_or_default();
         attrs.occupied = Some(attrs.subscription_count.is_some_and(|count| count > 0));
         attrs.subscription_count = attrs.subscription_count.filter(|_| wanted);
         Ok(attrs)
@@ -2345,18 +2404,20 @@ impl RestApi {
         Ok(info)
     }
 
-    fn publish_validated_event(&self, event: &PusherEvent, info: Info) -> Channels {
+    /// Broadcasts the event. The answer then has what it asks for, as long as
+    /// the client waits for it.
+    fn publish_validated_event(&self, event: &PusherEvent, info: Info, closed: Option<&CancellationToken>) -> Channels {
         self.broadcast_event(event);
         let distinct: BTreeSet<&str> = event.targets().iter().map(String::as_str).collect();
-        let channels: Vec<_> = distinct.into_iter().collect();
-        let attributes = self.attributes(&channels, info, None, true).unwrap_or_default();
-        Channels { channels: channels.into_iter().map(str::to_owned).zip(attributes).collect() }
+        let wanted: Vec<_> = distinct.into_iter().map(|channel| (channel, info.about(channel))).collect();
+        let attributes = self.attributes(&wanted, None, closed, true).unwrap_or_default();
+        Channels { channels: wanted.into_iter().map(|(channel, _)| channel.to_owned()).zip(attributes).collect() }
     }
 
-    /// Whether answering `info` for `channels` may wait for the network.
-    fn info_may_wait<'a>(&self, info: Info, channels: impl IntoIterator<Item = &'a String>) -> bool {
-        (info.subscription_count && self.query.as_ref().is_some_and(|query| query.may_wait()))
-            || (info.user_count && channels.into_iter().any(|ch| ch.starts_with("presence-")))
+    /// Whether answering any of `infos` may wait for the network.
+    fn info_may_wait(&self, infos: impl IntoIterator<Item = Info>) -> bool {
+        let counts_wait = self.query.as_ref().is_some_and(|query| query.may_wait());
+        infos.into_iter().any(|info| info.user_count || (info.subscription_count && counts_wait))
     }
 
     fn decode_event(&self, body: &[u8]) -> Result<PusherEvent, ApiResponse> {
@@ -2371,7 +2432,7 @@ impl RestApi {
         Ok(event)
     }
 
-    fn handle_events(&self, body: &[u8]) -> ApiResponse {
+    fn handle_events(&self, body: &[u8], closed: Option<&CancellationToken>) -> ApiResponse {
         let event = match self.decode_event(body) {
             Ok(event) => event,
             Err(res) => return res,
@@ -2384,7 +2445,7 @@ impl RestApi {
             Ok(info) => info,
             Err(res) => return res,
         };
-        ApiResponse::json(Ok(self.publish_validated_event(&event, info)))
+        ApiResponse::json(Ok(self.publish_validated_event(&event, info, closed)))
     }
 
     fn decode_batch_events(&self, body: &[u8]) -> Result<Vec<PusherEvent>, ApiResponse> {
@@ -2419,35 +2480,33 @@ impl RestApi {
         Ok(decoded)
     }
 
+    /// What each event of a batch asks for about its channel.
     fn validate_batch_infos(&self, events: &[PusherEvent]) -> Result<Vec<Info>, ApiResponse> {
         let mut infos = Vec::with_capacity(events.len());
         for event in events {
             if !event.info.is_empty() && event.targets().len() > 1 {
                 return Err(ApiResponse::bad_request("Batch events with info may name only one channel".into()));
             }
-            infos.push(self.event_info(event)?);
+            let info = self.event_info(event)?;
+            infos.push(event.targets().first().map_or_else(Info::default, |channel| info.about(channel)));
         }
         Ok(infos)
     }
 
-    fn publish_validated_batch(&self, events: &[PusherEvent], infos: &[Info]) -> Batch {
+    /// [`RestApi::publish_validated_event`] for a batch.
+    fn publish_validated_batch(
+        &self,
+        events: &[PusherEvent],
+        infos: &[Info],
+        closed: Option<&CancellationToken>,
+    ) -> Batch {
         for event in events {
             self.broadcast_event(event);
         }
-        // One read for the batch: each event then keeps what it asked for.
-        let channels: Vec<&str> =
-            events.iter().map(|event| event.targets().first().map_or("", String::as_str)).collect();
-        let all = Info {
-            user_count: infos.iter().any(|info| info.user_count),
-            subscription_count: infos.iter().any(|info| info.subscription_count),
-        };
-        let mut batch = self.attributes(&channels, all, None, true).unwrap_or_default();
+        let channels = events.iter().map(|event| event.targets().first().map_or("", String::as_str));
+        let wanted: Vec<_> = channels.zip(infos.iter().copied()).collect();
+        let mut batch = self.attributes(&wanted, None, closed, true).unwrap_or_default();
         batch.resize_with(events.len(), ChannelAttributes::default);
-        for ((attrs, info), event) in batch.iter_mut().zip(infos).zip(events) {
-            let named = !event.targets().is_empty();
-            attrs.subscription_count = attrs.subscription_count.filter(|_| named && info.subscription_count);
-            attrs.user_count = attrs.user_count.filter(|_| info.user_count);
-        }
         Batch { batch }
     }
 
@@ -2455,7 +2514,7 @@ impl RestApi {
     /// [`MAX_BATCH_EVENTS`] events, each with its own `channel`, `name`, `data` and
     /// optional `socket_id`. Upstream has no batch endpoint: it decodes the batch as a
     /// single event without channels, broadcasts nothing and answers 200 (D-057).
-    fn handle_batch_events(&self, body: &[u8]) -> ApiResponse {
+    fn handle_batch_events(&self, body: &[u8], closed: Option<&CancellationToken>) -> ApiResponse {
         let decoded = match self.decode_batch_events(body) {
             Ok(decoded) => decoded,
             Err(res) => return res,
@@ -2465,7 +2524,7 @@ impl RestApi {
                 Ok(infos) => infos,
                 Err(res) => return res,
             };
-            return ApiResponse::json(Ok(self.publish_validated_batch(&decoded, &infos)));
+            return ApiResponse::json(Ok(self.publish_validated_batch(&decoded, &infos, closed)));
         }
         for event in &decoded {
             self.broadcast_event(event);
@@ -2505,7 +2564,7 @@ impl RestApi {
         }
     }
 
-    fn handle_get_users(&self, channel: &[u8]) -> ApiResponse {
+    fn handle_get_users(&self, channel: &[u8], closed: Option<&CancellationToken>) -> ApiResponse {
         if !channel.starts_with(b"presence-") {
             log(
                 Level::Debug,
@@ -2533,6 +2592,9 @@ impl RestApi {
             return ApiResponse::status(400);
         };
 
+        if is_closed(closed) {
+            return ApiResponse::status(499);
+        }
         let options = PresenceInfoOptions { return_records: true, include_info: false };
         let info = match self.broker.presence_info(channel, Some(&options)) {
             Ok(info) => info,
@@ -2600,7 +2662,12 @@ impl RestApi {
         })
     }
 
-    async fn complete_post(self: Arc<Self>, auth: Authorized, read: BodyResult) -> ApiResponse {
+    async fn complete_post(
+        self: Arc<Self>,
+        auth: Authorized,
+        read: BodyResult,
+        closed: Option<CancellationToken>,
+    ) -> ApiResponse {
         let body = match self.verify_post_body(&auth.body_md5, read) {
             Ok(body) => body,
             Err(res) => return res,
@@ -2619,12 +2686,10 @@ impl RestApi {
                     Ok(info) => info,
                     Err(res) => return res,
                 };
-                if self.info_may_wait(info, event.targets()) {
-                    return self
-                        .run_blocking(move |api| ApiResponse::json(Ok(api.publish_validated_event(&event, info))))
-                        .await;
-                }
-                ApiResponse::json(Ok(self.publish_validated_event(&event, info)))
+                let waits = self.info_may_wait(event.targets().iter().map(|channel| info.about(channel)));
+                let publish =
+                    move |api: &Self| ApiResponse::json(Ok(api.publish_validated_event(&event, info, closed.as_ref())));
+                if waits { self.run_blocking(move |api| publish(&api)).await } else { publish(&self) }
             }
             Endpoint::BatchEvents => {
                 let decoded = match self.decode_batch_events(&body) {
@@ -2641,14 +2706,11 @@ impl RestApi {
                     Ok(infos) => infos,
                     Err(res) => return res,
                 };
-                let waits =
-                    decoded.iter().zip(&infos).any(|(event, &info)| self.info_may_wait(info, event.targets().first()));
-                if waits {
-                    return self
-                        .run_blocking(move |api| ApiResponse::json(Ok(api.publish_validated_batch(&decoded, &infos))))
-                        .await;
-                }
-                ApiResponse::json(Ok(self.publish_validated_batch(&decoded, &infos)))
+                let waits = self.info_may_wait(infos.iter().copied());
+                let publish = move |api: &Self| {
+                    ApiResponse::json(Ok(api.publish_validated_batch(&decoded, &infos, closed.as_ref())))
+                };
+                if waits { self.run_blocking(move |api| publish(&api)).await } else { publish(&self) }
             }
             _ => unreachable!("complete_post only handles POST endpoints"),
         }
@@ -2670,7 +2732,7 @@ impl RestApi {
                         Err(422)
                     }
                 };
-                self.complete_post(auth, read).await
+                self.complete_post(auth, read, closed).await
             }
             Ok(auth) => {
                 // Channel and presence queries may scan local state or wait for the broker.

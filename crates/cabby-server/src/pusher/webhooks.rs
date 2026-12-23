@@ -154,6 +154,12 @@ impl Events for Hooks {
     fn member(&self, channel: &str, user: &str, added: bool) {
         self.notify(if added { "member_added" } else { "member_removed" }, channel, Some(user));
     }
+
+    fn combined(&self, times: u64) {
+        let names = [Transition::Occupied, Transition::Vacated].map(occupancy_name);
+        let selected = names.iter().filter(|name| self.names.contains(**name)).count();
+        self.dropped.add(times * selected as u64);
+    }
 }
 
 impl Hooks {

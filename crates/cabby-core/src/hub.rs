@@ -296,6 +296,54 @@ impl ObservedCounts {
     }
 }
 
+/// The subscription counts of one gate, as [`SubscriptionCounts::read_gate`]
+/// lends them.
+pub struct GateCounts<'a>(&'a ObservedCounts);
+
+impl GateCounts<'_> {
+    /// Each stream and identifier with subscribers, and how many.
+    pub fn iter(&self) -> impl Iterator<Item = (&Arc<str>, &str, usize)> {
+        self.0.counts.iter().flat_map(|(stream, ids)| ids.iter().map(move |(id, count)| (stream, &**id, *count)))
+    }
+}
+
+trait ObservedGate: Send + Sync {
+    fn read_counts(&self, read: &mut dyn FnMut(&GateCounts<'_>));
+}
+
+impl<S: ?Sized + HubSession> ObservedGate for GateShared<S> {
+    fn read_counts(&self, read_counts: &mut dyn FnMut(&GateCounts<'_>)) {
+        if let Some(counts) = &read(&self.state).counts {
+            read_counts(&GateCounts(counts));
+        }
+    }
+}
+
+/// Reads a hub's observed subscription counts gate by gate, without keeping
+/// the hub.
+pub struct SubscriptionCounts(Vec<Weak<dyn ObservedGate>>);
+
+impl SubscriptionCounts {
+    /// The number of gates.
+    pub fn gates(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The gate a stream belongs to.
+    pub fn gate_of(&self, stream: &str) -> usize {
+        gate_index(stream, self.0.len())
+    }
+
+    /// Runs `read` with the counts of a gate, under its read lock: observers
+    /// were told about exactly these changes. `read` must not call back into
+    /// the hub. Does nothing once the hub is gone.
+    pub fn read_gate(&self, gate: usize, mut read: impl FnMut(&GateCounts<'_>)) {
+        if let Some(gate) = self.0.get(gate).and_then(Weak::upgrade) {
+            gate.read_counts(&mut read);
+        }
+    }
+}
+
 /// A stream with subscribers, as [`Hub::active_streams`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveStream {
@@ -1071,10 +1119,22 @@ impl<S: ?Sized + HubSession> Hub<S> {
 
     /// Adds an observer of the number of sessions subscribed to a stream under
     /// an identifier, called with the new number after every change. The rules
-    /// of [`Hub::observe_subscriptions`] apply.
-    pub fn observe_subscription_counts(&self, observer: impl Fn(&str, &str, usize) + Send + Sync + 'static) {
+    /// of [`Hub::observe_subscriptions`] apply. Returns a reader of the same
+    /// counts, for an observer that missed some.
+    pub fn observe_subscription_counts(
+        &self,
+        observer: impl Fn(&str, &str, usize) + Send + Sync + 'static,
+    ) -> SubscriptionCounts
+    where
+        S: 'static,
+    {
         let observer: CountObserver = Arc::new(observer);
         self.install_observer(|counts| counts.count_observers.push(Arc::clone(&observer)));
+        let gates = self.inner.gates.iter().map(|gate| {
+            let gate: Weak<dyn ObservedGate> = Arc::downgrade(&gate.shared) as _;
+            gate
+        });
+        SubscriptionCounts(gates.collect())
     }
 
     fn install_observer(&self, install: impl Fn(&mut ObservedCounts)) {
@@ -1656,15 +1716,26 @@ mod tests {
         let second: SessionRef = Arc::new(Recorder { sid: "2".into(), frames: tx });
         hub.add_session(Arc::clone(&second));
         let (tx, rx) = std::sync::mpsc::channel();
-        hub.observe_subscription_counts(move |stream, id, count| {
+        let counts = hub.observe_subscription_counts(move |stream, id, count| {
             tx.send((stream.to_owned(), id.to_owned(), count)).unwrap();
         });
+        assert_eq!(hub.inner.gates.len(), counts.gates());
+        let read = |stream: &str| {
+            let mut found = Vec::new();
+            counts.read_gate(counts.gate_of(stream), |gate| {
+                found.extend(gate.iter().map(|(stream, id, count)| (stream.to_string(), id.to_owned(), count)));
+            });
+            found.sort();
+            found
+        };
         hub.subscribe_session(&first, "room", "chat");
         hub.subscribe_session(&first, "room", "chat");
         hub.subscribe_session(&second, "room", "chat");
         hub.subscribe_session(&second, "room", "other");
+        assert_eq!([("room".into(), "chat".into(), 2), ("room".into(), "other".into(), 1)], *read("room"));
         hub.unsubscribe_session(&first, "room", "chat");
         hub.remove_session(&second);
+        assert!(read("room").is_empty());
         let mut changes: Vec<_> = rx.try_iter().collect();
         // A departing session's subscriptions go in no particular order.
         changes[4..].sort();
