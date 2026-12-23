@@ -201,8 +201,9 @@ than 100,000 are waiting, a node sends just the latest state of a channel. The `
 
 The first nodes on an empty Redis, and all nodes after Redis lost its data, first wait for each other:
 `channel_occupied` and `channel_vacated` are kept back for `--redis_broker_timeout` + 1 second plus the
-time between two contacts (a fifth of the lease, at most 5 seconds). That is 9 seconds by default. No
-event is lost, and the counts are not held back. Member events do not wait.
+time between two contacts (a fifth of the lease, at most 5 seconds). That is 9 seconds by default. The
+counts are not held back, and member events do not wait. If Redis loses its data again in that time,
+each node reports its events that were kept back again, and the wait starts over.
 
 - Channels that stayed occupied are not reported again. Those that were left meanwhile get their
   `channel_vacated`.
@@ -213,7 +214,9 @@ event is lost, and the counts are not held back. Member events do not wait.
   not: they send `channel_vacated` for the channels only it had, and it sends `channel_occupied` when
   it is back.
 - If a node stops before it has reported its counts again, the channels only it had get no
-  `channel_vacated`.
+  `channel_vacated`. Its events that were still kept back when Redis lost its data again are not sent.
+- If Redis loses its data again at the moment the events that were kept back are handed out, one of
+  them can be sent twice, or not at all.
 - `member_added` can repeat for users who are still present.
 
 An event is not sent again when its node stops before delivering it.

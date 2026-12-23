@@ -96,10 +96,12 @@ use crate::pusher::cluster::Cluster;
 /// announcement; and the repair of a stream whose keys were lost one by one
 /// (an eviction): counts rebuilt from the sessions, lost deadlines given one
 /// TTL (`ttl`), and, when the sessions themselves are gone, a leave recorded
-/// for every listed member.
+/// for every listed member. As every script that writes after `TIME`, it has
+/// Redis 6.2 with `lua-replicate-commands no` replicate its commands.
 macro_rules! stream_lua {
     () => {
         r#"
+redis.replicate_commands()
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function next_seq()
@@ -400,6 +402,7 @@ return 0
 /// soon (ms), key lifetime (ms), the streams. Each stream is due no later
 /// than now plus that, and gets a new version.
 pub(crate) const INDEX_LUA: &str = r#"
+redis.replicate_commands()
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local at = now + tonumber(ARGV[1])
@@ -425,6 +428,7 @@ return 0
 /// (the record was lost). Returns `{now, pairs}`: the claim's time and `{stream, version}`
 /// pairs (none while passes hold off).
 pub(crate) const CLAIM_LUA: &str = r#"
+redis.replicate_commands()
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local last = redis.call('HGET', KEYS[4], 'last')
@@ -533,16 +537,20 @@ impl MemberAcks {
     }
 
     /// The first call of `channel` was answered with this many members: with
-    /// a full answer there may be more, which another call takes.
+    /// a full answer there may be more. The next call takes them, which is
+    /// one of its own only when none waits: Redis refuses those that were
+    /// numbered before the latest one it answered.
     fn answered(&mut self, channel: &str, members: usize) {
-        let more = (members == ACK_LIMIT).then(|| self.next(Vec::new()));
-        let Some(acks) = self.channels.get_mut(channel) else { return };
-        acks.pop_front();
-        if let Some(ack) = more {
-            acks.push_front(ack);
-        }
-        if acks.is_empty() {
+        if let Some(acks) = self.channels.get_mut(channel) {
+            acks.pop_front();
+            if !acks.is_empty() {
+                return;
+            }
             self.channels.remove(channel);
+        }
+        if members == ACK_LIMIT {
+            let more = self.next(Vec::new());
+            self.channels.insert(channel.to_owned(), VecDeque::from([more]));
         }
     }
 }
@@ -1388,6 +1396,11 @@ impl Presence {
         }
 
         let Some(members) = self.members.get() else { return };
+        if !members.cluster.started() {
+            // Nobody is told about the members yet: they stay in Redis.
+            unanswered.retry = (!unanswered.channels.is_empty()).then(|| Instant::now() + ACK_RETRY);
+            return;
+        }
         unanswered.retry = None;
         let mut channels: Vec<String> = unanswered.channels.keys().cloned().collect();
         while !channels.is_empty() {
@@ -1785,7 +1798,7 @@ mod tests {
             )
             .unwrap();
             closed.shutdown().unwrap();
-            let cluster = Cluster::start(Arc::<Memory>::default().store("a"), TIMING).unwrap();
+            let cluster = Cluster::new(Arc::<Memory>::default().store("a"), TIMING);
             let members = Arc::new(Members(Mutex::default()));
             cluster.set_events(members.clone());
             let presence = Presence::new(None, Timing::new(15, Duration::from_secs(5)));
@@ -1807,7 +1820,12 @@ mod tests {
                 HashMap::from([(room.to_owned(), acks.collect())])
             };
             let mut unanswered = MemberAcks::default();
-            presence.acknowledge(&closed.inner, announced(0..ACK_LIMIT + 10), &mut unanswered);
+            // The node is still starting: it takes no member out of Redis.
+            presence.acknowledge(inner, announced(0..ACK_LIMIT + 10), &mut unanswered);
+            assert!(unanswered.retry.is_some() && lock(&members.0).is_empty());
+            assert_eq!(Value::Int(0), run(Call::keyed("EXISTS", keys[10].clone()).into()));
+            cluster.start().unwrap();
+            presence.acknowledge(&closed.inner, Acks::default(), &mut unanswered);
             assert!(unanswered.retry.is_some());
             assert_eq!([1, 2], *unanswered.channels[room].iter().map(|ack| ack.call).collect::<Vec<_>>());
 
@@ -1823,6 +1841,11 @@ mod tests {
             assert!(unanswered.retry.is_none() && unanswered.channels.is_empty());
             let expected: Vec<_> = (0..ACK_LIMIT + 10).chain([300]).map(|i| format!("+{i:03}")).collect();
             assert_eq!(expected, *lock(&members.0));
+            // Each announcement is acknowledged, also those of the calls that
+            // waited behind a full answer.
+            for key in &keys[4..6] {
+                assert_eq!(Value::Int(0), run(Call::keyed("EXISTS", key.clone()).into()), "{key}");
+            }
             for key in keys {
                 run(Call::keyed("DEL", key).into());
             }

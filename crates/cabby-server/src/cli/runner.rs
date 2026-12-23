@@ -839,6 +839,9 @@ impl Runner {
                         } else {
                             broker
                         });
+                        if c.pusher.enabled() {
+                            broker.pusher_cluster();
+                        }
                         self.redis_broker = Some(broker.clone());
                         broker
                     }
@@ -945,14 +948,27 @@ impl Runner {
         let handler: Arc<dyn cabby_core::broadcast::Handler> =
             Arc::new(crate::pusher::NodeBroadcastHandler(node.clone()));
         // Nodes that share a Redis broker share their channels too.
-        let cluster = match &self.redis_broker {
-            Some(broker) => Some(broker.pusher_cluster().map_err(|e| CliError(e.message))?),
-            None => None,
-        };
-        let query: Arc<dyn crate::pusher::ChannelQuery> = match &cluster {
+        let cluster = self.redis_broker.as_ref().map(|broker| broker.pusher_cluster());
+        if let Some(cluster) = &cluster {
+            cluster.observe(node.hub());
+        }
+        if !c.pusher.webhook_url.is_empty() {
+            let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
+            let worker =
+                crate::pusher::webhooks::Worker::start(&c.pusher, node, cluster.as_deref(), &self.metrics, &runtime)
+                    .map_err(CliError)?;
+            // Drain after the node has detached its sockets and before metrics flush.
+            let step = Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |left| worker.shutdown(left))));
+            let tail = if c.embedded_nats.enabled { 2 } else { 1 };
+            let pos = self.shutdownables.len().saturating_sub(tail);
+            self.shutdownables.insert(pos, step);
+        }
+        let query: Arc<dyn crate::pusher::ChannelQuery> = match cluster {
             Some(cluster) => {
-                cluster.observe(node.hub());
-                cluster.clone()
+                // From here on, the other nodes leave webhooks to this one:
+                // the worker has to be there.
+                cluster.start().map_err(|e| decorate(e, "failed to start the Pusher cluster thread"))?;
+                cluster
             }
             None => Arc::new(crate::pusher::NodeChannelQuery(node.clone())),
         };
@@ -975,17 +991,6 @@ impl Runner {
             self.listener_shutdownables.push(Arc::new(ShutdownFn(move || {
                 shut_down_server(&runtime, &ctx, |time_left| srv.shutdown(time_left))
             })));
-        }
-        if !c.pusher.webhook_url.is_empty() {
-            let (runtime, ctx) = (self.runtime.clone(), self.shutdown_ctx.clone());
-            let worker =
-                crate::pusher::webhooks::Worker::start(&c.pusher, node, cluster.as_deref(), &self.metrics, &runtime)
-                    .map_err(CliError)?;
-            // Drain after the node has detached its sockets and before metrics flush.
-            let step = Arc::new(ShutdownFn(move || shut_down_server(&runtime, &ctx, |left| worker.shutdown(left))));
-            let tail = if c.embedded_nats.enabled { 2 } else { 1 };
-            let pos = self.shutdownables.len().saturating_sub(tail);
-            self.shutdownables.insert(pos, step);
         }
         Ok(())
     }
@@ -3452,8 +3457,9 @@ mod tests {
     }
 
     /// D-250: with `--broker=redis`, the REST API of one server counts the
-    /// Pusher subscriptions of another. Needs `CABBY_TEST_REDIS_URL`; skipped
-    /// without.
+    /// Pusher subscriptions of another. Each has its webhooks ready before it
+    /// joins the other (`Cluster::set_events` checks it). Needs
+    /// `CABBY_TEST_REDIS_URL`; skipped without.
     #[test]
     fn deviation_d250_redis_servers_share_their_pusher_channels() {
         let Some(url) = std::env::var("CABBY_TEST_REDIS_URL").ok().filter(|url| !url.is_empty()) else { return };
@@ -3468,6 +3474,8 @@ mod tests {
             "--pusher_app_id=app",
             "--pusher_app_key=key",
             "--pusher_secret=secret",
+            // Refused without a connection: an address of this machine.
+            "--pusher_webhook_url=http://127.0.0.1:9/",
         ];
         let start = || {
             let mut runner = Runner::new(cli_config(&args), null_runner_options()).expect("a runner");

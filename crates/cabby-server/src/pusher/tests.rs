@@ -421,6 +421,17 @@ fn app_on(
     App { conf, addr, _server: server, node, metrics, cluster }
 }
 
+impl App {
+    /// Joins the other nodes of the cluster, if there is one, and waits until
+    /// changes are no longer kept back.
+    fn join(&self) {
+        if let Some(cluster) = &self.cluster {
+            cluster.start().unwrap();
+            cluster.wait_for_the_hold();
+        }
+    }
+}
+
 impl Drop for App {
     /// Ends the cluster's thread, also when a test fails.
     fn drop(&mut self) {

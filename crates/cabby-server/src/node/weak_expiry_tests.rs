@@ -251,9 +251,10 @@ fn deviation_d250_a_pusher_cluster_does_not_own_the_node() {
     };
     let runtime = crate::server::runtime_handle();
     let metrics = crate::metrics::Metrics::new(Vec::new(), 0);
-    let cluster = Cluster::start(Arc::<Memory>::default().store("a"), TIMING).unwrap();
+    let cluster = Cluster::new(Arc::<Memory>::default().store("a"), TIMING);
     cluster.observe(node.hub());
     let worker = crate::pusher::webhooks::Worker::start(&config, &node, Some(&cluster), &metrics, &runtime).unwrap();
+    cluster.start().unwrap();
     node.start().unwrap();
     // The cluster still runs.
     stop(node);

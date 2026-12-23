@@ -42,6 +42,7 @@ impl Receiver {
         let worker =
             Worker::start(&app.conf, &app.node, app.cluster.as_deref(), &app.metrics, &server::runtime_handle())
                 .unwrap();
+        app.join();
         Self { listener, worker, app }
     }
 

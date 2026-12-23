@@ -143,10 +143,26 @@ fn deviation_d250_redis_kept_changes_are_reported_in_order() {
     on_redis(|server| scenarios::kept_changes_are_reported_in_order(server));
 }
 
+#[test]
+fn deviation_d250_redis_changes_kept_back_survive_another_loss() {
+    on_redis(|server| scenarios::changes_kept_back_survive_another_loss(server));
+}
+
+#[test]
+fn deviation_d250_redis_a_starting_node_can_report() {
+    on_redis(|server| scenarios::a_starting_node_can_report(server));
+}
+
 fn batch(epoch: &str, call: u64, updates: &[(&str, usize)]) -> Batch {
     let from = Caller { epoch: epoch.into(), node: "a".into(), call, last: call - 1 };
     let updates = updates.iter().map(|&(channel, count)| (channel.into(), count)).collect();
     Batch { from, restore: false, beat: false, updates }
+}
+
+/// One change that is kept back, number 7, with `lag`.
+fn kept_back(key: &dyn Fn(&str) -> String, lag: &[(&str, &str)]) -> Vec<super::super::Keyed> {
+    let lag = lag.iter().fold(Call::keyed("HSET", key("lag")), |call, (field, value)| call.arg(*field).arg(*value));
+    vec![Call::keyed("ZADD", key("log")).arg("7").arg("7:1:other"), lag]
 }
 
 /// A key that is gone, of another type, or with a value that is no count, or
@@ -154,7 +170,7 @@ fn batch(epoch: &str, call: u64, updates: &[(&str, usize)]) -> Batch {
 #[test]
 fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
     type Damage = fn(&dyn Fn(&str) -> String) -> Vec<super::super::Keyed>;
-    let damages: [(&str, Damage); 10] = [
+    let damages: [(&str, Damage); 14] = [
         ("counts gone", |key| delete(&[key("counts")]).collect()),
         ("index gone", |key| delete(&[key("index")]).collect()),
         ("node gone", |key| delete(&[key("n:a")]).collect()),
@@ -166,6 +182,12 @@ fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
         ("no entry", |key| {
             vec![Call::keyed("ZADD", key("log")).arg("1").arg("what"), Call::keyed("HSET", key("lag")).arg("").arg("1")]
         }),
+        // One change is kept back, and all is good but its number: none, no
+        // number, one that Redis does not count on from, or too low a one.
+        ("no latest number", |key| kept_back(key, &[("other", "1")])),
+        ("a word for a number", |key| kept_back(key, &[("other", "1"), ("", "many")])),
+        ("an exponent", |key| kept_back(key, &[("other", "1"), ("", "1e3")])),
+        ("a former number", |key| kept_back(key, &[("other", "1"), ("", "6")])),
         ("another type", |key| delete(&[key("n:a")]).chain([Call::keyed("SET", key("n:a")).arg("x")]).collect()),
     ];
     on_redis(|server| {
@@ -184,13 +206,46 @@ fn deviation_d250_redis_data_that_does_not_add_up_ends_the_epoch() {
             server.run(delete(&keys));
         }
 
-        // An answer that can't be read again.
-        let store = server.redis_store();
-        let epoch = store.register("an-answer").unwrap();
-        store.sync(&batch(&epoch, 1, &[])).unwrap();
-        let answer = server.keys().pusher_node(&epoch, "a", None).remove(7);
-        server.run([Call::keyed("SET", answer).arg("1\n{")]);
-        assert_eq!(Answer::Lost, store.sync(&batch(&epoch, 1, &[])).unwrap());
+        // An answer that can't be read again, or is none that a script gave.
+        let bad = [
+            "{",
+            "{}",
+            "[]",
+            "3",
+            r#"["done"]"#,
+            r#"["lost",{},-1,{}]"#,
+            r#"["done","+room",-1,{}]"#,
+            r#"["done",["room"],-1,{}]"#,
+            r#"["done",{"x":"+room"},-1,{}]"#,
+            r#"["done",{},"soon",{}]"#,
+            r#"["done",{},0.5,{}]"#,
+            r#"["done",{},-1,[1]]"#,
+        ];
+        let good_sweep = r#"["done",{},-1,0]"#;
+        for (n, answer) in bad.into_iter().chain([good_sweep]).enumerate() {
+            let store = server.redis_store();
+            let epoch = store.register(&format!("answer-{n}")).unwrap();
+            let sync = batch(&epoch, 1, &[("room", 1)]);
+            let first = store.sync(&sync).unwrap();
+            assert_eq!(first, store.sync(&sync).unwrap());
+            let keys = server.epoch_keys();
+            server.run([Call::keyed("SET", keys[7].clone()).arg(format!("1\n{answer}"))]);
+            assert_eq!((Answer::Lost, None), (store.sync(&sync).unwrap(), server.epoch()), "{answer}");
+            server.run(delete(&keys));
+        }
+        // The same for a sweep.
+        for answer in ["{}", r#"["done",{},-1,{}]"#, r#"["done",{},-1,2]"#] {
+            let store = server.redis_store();
+            let epoch = store.register("a-sweep").unwrap();
+            store.sync(&batch(&epoch, 1, &[])).unwrap();
+            let sweep = Sweep { from: batch(&epoch, 2, &[]).from, dead: Some("b".into()) };
+            let first = store.sweep(&sweep).unwrap();
+            assert_eq!(first, store.sweep(&sweep).unwrap());
+            let keys = server.epoch_keys();
+            server.run([Call::keyed("SET", keys[7].clone()).arg(format!("2\n{answer}"))]);
+            assert_eq!((Answer::Lost, None), (store.sweep(&sweep).unwrap(), server.epoch()), "{answer}");
+            server.run(delete(&keys));
+        }
     });
 }
 
@@ -291,6 +346,12 @@ fn deviation_d250_redis_members_are_handed_out_once() {
         assert_eq!("", ack("a", "1"), "a call held up");
         assert_eq!("-", ack("a", "3"));
         assert_eq!("", ack("a", "4"));
+        // An answer that is none: the call takes members again.
+        join("s1", "socket");
+        for answer in ["{", r#"{"x":"+7"}"#, r#"["7"]"#] {
+            server.run([Call::keyed("SET", keys.ack_members(room, "a").remove(10)).arg(format!("4\n{answer}"))]);
+            assert_eq!(if answer == "{" { "+" } else { "" }, ack("a", "4"), "{answer}");
+        }
         let mut used = keys.ack_members(room, "a");
         used.extend(keys.ack_members(room, "b"));
         server.run(delete(&used));
