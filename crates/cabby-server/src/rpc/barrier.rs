@@ -13,6 +13,11 @@ use super::{BoxFuture, Context, RpcError};
 pub trait Barrier: Send + Sync {
     /// Waits for a free slot or until `ctx` is cancelled / past its deadline.
     fn acquire<'a>(&'a self, ctx: &'a Context) -> BoxFuture<'a, Result<(), RpcError>>;
+    /// Takes a slot when one is free and no caller waits for it; false
+    /// otherwise, and by default: the caller then uses [`Barrier::acquire`].
+    fn try_acquire(&self) -> bool {
+        false
+    }
     fn release(&self);
     fn busy_count(&self) -> usize;
     fn capacity(&self) -> usize;
@@ -46,8 +51,7 @@ impl FixedSizeBarrier {
 
     /// Takes a slot, waiting until one is free or `ctx` is done.
     pub async fn wait(&self, ctx: &Context) -> Result<(), RpcError> {
-        if let Ok(permit) = self.sem.try_acquire() {
-            permit.forget();
+        if self.try_acquire() {
             return Ok(());
         }
         tokio::select! {
@@ -92,6 +96,11 @@ impl FixedSizeBarrier {
 impl Barrier for FixedSizeBarrier {
     fn acquire<'a>(&'a self, ctx: &'a Context) -> BoxFuture<'a, Result<(), RpcError>> {
         Box::pin(self.wait(ctx))
+    }
+    fn try_acquire(&self) -> bool {
+        // The semaphore hands a slot freed while callers wait to the first of
+        // them, so none is free then.
+        self.sem.try_acquire().map(|permit| permit.forget()).is_ok()
     }
     fn release(&self) {
         FixedSizeBarrier::release(self);
@@ -142,6 +151,8 @@ pub struct DynamicBarrier {
 
 struct State {
     in_flight: usize,
+    /// Callers inside [`DynamicBarrier::wait`]: a new one goes behind them.
+    waiting: usize,
     limit: usize,
     cooldown_until: Instant,
     window: Window,
@@ -206,6 +217,7 @@ impl DynamicBarrier {
             available: Notify::new(),
             state: Mutex::new(State {
                 in_flight: 0,
+                waiting: 0,
                 limit: initial,
                 cooldown_until: now,
                 window: Window::new(now),
@@ -248,6 +260,7 @@ impl DynamicBarrier {
     }
 
     async fn wait(&self, ctx: &Context) -> Result<(), RpcError> {
+        let _waiting = Waiting::enter(self);
         let take = async {
             let _turn = self.queue.lock().await;
             loop {
@@ -270,9 +283,34 @@ impl DynamicBarrier {
     }
 }
 
+/// A caller counted in [`State::waiting`] until dropped.
+struct Waiting<'a>(&'a DynamicBarrier);
+
+impl<'a> Waiting<'a> {
+    fn enter(barrier: &'a DynamicBarrier) -> Self {
+        barrier.state().waiting += 1;
+        Self(barrier)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.state().waiting -= 1;
+    }
+}
+
 impl Barrier for DynamicBarrier {
     fn acquire<'a>(&'a self, ctx: &'a Context) -> BoxFuture<'a, Result<(), RpcError>> {
         Box::pin(self.wait(ctx))
+    }
+
+    fn try_acquire(&self) -> bool {
+        let mut state = self.state();
+        let free = state.waiting == 0 && state.in_flight < state.limit;
+        if free {
+            state.in_flight += 1;
+        }
+        free
     }
 
     fn release(&self) {
@@ -404,6 +442,32 @@ mod tests {
         fourth.await.unwrap();
         barrier.release();
         assert_eq!(barrier.busy_count(), 0);
+    }
+
+    /// A slot freed while callers wait is theirs, whoever asks first.
+    #[tokio::test(start_paused = true)]
+    async fn a_slot_is_not_taken_ahead_of_those_who_wait() {
+        let fixed: Box<dyn Barrier> = Box::new(FixedSizeBarrier::new(1).unwrap());
+        let dynamic: Box<dyn Barrier> = Box::new(DynamicBarrier::new(1, 1, 1).unwrap());
+        for barrier in [fixed, dynamic] {
+            let ctx = Context::default();
+            assert!(barrier.try_acquire());
+            assert!(!barrier.try_acquire(), "full");
+            let mut waiting = barrier.acquire(&ctx);
+            assert!((&mut waiting).now_or_never().is_none());
+            barrier.release();
+            assert!(!barrier.try_acquire(), "for the caller that waits");
+            waiting.await.unwrap();
+            assert_eq!(barrier.busy_count(), 1);
+
+            let mut gone = barrier.acquire(&ctx);
+            assert!((&mut gone).now_or_never().is_none());
+            drop(gone);
+            barrier.release();
+            assert!(barrier.try_acquire(), "no one waits any more");
+            barrier.release();
+            assert_eq!(barrier.busy_count(), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

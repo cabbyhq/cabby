@@ -35,9 +35,9 @@
 //! leaves the connections made since alone: they are told apart by the clocks
 //! ([`ends`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Identifiers kept in the record.
@@ -167,22 +167,37 @@ impl Revocation {
 
 #[derive(Default)]
 struct State {
-    by_identifiers: HashMap<String, Revocation>,
+    by_identifiers: HashMap<Arc<str>, Revocation>,
+    /// `by_identifiers` by time and expiry: a full record evicts the first.
+    oldest: BTreeSet<(i64, Instant, Arc<str>)>,
+    /// `by_identifiers` by expiry.
+    expiring: BTreeSet<(Instant, Arc<str>)>,
     /// Revocations evicted from a full record, merged.
     overflow: Option<Revocation>,
-    /// The earliest expiry in `by_identifiers`.
-    next_expiry: Option<Instant>,
 }
 
 impl State {
     fn prune(&mut self, now: Instant) {
-        if self.next_expiry.is_some_and(|at| at <= now) {
-            self.by_identifiers.retain(|_, r| r.until > now);
-            self.next_expiry = self.by_identifiers.values().map(|r| r.until).min();
+        while let Some((_, identifiers)) = self.expiring.first().filter(|(until, _)| *until <= now) {
+            let identifiers = Arc::clone(identifiers);
+            self.remove(&identifiers);
         }
         if self.overflow.as_ref().is_some_and(|r| r.until <= now) {
             self.overflow = None;
         }
+    }
+
+    fn insert(&mut self, identifiers: Arc<str>, revocation: Revocation) {
+        self.oldest.insert((revocation.at, revocation.until, Arc::clone(&identifiers)));
+        self.expiring.insert((revocation.until, Arc::clone(&identifiers)));
+        self.by_identifiers.insert(identifiers, revocation);
+    }
+
+    fn remove(&mut self, identifiers: &str) -> Option<(Arc<str>, Revocation)> {
+        let (identifiers, revocation) = self.by_identifiers.remove_entry(identifiers)?;
+        self.oldest.remove(&(revocation.at, revocation.until, Arc::clone(&identifiers)));
+        self.expiring.remove(&(revocation.until, Arc::clone(&identifiers)));
+        Some((identifiers, revocation))
     }
 
     fn is_empty(&self) -> bool {
@@ -269,21 +284,21 @@ impl Revocations {
         let (prompt, late) = if late { (None, vec![one]) } else { (Some(one), Vec::new()) };
         let revocation = Revocation { at, until, written_until: until, seq, reconnect, prompt, late };
         st.prune(now);
-        if let Some(existing) = st.by_identifiers.get_mut(identifiers) {
+        if let Some((identifiers, mut existing)) = st.remove(identifiers) {
             existing.merge(revocation);
+            st.insert(identifiers, existing);
         } else {
-            if st.by_identifiers.len() >= self.capacity {
-                let oldest = st.by_identifiers.iter().min_by_key(|(_, r)| (r.at, r.until)).map(|(k, _)| k.clone());
-                if let Some(evicted) = oldest.and_then(|k| st.by_identifiers.remove(&k)) {
-                    match &mut st.overflow {
-                        Some(overflow) => overflow.merge(evicted),
-                        overflow => *overflow = Some(evicted),
-                    }
+            if st.by_identifiers.len() >= self.capacity
+                && let Some((_, _, oldest)) = st.oldest.first().cloned()
+                && let Some((_, evicted)) = st.remove(&oldest)
+            {
+                match &mut st.overflow {
+                    Some(overflow) => overflow.merge(evicted),
+                    overflow => *overflow = Some(evicted),
                 }
             }
-            st.by_identifiers.insert(identifiers.to_owned(), revocation);
+            st.insert(identifiers.into(), revocation);
         }
-        st.next_expiry = Some(st.next_expiry.map_or(until, |at| at.min(until)));
         self.active.store(true, Ordering::Release);
     }
 
@@ -373,14 +388,17 @@ impl Revocations {
         {
             r.until = r.until.max(until);
         }
-        let r = st.by_identifiers.get_mut(identifiers).filter(|r| r.covers(authenticated_at, now))?;
+        st.by_identifiers.get(identifiers).filter(|r| r.covers(authenticated_at, now))?;
+        let (identifiers, mut r) = st.remove(identifiers)?;
         r.until = r.until.max(until);
         let rewrite = until.saturating_duration_since(r.written_until) > REWRITE_AFTER;
         // Moved before the write is made ([`Revocation::written_until`]).
         if rewrite {
             r.written_until = until;
         }
-        rewrite.then_some(r.at)
+        let at = r.at;
+        st.insert(identifiers, r);
+        rewrite.then_some(at)
     }
 
     #[cfg(test)]
@@ -599,5 +617,36 @@ mod tests {
         assert_eq!(1, r.len(), "the expired records are dropped, nothing is evicted");
         assert!(!r.refuses("z", None, later), "no overflow record");
         assert!(r.refuses("c", None, later));
+    }
+
+    /// The orders by time and by expiry follow every change of a record.
+    #[test]
+    fn the_orders_have_what_the_record_has() {
+        let r = Revocations::with_capacity(3);
+        let now = Instant::now();
+        let at = |secs| now + Duration::from_secs(secs);
+        let in_step = |what: &str, len: usize| {
+            let st = lock(&r.state);
+            let mut oldest: Vec<_> = st.by_identifiers.iter().map(|(ids, r)| (r.at, r.until, ids.clone())).collect();
+            let mut expiring: Vec<_> = st.by_identifiers.iter().map(|(ids, r)| (r.until, ids.clone())).collect();
+            oldest.sort();
+            expiring.sort();
+            assert!(st.oldest.iter().eq(&oldest) && st.expiring.iter().eq(&expiring), "{what}");
+            assert_eq!(len, st.by_identifiers.len(), "{what}");
+        };
+        for (i, ids) in ["a", "b", "c"].iter().enumerate() {
+            r.revoke(ids, T0 + i as i64 * SEC, true, at(i as u64), TTL);
+        }
+        in_step("recorded", 3);
+        r.revoke("a", T0 + 10 * SEC, true, at(10), TTL);
+        in_step("revoked again", 3);
+        assert_eq!(Some(T0 + SEC), r.extend("b", Some(T0), at(20), TTL));
+        in_step("extended", 3);
+        r.revoke("d", T0 + 20 * SEC, true, at(20), TTL);
+        in_step("evicted", 3);
+        assert!(!lock(&r.state).by_identifiers.contains_key("b"), "the oldest, though it expires last");
+        r.revoke("e", T0 + 30 * SEC, true, now + KEPT + Duration::from_secs(5), TTL);
+        in_step("expired", 3);
+        assert!(!lock(&r.state).by_identifiers.contains_key("c"), "the only one that expired");
     }
 }

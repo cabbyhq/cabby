@@ -85,7 +85,7 @@ use super::{
     METRICS_RECEIVED_MSG, METRICS_SENT_MSG, METRICS_WRITE_TIMEOUT, Node, NodeError, SessionLimits, SubscriptionState,
     SystemClock, Timer,
 };
-use crate::metrics::{Counter, Instrumenter, NoopMetrics};
+use crate::metrics::{CounterHandle, Instrumenter, NoopMetrics};
 use crate::pusher::users::SignedIn;
 
 /// A connection write or read failure.
@@ -316,6 +316,27 @@ fn write<T: ?Sized>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     l.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The counters of every frame sent and every message received.
+#[derive(Clone)]
+struct HotCounters {
+    sent_msg: CounterHandle,
+    data_sent: CounterHandle,
+    received_msg: CounterHandle,
+    data_received: CounterHandle,
+}
+
+impl HotCounters {
+    fn of(metrics: &Arc<dyn Instrumenter>) -> Self {
+        let counter = |name| CounterHandle::new(metrics, name);
+        Self {
+            sent_msg: counter(METRICS_SENT_MSG),
+            data_sent: counter(METRICS_DATA_SENT),
+            received_msg: counter(METRICS_RECEIVED_MSG),
+            data_received: counter(METRICS_DATA_RECEIVED),
+        }
+    }
+}
+
 /// Collaborators and settings: set while a session is set up, read on every operation.
 /// Never changed in place: sessions share them (see [`SettingsCache`]).
 #[derive(Clone)]
@@ -324,9 +345,7 @@ struct Settings {
     executor: Option<Arc<dyn Executor>>,
     broker: Option<Arc<dyn Broker>>,
     metrics: Arc<dyn Instrumenter>,
-    /// The counters of every frame sent, looked up in `metrics` once.
-    sent_msg: Option<Arc<Counter>>,
-    data_sent: Option<Arc<Counter>>,
+    hot: HotCounters,
     clock: Arc<dyn Clock>,
     write_timeout: Duration,
     ping_interval: Duration,
@@ -348,13 +367,13 @@ impl Settings {
     fn bare() -> Arc<Settings> {
         static BARE: OnceLock<Arc<Settings>> = OnceLock::new();
         Arc::clone(BARE.get_or_init(|| {
+            let metrics: Arc<dyn Instrumenter> = Arc::new(NoopMetrics);
             Arc::new(Settings {
                 encoder: Arc::new(Json),
                 executor: None,
                 broker: None,
-                metrics: Arc::new(NoopMetrics),
-                sent_msg: None,
-                data_sent: None,
+                hot: HotCounters::of(&metrics),
+                metrics,
                 clock: Arc::new(SystemClock),
                 write_timeout: DEFAULT_WRITE_TIMEOUT,
                 ping_interval: Duration::ZERO,
@@ -389,8 +408,7 @@ impl Settings {
     }
 
     fn set_metrics(&mut self, metrics: Arc<dyn Instrumenter>) {
-        self.sent_msg = metrics.counter_handle(METRICS_SENT_MSG);
-        self.data_sent = metrics.counter_handle(METRICS_DATA_SENT);
+        self.hot = HotCounters::of(&metrics);
         self.metrics = metrics;
     }
 
@@ -409,8 +427,7 @@ impl Settings {
             executor,
             broker,
             metrics,
-            sent_msg: _,
-            data_sent: _,
+            hot: _,
             clock,
             write_timeout,
             ping_interval,
@@ -449,16 +466,8 @@ impl Settings {
 
     #[inline]
     fn record_sent(&self, bytes: u64) {
-        if let Some(c) = &self.data_sent {
-            c.add(bytes);
-        } else {
-            self.metrics.counter_add(METRICS_DATA_SENT, bytes);
-        }
-        if let Some(c) = &self.sent_msg {
-            c.inc();
-        } else {
-            self.metrics.counter_increment(METRICS_SENT_MSG);
-        }
+        self.hot.data_sent.add(bytes);
+        self.hot.sent_msg.inc();
     }
 }
 
@@ -1160,7 +1169,6 @@ impl Session {
     /// Writes queued frames until the queue is empty (one iteration of
     /// upstream's writer loop per frame).
     fn drain(self: Arc<Self>) {
-        let metrics = self.metrics();
         loop {
             let Some(frame) = self.next_frame() else {
                 self.writer.store(WRITER_IDLE, Ordering::SeqCst);
@@ -1187,6 +1195,7 @@ impl Session {
 
             if let Err(e) = res {
                 self.writer.store(WRITER_DONE, Ordering::Release);
+                let metrics = self.metrics();
                 if e.is_timeout() {
                     log_debug!(self.logger(), "write timed out",
                         "error" => e.to_string(), "msg" => self.frame_log_value(&frame.payload));
@@ -1198,7 +1207,7 @@ impl Session {
                 return;
             }
 
-            metrics.counter_increment(METRICS_SENT_MSG);
+            self.settings().hot.sent_msg.inc();
         }
     }
 
@@ -1874,15 +1883,18 @@ impl Session {
 
     /// Decodes and executes one client message (upstream `ReadMessage`).
     pub fn read_message(self: &Arc<Self>, message: &[u8]) -> Result<(), NodeError> {
-        let metrics = self.metrics();
-        metrics.counter_add(METRICS_DATA_RECEIVED, message.len() as u64);
+        let settings = self.settings();
+        settings.hot.data_received.add(message.len() as u64);
+        let decoded = settings.encoder.decode(message);
+        drop(settings);
+        let failed = || self.metrics().counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
 
-        let command = match self.encoder().decode(message) {
+        let command = match decoded {
             Ok(c) => c,
             Err(e) if cabby_core::gojson::deep::hit_default_limit(&e.0) => {
                 // Deviation D-216: charged before its decode starts a thread.
                 if self.executor().is_some_and(|executor| !executor.admits_deep_message(self)) {
-                    metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+                    failed();
                     return Ok(());
                 }
                 let _prepaid = UnusedTokenDropped(self);
@@ -1897,20 +1909,20 @@ impl Session {
                     Err(DeepNestingError::Busy) => {
                         // Deviation D-056: too many deep messages at once; this
                         // one is dropped and the session keeps reading.
-                        metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+                        failed();
                         log_warn!(self.logger(), "failed to handle incoming message",
                             "data" => self.frame_log_value(message),
                             "error" => DeepNestingError::Busy.to_string());
                         Ok(())
                     }
                     Err(DeepNestingError::Spawn) => {
-                        metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+                        failed();
                         Err(NodeError(e.0))
                     }
                 };
             }
             Err(e) => {
-                metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+                failed();
                 return Err(NodeError(e.0));
             }
         };
@@ -1932,7 +1944,7 @@ impl Session {
     /// Decodes `message` and executes it right away if the executor says it
     /// never blocks ([`Executor::is_inline`]); `false` (nothing done) otherwise.
     fn try_read_inline(self: &Arc<Self>, message: &[u8]) -> bool {
-        let Ok(command) = self.encoder().decode(message) else {
+        let Ok(command) = self.settings().encoder.decode(message) else {
             return false;
         };
         match self.executor() {
@@ -1945,16 +1957,16 @@ impl Session {
     }
 
     fn execute_decoded(self: &Arc<Self>, message: &[u8], command: &Message, count_data: bool) {
-        let metrics = self.metrics();
+        let settings = self.settings();
         if count_data {
-            metrics.counter_add(METRICS_DATA_RECEIVED, message.len() as u64);
+            settings.hot.data_received.add(message.len() as u64);
         }
-        metrics.counter_increment(METRICS_RECEIVED_MSG);
+        settings.hot.received_msg.inc();
 
-        if let Some(executor) = self.executor()
+        if let Some(executor) = &settings.executor
             && let Err(e) = executor.handle_command(self, command)
         {
-            metrics.counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
+            self.metrics().counter_increment(METRICS_FAILED_COMMAND_RECEIVED);
             log_warn!(self.logger(), "failed to handle incoming message",
                 "data" => self.frame_log_value(message), "error" => e.0);
         }
@@ -2366,7 +2378,7 @@ impl Session {
     fn write_data_locked(&self, frame: &Arc<SentFrame>, deadline: Instant) -> Result<(), ConnectionError> {
         let res = self.conn.write_frame(frame, deadline);
         if res.is_ok() {
-            self.metrics().counter_add(METRICS_DATA_SENT, frame.payload.len() as u64);
+            self.settings().hot.data_sent.add(frame.payload.len() as u64);
         }
         res
     }
