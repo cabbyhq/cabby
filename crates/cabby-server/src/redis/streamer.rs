@@ -10,6 +10,7 @@ use cabby_core::logger::Logger;
 use cabby_core::utils::{go_duration, nanoid};
 use cabby_core::{log_debug, log_error, log_info};
 use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use redis::aio::ConnectionLike;
 use redis::{Cmd, RedisResult, Value};
 use tokio::sync::Notify;
@@ -69,11 +70,25 @@ struct Client {
     /// work is noticed after one entry (D-188), and a backlog takes about one
     /// acknowledgement per read.
     ack_window: AtomicUsize,
+    /// The removal of the entries acknowledged last, until its reply is taken
+    /// ([`Inner::removed`]): before the outcome of the next acknowledgement,
+    /// during the next read, and before the reader lets go of the connection
+    /// or ends. Locked by the acknowledgement or the read under way.
+    removal: tokio::sync::Mutex<Option<Removal>>,
 }
+
+/// The reply to an `XDEL`: see [`refusal`].
+type Removal = BoxFuture<'static, RedisResult<Option<redis::RedisError>>>;
 
 impl Client {
     fn new(conn: Commands, write_timeout: Duration) -> Self {
-        Self { conn, closed: AtomicBool::new(false), write_timeout, ack_window: AtomicUsize::new(1) }
+        Self {
+            conn,
+            closed: AtomicBool::new(false),
+            write_timeout,
+            ack_window: AtomicUsize::new(1),
+            removal: tokio::sync::Mutex::default(),
+        }
     }
 
     /// Entries were acknowledged and removed.
@@ -87,11 +102,10 @@ impl Client {
         self.ack_window.store(1, Ordering::Relaxed);
     }
 
-    async fn query(&self, cmd: &Cmd) -> RedisResult<Value> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(closed_error());
-        }
-        request(self.conn.clone(), cmd).await
+    /// The reply to `cmd`, which is sent once this is polled.
+    fn query(&self, cmd: Cmd) -> impl Future<Output = RedisResult<Value>> + Send + use<> {
+        let conn = if self.closed.load(Ordering::SeqCst) { Err(closed_error()) } else { Ok(self.conn.clone()) };
+        async move { request(conn?, &cmd).await }
     }
 }
 
@@ -108,15 +122,48 @@ async fn request(mut conn: Commands, cmd: &Cmd) -> RedisResult<Value> {
     }
 }
 
-/// Entries handled one after the other and acknowledged together.
-#[derive(Default)]
-struct Batch {
-    /// Those to acknowledge.
-    handled: Arc<Mutex<Vec<String>>>,
-    /// The task that acknowledges them when a handler call after them takes too
-    /// long ([`Inner::acknowledge_later`]), and what makes it do so at once.
-    late: Option<(Arc<Notify>, JoinHandle<RedisResult<()>>)>,
+/// The error `reply` is, if Redis refused the command. `Err` when there is no
+/// reply: the connection is not to be used further.
+fn refusal(reply: RedisResult<Value>) -> RedisResult<Option<redis::RedisError>> {
+    match reply {
+        Ok(_) => Ok(None),
+        Err(e) if is_fatal(&e) => Err(e),
+        Err(e) => Ok(Some(e)),
+    }
 }
+
+/// Handled entries that Redis is asked to acknowledge, then to remove. Dropped
+/// before it has answered, whatever the reason, they are unsettled again
+/// ([`Inner::unsettled`]).
+struct Settling {
+    ids: Vec<String>,
+    unsettled: Arc<Mutex<Vec<String>>>,
+}
+
+impl Settling {
+    /// Takes the entries in `unsettled`.
+    fn new(unsettled: &Arc<Mutex<Vec<String>>>) -> Self {
+        Self { ids: std::mem::take(&mut *lock(unsettled)), unsettled: Arc::clone(unsettled) }
+    }
+
+    /// Redis has answered: there is nothing more to ask it for.
+    fn answered(mut self) {
+        self.ids.clear();
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        let mut unsettled = lock(&self.unsettled);
+        self.ids.append(&mut unsettled);
+        *unsettled = std::mem::take(&mut self.ids);
+    }
+}
+
+/// The task that acknowledges handled entries when the handler call after them
+/// takes too long ([`Inner::acknowledge_later`]), and what makes it do so at
+/// once.
+type Late = (Arc<Notify>, JoinHandle<RedisResult<()>>);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -134,10 +181,12 @@ struct Inner {
     spec: Mutex<Option<ConnectSpec>>,
     /// Entries whose failed handling was logged (D-148).
     failing: Mutex<FailedEntries>,
-    /// Handled entries that a connection failed to acknowledge or to remove:
-    /// Redis may have done either. Both are asked for again, which changes
-    /// nothing when they were, with the next acknowledgement.
-    unsettled: Mutex<Vec<String>>,
+    /// The entries handled that no acknowledgement or removal is under way for
+    /// ([`Settling`]): those handled since the last one, and those that a
+    /// connection failed to answer for. Redis may have done either then; both
+    /// are asked for again with the next acknowledgement, which changes nothing
+    /// if it has.
+    unsettled: Arc<Mutex<Vec<String>>>,
     client: Mutex<Option<Arc<Client>>>,
     ready: Signal,
     finished: Signal,
@@ -181,7 +230,7 @@ impl Streamer {
                 config: config.clone(),
                 spec: Mutex::new(None),
                 failing: Mutex::default(),
-                unsettled: Mutex::default(),
+                unsettled: Arc::default(),
                 client: Mutex::new(None),
                 ready: Signal::default(),
                 finished: Signal::default(),
@@ -357,11 +406,17 @@ impl Inner {
     /// Waits for `reply`, the reply on `client` to a command other than the
     /// read. Where the connection has no response timeout (a block time of
     /// 0), the reply fails after the write timeout.
-    async fn bounded<T>(&self, client: &Client, reply: impl Future<Output = RedisResult<T>>) -> RedisResult<T> {
-        if !self.without_block_time() {
-            return reply.await;
+    fn bounded<T, F>(&self, client: &Client, reply: F) -> impl Future<Output = RedisResult<T>> + use<T, F>
+    where
+        F: Future<Output = RedisResult<T>>,
+    {
+        let limit = self.without_block_time().then_some(client.write_timeout);
+        async move {
+            match limit {
+                Some(limit) => connect::within(limit, reply).await,
+                None => reply.await,
+            }
         }
-        connect::within(client.write_timeout, reply).await
     }
 
     /// Upstream `initClient`: the current client, connecting if there is none.
@@ -378,18 +433,18 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>) {
+        self.consume().await;
+        self.settle_removal().await;
+        self.finished.set();
+    }
+
+    /// Reads the stream until shutdown, or until the reader may not reconnect.
+    async fn consume(self: &Arc<Self>) {
         let mut retries = Retries::default();
         'connect: loop {
-            if self.shutdown.is_cancelled() {
-                self.finished.set();
-                return;
-            }
             let connected = tokio::select! {
                 biased;
-                () = self.shutdown.cancelled() => {
-                    self.finished.set();
-                    return;
-                }
+                () = self.shutdown.cancelled() => return,
                 c = self.init_client() => c,
             };
             let client = match connected {
@@ -415,7 +470,7 @@ impl Inner {
                 .arg("$")
                 .arg("MKSTREAM")
                 .to_owned();
-            let creating = self.bounded(&client, client.query(&create));
+            let creating = self.bounded(&client, client.query(create));
             let Some(created) = self.until_shutdown(creating).await else { continue 'connect };
             match created {
                 Ok(_) => {}
@@ -434,7 +489,7 @@ impl Inner {
             // it handled are acknowledged, if they are not yet. A claim pass
             // takes the others only once idle for the claim idle time, so
             // they are handled now (D-147).
-            let caught_up = match self.acknowledge(&client, Vec::new()).await {
+            let caught_up = match self.acknowledge(&client).await {
                 Ok(()) => self.handle_own_pending(&client).await,
                 Err(e) => Err(e),
             };
@@ -458,7 +513,6 @@ impl Inner {
             loop {
                 if self.shutdown.is_cancelled() {
                     log_debug!(self.log, "stop consuming stream");
-                    self.finished.set();
                     return;
                 }
 
@@ -515,8 +569,12 @@ impl Inner {
         }
     }
 
+    /// Reads new entries. The removal sent before the read is answered before
+    /// it: when it fails, so does the read, which may have no time limit.
     async fn read(&self, client: &Client) -> RedisResult<Vec<Entry>> {
-        let reply = client.query(&self.read_command()).await?;
+        let mut removal = client.removal.lock().await;
+        let read = client.query(self.read_command());
+        let ((), reply) = tokio::try_join!(self.removed(client, &mut removal), read)?;
         Ok(stream_entries(&reply, &self.stream))
     }
 
@@ -542,7 +600,7 @@ impl Inner {
     async fn handle_own_pending(self: &Arc<Self>, client: &Arc<Client>) -> RedisResult<()> {
         let mut from = SCAN_START.to_owned();
         loop {
-            let reply = self.bounded(client, client.query(&self.group_read(None, &from))).await?;
+            let reply = self.bounded(client, client.query(self.group_read(None, &from))).await?;
             // Paged on the raw reply: an entry deleted meanwhile comes
             // without its fields and isn't handled, but takes its place in
             // the page.
@@ -561,7 +619,7 @@ impl Inner {
     /// One claim pass from `start`; returns where the next pass starts and
     /// the entries claimed.
     async fn autoclaim(&self, client: &Client, start: &str) -> RedisResult<(String, Vec<Entry>)> {
-        claimed(client.query(&self.claim_command(start)).await?)
+        claimed(client.query(self.claim_command(start)).await?)
     }
 
     fn claim_command(&self, start: &str) -> Cmd {
@@ -582,24 +640,24 @@ impl Inner {
     }
 
     /// Handles `messages` and acknowledges those handled, several at a time
-    /// ([`Batch`]); one whose handling fails stays pending. An acknowledgement
-    /// that doesn't reach Redis, or gets no answer in time, ends the handling
-    /// with its error (D-188): the connection is not to be used further, and
-    /// the entries not handled stay pending, to be claimed again.
+    /// ([`Self::handle_batch`]); one whose handling fails stays pending. An
+    /// acknowledgement that doesn't reach Redis, or gets no answer in time,
+    /// ends the handling with its error (D-188): the connection is not to be
+    /// used further, and the entries not handled stay pending, to be claimed
+    /// again.
     async fn handle_range(self: &Arc<Self>, client: &Arc<Client>, messages: Vec<Entry>) -> RedisResult<()> {
         let mut messages = messages.into_iter();
         while messages.len() > 0 {
             // A handler call may take long: another thread takes over the
             // runtime's other tasks, the batch's own acknowledgement among them.
-            let batch = tokio::task::block_in_place(|| self.handle_batch(client, &mut messages));
-            if let Some((now, acknowledgement)) = batch.late {
+            let late = tokio::task::block_in_place(|| self.handle_batch(client, &mut messages));
+            if let Some((now, acknowledgement)) = late {
                 now.notify_one();
                 acknowledgement.await.unwrap_or_else(|e| {
                     Err((redis::ErrorKind::Io, "the acknowledgement ended unexpectedly", e.to_string()).into())
                 })?;
             }
-            let handled = std::mem::take(&mut *lock(&batch.handled));
-            self.acknowledge(client, handled).await?;
+            self.acknowledge(client).await?;
         }
         Ok(())
     }
@@ -607,9 +665,9 @@ impl Inner {
     /// Handles entries of `messages` until those handled are to be
     /// acknowledged: [`Client::ack_window`] of them, or the first of them
     /// [`Self::ack_within`] ago.
-    fn handle_batch(self: &Arc<Self>, client: &Arc<Client>, messages: &mut std::vec::IntoIter<Entry>) -> Batch {
+    fn handle_batch(self: &Arc<Self>, client: &Arc<Client>, messages: &mut std::vec::IntoIter<Entry>) -> Option<Late> {
         let (window, within) = (client.ack_window.load(Ordering::Relaxed), self.ack_within());
-        let mut batch = Batch::default();
+        let mut late = None;
         let mut handled = 0;
         // When the first of them was.
         let mut since = None;
@@ -619,7 +677,7 @@ impl Inner {
                 Ok(()) => {
                     since.get_or_insert_with(Instant::now);
                     handled += 1;
-                    lock(&batch.handled).push(id);
+                    lock(&self.unsettled).push(id);
                 }
                 Err(e) => {
                     if lock(&self.failing).failed(&id) {
@@ -634,87 +692,105 @@ impl Inner {
                 break;
             }
             // The next call may take longer than these can wait.
-            if batch.late.is_none() && messages.len() > 0 {
-                batch.late = Some(self.acknowledge_later(client, &batch.handled, within));
+            if late.is_none() && messages.len() > 0 {
+                late = Some(self.acknowledge_later(client, within));
             }
         }
-        batch
+        late
     }
 
-    /// Acknowledges the entries in `handled` after `delay`, or once notified.
-    fn acknowledge_later(
-        self: &Arc<Self>,
-        client: &Arc<Client>,
-        handled: &Arc<Mutex<Vec<String>>>,
-        delay: Duration,
-    ) -> (Arc<Notify>, JoinHandle<RedisResult<()>>) {
+    /// Acknowledges the entries handled by then after `delay`, or once
+    /// notified.
+    fn acknowledge_later(self: &Arc<Self>, client: &Arc<Client>, delay: Duration) -> Late {
         let now = Arc::new(Notify::new());
-        let (inner, client, handled, notified) =
-            (Arc::clone(self), Arc::clone(client), Arc::clone(handled), Arc::clone(&now));
+        let (inner, client, notified) = (Arc::clone(self), Arc::clone(client), Arc::clone(&now));
         let acknowledgement = tokio::spawn(async move {
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
                 () = notified.notified() => {}
             }
-            let handled = std::mem::take(&mut *lock(&handled));
-            inner.acknowledge(&client, handled).await
+            inner.acknowledge(&client).await
         });
         (now, acknowledgement)
     }
 
-    /// Acknowledges the `handled` entries, with those of an earlier connection
-    /// that may not be ([`Self::unsettled`]), then has them removed from the
-    /// stream. An error reply is logged, and the entries stay in the stream:
-    /// they are still pending. Not cut short by shutdown: the reader
-    /// acknowledges the entries it has read before it stops, so that shutdown
-    /// can remove the consumer (D-188).
-    async fn acknowledge(self: &Arc<Self>, client: &Arc<Client>, mut handled: Vec<String>) -> RedisResult<()> {
-        handled.append(&mut lock(&self.unsettled));
-        if handled.is_empty() {
+    /// Acknowledges the entries handled and not settled ([`Self::unsettled`]),
+    /// then has them removed from the stream. An error reply is logged, and the
+    /// entries stay in the stream: they are still pending. Not cut short by
+    /// shutdown: the reader acknowledges the entries it has read before it
+    /// stops, so that shutdown can remove the consumer (D-188).
+    async fn acknowledge(&self, client: &Client) -> RedisResult<()> {
+        let mut removal = client.removal.lock().await;
+        let entries = Settling::new(&self.unsettled);
+        if entries.ids.is_empty() {
             return Ok(());
         }
-        lock(&self.failing).handled(&handled);
-        let ack = redis::cmd("XACK").arg(&self.stream).arg(&self.group).arg(&handled).to_owned();
-        match self.bounded(client, client.query(&ack)).await {
-            Ok(_) => self.remove(client, handled),
-            Err(e) if is_fatal(&e) => {
-                lock(&self.unsettled).append(&mut handled);
-                return Err(e);
-            }
-            Err(e) => {
+        lock(&self.failing).handled(&entries.ids);
+        let ack = redis::cmd("XACK").arg(&self.stream).arg(&self.group).arg(&entries.ids).to_owned();
+        let ack = self.bounded(client, client.query(ack)).map(refusal);
+        // Sent without waiting for the removal before it, whose outcome comes
+        // first all the same.
+        let ((), refused) = tokio::try_join!(self.removed(client, &mut removal), ack)?;
+        match refused {
+            None => *removal = Some(self.remove(client, entries)),
+            Some(e) => {
                 client.refused();
                 log_error!(self.log, "failed to ack message", "error" => e.to_string());
+                entries.answered();
             }
         }
         Ok(())
     }
 
-    /// Removes the `acknowledged` entries from the stream. The command is sent
-    /// before this returns, ahead of a read that would hold it back; the reply
-    /// is waited for on a task of its own, so that an acknowledgement takes one
-    /// round trip.
-    fn remove(self: &Arc<Self>, client: &Arc<Client>, mut acknowledged: Vec<String>) {
-        let (inner, client) = (Arc::clone(self), Arc::clone(client));
-        let mut removal = Box::pin(async move {
-            let del = redis::cmd("XDEL").arg(&inner.stream).arg(&acknowledged).to_owned();
-            match inner.bounded(&client, client.query(&del)).await {
-                Ok(_) => client.acknowledged(),
-                Err(e) if is_fatal(&e) => lock(&inner.unsettled).append(&mut acknowledged),
-                Err(e) => {
-                    client.refused();
-                    log_error!(inner.log, "failed to delete message", "error" => e.to_string());
-                }
-            }
+    /// Removes the acknowledged `entries` from the stream. The command is sent
+    /// before this returns, ahead of a read that would hold it back, and its
+    /// reply is waited for later ([`Client::removal`]), so that an
+    /// acknowledgement takes one round trip.
+    fn remove(&self, client: &Client, entries: Settling) -> Removal {
+        let del = redis::cmd("XDEL").arg(&self.stream).arg(&entries.ids).to_owned();
+        let reply = self.bounded(client, client.query(del));
+        let mut removal: Removal = Box::pin(async move {
+            let refused = refusal(reply.await)?;
+            entries.answered();
+            Ok(refused)
         });
         // The first poll sends it.
-        if (&mut removal).now_or_never().is_none() {
-            tokio::spawn(removal);
+        match (&mut removal).now_or_never() {
+            Some(outcome) => Box::pin(std::future::ready(outcome)),
+            None => removal,
+        }
+    }
+
+    /// Waits for the reply to `removal`, if one is under way on `client`.
+    async fn removed(&self, client: &Client, removal: &mut Option<Removal>) -> RedisResult<()> {
+        let Some(reply) = removal else { return Ok(()) };
+        let refused = reply.await;
+        *removal = None;
+        match refused? {
+            None => client.acknowledged(),
+            Some(e) => {
+                client.refused();
+                log_error!(self.log, "failed to delete message", "error" => e.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for the removal under way, if any, before the reader lets go of
+    /// its connection, or ends and shutdown removes the consumer. That takes no
+    /// longer than the reply to a command sent after it, or its failure.
+    async fn settle_removal(&self) {
+        let Some(client) = self.current_client() else { return };
+        let mut removal = client.removal.lock().await;
+        if let Err(e) = self.removed(&client, &mut removal).await {
+            log_error!(self.log, "failed to delete message", "error" => e.to_string());
         }
     }
 
     /// Logs `failure` with `error`, then [`Self::maybe_reconnect`].
     async fn reconnects_after(&self, failure: &str, error: &impl std::fmt::Display, retries: &mut Retries) -> bool {
         log_error!(self.log, failure, "error" => error.to_string());
+        self.settle_removal().await;
         self.maybe_reconnect(retries).await
     }
 
@@ -722,7 +798,6 @@ impl Inner {
     /// exceeded or shutdown).
     async fn maybe_reconnect(&self, retries: &mut Retries) -> bool {
         if retries.attempt >= self.max_reconnect_attempts {
-            self.finished.set();
             log_error!(self.log, "failed to reconnect to Redis: attempts exceeded");
             return false;
         }
@@ -735,10 +810,7 @@ impl Inner {
         log_info!(self.log, &format!("next Redis reconnect attempt in {}", go_duration(delay)));
         tokio::select! {
             () = tokio::time::sleep(delay) => {}
-            () = self.shutdown.cancelled() => {
-                self.finished.set();
-                return false;
-            }
+            () = self.shutdown.cancelled() => return false,
         }
 
         log_info!(self.log, "reconnecting to Redis...");
@@ -1274,6 +1346,132 @@ mod tests {
         shuts_down_at_once(&streamer, "reconnected");
     }
 
+    /// A handler that records the payloads it gets, then calls `then` with
+    /// each.
+    fn recording(then: impl Fn(&str) + Send + Sync + 'static) -> (Arc<Mutex<Vec<String>>>, StreamHandler) {
+        let payloads = Arc::<Mutex<Vec<String>>>::default();
+        let recorded = payloads.clone();
+        let handler: StreamHandler = Arc::new(move |fields| {
+            let payload = &fields["payload"];
+            lock(&recorded).push(payload.clone());
+            then(payload);
+            Ok(())
+        });
+        (payloads, handler)
+    }
+
+    /// Entries whose handling ends once the acknowledgement of the ones before
+    /// them has failed are acknowledged with those on the next connection.
+    #[test]
+    fn entries_handled_while_an_acknowledgement_fails_are_settled_on_the_next_connection() {
+        let mut script = script(&[BLOCKING_READ], 0, 0);
+        script.first_replies = vec![(PENDING_READ, read_reply(&first(4)))];
+        let server = Fake::scripted(script);
+        let (reached, closed) = (Arc::new(Signal::default()), Arc::new(Signal::default()));
+        let (r, c) = (reached.clone(), closed.clone());
+        let (payloads, handler) = recording(move |payload| match payload {
+            "3" => {
+                r.set();
+                c.wait(Duration::from_secs(5));
+            }
+            // Entry 3 is acknowledged meanwhile, in vain.
+            "4" => std::thread::sleep(ACK_WITHIN * 10),
+            _ => {}
+        });
+        let config = RedisConfig { url: format!("redis://{}", server.addr), ..RedisConfig::new() };
+        let options =
+            StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: Some(handler) };
+        let streamer = Streamer::new("s", "g", &config, options);
+        streamer.start().unwrap();
+        assert!(reached.wait(Duration::from_secs(2)), "entry 3 is not handled");
+        server.close_all();
+        closed.set();
+
+        // With entry 2, should the reply to its removal be lost.
+        let settled = |command| {
+            server.arguments(command).last().is_some_and(|last| ids([3, 4]).iter().all(|id| last.contains(id)))
+        };
+        eventually("entry 4 is forgotten", || settled("XACK s g") && settled("XDEL s"));
+        assert_eq!(["1", "2", "3", "4"], lock(&payloads).as_slice());
+        shuts_down_at_once(&streamer, "reconnected");
+    }
+
+    /// What a Redis answers a reader that gets entry 1 from its first read of
+    /// new entries, and no other. Reads take 100 ms.
+    fn one_new_entry() -> Script {
+        Script {
+            first_replies: vec![(BLOCKING_READ, read_reply(&first(1)))],
+            delayed: Some((BLOCKING_READ, Duration::from_millis(100))),
+            ..script(&[], 0, 0)
+        }
+    }
+
+    /// A removal that gets no answer has the reader reconnect also while it
+    /// waits for new entries, without a time limit with a block time of 0, and
+    /// the entry is removed on the next connection.
+    #[test]
+    fn a_removal_without_an_answer_ends_the_read_after_it() {
+        let release = Arc::new(Signal::default());
+        let server = Fake::scripted(Script { held: vec![("XDEL", release.clone())], ..one_new_entry() });
+        let config = RedisConfig { url: format!("redis://{}?write_timeout=80ms", server.addr), ..RedisConfig::new() };
+        let options = StreamerOptions { block_ms: Some(0), consumer_name: Some("c1".to_owned()), handler: None };
+        let streamer = Streamer::new("s", "g", &config, options);
+        streamer.start().unwrap();
+        assert!(server.wait_stalled(Duration::from_secs(2)), "XDEL was not sent");
+        let sent = Instant::now();
+        eventually("the reader waits on", || server.count("XGROUP CREATE") == 2);
+        assert!(sent.elapsed() < Duration::from_secs(1), "{:?}", sent.elapsed());
+        release.set();
+
+        eventually("the entry is not removed", || server.arguments("XDEL s") == vec![ids([1]); 2]);
+        shuts_down_at_once(&streamer, "reconnected");
+    }
+
+    /// Shutdown removes the consumer once the entries it acknowledged are
+    /// removed, also when it cuts a read short.
+    #[test]
+    fn shutdown_waits_for_the_removal_of_the_entries_acknowledged() {
+        let release = Arc::new(Signal::default());
+        let server = Fake::scripted(Script { held: vec![("XDEL", release.clone())], ..one_new_entry() });
+        let streamer = reader(&server, "write_timeout=30s", Arc::new(|_| Ok(())));
+        assert!(server.wait_stalled(Duration::from_secs(2)), "XDEL was not sent");
+        std::thread::scope(|s| {
+            let shutdown = s.spawn(|| streamer.shutdown().unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!server.received("EVAL"), "the consumer is removed before the entries");
+            assert!(!shutdown.is_finished());
+            release.set();
+        });
+        assert!(server.received("EVAL"), "the consumer is not removed");
+        shuts_down_at_once(&streamer, "shut down");
+    }
+
+    /// The outcomes of the commands on a connection apply in their order: a
+    /// removal sent before an acknowledgement that Redis refuses, and answered
+    /// with it, does not have the entries after them acknowledged together.
+    #[test]
+    fn an_earlier_removal_does_not_outweigh_a_refused_acknowledgement() {
+        // Several times: applied as they come, they are in order now and then.
+        for _ in 0..8 {
+            let mut script = script(&[BLOCKING_READ], 0, 0);
+            let replies = [
+                (PENDING_READ, read_reply(&first(2))),
+                ("XACK s g 1-0", ":1\r\n".to_owned()),
+                // The reply to the removal of entry 1 comes with the next one.
+                ("XDEL", String::new()),
+                ("XACK s g 2-0", ":1\r\n-NOPERM no permissions to run the 'xack' command\r\n".to_owned()),
+            ];
+            script.replies.splice(0..0, replies);
+            let server = Fake::scripted(script);
+            let streamer = reader(&server, "write_timeout=30s", Arc::new(|_| Ok(())));
+            assert!(server.wait_stalled(Duration::from_secs(2)), "the reader does not go on");
+            assert_eq!(vec![ids([1]), ids([2])], server.arguments("XACK s g"));
+            assert_eq!(vec![ids([1])], server.arguments("XDEL s"));
+            assert_eq!(1, streamer.inner.current_client().unwrap().ack_window.load(Ordering::Relaxed));
+            shuts_down_at_once(&streamer, "refused acknowledgements");
+        }
+    }
+
     /// Runs `args` on the Redis at `url`.
     fn run(url: &str, args: &[&str]) -> Value {
         let spec = RedisConfig { url: url.to_owned(), ..RedisConfig::new() }.connect_spec().unwrap();
@@ -1364,6 +1562,43 @@ mod tests {
         }
     }
 
+    /// A new stream with group `g`, the name of a new user that may do
+    /// anything, and the URL to connect to the Redis at `url` as that user.
+    fn stream_and_user(url: &str) -> (String, String, String) {
+        let (stream, user) = (format!("cabby_test_{}", nanoid(8)), format!("cabby_{}", nanoid(8)));
+        run(url, &["ACL", "SETUSER", &user, "on", ">pw", "~*", "&*", "+@all"]);
+        run(url, &["XGROUP", "CREATE", &stream, "g", "$", "MKSTREAM"]);
+        let address = url.rsplit(['@', '/']).find(|part| !part.is_empty()).unwrap();
+        let user_url = format!("redis://{user}:pw@{address}");
+        (stream, user, user_url)
+    }
+
+    /// On real servers (`CABBY_TEST_REDIS_URL` and `CABBY_TEST_REDIS62_URL`;
+    /// skipped without any): the connection is lost before entry 3 can be
+    /// acknowledged, and entry 4 is handled only after that has failed. Neither
+    /// is handled again on the next connection, where the last one is.
+    #[test]
+    fn entries_handled_while_an_acknowledgement_fails_are_not_handled_again() {
+        for url in servers(&["CABBY_TEST_REDIS_URL", "CABBY_TEST_REDIS62_URL"]) {
+            let (stream, user, user_url) = stream_and_user(&url);
+            add(&url, &stream, 5);
+            let (admin, u) = (url.clone(), user.clone());
+            let (payloads, handler) = recording(move |payload| match payload {
+                "3" => drop(run(&admin, &["CLIENT", "KILL", "USER", &u])),
+                "4" => std::thread::sleep(ACK_WITHIN * 10),
+                _ => {}
+            });
+            let streamer = live_reader(&user_url, &stream, "c1", handler);
+            eventually("the entries are not removed", || run(&url, &["XLEN", &stream]) == Value::Int(0));
+            assert_eq!(["1", "2", "3", "4", "5"], lock(&payloads).as_slice(), "{url}");
+            assert_eq!(0, pending(&url, &stream), "{url}");
+
+            streamer.shutdown().unwrap();
+            run(&url, &["ACL", "DELUSER", &user]);
+            run(&url, &["DEL", &stream]);
+        }
+    }
+
     /// On real servers (`CABBY_TEST_REDIS_URL` and `CABBY_TEST_REDIS62_URL`;
     /// skipped without any): a user that may no longer run `XACK` removes
     /// nothing, one that may not run `XDEL` acknowledges all the same, and
@@ -1371,17 +1606,14 @@ mod tests {
     #[test]
     fn a_refused_command_ends_joint_acknowledgements() {
         for url in servers(&["CABBY_TEST_REDIS_URL", "CABBY_TEST_REDIS62_URL"]) {
-            let (stream, user) = (format!("cabby_test_{}", nanoid(8)), format!("cabby_{}", nanoid(8)));
-            run(&url, &["ACL", "SETUSER", &user, "on", ">pw", "~*", "&*", "+@all"]);
-            run(&url, &["XGROUP", "CREATE", &stream, "g", "$", "MKSTREAM"]);
-            let address = url.rsplit(['@', '/']).find(|part| !part.is_empty()).unwrap();
+            let (stream, user, user_url) = stream_and_user(&url);
             let handled = Arc::new(AtomicUsize::new(0));
             let h = handled.clone();
             let handler: StreamHandler = Arc::new(move |_| {
                 h.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             });
-            let streamer = live_reader(&format!("redis://{user}:pw@{address}"), &stream, "c1", handler);
+            let streamer = live_reader(&user_url, &stream, "c1", handler);
             assert!(streamer.wait_ready(Duration::from_secs(5)));
             let window = || streamer.inner.current_client().unwrap().ack_window.load(Ordering::Relaxed);
             let length = || run(&url, &["XLEN", &stream]);
