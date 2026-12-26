@@ -2626,7 +2626,7 @@ impl Node {
     /// Recorded first: for the sessions TTL, the sessions of these identifiers
     /// authenticated before now, connected or cached, are authenticated by the
     /// application instead of restored (D-084). The broker keeps it too
-    /// ([`Node::record_revocation_later`]).
+    /// (`Node::record_revocation_later`).
     pub fn remote_disconnect(&self, msg: &RemoteDisconnectMessage) {
         self.broadcast_msg.inc();
         log_debug!(self.log, "incoming pubsub command", "data" => msg.log_value());
@@ -2693,7 +2693,7 @@ impl Node {
 
     /// Upstream `HandleJoin` / `HandleLeave` (also via [`Presenter`]). A join
     /// reported while a Pusher session joins on this thread skips that
-    /// session's socket (D-136, see [`JoiningPusherSocket`]).
+    /// session's socket (D-136, see `JoiningPusherSocket`).
     pub fn handle_join(&self, stream: &str, msg: &PresenceEvent) {
         self.handle_announcement(stream, msg, 0);
     }
