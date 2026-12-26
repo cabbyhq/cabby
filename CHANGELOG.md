@@ -9,6 +9,15 @@ commitment in [`docs/stability.md`](docs/stability.md).
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
+## [Unreleased]
+
+### Fixed
+
+- With `--broker=redis`, broadcasts are stored on Redis 6.2 with `lua-replicate-commands no`. The
+  broadcast script did not replicate its commands, so Redis refused its writes and each broadcast
+  failed with `Write commands not allowed after non deterministic commands`. Redis 7 and later, and
+  Redis 6.2 with the default `lua-replicate-commands yes`, were not affected (D-069).
+
 ## [1.3.0] - 2026-12-23
 
 Cabby 1.3.0 adds clustered Pusher channel queries and deduplicated webhooks across Redis nodes

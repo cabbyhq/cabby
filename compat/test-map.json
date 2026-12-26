@@ -24,7 +24,7 @@
       "retired": 1
     },
     "rust_only": {
-      "cases": 476
+      "cases": 478
     },
     "translation": {
       "reviewed": 909,
@@ -29087,6 +29087,16 @@
       "rust_status": "pass"
     },
     {
+      "rust_case": "broker::redis_test::broadcasts_are_stored_and_read_on_redis_6_2",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch",
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_HistorySince_with_limit"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
       "rust_case": "broker::redis_test::concurrent_broadcasts_from_two_brokers_get_distinct_offsets",
       "relation": "regression",
       "links": [
@@ -29502,6 +29512,16 @@
     },
     {
       "rust_case": "broker::redis_test::sessions",
+      "relation": "regression",
+      "links": [
+        "e93f02aa:broker/memory_test.go#TestMemory_RestoreSession",
+        "e93f02aa:broker/nats_test.go#TestNATSBroker_Sessions"
+      ],
+      "reference_status": "not_observable",
+      "rust_status": "pass"
+    },
+    {
+      "rust_case": "broker::redis_test::sessions_and_revocations_are_kept_on_redis_6_2",
       "relation": "regression",
       "links": [
         "e93f02aa:broker/memory_test.go#TestMemory_RestoreSession",

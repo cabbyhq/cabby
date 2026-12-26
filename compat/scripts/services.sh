@@ -8,7 +8,7 @@
 # The Redis Cluster (three masters in one container, on host ports equal to the
 # container's, as cluster nodes announce their own ports) is for the Redis broker's
 # cluster cases (D-144). Redis 6.2 with `lua-replicate-commands no` is for scripts that
-# must replicate their commands (D-188).
+# must replicate their commands (D-069, D-188).
 # The Redis Sentinel set (a master, a replica and one Sentinel in one container, on host
 # ports equal to the container's, all announcing 127.0.0.1) is for the fault scenarios
 # (compat/scripts/faults.sh, which starts it with `start sentinel`): CABBY_TEST_REDIS_SENTINEL_URL is
