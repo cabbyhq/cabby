@@ -600,12 +600,13 @@ impl<T: Send + 'static> Dispatcher<T> {
 #[derive(Debug, Clone)]
 pub struct Incoming {
     pub subject: String,
-    pub payload: Vec<u8>,
+    /// The bytes as they were read from the connection, not copied.
+    pub payload: bytes::Bytes,
 }
 
 impl Dispatcher<Incoming> {
     fn incoming(&self, item: Incoming) {
-        let size = item.subject.capacity().saturating_add(item.payload.capacity());
+        let size = item.subject.capacity().saturating_add(item.payload.len());
         self.send_sized(item, size);
     }
 }
@@ -872,7 +873,7 @@ async fn subscribe(
         loop {
             tokio::select! {
                 msg = sub.next() => match msg {
-                    Some(m) => d.incoming(Incoming { subject: m.subject.to_string(), payload: m.payload.to_vec() }),
+                    Some(m) => d.incoming(Incoming { subject: m.subject.to_string(), payload: m.payload }),
                     None => return,
                 },
                 ack = &mut stop_rx => {
@@ -1216,7 +1217,7 @@ mod tests {
             }
             handled_tx.send(msg.payload.len()).unwrap();
         });
-        let message = |len| Incoming { subject: "s".into(), payload: vec![0; len] };
+        let message = |len| Incoming { subject: "s".into(), payload: vec![0; len].into() };
         dispatcher.incoming(message(0));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let len = 512 << 10;

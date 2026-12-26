@@ -5,18 +5,20 @@
 //! advancing a controlled clock instead of sleeping (`docs/translating-tests.md`, "Hard rules").
 
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use serde_json::Value;
 
 use crate::common::{
     PRESENCE_INFO_TYPE, PRESENCE_JOIN_TYPE, PRESENCE_LEAVE_TYPE, PresenceEvent, PresenceInfo, RemoteCommandMessage,
     StreamMessage,
 };
-use crate::utils::{ItemId, PriorityQueue, nanoid};
+use crate::utils::nanoid;
 
 /// A broker operation failed (Go `error`), compared by message.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -518,6 +520,57 @@ fn write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     m.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How many shards the memory broker keeps its streams and its sessions in (a
+/// power of two): threads that work on different ones seldom wait for each other.
+const SHARDS: usize = 64;
+
+/// A shard on cache lines of its own, which its lock then shares with none.
+#[derive(Default)]
+#[repr(align(128))]
+struct Shard<T>(T);
+
+/// State kept in [`SHARDS`] parts by key, each with a lock of its own.
+struct Shards<T>(Box<[Shard<T>]>);
+
+impl<T: Default> Default for Shards<T> {
+    fn default() -> Self {
+        Self((0..SHARDS).map(|_| Shard::default()).collect())
+    }
+}
+
+impl<T> Shards<T> {
+    /// The shard of `key`.
+    fn of(&self, key: &str) -> &T {
+        self.at(shard_index(key))
+    }
+
+    fn at(&self, index: usize) -> &T {
+        &self.0[index].0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().map(|shard| &shard.0)
+    }
+}
+
+/// The index of `key`'s shard in [`Shards`]: a few multiplications (as in
+/// rustc's FxHash), much cheaper than the maps' own hash. Keys chosen to share
+/// a shard only make its lock busier.
+fn shard_index(key: &str) -> usize {
+    let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (words, rest) = key.as_bytes().as_chunks::<8>();
+    let hash = words.iter().fold(key.len() as u64, |hash, word| mix(hash, u64::from_le_bytes(*word)));
+    let last = rest.iter().fold(0, |word, &byte| word << 8 | u64::from(byte));
+    // The highest bits are the best mixed ones.
+    (mix(hash, last) >> (u64::BITS - SHARDS.trailing_zeros())) as usize
+}
+
+/// `key` as `map` holds it, so that what refers to the entry shares its text;
+/// a new text when the map has no such entry.
+fn shared_key<V>(map: &HashMap<Arc<str>, V>, key: &str) -> Arc<str> {
+    map.get_key_value(key).map_or_else(|| key.into(), |(key, _)| Arc::clone(key))
+}
+
 /// Unix seconds of `t` (Go `t.Unix()`: floor division).
 fn unix_secs(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
@@ -583,6 +636,9 @@ pub struct Recorded {
 /// into an empty stream, an old timestamp, a restore), under the stream's lock,
 /// so the scheduled time is never after the real one and a pass only visits
 /// the streams that are due. A stream is created for a write and queued by it.
+///
+/// The map is kept in shards ([`Shards`]), and "the map's lock" is that of the
+/// stream's shard.
 pub struct Memstream {
     state: RwLock<MemstreamState>,
     /// Held by a broadcast from its append to its hand-off (D-144).
@@ -775,6 +831,10 @@ impl Memstream {
         while st.data.front().is_some_and(|e| e.timestamp < cutoff) {
             st.data.pop_front();
         }
+        if st.data.is_empty() {
+            // The stream may stay for 10 times the TTL: its buffer goes now.
+            st.data = VecDeque::new();
+        }
     }
 
     /// What a full expiry pass does to a stream of a broker's map (the caller
@@ -891,72 +951,272 @@ impl Wakes {
     }
 }
 
+/// When keys expire (on the clock of their owner), each in a slot of a dense table: a
+/// touch writes one number, and an expiry pass reads 8 bytes a key, or
+/// nothing while no deadline can have passed.
+///
+/// A queue ordered by deadline would cost more: every live key is touched
+/// again before it expires, so a pass would find each once per TTL just to look
+/// it up and move it.
+struct Deadlines {
+    /// By slot; [`i64::MAX`], which never comes, for a free one.
+    at: Vec<i64>,
+    /// By slot; `None` for a free one.
+    keys: Vec<Option<Arc<str>>>,
+    free: Vec<usize>,
+    /// No deadline is earlier. The earliest one may be later: a touch leaves this as it is.
+    earliest: i64,
+}
+
+/// How many slots of [`Deadlines`] a pass looks at together: it goes through
+/// them one by one only when one of them is due.
+const DEADLINES_READ: usize = 256;
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self { at: Vec::new(), keys: Vec::new(), free: Vec::new(), earliest: i64::MAX }
+    }
+}
+
+impl Deadlines {
+    /// Gives `key` a slot, and returns it.
+    fn add(&mut self, key: Arc<str>, at: i64) -> usize {
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.at.push(i64::MAX);
+            self.keys.push(None);
+            self.at.len() - 1
+        });
+        self.keys[slot] = Some(key);
+        self.set(slot, at);
+        slot
+    }
+
+    fn set(&mut self, slot: usize, at: i64) {
+        self.at[slot] = at;
+        self.earliest = self.earliest.min(at);
+    }
+
+    /// Frees `slot`, and returns its key.
+    fn remove(&mut self, slot: usize) -> Option<Arc<str>> {
+        self.at[slot] = i64::MAX;
+        self.free.push(slot);
+        let key = self.keys[slot].take();
+        if self.free.len() == self.at.len() {
+            *self = Self::default();
+        }
+        key
+    }
+
+    /// The slots whose deadline is `until` or earlier. The caller must free
+    /// each or set its deadline: until then it may not be found again.
+    fn due(&mut self, until: i64) -> Vec<usize> {
+        if self.earliest > until {
+            return Vec::new();
+        }
+        let mut due = Vec::new();
+        self.earliest = i64::MAX;
+        for (i, slots) in self.at.chunks(DEADLINES_READ).enumerate() {
+            let earliest = slots.iter().copied().fold(i64::MAX, i64::min);
+            if earliest > until {
+                self.earliest = self.earliest.min(earliest);
+                continue;
+            }
+            for (slot, &at) in (i * DEADLINES_READ..).zip(slots) {
+                if at <= until {
+                    due.push(slot);
+                } else {
+                    self.earliest = self.earliest.min(at);
+                }
+            }
+        }
+        due
+    }
+
+    /// Frees the slots whose deadline is `until` or earlier, and returns their keys.
+    fn take_due(&mut self, until: i64) -> Vec<Arc<str>> {
+        self.due(until).into_iter().filter_map(|slot| self.remove(slot)).collect()
+    }
+}
+
 /// Cached session states and their expiration queue.
+#[derive(Default)]
 struct SessionsState {
-    entries: HashMap<String, SessionEntry>,
-    /// Session IDs by expiration deadline (unix milliseconds).
-    expiration: PriorityQueue<String, i64>,
+    entries: HashMap<Arc<str>, SessionEntry>,
+    expiration: Deadlines,
 }
 
 impl SessionsState {
     /// Extends the session's entry, a moved one's too, to `deadline`; `None`
     /// when there is none.
     fn touch(&mut self, sid: &str, deadline: i64) -> Result<Option<i64>, BrokerError> {
-        let Some(entry) = self.entries.get(sid) else { return Ok(None) };
-        self.expiration.update(entry.expiration, deadline);
+        let Some(entry) = self.entries.get_mut(sid) else { return Ok(None) };
+        self.expiration.set(entry.slot, deadline);
         if entry.moved { Err(BrokerError::session_moved()) } else { Ok(Some(deadline)) }
+    }
+
+    /// Drops the sessions whose deadline is `now` or earlier.
+    fn expire(&mut self, now: i64) {
+        for sid in self.expiration.take_due(now) {
+            self.entries.remove(&sid);
+        }
     }
 }
 
 struct SessionEntry {
     moved: bool,
     data: Vec<u8>,
-    expiration: ItemId,
+    /// Its deadline in [`SessionsState::expiration`].
+    slot: usize,
 }
 
-/// One presence record: a presence ID within a stream and its sessions.
+/// One presence record: a presence ID within a stream and its sessions. Its
+/// texts are shared with the keys of [`PresenceState`].
 struct PresenceEntry {
-    info: Value,
-    id: String,
-    sessions: Vec<String>,
+    /// The info's JSON ([`info_text`]), several times smaller than the decoded value.
+    info: Option<Arc<str>>,
+    sessions: RecordSessions,
+}
+
+/// The sessions of a presence record, never none: nearly always one.
+enum RecordSessions {
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
 }
 
 impl PresenceEntry {
-    /// Removes the session; true when it was the record's last one.
-    fn remove(&mut self, sid: &str) -> bool {
-        let Some(i) = self.sessions.iter().position(|s| s == sid) else {
-            return false;
-        };
-        self.sessions.remove(i);
-        self.sessions.is_empty()
+    /// Removes the session `sid` (the key it has in [`PresenceState::sessions`]);
+    /// true when it was the record's last one: the caller then removes the record.
+    fn remove(&mut self, sid: &Arc<str>) -> bool {
+        match &mut self.sessions {
+            RecordSessions::One(one) => Arc::ptr_eq(one, sid),
+            RecordSessions::Many(many) => {
+                if let Some(i) = many.iter().position(|s| Arc::ptr_eq(s, sid)) {
+                    many.swap_remove(i);
+                }
+                many.is_empty()
+            }
+        }
     }
 
-    fn add(&mut self, sid: &str, info: Value) {
-        if !self.sessions.iter().any(|s| s == sid) {
-            self.sessions.push(sid.to_owned());
+    /// Adds a session the record does not have.
+    fn add(&mut self, sid: Arc<str>) {
+        match &mut self.sessions {
+            RecordSessions::One(one) => self.sessions = RecordSessions::Many(vec![Arc::clone(one), sid]),
+            RecordSessions::Many(many) => many.push(sid),
         }
-        self.info = info;
+    }
+}
+
+/// The streams a session holds presence in, each with the session's presence
+/// ID there: nearly always one.
+#[derive(Default)]
+enum Joined {
+    #[default]
+    None,
+    One(Arc<str>, Arc<str>),
+    #[expect(clippy::box_collection, reason = "few sessions have it: the others hold two pointers, not a table")]
+    Many(Box<HashMap<Arc<str>, Arc<str>>>),
+}
+
+impl Joined {
+    fn pid(&self, stream: &str) -> Option<&Arc<str>> {
+        match self {
+            Self::One(joined, pid) if **joined == *stream => Some(pid),
+            Self::Many(many) => many.get(stream),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, stream: Arc<str>, pid: Arc<str>) {
+        *self = match std::mem::take(self) {
+            Self::One(joined, old) if joined != stream => {
+                Self::Many(Box::new(HashMap::from([(joined, old), (stream, pid)])))
+            }
+            Self::Many(mut many) => {
+                many.insert(stream, pid);
+                Self::Many(many)
+            }
+            _ => Self::One(stream, pid),
+        };
+    }
+
+    fn remove(&mut self, stream: &str) -> Option<Arc<str>> {
+        if let Self::Many(many) = self {
+            return many.remove(stream);
+        }
+        let pid = self.pid(stream).cloned()?;
+        *self = Self::None;
+        Some(pid)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::One(..) => false,
+            Self::Many(many) => many.is_empty(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<(Arc<str>, Arc<str>)> {
+        match self {
+            Self::None => Vec::new(),
+            Self::One(stream, pid) => vec![(stream, pid)],
+            Self::Many(many) => many.into_iter().collect(),
+        }
     }
 }
 
 struct PresenceSession {
-    /// stream -> pid
-    streams: HashMap<String, String>,
-    /// Unix milliseconds.
-    deadline: i64,
+    streams: Joined,
+    /// Its deadline in [`PresenceState::expiration`].
+    slot: usize,
 }
 
+/// A session is in a record of `streams` exactly while its entry in
+/// `sessions` names that record's stream and presence ID.
 #[derive(Default)]
 struct PresenceState {
     /// stream -> pid -> record
-    streams: HashMap<String, HashMap<String, PresenceEntry>>,
-    sessions: HashMap<String, PresenceSession>,
+    streams: HashMap<Arc<str>, HashMap<Arc<str>, PresenceEntry>>,
+    sessions: HashMap<Arc<str>, PresenceSession>,
+    expiration: Deadlines,
 }
 
-/// Go's `interface{}` info: JSON `null` is a nil interface, which presence
-/// events omit.
-fn event_info(info: &Value) -> Option<Value> {
-    (!info.is_null()).then(|| info.clone())
+impl PresenceState {
+    /// Removes the sessions whose deadline is before `now`; returns the
+    /// streams and presence IDs that lost their last session.
+    fn expire(&mut self, now: i64) -> Vec<(Arc<str>, Arc<str>)> {
+        let mut left = Vec::new();
+        for sid in self.expiration.take_due(now - 1) {
+            let Some(session) = self.sessions.remove(&sid) else { continue };
+            for (stream, pid) in session.streams.into_vec() {
+                let Some(stream_presence) = self.streams.get_mut(&stream) else { continue };
+                let Some(record) = stream_presence.get_mut(&pid) else { continue };
+                if record.remove(&sid) {
+                    stream_presence.remove(&pid);
+                    if stream_presence.is_empty() {
+                        self.streams.remove(&stream);
+                    }
+                    left.push((stream, pid));
+                }
+            }
+        }
+        left
+    }
+}
+
+/// A presence info as [`PresenceEntry`] keeps it: its JSON. `None` for JSON
+/// `null`, which is a nil interface in Go: presence events omit it.
+fn info_text(info: &Value) -> Option<Arc<str>> {
+    (!info.is_null()).then(|| serde_json::to_string(info).expect("a JSON value has string keys").into())
+}
+
+/// The value [`info_text`] kept: the same one, numbers included. One nested
+/// deeper than serde_json decodes (more than any decoded message holds, see
+/// [`crate::gojson::deep::MAX_KEPT_DEPTH`]) becomes its text, as such values do
+/// elsewhere (D-073).
+fn info_value(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
 }
 
 /// State shared by a [`Memory`] broker and its expiration thread.
@@ -966,11 +1226,11 @@ struct MemoryInner {
     config: Config,
     clock: Arc<dyn Clock>,
     tracker: StreamsTracker,
-    epoch: RwLock<String>,
-    streams: RwLock<HashMap<Arc<str>, Arc<Memstream>>>,
+    epoch: ArcSwap<String>,
+    streams: Shards<RwLock<HashMap<Arc<str>, Arc<Memstream>>>>,
     /// When each stream of `streams` is next due for the expiry pass.
     wakes: Wakes,
-    sessions: Mutex<SessionsState>,
+    sessions: Shards<Mutex<SessionsState>>,
     presence: Mutex<PresenceState>,
 }
 
@@ -1023,22 +1283,22 @@ impl Memory {
                 config: config.clone(),
                 clock,
                 tracker: StreamsTracker::new(),
-                epoch: RwLock::new(nanoid(4)),
-                streams: RwLock::new(HashMap::new()),
+                epoch: ArcSwap::from_pointee(nanoid(4)),
+                streams: Shards::default(),
                 wakes: Wakes::default(),
-                sessions: Mutex::new(SessionsState { entries: HashMap::new(), expiration: PriorityQueue::new() }),
-                presence: Mutex::new(PresenceState::default()),
+                sessions: Shards::default(),
+                presence: Mutex::default(),
             }),
             stop: Arc::new(StopSignal::default()),
         }
     }
 
     pub fn epoch(&self) -> String {
-        read(&self.inner.epoch).clone()
+        String::clone(&self.inner.epoch.load())
     }
 
     pub fn set_epoch(&self, epoch: &str) {
-        *write(&self.inner.epoch) = epoch.to_owned();
+        self.inner.epoch.store(Arc::new(epoch.to_owned()));
     }
 
     /// Appends a message and returns its offset.
@@ -1127,22 +1387,32 @@ impl Memory {
 
     /// Cached sessions waiting to expire (upstream unexported `expireSessions.Len()`).
     pub fn expiring_sessions(&self) -> usize {
-        lock(&self.inner.sessions).expiration.len()
+        self.inner.sessions.iter().map(|shard| lock(shard).entries.len()).sum()
     }
 
     /// [`Broker::touch_session`]; returns the new expiry (unix milliseconds), or
     /// `None` when nothing is cached for `sid`.
     pub fn touch_session_deadline(&self, sid: &str) -> Result<Option<i64>, BrokerError> {
         let deadline = self.inner.session_deadline();
-        lock(&self.inner.sessions).touch(sid, deadline)
+        lock(self.inner.sessions.of(sid)).touch(sid, deadline)
     }
 
-    /// [`Memory::touch_session_deadline`] for each of `sids`, in order, under
-    /// one lock and with one expiry.
+    /// [`Memory::touch_session_deadline`] for each of `sids`, with one expiry
+    /// and taking each lock on the way once; the results are in the order of
+    /// `sids`.
     pub(crate) fn touch_session_deadlines(&self, sids: &[String]) -> Vec<Result<Option<i64>, BrokerError>> {
         let deadline = self.inner.session_deadline();
-        let mut sessions = lock(&self.inner.sessions);
-        sids.iter().map(|sid| sessions.touch(sid, deadline)).collect()
+        let sessions = &self.inner.sessions;
+        let mut by_shard: Vec<_> = sids.iter().enumerate().map(|(i, sid)| (shard_index(sid), i)).collect();
+        by_shard.sort_unstable();
+        let mut touched = vec![Ok(None); sids.len()];
+        for same_shard in by_shard.chunk_by(|a, b| a.0 == b.0) {
+            let mut sessions = lock(sessions.at(same_shard[0].0));
+            for &(_, i) in same_shard {
+                touched[i] = sessions.touch(&sids[i], deadline);
+            }
+        }
+        touched
     }
 }
 
@@ -1156,45 +1426,62 @@ impl Memory {
         info: Value,
         replace: bool,
     ) -> Result<Option<PresenceEvent>, BrokerError> {
-        let deadline = self.inner.now_millis() + self.inner.config.presence_ttl * 1000;
+        let deadline = self.inner.presence_deadline();
+        let text = info_text(&info);
         let (left, is_new) = {
             let mut guard = lock(&self.inner.presence);
-            let st = &mut *guard;
+            let PresenceState { streams, sessions, expiration } = &mut *guard;
             // Upstream registers the stream and the session before checking
             // for a presence ID mismatch; keep that order.
-            let stream_presence = st.streams.entry(stream.to_owned()).or_default();
-            let session = st
-                .sessions
-                .entry(sid.to_owned())
-                .or_insert_with(|| PresenceSession { streams: HashMap::new(), deadline });
+            let (stream, sid) = (shared_key(streams, stream), shared_key(sessions, sid));
+            let stream_presence = streams.entry(Arc::clone(&stream)).or_default();
+            let session = sessions.entry(Arc::clone(&sid)).or_insert_with(|| PresenceSession {
+                streams: Joined::None,
+                slot: expiration.add(Arc::clone(&sid), deadline),
+            });
+            let held = session.streams.pid(&stream).cloned();
+            let joined_already = held.as_deref() == Some(pid);
             let mut left = None;
-            if let Some(old) = session.streams.get(stream).filter(|old| *old != pid).cloned() {
+            if let Some(old) = held.filter(|_| !joined_already) {
                 if !replace {
                     return Err(BrokerError { message: "presence ID mismatch".into() });
                 }
-                if stream_presence.get_mut(&old).is_some_and(|record| record.remove(sid)) {
+                if stream_presence.get_mut(&old).is_some_and(|record| record.remove(&sid)) {
                     stream_presence.remove(&old);
                     left = Some(old);
                 }
             }
-            session.streams.insert(stream.to_owned(), pid.to_owned());
+            let pid = shared_key(stream_presence, pid);
+            session.streams.insert(stream, Arc::clone(&pid));
 
-            let mut is_new = false;
-            let record = stream_presence.entry(pid.to_owned()).or_insert_with(|| {
-                is_new = true;
-                PresenceEntry { info: Value::Null, id: pid.to_owned(), sessions: Vec::new() }
-            });
-            record.add(sid, info.clone());
+            let is_new = match stream_presence.entry(pid) {
+                MapEntry::Occupied(record) => {
+                    let record = record.into_mut();
+                    record.info = text;
+                    if !joined_already {
+                        record.add(sid);
+                    }
+                    false
+                }
+                MapEntry::Vacant(record) => {
+                    record.insert(PresenceEntry { info: text, sessions: RecordSessions::One(sid) });
+                    true
+                }
+            };
             (left, is_new)
         };
 
         if let (Some(old), Some(p)) = (left, &self.inner.presenter) {
-            p.handle_leave(stream, &PresenceEvent { kind: PRESENCE_LEAVE_TYPE.into(), id: old, info: None });
+            p.handle_leave(stream, &left_event(&old));
         }
         if !is_new {
             return Ok(None);
         }
-        let ev = PresenceEvent { kind: PRESENCE_JOIN_TYPE.into(), id: pid.to_owned(), info: event_info(&info) };
+        let ev = PresenceEvent {
+            kind: PRESENCE_JOIN_TYPE.into(),
+            id: pid.to_owned(),
+            info: (!info.is_null()).then_some(info),
+        };
         if let Some(p) = &self.inner.presenter {
             p.handle_join(stream, &ev);
         }
@@ -1202,12 +1489,18 @@ impl Memory {
     }
 }
 
+/// The event of a presence ID that lost its last session.
+fn left_event(pid: &str) -> PresenceEvent {
+    PresenceEvent { kind: PRESENCE_LEAVE_TYPE.into(), id: pid.to_owned(), info: None }
+}
+
 impl MemoryInner {
     fn stream_or_create(&self, name: &str) -> Arc<Memstream> {
-        if let Some(s) = read(&self.streams).get(name) {
+        let shard = self.streams.of(name);
+        if let Some(s) = read(shard).get(name) {
             return s.clone();
         }
-        let mut streams = write(&self.streams);
+        let mut streams = write(shard);
         if let Some(s) = streams.get(name) {
             return s.clone();
         }
@@ -1238,7 +1531,7 @@ impl MemoryInner {
     }
 
     fn get(&self, name: &str) -> Option<Arc<Memstream>> {
-        read(&self.streams).get(name).cloned()
+        read(self.streams.of(name)).get(name).cloned()
     }
 
     fn now_millis(&self) -> i64 {
@@ -1250,19 +1543,30 @@ impl MemoryInner {
         self.now_millis() + self.config.sessions_ttl * 1000
     }
 
+    /// When a session that joined or was touched now loses its presence (unix
+    /// milliseconds). Upstream never expires one with a deadline that is not
+    /// positive (a clock before 1970).
+    fn presence_deadline(&self) -> i64 {
+        let at = self.now_millis() + self.config.presence_ttl * 1000;
+        if at > 0 { at } else { i64::MAX }
+    }
+
     /// Caches `data` for `sid` until `deadline` (unix milliseconds).
     fn cache_session(&self, sid: &str, data: Vec<u8>, deadline: i64) -> Result<(), BrokerError> {
-        let mut guard = lock(&self.sessions);
-        let st = &mut *guard;
-        let expiration = match st.entries.get(sid) {
+        let mut guard = lock(self.sessions.of(sid));
+        let SessionsState { entries, expiration } = &mut *guard;
+        match entries.get_mut(sid) {
             Some(entry) if entry.moved => return Err(BrokerError::session_moved()),
             Some(entry) => {
-                st.expiration.update(entry.expiration, deadline);
-                entry.expiration
+                expiration.set(entry.slot, deadline);
+                entry.data = data;
             }
-            None => st.expiration.push_item(sid.to_owned(), deadline),
-        };
-        st.entries.insert(sid.to_owned(), SessionEntry { data, expiration, moved: false });
+            None => {
+                let sid: Arc<str> = sid.into();
+                let slot = expiration.add(Arc::clone(&sid), deadline);
+                entries.insert(sid, SessionEntry { data, slot, moved: false });
+            }
+        }
         Ok(())
     }
 
@@ -1278,27 +1582,10 @@ impl MemoryInner {
     /// map's write lock.
     fn expire_streams(&self) {
         let now = unix_secs(self.clock.now());
-        let due = self.wakes.due(now);
-        if due.is_empty() {
-            return;
-        }
-        let mut expired = Vec::new();
-        {
-            let streams = read(&self.streams);
-            for name in due {
-                if let Some(stream) = streams.get(&name)
-                    && stream.visit(now, &self.wakes)
-                {
-                    expired.push((name, Arc::clone(stream)));
-                }
-            }
-        }
-        if expired.is_empty() {
-            return;
-        }
-        // Lock order: map, then each stream.
-        let mut streams = write(&self.streams);
-        for (name, stream) in expired {
+        for name in self.wakes.due(now) {
+            let Some(stream) = self.get(&name).filter(|stream| stream.visit(now, &self.wakes)) else { continue };
+            // Lock order: map, then stream.
+            let mut streams = write(self.streams.of(&name));
             if stream.drop_if_expired(now, &self.wakes) && streams.get(&name).is_some_and(|s| Arc::ptr_eq(s, &stream)) {
                 streams.remove(&name);
             }
@@ -1307,47 +1594,13 @@ impl MemoryInner {
 
     fn expire_sessions_cache(&self) {
         let now = self.now_millis();
-        let mut guard = lock(&self.sessions);
-        let st = &mut *guard;
-        while st.expiration.peek().is_some_and(|item| item.priority <= now) {
-            if let Some(item) = st.expiration.pop_item() {
-                st.entries.remove(&item.value);
-            }
-        }
+        self.sessions.iter().for_each(|shard| lock(shard).expire(now));
     }
 
     fn expire_presence(&self) {
-        let now = self.now_millis();
-        let mut leave_events = Vec::new();
-        {
-            let mut guard = lock(&self.presence);
-            let st = &mut *guard;
-            let expired: Vec<String> = st
-                .sessions
-                .iter()
-                .filter(|(_, sp)| sp.deadline > 0 && sp.deadline < now)
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            for sid in expired {
-                let Some(session) = st.sessions.remove(&sid) else { continue };
-                for (stream, pid) in session.streams {
-                    let Some(stream_presence) = st.streams.get_mut(&stream) else { continue };
-                    let Some(record) = stream_presence.get_mut(&pid) else { continue };
-                    if record.remove(&sid) {
-                        stream_presence.remove(&pid);
-                        if stream_presence.is_empty() {
-                            st.streams.remove(&stream);
-                        }
-                        leave_events
-                            .push((stream, PresenceEvent { kind: PRESENCE_LEAVE_TYPE.into(), id: pid, info: None }));
-                    }
-                }
-            }
-        }
+        let left = lock(&self.presence).expire(self.now_millis());
         if let Some(presenter) = &self.presenter {
-            for (stream, ev) in &leave_events {
-                presenter.handle_leave(stream, ev);
-            }
+            left.iter().for_each(|(stream, pid)| presenter.handle_leave(stream, &left_event(pid)));
         }
     }
 
@@ -1461,19 +1714,19 @@ impl Broker for Memory {
     }
 
     fn restore_session(&self, sid: &str) -> Result<Option<Vec<u8>>, BrokerError> {
-        Ok(lock(&self.inner.sessions).entries.get(sid).filter(|e| !e.moved).map(|e| e.data.clone()))
+        Ok(lock(self.inner.sessions.of(sid)).entries.get(sid).filter(|e| !e.moved).map(|e| e.data.clone()))
     }
 
     fn take_session(&self, sid: &str, take: &mut dyn FnMut(&[u8]) -> bool) -> Result<Option<Vec<u8>>, BrokerError> {
         let deadline = self.inner.session_deadline();
-        let mut guard = lock(&self.inner.sessions);
-        let st = &mut *guard;
-        let Some(entry) = st.entries.get_mut(sid) else { return Ok(None) };
+        let mut guard = lock(self.inner.sessions.of(sid));
+        let SessionsState { entries, expiration } = &mut *guard;
+        let Some(entry) = entries.get_mut(sid) else { return Ok(None) };
         if entry.moved || !take(&entry.data) {
             return Ok(None);
         }
         entry.moved = true;
-        st.expiration.update(entry.expiration, deadline);
+        expiration.set(entry.slot, deadline);
         Ok(Some(std::mem::take(&mut entry.data)))
     }
 
@@ -1482,11 +1735,15 @@ impl Broker for Memory {
         Ok(())
     }
 
+    fn touch_sessions(&self, sids: &[String]) -> Result<Vec<String>, TouchFailures> {
+        TouchFailures::of(sids, self.touch_session_deadlines(sids).into_iter().map(|touched| touched.map(drop)))
+    }
+
     fn delete_session(&self, sid: &str) -> Result<(), BrokerError> {
-        let mut guard = lock(&self.inner.sessions);
-        let st = &mut *guard;
-        if let Some(entry) = st.entries.remove(sid) {
-            st.expiration.remove(entry.expiration);
+        let mut guard = lock(self.inner.sessions.of(sid));
+        let SessionsState { entries, expiration } = &mut *guard;
+        if let Some(entry) = entries.remove(sid) {
+            expiration.remove(entry.slot);
         }
         Ok(())
     }
@@ -1518,34 +1775,33 @@ impl Broker for Memory {
     fn presence_remove(&self, stream: &str, sid: &str) -> Result<Option<PresenceEvent>, BrokerError> {
         let (pid, empty) = {
             let mut guard = lock(&self.inner.presence);
-            let st = &mut *guard;
-            if !st.streams.contains_key(stream) {
+            let PresenceState { streams, sessions, expiration } = &mut *guard;
+            let Some(stream_presence) = streams.get_mut(stream) else {
                 return Err(BrokerError { message: "stream not found".into() });
-            }
-
-            let mut pid = String::new();
-            if let Some(session) = st.sessions.get_mut(sid) {
-                match session.streams.remove(stream) {
-                    Some(id) => pid = id,
-                    None => return Err(BrokerError { message: "presence info not found".into() }),
-                }
-                if session.streams.is_empty() {
-                    st.sessions.remove(sid);
-                }
-            }
-
-            let Some(stream_presence) = st.streams.get_mut(stream) else {
-                unreachable!("checked above, under the same lock");
             };
+
+            // An unknown session has no presence ID: upstream looks for the empty one.
+            let (mut pid, mut key) = (Arc::default(), None);
+            if let Some(session) = sessions.get_mut(sid) {
+                let Some(joined) = session.streams.remove(stream) else {
+                    return Err(BrokerError { message: "presence info not found".into() });
+                };
+                (pid, key) = (joined, expiration.keys[session.slot].clone());
+                if session.streams.is_empty() {
+                    expiration.remove(session.slot);
+                    sessions.remove(sid);
+                }
+            }
+
             let Some(record) = stream_presence.get_mut(&pid) else {
                 return Err(BrokerError { message: "presence record not found".into() });
             };
-            let empty = record.remove(sid);
+            let empty = key.is_some_and(|sid| record.remove(&sid));
             if empty {
                 stream_presence.remove(&pid);
             }
             if stream_presence.is_empty() {
-                st.streams.remove(stream);
+                streams.remove(stream);
             }
             (pid, empty)
         };
@@ -1553,7 +1809,7 @@ impl Broker for Memory {
         if !empty {
             return Ok(None);
         }
-        let ev = PresenceEvent { kind: PRESENCE_LEAVE_TYPE.into(), id: pid, info: None };
+        let ev = left_event(&pid);
         if let Some(p) = &self.inner.presenter {
             p.handle_leave(stream, &ev);
         }
@@ -1562,28 +1818,33 @@ impl Broker for Memory {
 
     fn presence_info(&self, stream: &str, opts: Option<&PresenceInfoOptions>) -> Result<PresenceInfo, BrokerError> {
         let options = opts.cloned().unwrap_or_else(PresenceInfoOptions::new);
-        let st = lock(&self.inner.presence);
         let mut info = PresenceInfo { kind: PRESENCE_INFO_TYPE.into(), ..Default::default() };
-        if let Some(stream_presence) = st.streams.get(stream) {
+        // Decoded once the lock is let go of.
+        let mut records = Vec::new();
+        if let Some(stream_presence) = lock(&self.inner.presence).streams.get(stream) {
             info.total = stream_presence.len();
             if options.return_records {
-                info.records = stream_presence
-                    .values()
-                    .map(|e| PresenceEvent {
-                        kind: String::new(),
-                        id: e.id.clone(),
-                        info: if options.include_info { event_info(&e.info) } else { None },
-                    })
-                    .collect();
+                let text = |record: &PresenceEntry| record.info.clone().filter(|_| options.include_info);
+                records.extend(stream_presence.iter().map(|(pid, record)| (Arc::clone(pid), text(record))));
             }
         }
+        info.records = records
+            .into_iter()
+            .map(|(pid, text)| PresenceEvent {
+                kind: String::new(),
+                id: (*pid).to_owned(),
+                info: text.map(|text| info_value(&text)),
+            })
+            .collect();
         Ok(info)
     }
 
     fn touch_presence(&self, sid: &str) -> Result<(), BrokerError> {
-        let deadline = self.inner.now_millis() + self.inner.config.presence_ttl * 1000;
-        if let Some(session) = lock(&self.inner.presence).sessions.get_mut(sid) {
-            session.deadline = deadline;
+        let deadline = self.inner.presence_deadline();
+        let mut guard = lock(&self.inner.presence);
+        let PresenceState { sessions, expiration, .. } = &mut *guard;
+        if let Some(session) = sessions.get_mut(sid) {
+            expiration.set(session.slot, deadline);
         }
         Ok(())
     }
@@ -2904,5 +3165,204 @@ mod tests {
         assert_eq!(epoch, broker.epoch());
         let legacy = Legacy::new(Arc::new(Recorder::default()));
         assert_eq!(Ok(None), legacy.stream_incarnation("s"));
+    }
+
+    /// D-252 across the shards: streams dropped and made again at the same
+    /// time, from several threads, never share a number, old or new.
+    #[test]
+    fn deviation_d252_streams_made_again_in_every_shard_get_numbers_of_their_own() {
+        let clock = TestClock::new();
+        let config = Config { history_ttl: 1, ..Config::new() };
+        let broker = Memory::new(None, None, &config, clock.clone());
+        let names: Vec<String> = (0..4 * SHARDS).map(|i| format!("s{i}")).collect();
+        let shards: std::collections::HashSet<usize> = names.iter().map(|name| shard_index(name)).collect();
+        assert!(shards.len() > SHARDS / 2, "the streams are in {} shards", shards.len());
+        let mut numbers = std::collections::HashSet::new();
+        for _ in 0..3 {
+            std::thread::scope(|scope| {
+                for names in names.chunks(SHARDS) {
+                    let broker = &broker;
+                    scope.spawn(move || {
+                        for name in names {
+                            let made = broker.handle_broadcast_recorded(&msg(name, false)).unwrap().unwrap();
+                            assert_eq!(1, made.offset, "{name} starts again");
+                        }
+                    });
+                }
+            });
+            numbers.extend(names.iter().map(|name| broker.stream_incarnation(name).unwrap().unwrap()));
+            clock.advance(Duration::from_secs(11));
+            broker.expire();
+            assert!(names.iter().all(|name| broker.stream_incarnation(name) == Ok(Some(0))), "all are dropped");
+        }
+        assert_eq!(3 * names.len(), numbers.len());
+    }
+
+    /// A stream whose messages all expired keeps its offset, not the memory
+    /// they took.
+    #[test]
+    fn memory_an_emptied_stream_gives_its_buffer_back() {
+        let clock = TestClock::new();
+        let config = Config { history_ttl: 10, ..Config::new() };
+        let broker = Memory::new(None, None, &config, clock.clone());
+        for _ in 0..50 {
+            broker.handle_broadcast(&msg("s", false)).unwrap();
+        }
+        let capacity = || read(&broker.inner.get("s").unwrap().state).data.capacity();
+        assert!(capacity() >= 50);
+        clock.advance(Duration::from_secs(11));
+        broker.expire();
+        assert_eq!(0, capacity());
+        assert_eq!(51, broker.handle_broadcast_recorded(&msg("s", false)).unwrap().unwrap().offset);
+    }
+
+    /// The deadline table hands out the keys that are due, once each; a key
+    /// touched meanwhile is not, though the table was not told to look later;
+    /// slots are used again, and all are given back once none is used.
+    #[test]
+    fn deadlines_hand_out_the_due_keys_once() {
+        let mut deadlines = Deadlines::default();
+        let n = 2 * DEADLINES_READ + 10;
+        let slots: Vec<usize> = (0..n).map(|i| deadlines.add(format!("k{i}").into(), 10)).collect();
+        assert_eq!((0..n).collect::<Vec<_>>(), slots);
+        // The next ones are all in a part without a due one.
+        let next = DEADLINES_READ..2 * DEADLINES_READ;
+        for &slot in &slots[1..n - 1] {
+            deadlines.set(slot, if next.contains(&slot) { 20 } else { 25 });
+        }
+        let taken = |deadlines: &mut Deadlines, until| {
+            deadlines.take_due(until).iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(Vec::<String>::new(), taken(&mut deadlines, 9));
+        assert_eq!(vec!["k0".to_owned(), format!("k{}", n - 1)], taken(&mut deadlines, 10));
+        assert_eq!(20, deadlines.earliest, "nothing to look for before that");
+        assert_eq!(Vec::<String>::new(), taken(&mut deadlines, 19));
+
+        assert_eq!(n - 1, deadlines.add("late".into(), 30), "a free slot is used again");
+        assert_eq!(Some("k1"), deadlines.remove(slots[1]).as_deref());
+        assert_eq!(next.map(|i| format!("k{i}")).collect::<Vec<_>>(), taken(&mut deadlines, 20));
+        assert_eq!(n - 3 - DEADLINES_READ, taken(&mut deadlines, 25).len(), "but the late one and the one removed");
+        assert_eq!(vec!["late"], taken(&mut deadlines, i64::MAX - 1));
+        assert_eq!((0, 0, i64::MAX), (deadlines.at.len(), deadlines.free.len(), deadlines.earliest));
+    }
+
+    /// Presence infos are kept as JSON: whatever a client sent comes back the
+    /// same, in Rust and on the wire, for joins, leaves and reads.
+    #[test]
+    fn memory_presence_infos_come_back_as_they_were() {
+        let nested =
+            (0..crate::gojson::deep::MAX_KEPT_DEPTH - 1).fold(serde_json::json!([]), |v, _| serde_json::json!([v]));
+        let infos = [
+            Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(-0.0),
+            serde_json::json!(0.1 + 0.2),
+            serde_json::json!(1.0),
+            serde_json::json!(f64::MAX),
+            serde_json::json!(5e-324),
+            serde_json::json!(u64::MAX),
+            serde_json::json!(i64::MIN),
+            serde_json::json!(""),
+            serde_json::json!("<b>\u{2028} \u{0} \"\\ caf\u{e9} \u{1f600}</b>"),
+            serde_json::json!({"name": "Ann", "id": 7, "": null, "tags": ["a", {"b": [1, 2.5]}], "z": {}, "a": []}),
+            nested,
+        ];
+        let broker = Memory::new(None, None, &Config::new(), TestClock::new());
+        for (i, info) in infos.iter().enumerate() {
+            let (stream, wire) = (format!("s{i}"), serde_json::to_string(info).unwrap());
+            let same = |got: Option<Value>| {
+                assert_eq!((!info.is_null()).then_some(info), got.as_ref());
+                assert!(got.is_none_or(|got| serde_json::to_string(&got).unwrap() == wire), "{wire}");
+            };
+            same(broker.presence_add(&stream, "sid", "u", info.clone()).unwrap().expect("a join").info);
+            same(broker.presence_info(&stream, None).unwrap().records.remove(0).info);
+            broker.presence_remove(&stream, "sid").unwrap().expect("a leave");
+        }
+    }
+
+    /// Sessions touched within the TTL keep their presence through the expiry
+    /// passes, for however long; the others lose it, in every stream.
+    #[test]
+    fn memory_presence_outlasts_the_ttl_only_for_touched_sessions() {
+        let clock = TestClock::new();
+        let presenter = Arc::new(Announced::default());
+        let config = Config { presence_ttl: 10, ..Config::new() };
+        let broker = Memory::new(None, Some(presenter.clone()), &config, clock.clone());
+        for sid in ["touched", "silent"] {
+            for stream in ["a", "b", "c"] {
+                broker.presence_add(stream, sid, sid, Value::Null).unwrap();
+            }
+        }
+        lock(&presenter.0).clear();
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(5));
+            broker.touch_presence("touched").unwrap();
+            broker.expire();
+        }
+        let mut announced = lock(&presenter.0).clone();
+        announced.sort();
+        assert_eq!(vec!["leave a silent", "leave b silent", "leave c silent"], announced);
+        assert!(["a", "b", "c"].iter().all(|stream| broker.presence_info(stream, None).unwrap().total == 1));
+        clock.advance(Duration::from_secs(11));
+        broker.expire();
+        let state = lock(&broker.inner.presence);
+        assert!(state.streams.is_empty() && state.sessions.is_empty() && state.expiration.at.is_empty());
+    }
+
+    /// An ID stays present until the last of its sessions leaves, whatever
+    /// order they leave in; a session that joins a stream again under its ID
+    /// is still one session.
+    #[test]
+    fn memory_a_presence_id_leaves_with_its_last_session() {
+        let presenter = Arc::new(Announced::default());
+        let broker = Memory::new(None, Some(presenter.clone()), &Config::new(), TestClock::new());
+        let sids = ["s0", "s1", "s2", "s3"];
+        for sid in sids.iter().chain(["s1", "s0"].iter()) {
+            broker.presence_add("room", sid, "ann", Value::Null).unwrap();
+        }
+        for sid in ["s1", "s3", "s0"] {
+            assert_eq!(None, broker.presence_remove("room", sid).unwrap(), "{sid} is not the last");
+            assert_eq!(1, broker.presence_info("room", None).unwrap().total);
+        }
+        assert_eq!(Some("ann".to_owned()), broker.presence_remove("room", "s2").unwrap().map(|e| e.id));
+        assert_eq!(*lock(&presenter.0), ["join room ann", "leave room ann"]);
+        assert!(lock(&broker.inner.presence).sessions.is_empty());
+    }
+
+    /// A batch of touches, whose sessions are in many shards, extends each,
+    /// and names the moved ones in the order asked for; unknown ones are
+    /// nothing to report.
+    #[test]
+    fn memory_a_batch_of_touches_reaches_every_shard_and_keeps_its_order() {
+        struct State;
+        impl Cacheable for State {
+            fn to_cache_entry(&self) -> Result<Vec<u8>, BrokerError> {
+                Ok(b"state".to_vec())
+            }
+        }
+        let clock = TestClock::new();
+        let config = Config { sessions_ttl: 10, ..Config::new() };
+        let broker = Memory::new(None, None, &config, clock.clone());
+        let mut sids: Vec<String> = (0..4 * SHARDS).map(|i| format!("sid-{i}")).collect();
+        for sid in &sids {
+            broker.commit_session(sid, &State).unwrap();
+        }
+        let moved: Vec<String> = sids.iter().skip(3).step_by(7).cloned().collect();
+        for sid in &moved {
+            broker.take_session(sid, &mut |_| true).unwrap();
+        }
+        sids.insert(5, "unknown".into());
+        clock.advance(Duration::from_secs(6));
+        assert_eq!(Ok(moved.clone()), broker.touch_sessions(&sids));
+        clock.advance(Duration::from_secs(6));
+        broker.expire();
+        let kept = |sid: &String| broker.restore_session(sid).ok().flatten().is_some();
+        for sid in sids.iter().filter(|sid| *sid != "unknown" && !moved.contains(sid)) {
+            assert!(kept(sid), "{sid} was touched");
+        }
+        assert_eq!(sids.len() - 1, broker.expiring_sessions());
+        clock.advance(Duration::from_secs(5));
+        broker.expire();
+        assert_eq!(0, broker.expiring_sessions());
     }
 }

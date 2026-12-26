@@ -86,6 +86,8 @@
 //! offset order. A read without a gap waits for nothing. Such a catch-up
 //! logs one line when it is done (plus the warnings and errors above).
 
+use std::cmp::Ordering as Order;
+use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -481,11 +483,14 @@ struct Read {
     round: Arc<Round>,
 }
 
-/// A stream waiting for its position.
+/// A stream waiting for its position. The greatest is the next to go out: the
+/// one due first, and of those due at the same time the one queued first.
 struct Seed {
     stream: Box<str>,
     lane: Arc<Lane>,
     due: Instant,
+    /// Its place among the seeds queued ([`Shared::enqueue`]).
+    turn: u64,
     /// The requests for it that failed.
     failed: u32,
     /// Its answer was a position past messages while its mark of drops was
@@ -493,6 +498,26 @@ struct Seed {
     /// mark is, and until then each due time only checks it.
     unsettled: bool,
 }
+
+impl Ord for Seed {
+    fn cmp(&self, other: &Self) -> Order {
+        (other.due, other.turn).cmp(&(self.due, self.turn))
+    }
+}
+
+impl PartialOrd for Seed {
+    fn partial_cmp(&self, other: &Self) -> Option<Order> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Seed {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Order::Equal
+    }
+}
+
+impl Eq for Seed {}
 
 /// Streams left out (or let go of), counted, and logged at most once in a
 /// while.
@@ -537,8 +562,9 @@ struct Queue {
 
 #[derive(Default)]
 struct Seeds {
-    /// In the order they are due.
-    waiting: VecDeque<Seed>,
+    waiting: BinaryHeap<Seed>,
+    /// How many seeds were queued so far.
+    queued: u64,
     /// When each recently asked-for stream was asked for.
     asked: HashMap<Box<str>, Instant>,
     /// Streams not queued because the queue was full.
@@ -1119,7 +1145,7 @@ impl Shared {
         if seeds.stopped || seeds.asked.get(&stream).is_some_and(|at| at.elapsed() < SEED_COOLDOWN) {
             return;
         }
-        let first = Self::enqueue(&mut seeds, Seed { stream, lane, due, failed: 0, unsettled: false });
+        let first = Self::enqueue(&mut seeds, Seed { stream, lane, due, turn: 0, failed: 0, unsettled: false });
         drop(seeds);
         if first {
             self.seeding.notify_all();
@@ -1135,11 +1161,10 @@ impl Shared {
         self.seeding.notify_all();
     }
 
-    /// Puts `seed` in the queue in the order of their due times, unless its
-    /// stream waits there already (queued again by a restore while a request
-    /// for it was out) or the queue is full; true when it is the first one
-    /// due.
-    fn enqueue(seeds: &mut Seeds, seed: Seed) -> bool {
+    /// Puts `seed` in the queue, behind those due no later, unless its stream
+    /// waits there already (queued again by a restore while a request for it
+    /// was out) or the queue is full; true when it is the first one due.
+    fn enqueue(seeds: &mut Seeds, mut seed: Seed) -> bool {
         {
             let mut st = seed.lane.state();
             if st.seed_queued {
@@ -1151,9 +1176,11 @@ impl Shared {
             }
             st.seed_queued = true;
         }
-        let at = seeds.waiting.partition_point(|s| s.due <= seed.due);
-        seeds.waiting.insert(at, seed);
-        at == 0
+        seeds.queued += 1;
+        seed.turn = seeds.queued;
+        let first = seeds.waiting.peek().is_none_or(|next| seed.due < next.due);
+        seeds.waiting.push(seed);
+        first
     }
 
     /// Hands `msg` over unless a read delivered it already (a late copy).
@@ -1376,7 +1403,7 @@ impl Shared {
                 return None;
             }
             let now = Instant::now();
-            let wait = match seeds.waiting.front() {
+            let wait = match seeds.waiting.peek() {
                 _ if self.down.load(Ordering::Acquire) => None,
                 Some(seed) if seed.due <= now => break,
                 Some(seed) => Some(seed.due - now),
@@ -1397,9 +1424,9 @@ impl Shared {
             log_warn!(self.log, "too many new streams to read their positions for pub/sub catch-up; those left out are caught up only once they get a message",
                 "streams" => n, "queue" => SEED_QUEUE_LIMIT);
         }
-        let now = Instant::now();
-        let due = seeds.waiting.iter().take(SEED_BATCH).take_while(|s| s.due <= now + SEED_SLACK).count();
-        Some(seeds.waiting.drain(..due).collect())
+        let soon = Instant::now() + SEED_SLACK;
+        let next = || seeds.waiting.peek_mut().filter(|seed| seed.due <= soon).map(PeekMut::pop);
+        Some(std::iter::from_fn(next).take(SEED_BATCH).collect())
     }
 
     fn catch_up(&self, read: Read) {
@@ -3515,6 +3542,33 @@ mod tests {
         assert_eq!(vec![SEED_BATCH, SEED_BATCH, 50], f.broker.position_requests());
         let lane = f.catch_up.shared.lane("s0").expect("a lane");
         wait_until("the position is known", || lock(&lane.0).position != StreamPosition::Unknown);
+    }
+
+    /// Streams go out in the order they are due, those due at the same time in
+    /// the order they were queued, in full batches; those due soon go along,
+    /// the later ones stay.
+    #[test]
+    fn deviation_d146_streams_due_at_the_same_time_go_out_in_the_order_they_came() {
+        let f = Fixture::manual();
+        let shared = &f.catch_up.shared;
+        let past = Instant::now() - Duration::from_secs(10);
+        let n = 2 * SEED_BATCH + 30;
+        // Three due times, the latest queued first.
+        let due = |i: usize| past + Duration::from_secs(2 - i as u64 % 3);
+        for i in 0..n {
+            shared.queue_seed(i.to_string().into(), Arc::default(), due(i));
+        }
+        shared.queue_seed("later".into(), Arc::default(), Instant::now() + Duration::from_secs(60));
+        shared.queue_seed("soon".into(), Arc::default(), Instant::now() + SEED_SLACK / 2);
+        let batches: Vec<Vec<String>> =
+            (0..3).map(|_| shared.due_seeds().unwrap().iter().map(|seed| seed.stream.to_string()).collect()).collect();
+
+        assert_eq!(vec![SEED_BATCH, SEED_BATCH, 31], batches.iter().map(Vec::len).collect::<Vec<_>>());
+        let mut expected: Vec<usize> = (0..n).collect();
+        expected.sort_by_key(|i| (due(*i), *i));
+        let expected = expected.iter().map(ToString::to_string).chain(["soon".to_owned()]);
+        assert_eq!(expected.collect::<Vec<_>>(), batches.concat());
+        assert_eq!(Some("later"), lock(&shared.seeds).waiting.peek().map(|seed| &*seed.stream));
     }
 
     #[test]
