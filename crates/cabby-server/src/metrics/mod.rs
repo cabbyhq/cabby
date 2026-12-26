@@ -632,10 +632,10 @@ impl Instrumenter for Metrics {
     fn register_counter(&self, name: &str, desc: &str) {
         let _guard = self.registering();
         match self.counter(name) {
-            // The same counter from 0, as if replaced: who has a handle to it
-            // still counts in the one that is exposed.
-            Some(counter) if counter.desc() == desc => counter.restart(),
-            _ => publish(&self.shared.counters, name, Counter::new(name, desc)),
+            // From 0, as if replaced, but it stays the counter of that name:
+            // who has a handle to it still counts in what is exposed.
+            Some(counter) => counter.restart(desc),
+            None => publish(&self.shared.counters, name, Counter::new(name, desc)),
         }
     }
     fn register_gauge(&self, name: &str, desc: &str) {
@@ -913,24 +913,34 @@ mod labeled_counter_tests {
 mod counter_handle_tests {
     use super::*;
 
-    /// Registered again, a counter starts from 0, and a handle taken before
-    /// still counts in the one that is exposed.
+    /// Registered again, with the same help text or another, a counter starts
+    /// from 0, and a handle taken before still counts in what is exposed.
     #[test]
     fn a_handle_outlives_another_registration() {
         let metrics = Arc::new(Metrics::new(Vec::new(), 0));
         metrics.register_counter("a_total", "A");
         let instrumenter: Arc<dyn Instrumenter> = metrics.clone();
         let handle = CounterHandle::new(&instrumenter, "a_total");
+        assert!(matches!(handle, CounterHandle::Direct(_)));
+        let exposed = |help: &str, value: u64| {
+            let want = format!(
+                "\n# HELP anycable_go_a_total {help}\n# TYPE anycable_go_a_total counter\nanycable_go_a_total {value}\n"
+            );
+            assert_eq!(want, metrics.prometheus());
+        };
         handle.add(5);
-        metrics.register_counter("a_total", "A");
-        assert_eq!(0, metrics.counter("a_total").unwrap().value());
-        handle.inc();
-        metrics.counter_increment("a_total");
-        assert_eq!(2, metrics.counter("a_total").unwrap().value());
-
-        metrics.register_counter("a_total", "Another");
-        assert!(metrics.prometheus().contains("# HELP anycable_go_a_total Another\n"));
-        assert_eq!(0, metrics.counter("a_total").unwrap().value());
+        exposed("A", 5);
+        for help in ["A", "Another"] {
+            metrics.register_counter("a_total", help);
+            exposed(help, 0);
+            handle.inc();
+            metrics.counter_increment("a_total");
+            exposed(help, 2);
+            metrics.rotate();
+            handle.add(3);
+            metrics.rotate();
+            assert_eq!(3, metrics.counter("a_total").unwrap().interval_value());
+        }
     }
 
     /// An instrumenter that has no handles to give.

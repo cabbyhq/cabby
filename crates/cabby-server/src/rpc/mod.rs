@@ -1015,6 +1015,20 @@ mod tests {
         }
     }
 
+    /// The controller counts its calls in the exposed counter after that is
+    /// registered again with another help text.
+    #[tokio::test]
+    async fn calls_stay_exposed_when_described_anew() {
+        let (controller, metrics) = controller(false);
+        let exposed = || metrics.counter(RPC_CALLS).unwrap().value();
+        for help in ["Calls", "Calls, described anew"] {
+            metrics.register_counter(RPC_CALLS, help);
+            assert_eq!(exposed(), 0);
+            let _ = controller.authenticate(&Context::default(), "42", &SessionEnv::default()).await;
+            assert_eq!(exposed(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn http_retries_reuse_the_encoded_request() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

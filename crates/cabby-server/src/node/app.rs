@@ -3581,6 +3581,44 @@ mod tests {
         second.shutdown(&Context::default()).unwrap();
     }
 
+    /// The counters that a node and its sessions keep at hand are still the
+    /// exposed ones after they are registered again with another help text.
+    #[test]
+    fn kept_counters_stay_exposed_when_described_anew() {
+        const KEPT: [&str; 6] = [
+            METRICS_PUBLICATIONS,
+            METRICS_BROADCAST_MSG,
+            METRICS_SENT_MSG,
+            METRICS_DATA_SENT,
+            METRICS_RECEIVED_MSG,
+            METRICS_DATA_RECEIVED,
+        ];
+        let f = Fixture::new();
+        let session = f.session("1");
+        let counted = || KEPT.map(|name| f.metrics.counter(name).unwrap().value());
+        let count_in_all = || {
+            let msg = StreamMessage { stream: "s".into(), data: "1".into(), ..Default::default() };
+            f.node.publish_broadcast(PubSubMessage::Stream(msg.clone())).unwrap();
+            f.node.broadcast(&msg);
+            session.read_message(br#"{"command":"pong"}"#).unwrap();
+            session.send_json_transmission("{}");
+            // Frames are written, and counted, on another thread.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while counted().contains(&0) {
+                assert!(Instant::now() < deadline, "not all counted: {:?}", counted());
+                std::thread::yield_now();
+            }
+        };
+        count_in_all();
+        let before = counted();
+        for name in KEPT {
+            f.metrics.register_counter(name, "Described anew");
+        }
+        assert_eq!([0; KEPT.len()], counted());
+        count_in_all();
+        assert_eq!(before, counted());
+    }
+
     #[test]
     fn null_controller_rejects() {
         let c = NullController;

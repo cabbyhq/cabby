@@ -1493,9 +1493,16 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// The session registered with the connection `identifier` and the id
     /// `sid`, if any.
     pub fn find_session(&self, identifier: &str, sid: &str) -> Option<Arc<S>> {
-        // Asked for their ids once the lock is released.
-        let sessions: Vec<_> = read(&self.inner.state).of(identifier).map(|info| Arc::clone(&info.session)).collect();
-        sessions.into_iter().find(|session| *session.shared_id() == *sid)
+        loop {
+            // Asked for their ids once the lock is released.
+            let infos: Vec<_> = read(&self.inner.state).of(identifier).cloned().collect();
+            let found = infos.into_iter().find(|info| *info.session.shared_id() == *sid)?;
+            // Still registered by the same entry, it was when it had the id.
+            // Otherwise it may have got the id once it was not: look again.
+            if self.inner.info(&found.session).is_some_and(|info| Arc::ptr_eq(&info, &found)) {
+                return Some(Arc::clone(&found.session));
+            }
+        }
     }
 
     /// All registered sessions.
@@ -2190,6 +2197,75 @@ mod tests {
         assert!(hub.find_session("2", "3").is_none());
         assert!(hub.find_session("1", "1").is_none());
         hub.shutdown();
+    }
+
+    /// A session of the identifiers `account` that runs `meanwhile` when it is
+    /// next asked for its id, before it answers.
+    struct Asked {
+        id: Mutex<&'static str>,
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl HubSession for Asked {
+        fn get_id(&self) -> String {
+            let meanwhile = lock(&self.meanwhile).take();
+            if let Some(run) = meanwhile {
+                run();
+            }
+            lock(&self.id).to_string()
+        }
+
+        fn get_identifiers(&self) -> String {
+            "account".into()
+        }
+
+        fn send(&self, _msg: &EncodedMessage) {}
+
+        fn disconnect_with_message(&self, _msg: &EncodedMessage, _code: &str) {}
+    }
+
+    /// A lookup under way when `change` is made to the session `old`: `change`
+    /// runs between the lookup's reading of the table and of the session's id.
+    /// Returns whether the session `new` of the same identifiers is found.
+    fn found_by_a_lookup_during(change: fn(&Hub, &Arc<Asked>)) -> bool {
+        let hub: Arc<Hub> = Arc::new(Hub::new(1));
+        let asked = Arc::new(Asked { id: Mutex::new("old"), meanwhile: Mutex::default() });
+        let session: SessionRef = asked.clone();
+        hub.add_session(Arc::clone(&session));
+        let run: Box<dyn FnOnce() + Send> = {
+            let (hub, asked) = (Arc::clone(&hub), Arc::clone(&asked));
+            Box::new(move || change(&hub, &asked))
+        };
+        *lock(&asked.meanwhile) = Some(run);
+        let found = hub.find_session("account", "new");
+        assert!(lock(&asked.meanwhile).is_none(), "the change was made during the lookup");
+        assert!(found.as_ref().is_none_or(|found| Arc::ptr_eq(found, &session)));
+        hub.shutdown();
+        found.is_some()
+    }
+
+    /// A session removed during the lookup that gets the id looked for only
+    /// then never was the session of both.
+    #[test]
+    fn a_session_renamed_after_its_removal_is_not_found() {
+        assert!(!found_by_a_lookup_during(|hub, asked| {
+            let session: SessionRef = asked.clone();
+            assert!(hub.remove_session(&session));
+            *lock(&asked.id) = "new";
+        }));
+    }
+
+    /// One that is registered with the id looked for is found, though its entry
+    /// is another one than the lookup met.
+    #[test]
+    fn a_session_registered_again_during_a_lookup_is_found() {
+        assert!(found_by_a_lookup_during(|hub, asked| {
+            let session: SessionRef = asked.clone();
+            assert!(hub.remove_session(&session));
+            *lock(&asked.id) = "new";
+            hub.add_session(session);
+        }));
+        assert!(found_by_a_lookup_during(|_, asked| *lock(&asked.id) = "new"), "renamed while registered");
     }
 
     /// A session registered again keeps its subscriptions, and they end when
