@@ -31,7 +31,7 @@
 //!   sessions.
 //! * **Locks.** Hub-level bookkeeping (which sessions are registered, their
 //!   identifiers) is one `RwLock`, taken to register, unregister and find sessions.
-//!   A subscription looks its session up in one of [`SESSION_SHARDS`] tables, each
+//!   A subscription looks its session up in one of `SESSION_SHARDS` tables, each
 //!   with its own lock, and each session's list of subscriptions has its own mutex,
 //!   so subscribing different sessions shares no hub-wide lock. Lock order is hub
 //!   state, then session shard, then session list, then gate. Session methods
@@ -747,7 +747,8 @@ struct SessionInfo<S: ?Sized> {
     identifiers: Arc<str>,
     /// Its place in the order in which sessions were registered with their
     /// identifiers: a remote disconnect ends those registered before it.
-    /// Written and read under the lock of [`HubState`].
+    /// Registered again with the same identifiers, it keeps its place; removed
+    /// in between, it gets a new one. Set before the entry can be met.
     registration: AtomicU64,
     streams: Mutex<SessionStreams>,
 }
@@ -756,6 +757,10 @@ struct SessionInfo<S: ?Sized> {
 type Registered<S> = BySession<Arc<SessionInfo<S>>>;
 /// The sessions registered with one connection identifier: mostly one.
 type OfIdentifier<S> = CompactMap<usize, Arc<SessionInfo<S>>, ByAddr>;
+
+/// How often [`Hub::find_session`] looks at the sessions of an identifier
+/// that others are being registered with.
+const FIND_ATTEMPTS: usize = 8;
 
 /// How many parts the registered sessions are looked up in.
 const SESSION_SHARDS: usize = 16;
@@ -999,6 +1004,13 @@ impl<S: ?Sized + HubSession> HubInner<S> {
         info
     }
 
+    /// Whether the session of the entry `met` has been registered with its
+    /// identifiers ever since.
+    fn still_registered(&self, met: &SessionInfo<S>) -> bool {
+        let registration = |info: &SessionInfo<S>| info.registration.load(Ordering::Relaxed);
+        self.info(&met.session).is_some_and(|info| registration(&info) == registration(met))
+    }
+
     /// Drops the queued remote disconnects of the identifiers `left` was
     /// registered with once no session has them. Called under the state's
     /// write lock, so that a remote disconnect of a session registered
@@ -1132,7 +1144,7 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
     /// same command queued tries only when no start failed within the last
     /// [`SPAWN_RETRY`]. While commands wait without a worker, every session
     /// registration, removal and remote disconnect tries too, at most every
-    /// [`SPAWN_RETRY`] ([`HubInner::retry_queued`]). The queue drops an identifier's commands once its
+    /// [`SPAWN_RETRY`] (`HubInner::retry_queued`). The queue drops an identifier's commands once its
     /// last session leaves the hub.
     pub fn remote_disconnect(&self, msg: RemoteDisconnectMessage) {
         // Queued under the state's lock: a command whose identifier's last
@@ -1492,17 +1504,30 @@ impl<S: ?Sized + HubSession> Hub<S> {
 
     /// The session registered with the connection `identifier` and the id
     /// `sid`, if any.
+    ///
+    /// The sessions are asked for their ids while others may come and go. One
+    /// that is registered all along with the id is always found. When others are
+    /// registered with `identifier` meanwhile, it looks again, a few times at
+    /// most: it may miss one that came during the lookup if more keep coming.
     pub fn find_session(&self, identifier: &str, sid: &str) -> Option<Arc<S>> {
-        loop {
-            // Asked for their ids once the lock is released.
-            let infos: Vec<_> = read(&self.inner.state).of(identifier).cloned().collect();
-            let found = infos.into_iter().find(|info| *info.session.shared_id() == *sid)?;
-            // Still registered by the same entry, it was when it had the id.
-            // Otherwise it may have got the id once it was not: look again.
-            if self.inner.info(&found.session).is_some_and(|info| Arc::ptr_eq(&info, &found)) {
-                return Some(Arc::clone(&found.session));
+        for _ in 0..FIND_ATTEMPTS {
+            let (met, last) = {
+                let state = read(&self.inner.state);
+                (state.of(identifier).cloned().collect::<Vec<_>>(), state.registrations)
+            };
+            // Asked with no lock held. One that has left since it was met may
+            // have got the id only then.
+            let mut found = met.iter().filter(|info| *info.session.shared_id() == *sid);
+            if let Some(info) = found.find(|info| self.inner.still_registered(info)) {
+                return Some(Arc::clone(&info.session));
+            }
+            // One registered since may have had the id before another lost it.
+            let since = |info: &Arc<SessionInfo<S>>| info.registration.load(Ordering::Relaxed) > last;
+            if !read(&self.inner.state).of(identifier).any(since) {
+                break;
             }
         }
+        None
     }
 
     /// All registered sessions.
@@ -1673,6 +1698,8 @@ pub(crate) mod test_doubles {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::test_doubles::*;
     use super::*;
 
@@ -2199,19 +2226,52 @@ mod tests {
         hub.shutdown();
     }
 
-    /// A session of the identifiers `account` that runs `meanwhile` when it is
-    /// next asked for its id, before it answers.
+    /// What happens when the session is asked for its id, before it answers:
+    /// given how often it was asked before.
+    type Meanwhile = fn(&Arc<Hub>, &Arc<Asked>, usize);
+
+    /// A session of the identifiers `account`.
     struct Asked {
+        me: Weak<Asked>,
+        hub: Weak<Hub>,
         id: Mutex<&'static str>,
-        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        times: AtomicUsize,
+        meanwhile: Meanwhile,
+    }
+
+    impl Asked {
+        /// The session `id`, registered.
+        fn register(hub: &Arc<Hub>, id: &'static str, meanwhile: Meanwhile) -> Arc<Self> {
+            let asked = Arc::new_cyclic(|me| Self {
+                me: Weak::clone(me),
+                hub: Arc::downgrade(hub),
+                id: Mutex::new(id),
+                times: AtomicUsize::new(0),
+                meanwhile,
+            });
+            hub.add_session(asked.clone());
+            asked
+        }
+
+        fn rename(&self, id: &'static str) {
+            *lock(&self.id) = id;
+        }
+
+        fn remove(self: &Arc<Self>, hub: &Hub) {
+            let session: SessionRef = self.clone();
+            assert!(hub.remove_session(&session));
+        }
+
+        fn is(&self, session: &SessionRef) -> bool {
+            session_key(session) == self as *const Self as usize
+        }
     }
 
     impl HubSession for Asked {
         fn get_id(&self) -> String {
-            let meanwhile = lock(&self.meanwhile).take();
-            if let Some(run) = meanwhile {
-                run();
-            }
+            let times = self.times.fetch_add(1, Ordering::Relaxed);
+            let (hub, me) = (self.hub.upgrade().unwrap(), self.me.upgrade().unwrap());
+            (self.meanwhile)(&hub, &me, times);
             lock(&self.id).to_string()
         }
 
@@ -2224,48 +2284,106 @@ mod tests {
         fn disconnect_with_message(&self, _msg: &EncodedMessage, _code: &str) {}
     }
 
-    /// A lookup under way when `change` is made to the session `old`: `change`
-    /// runs between the lookup's reading of the table and of the session's id.
-    /// Returns whether the session `new` of the same identifiers is found.
-    fn found_by_a_lookup_during(change: fn(&Hub, &Arc<Asked>)) -> bool {
+    /// Looks the session `new` up while `meanwhile` happens to the session
+    /// `id`: whether that is found, and how often it was asked for its id.
+    fn look_up_during(id: &'static str, meanwhile: Meanwhile) -> (bool, usize) {
         let hub: Arc<Hub> = Arc::new(Hub::new(1));
-        let asked = Arc::new(Asked { id: Mutex::new("old"), meanwhile: Mutex::default() });
-        let session: SessionRef = asked.clone();
-        hub.add_session(Arc::clone(&session));
-        let run: Box<dyn FnOnce() + Send> = {
-            let (hub, asked) = (Arc::clone(&hub), Arc::clone(&asked));
-            Box::new(move || change(&hub, &asked))
-        };
-        *lock(&asked.meanwhile) = Some(run);
+        let asked = Asked::register(&hub, id, meanwhile);
         let found = hub.find_session("account", "new");
-        assert!(lock(&asked.meanwhile).is_none(), "the change was made during the lookup");
-        assert!(found.as_ref().is_none_or(|found| Arc::ptr_eq(found, &session)));
+        let times = asked.times.load(Ordering::Relaxed);
+        assert!(found.as_ref().is_none_or(|found| asked.is(found)));
         hub.shutdown();
-        found.is_some()
+        (found.is_some(), times)
     }
 
     /// A session removed during the lookup that gets the id looked for only
     /// then never was the session of both.
     #[test]
     fn a_session_renamed_after_its_removal_is_not_found() {
-        assert!(!found_by_a_lookup_during(|hub, asked| {
-            let session: SessionRef = asked.clone();
-            assert!(hub.remove_session(&session));
-            *lock(&asked.id) = "new";
-        }));
+        let renamed = look_up_during("old", |hub, asked, _| {
+            asked.remove(hub);
+            asked.rename("new");
+        });
+        assert_eq!((false, 1), renamed);
     }
 
-    /// One that is registered with the id looked for is found, though its entry
-    /// is another one than the lookup met.
+    /// One that is registered with the id looked for is found, though it was
+    /// not when the lookup began.
     #[test]
     fn a_session_registered_again_during_a_lookup_is_found() {
-        assert!(found_by_a_lookup_during(|hub, asked| {
-            let session: SessionRef = asked.clone();
-            assert!(hub.remove_session(&session));
-            *lock(&asked.id) = "new";
-            hub.add_session(session);
-        }));
-        assert!(found_by_a_lookup_during(|_, asked| *lock(&asked.id) = "new"), "renamed while registered");
+        let registered_again = look_up_during("old", |hub, asked, times| {
+            if times == 0 {
+                asked.remove(hub);
+                asked.rename("new");
+                hub.add_session(asked.clone());
+            }
+        });
+        assert_eq!((true, 2), registered_again);
+        assert_eq!((true, 1), look_up_during("old", |_, asked, _| asked.rename("new")), "renamed while registered");
+    }
+
+    /// A session registered again whenever it is asked for its id, without
+    /// having left, has been registered all along: it is asked once.
+    #[test]
+    fn a_lookup_ends_though_the_session_is_registered_again_each_time() {
+        let again: Meanwhile = |hub, asked, _| hub.add_session(asked.clone());
+        assert_eq!((true, 1), look_up_during("new", again));
+        assert_eq!((false, 1), look_up_during("old", again));
+    }
+
+    /// A session that leaves and comes back whenever it is asked for its id is
+    /// not looked at for ever, and hides no other session.
+    #[test]
+    fn a_lookup_ends_though_sessions_come_and_go_each_time() {
+        let come_and_go: Meanwhile = |hub, asked, _| {
+            asked.remove(hub);
+            hub.add_session(asked.clone());
+        };
+        assert_eq!((false, FIND_ATTEMPTS), look_up_during("new", come_and_go));
+        assert_eq!((false, FIND_ATTEMPTS), look_up_during("old", come_and_go));
+
+        // Whichever of them it meets before the one that stays, it asks each at
+        // most once.
+        let hub: Arc<Hub> = Arc::new(Hub::new(1));
+        let coming: Vec<_> = (0..32).map(|_| Asked::register(&hub, "new", come_and_go)).collect();
+        let stays = Asked::register(&hub, "new", |_, _, _| ());
+        assert!(hub.find_session("account", "new").is_some_and(|found| stays.is(&found)));
+        assert!(coming.iter().all(|asked| asked.times.load(Ordering::Relaxed) <= 1));
+        hub.shutdown();
+    }
+
+    /// The session `new` leaves, or gets another id, during the lookup, but not
+    /// before another `new` is registered: as there always was one, that is
+    /// found.
+    #[test]
+    fn a_session_registered_before_another_leaves_is_found() {
+        fn succeeded(hub: &Arc<Hub>, times: usize) {
+            if times == 0 {
+                Asked::register(hub, "new", |_, _, _| ());
+            }
+        }
+        let changes: [Meanwhile; 3] = [
+            |hub, asked, times| {
+                succeeded(hub, times);
+                asked.rename("old");
+            },
+            |hub, asked, times| {
+                succeeded(hub, times);
+                asked.remove(hub);
+            },
+            |hub, asked, times| {
+                succeeded(hub, times);
+                asked.remove(hub);
+                asked.rename("old");
+            },
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let hub: Arc<Hub> = Arc::new(Hub::new(1));
+            let first = Asked::register(&hub, "new", change);
+            let found = hub.find_session("account", "new").unwrap_or_else(|| panic!("change {i}: none found"));
+            assert!(!first.is(&found) && found.get_id() == "new", "change {i}");
+            hub.shutdown();
+        }
     }
 
     /// A session registered again keeps its subscriptions, and they end when

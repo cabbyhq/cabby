@@ -426,7 +426,7 @@ impl IntervalWriter for StatsdWriter {
     }
 
     /// Stops the sender (go-statsd `Close`): the packets already queued are
-    /// sent if it is connected, for at most [`STOP_TIMEOUT`].
+    /// sent if it is connected, for at most `STOP_TIMEOUT`.
     fn stop(&self) {
         if let Some(client) = self.client.stop() {
             client.stop(self.transport.stop_timeout);

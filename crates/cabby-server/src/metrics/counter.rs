@@ -82,8 +82,8 @@ impl Counts {
     }
 }
 
-/// A counter: a name, and what was counted under it ([`Counts`]). Registered
-/// again, it starts from 0 with new [`Counts`], which take the place of the old
+/// A counter: a name, and what was counted under it (`Counts`). Registered
+/// again, it starts from 0 with new `Counts`, which take the place of the old
 /// ones at once, help text and all: who counts, reads or rotates takes one of
 /// them and stays with it, so none sees a counter that is partly reset, and a
 /// handle to the counter stays good. What is still being added to the old ones
