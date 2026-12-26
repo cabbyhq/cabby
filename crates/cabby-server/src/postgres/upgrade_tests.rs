@@ -816,6 +816,30 @@ fn messages_published_together_all_arrive_in_order() {
     assert_eq!((datas.clone(), 0), round_trip(&db.pg, &datas, datas.len()));
 }
 
+/// Rewrites a PostgreSQL URI or libpq key/value connection string to target `name`.
+fn database_url(url: &str, name: &str) -> String {
+    let trimmed = url.trim_start();
+    if let Some(scheme_len) = trimmed
+        .starts_with("postgres://")
+        .then_some("postgres://".len())
+        .or_else(|| trimmed.starts_with("postgresql://").then_some("postgresql://".len()))
+    {
+        let (base, query) = trimmed.split_once('?').map_or((trimmed, None), |(b, q)| (b, Some(q)));
+        let server = match base[scheme_len..].find('/') {
+            Some(slash) => &base[..scheme_len + slash],
+            None => base,
+        };
+        let filtered: Vec<&str> = query
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .filter(|pair| !pair.is_empty() && pair.split_once('=').is_none_or(|(k, _)| k != "dbname"))
+            .collect();
+        if filtered.is_empty() { format!("{server}/{name}") } else { format!("{server}/{name}?{}", filtered.join("&")) }
+    } else {
+        format!("{url} dbname={name}")
+    }
+}
+
 /// A database in LATIN1, whose server refuses messages it can't hold; dropped
 /// with this.
 struct Latin1 {
@@ -829,21 +853,74 @@ impl Latin1 {
 
     fn new(url: &str) -> Self {
         let admin = Database::new(url);
-        let name = &admin.pg.schema;
+        let name = admin.pg.schema.clone();
+        let target_url = database_url(url, &name);
+        // Validate the rewritten connection string before creating the database
+        // so a malformed URL can never leave an orphan database behind.
+        ConnectSpec::from_config(&PostgresConfig { url: target_url.clone(), ..PostgresConfig::new() }, "test")
+            .expect("valid LATIN1 test URL");
         admin.execute(&format!(
-            "CREATE DATABASE {name} ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+            "CREATE DATABASE {} ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0",
+            quote(&name)
         ));
-        let (server, query) = url.split_once('?').unwrap();
-        let (server, _) = server.rsplit_once('/').unwrap();
-        let url = format!("{server}/{name}?{query}");
-        Self { admin, url }
+        Self { admin, url: target_url }
     }
 }
 
 impl Drop for Latin1 {
     fn drop(&mut self) {
-        let sql = format!("DROP DATABASE {} WITH (FORCE)", self.admin.pg.schema);
-        let _ = runtime().block_on(self.admin.client.batch_execute(&sql));
+        let name = self.admin.pg.schema.clone();
+        let drop_sql = format!("DROP DATABASE IF EXISTS {}", quote(&name));
+        let result: Result<(), tokio_postgres::Error> = runtime().block_on(async {
+            for attempt in 0..20 {
+                self.admin
+                    .client
+                    .execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                        &[&name],
+                    )
+                    .await?;
+                match self.admin.client.batch_execute(&drop_sql).await {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if attempt < 19
+                            && err.code() == Some(&tokio_postgres::error::SqlState::OBJECT_IN_USE) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            if std::thread::panicking() {
+                eprintln!("failed to drop LATIN1 test database {name}: {err}");
+            } else {
+                panic!("failed to drop LATIN1 test database {name}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn latin1_database_url_rewrites_uri_and_kv_strings() {
+    let cases = [
+        ("postgres://u:p@127.0.0.1:5432/postgres?sslmode=disable", "postgres://u:p@127.0.0.1:5432/db1?sslmode=disable"),
+        ("postgres://127.0.0.1:5432/postgres", "postgres://127.0.0.1:5432/db1"),
+        ("postgresql://127.0.0.1:5432?sslmode=disable", "postgresql://127.0.0.1:5432/db1?sslmode=disable"),
+        ("postgresql://localhost?dbname=postgres&sslmode=disable", "postgresql://localhost/db1?sslmode=disable"),
+        (
+            "host=localhost dbname=postgres sslmode=disable application_name='https://example.test'",
+            "host=localhost dbname=postgres sslmode=disable application_name='https://example.test' dbname=db1",
+        ),
+    ];
+    for (input, expected) in cases {
+        let rewritten = database_url(input, "db1");
+        assert_eq!(rewritten, expected);
+        let parsed: tokio_postgres::Config = rewritten.parse().unwrap();
+        assert_eq!(parsed.get_dbname(), Some("db1"));
+        ConnectSpec::from_config(&PostgresConfig { url: rewritten, ..PostgresConfig::new() }, "test").unwrap();
     }
 }
 
