@@ -4,7 +4,7 @@
 //! names and clock expressions expanded. Identical statements share a file.
 //!
 //! The tests of what this release does differently on the same schema
-//! (trimming, deadlines, reads, publishing in batches) are here too: they run
+//! (trimming, reads, publishing in batches) are here too: they run
 //! next to the released statements, on a real server.
 
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,16 @@ impl Database {
         Self { pg, client }
     }
 
+    /// Another connection to the same schema.
+    fn session(&self) -> tokio_postgres::Client {
+        let spec = ConnectSpec::from_config(&self.pg, "test").unwrap();
+        runtime().block_on(async {
+            let client = spec.connect("cabby schema test").await.unwrap();
+            client.batch_execute(&format!("SET search_path TO {}", quote(&self.pg.schema))).await.unwrap();
+            client
+        })
+    }
+
     fn sql(&self, sql: &str) -> String {
         sql.replace("\"public\"", &quote(&self.pg.schema))
     }
@@ -81,6 +91,13 @@ impl Database {
     fn broker(&self, auto_migrate: bool) -> PostgresBroker {
         let pg = PostgresConfig { auto_migrate, ..self.pg.clone() };
         PostgresBroker::new(None, &Config::new(), &pg, Metrics::none()).unwrap()
+    }
+
+    /// A started broker with other settings.
+    fn started(&self, config: &Config) -> PostgresBroker {
+        let broker = PostgresBroker::new(None, config, &self.pg, Metrics::none()).unwrap();
+        broker.start().unwrap();
+        broker
     }
 
     fn install(&self, release: Release) {
@@ -344,11 +361,15 @@ fn newer_and_invalid_versions_are_refused_before_ddl_or_table_checks() {
     }
 }
 
-/// Writes `count` messages to `stream` as Cabby 0.8 to 1.3 do.
-fn publish_as_released(db: &Database, stream: &str, count: usize) {
-    for _ in 0..count {
-        db.query(sql!("broadcast_v07"), &[&stream, &"released", &3000_i64, &"stream"]);
-    }
+/// How long after its last message a stream exists with the default
+/// `history_ttl`, 300 s, and with 315 s.
+const LIFETIME: i64 = 3000;
+const LONGER_LIFETIME: i64 = 3150;
+
+/// Stores a message in `stream` as Cabby 0.8 to 1.3 do, with the epoch
+/// `epoch` should the stream start; returns its offset.
+fn publish_as_released(db: &Database, stream: &str, lifetime: i64, epoch: &str) -> i64 {
+    db.query(sql!("broadcast_v07"), &[&stream, &"released", &lifetime, &epoch]).get(0)
 }
 
 /// The offsets stored for `stream`, whether or not reads serve them.
@@ -359,10 +380,18 @@ fn stored(db: &Database, stream: &str) -> Vec<i64> {
 
 /// A broker that keeps the last two messages of a stream.
 fn keeping_two(db: &Database) -> PostgresBroker {
-    let config = Config { history_limit: 2, ..Config::new() };
-    let broker = PostgresBroker::new(None, &config, &db.pg, Metrics::none()).unwrap();
-    broker.start().unwrap();
-    broker
+    db.started(&Config { history_limit: 2, ..Config::new() })
+}
+
+/// The transaction ID the server gives next, or an earlier one that no
+/// transaction seen by now has (64 bits).
+fn next_transaction(db: &Database) -> i64 {
+    db.query("SELECT txid_snapshot_xmax(txid_current_snapshot())", &[]).get(0)
+}
+
+/// The oldest transaction in progress on the server.
+fn oldest_transaction(db: &Database) -> i64 {
+    db.query("SELECT txid_snapshot_xmin(txid_current_snapshot())", &[]).get(0)
 }
 
 /// Leaves an entry below the limit in `stream` without writing the stream: a
@@ -382,20 +411,20 @@ fn trimming_looks_at_the_streams_written_since_the_last_pass() {
     let (first, second) = (keeping_two(&db), keeping_two(&db));
     let streams = ["quiet", "other node", "released"];
     streams.iter().for_each(|stream| (0..4).for_each(|_| publish(&first, stream)));
-    // A transaction still open on the server, another test's, makes the next
-    // pass look again at what was written since it began.
-    db.wait_for(
-        "SELECT txid_snapshot_xmin(txid_current_snapshot()) % (1::bigint << 32) > max(xmin::text::bigint)
-           FROM cabby_streams",
-    );
+    let before = oldest_transaction(&db);
     assert!(first.prune().unwrap());
+    let trimmed = first.trimmed(|trimmed| *trimmed).unwrap();
+    assert!((before..=oldest_transaction(&db)).contains(&trimmed), "goes on from the oldest transaction open then");
     for stream in streams {
         assert_eq!(vec![3, 4], stored(&db, stream), "{stream}");
         leave_an_entry(&db, stream);
     }
 
+    // As if no other transaction had been open on the server: one, another
+    // test's, would have the next pass look at what was written since it began.
+    first.trimmed(|trimmed| *trimmed = Some(next_transaction(&db)));
     publish(&second, "other node");
-    publish_as_released(&db, "released", 1);
+    publish_as_released(&db, "released", LIFETIME, "stream");
     assert!(first.prune().unwrap());
     assert_eq!(vec![4, 5], stored(&db, "other node"));
     assert_eq!(vec![4, 5], stored(&db, "released"));
@@ -410,6 +439,56 @@ fn trimming_looks_at_the_streams_written_since_the_last_pass() {
     assert_eq!(vec![3, 4], stored(&db, "quiet"));
 }
 
+/// A pass whose last one is too many transactions ago for the server to tell
+/// what was written since looks at every stream: `age` takes such a
+/// transaction ID for a later one, or for another.
+#[test]
+fn a_pass_that_cannot_tell_what_was_written_since_trims_every_stream() {
+    const COMPARABLE: i64 = 1 << 31;
+    let Some(url) = test_url() else { return };
+    let db = Database::new(&url);
+    let broker = keeping_two(&db);
+    (0..4).for_each(|_| publish(&broker, "chat"));
+    assert!(broker.prune().unwrap());
+    let entries_after = |trimmed: i64| {
+        leave_an_entry(&db, "chat");
+        broker.trimmed(|t| *t = Some(trimmed));
+        let before = oldest_transaction(&db);
+        assert!(broker.prune().unwrap());
+        assert!(broker.trimmed(|t| *t).unwrap() >= before, "the next pass goes on from this one");
+        stored(&db, "chat")
+    };
+    let next = next_transaction(&db);
+    assert_eq!(vec![1, 3, 4], entries_after(next), "comparable, and nothing was written since");
+    db.execute("DELETE FROM cabby_history WHERE seq = 1");
+    for (trimmed, case) in [
+        (next - COMPARABLE - 9, "its age is negative"),
+        (next - 2 * COMPARABLE - 5, "its age is that of an ID an epoch later"),
+        (next + 1_000_000, "another server's"),
+    ] {
+        assert_eq!(vec![3, 4], entries_after(trimmed), "{case}");
+    }
+
+    // The oldest open transaction is within reach, the next one is not.
+    leave_an_entry(&db, "chat");
+    db.execute("BEGIN; SELECT txid_current()");
+    (0..12).for_each(|_| publish(&broker, "other"));
+    broker.trimmed(|t| *t = Some(oldest_transaction(&db) - (COMPARABLE - 1)));
+    assert!(broker.prune().unwrap());
+    assert_eq!(vec![3, 4], stored(&db, "chat"));
+    db.execute("COMMIT");
+
+    // Nor is the next one when the last to end is, and those since are open.
+    leave_an_entry(&db, "chat");
+    let open = [db.session(), db.session(), db.session()];
+    for session in &open {
+        runtime().block_on(session.batch_execute("BEGIN; SELECT txid_current()")).unwrap();
+    }
+    broker.trimmed(|t| *t = Some(next_transaction(&db) - (COMPARABLE - 1)));
+    assert!(broker.prune().unwrap());
+    assert_eq!(vec![3, 4], stored(&db, "chat"));
+}
+
 /// A write whose transaction spans whole passes, while later ones commit, is
 /// trimmed once it commits.
 #[test]
@@ -417,9 +496,10 @@ fn a_write_in_progress_during_a_pass_is_trimmed_later() {
     let Some(url) = test_url() else { return };
     let db = Database::new(&url);
     let broker = keeping_two(&db);
-    publish_as_released(&db, "slow", 2);
+    let write = |count| (0..count).for_each(|_| _ = publish_as_released(&db, "slow", LIFETIME, "stream"));
+    write(2);
     db.execute("BEGIN");
-    publish_as_released(&db, "slow", 3);
+    write(3);
     for _ in 0..3 {
         (0..4).for_each(|_| publish(&broker, "fast"));
         assert!(broker.prune().unwrap());
@@ -447,86 +527,106 @@ fn a_backlog_of_several_batches_is_trimmed() {
     assert_eq!(vec![501, 502], stored(&db, "s50"));
 }
 
-/// `deadline_sec` moves once per `history_ttl` (300 s), so that the
-/// broadcasts between write no index entry, and never leaves a stream less
-/// than its lifetime (3000 s).
-#[test]
-fn broadcasts_leave_a_deadline_that_is_far_enough() {
-    let Some(url) = test_url() else { return };
-    let db = Database::new(&url);
-    let broker = db.broker(true);
-    broker.start().unwrap();
-    let left = "SELECT deadline_sec - last_ts_sec FROM cabby_streams WHERE stream = 'chat'";
-    let deadline = "SELECT deadline_sec FROM cabby_streams WHERE stream = 'chat'";
-    let set = |seconds: i64| {
-        db.execute(&format!(
-            "UPDATE cabby_streams SET deadline_sec = EXTRACT(EPOCH FROM clock_timestamp())::bigint + {seconds}"
-        ));
-    };
-    publish(&broker, "chat");
-    assert_eq!(3300, db.query(left, &[]).get::<_, i64>(0));
-
-    set(3030);
-    let before: i64 = db.query(deadline, &[]).get(0);
-    publish(&broker, "chat");
-    assert_eq!(before, db.query(deadline, &[]).get::<_, i64>(0));
-
-    set(2999);
-    publish(&broker, "chat");
-    assert_eq!(3300, db.query(left, &[]).get::<_, i64>(0));
-
-    // A node with a longer history_ttl wrote it.
-    set(9000);
-    let before: i64 = db.query(deadline, &[]).get(0);
-    publish(&broker, "chat");
-    publish_as_released(&db, "chat", 1);
-    assert_eq!(before, db.query(deadline, &[]).get::<_, i64>(0));
-    assert_eq!(5, broker.peak("chat").unwrap().unwrap().offset);
+/// Lets `seconds` go by without a message, as the tables have it.
+fn idle(db: &Database, seconds: i64) {
+    db.execute(&format!(
+        "UPDATE cabby_streams SET last_ts_sec = last_ts_sec - {seconds}, deadline_sec = deadline_sec - {seconds};
+         UPDATE cabby_history SET ts_sec = ts_sec - {seconds}"
+    ));
 }
 
-/// A stream ends 3000 s (10 x `history_ttl`) after its last message, however
-/// much later its deadline is, for every read and for the next broadcast; one
-/// whose deadline another version or another `history_ttl` wrote keeps it.
+/// Where the stream "chat" ends, as Cabby 0.8 to 1.3 read it; every one of
+/// `nodes` agrees.
+fn position(db: &Database, nodes: &[&PostgresBroker], case: &str) -> StreamPosition {
+    let row = db.query(sql!("from_v06"), &[&"chat", &300_i64, &100_i64, &0_i64]);
+    let released = match row.get::<_, Option<i64>>(1) {
+        Some(offset) => StreamPosition::At { epoch: row.get(5), offset: offset.try_into().unwrap() },
+        None => StreamPosition::Empty,
+    };
+    for node in nodes {
+        assert_eq!(vec![released.clone()], node.stream_positions(&["chat"]).unwrap(), "{case}");
+        let exists = node.history_since("chat", 0).unwrap().is_some();
+        assert_eq!(released != StreamPosition::Empty, exists, "{case}");
+    }
+    released
+}
+
+/// A stream this release wrote ends for Cabby 1.3 when it does for this
+/// release, 3000 s after its last message: 1.3 starts it again.
 #[test]
-fn streams_expire_on_time_though_their_deadline_is_later() {
+fn a_released_node_starts_an_expired_stream_of_this_release_again() {
     let Some(url) = test_url() else { return };
     let db = Database::new(&url);
-    let broker = db.broker(true);
-    broker.start().unwrap();
-    for (age, lifetime, alive) in [
-        (2990, 3300, true),
-        (3010, 3300, false),
-        // Cabby 1.3's deadline.
-        (2990, 3000, true),
-        (3010, 3000, false),
-        // A history_ttl of 600 s.
-        (3310, 6000, true),
-    ] {
-        let case = format!("last message {age} s ago, deadline {lifetime} s after it");
-        db.execute("TRUNCATE cabby_streams, cabby_history");
-        publish(&broker, "chat");
-        publish(&broker, "chat");
-        let epoch = broker.peak("chat").unwrap().unwrap().epoch;
-        db.execute(&format!(
-            "UPDATE cabby_streams SET last_ts_sec = last_ts_sec - {age}, deadline_sec = last_ts_sec - {age} + {lifetime}"
-        ));
-        let position = broker.stream_positions(&["chat"]).unwrap();
-        let from = broker.history_from("chat", &epoch, 1).map(|m| m.len()).map_err(|e| e.message);
-        let since = broker.history_since("chat", 0).unwrap().map(|m| m.len());
-        let latest = broker.latest_message("chat").unwrap().map(|m| m.offset);
-        publish(&broker, "chat");
-        let next = broker.peak("chat").unwrap().unwrap();
-        if alive {
-            assert_eq!(vec![StreamPosition::At { epoch: epoch.clone(), offset: 2 }], position, "{case}");
-            assert_eq!((Ok(1), Some(2), Some(2)), (from, since, latest), "{case}");
-            assert_eq!((3, &epoch), (next.offset, &next.epoch), "{case}");
-        } else {
-            assert_eq!(vec![StreamPosition::Empty], position, "{case}");
-            assert_eq!((Err("stream not found".into()), None, None), (from, since, latest), "{case}");
-            assert_eq!(1, next.offset, "{case}");
-            assert_ne!(epoch, next.epoch, "{case}");
+    let node = db.started(&Config::new());
+    publish(&node, "chat");
+    idle(&db, LIFETIME + 10);
+    assert_eq!(StreamPosition::Empty, position(&db, &[&node], "expired"));
+    assert_eq!(1, publish_as_released(&db, "chat", LIFETIME, "again"));
+    assert_eq!(StreamPosition::At { epoch: "again".into(), offset: 1 }, position(&db, &[&node], "started again"));
+}
+
+/// A stream that Cabby 1.3 wrote with a slightly longer `history_ttl` exists
+/// until the deadline it stored, also for a node with a shorter one.
+#[test]
+fn a_node_with_a_shorter_ttl_keeps_a_released_nodes_stream_until_its_deadline() {
+    let Some(url) = test_url() else { return };
+    let db = Database::new(&url);
+    let node = db.started(&Config::new());
+    assert_eq!(1, publish_as_released(&db, "chat", LONGER_LIFETIME, "stream"));
+    idle(&db, LIFETIME + 50);
+    assert_eq!(StreamPosition::At { epoch: "stream".into(), offset: 1 }, position(&db, &[&node], "100 s left"));
+    publish(&node, "chat");
+    assert_eq!(StreamPosition::At { epoch: "stream".into(), offset: 2 }, position(&db, &[&node], "written again"));
+}
+
+/// `deadline_sec` is the second a stream expires, whichever release and
+/// `history_ttl` wrote it: every node reads the same end from it, and the next
+/// message, of any node, goes on or starts again accordingly.
+#[test]
+fn nodes_of_any_release_and_ttl_agree_when_a_stream_expires() {
+    let Some(url) = test_url() else { return };
+    let db = Database::new(&url);
+    let node = db.started(&Config::new());
+    let longer = db.started(&Config { history_ttl: LONGER_LIFETIME / 10, ..Config::new() });
+    let nodes = [&node, &longer];
+    let released = |lifetime| _ = publish_as_released(&db, "chat", lifetime, &cabby_core::utils::nanoid(6));
+    let writers: [(&str, i64, &dyn Fn()); 4] = [
+        ("this release", LIFETIME, &|| publish(&node, "chat")),
+        ("this release, longer", LONGER_LIFETIME, &|| publish(&longer, "chat")),
+        ("1.3", LIFETIME, &|| released(LIFETIME)),
+        ("1.3, longer", LONGER_LIFETIME, &|| released(LONGER_LIFETIME)),
+    ];
+    let left = "SELECT deadline_sec - last_ts_sec FROM cabby_streams WHERE stream = 'chat'";
+    for (writer, lifetime, write) in writers {
+        for (next_writer, _, write_next) in writers {
+            for (left_of, alive) in [(10, true), (-10, false)] {
+                let case = format!("written by {writer}, {left_of} s left, then by {next_writer}");
+                db.execute("TRUNCATE cabby_streams, cabby_history");
+                write();
+                write();
+                assert_eq!(lifetime, db.query(left, &[]).get::<_, i64>(0), "{case}");
+                let before = position(&db, &nodes, &case);
+                idle(&db, lifetime - left_of);
+                assert_eq!(if alive { before.clone() } else { StreamPosition::Empty }, position(&db, &nodes, &case));
+                write_next();
+                let (StreamPosition::At { epoch: old, .. }, StreamPosition::At { epoch, offset }) =
+                    (before, position(&db, &nodes, &case))
+                else {
+                    panic!("{case}: written, but empty")
+                };
+                assert_eq!(if alive { 3 } else { 1 }, offset, "{case}");
+                assert_eq!(alive, epoch == old, "{case}");
+            }
         }
     }
+
+    // A shorter TTL does not bring a deadline closer.
+    db.execute("TRUNCATE cabby_streams, cabby_history");
+    publish(&longer, "chat");
+    let deadline = "SELECT deadline_sec FROM cabby_streams WHERE stream = 'chat'";
+    let before: i64 = db.query(deadline, &[]).get(0);
+    publish(&node, "chat");
+    assert_eq!(before, db.query(deadline, &[]).get::<_, i64>(0));
 }
 
 /// Nodes that find a stream expired at the same moment start it again once:
@@ -540,7 +640,7 @@ fn an_expired_stream_is_restarted_once_by_nodes_writing_at_once() {
     for round in 0..10 {
         publish(&nodes[0], "chat");
         let before = nodes[0].peak("chat").unwrap().unwrap().epoch;
-        db.execute("UPDATE cabby_streams SET last_ts_sec = last_ts_sec - 3010, deadline_sec = deadline_sec - 3010");
+        idle(&db, LIFETIME + 10);
         std::thread::scope(|scope| {
             for i in 0..8 {
                 let node = &nodes[i % 2];
@@ -584,6 +684,24 @@ fn the_streams_table_leaves_room_in_its_pages() {
     assert_eq!("", db.query(options, &[]).get::<_, String>(0));
     start(&db, true);
     db.wait_for(&format!("SELECT ({options}) = 'fillfactor=70'"));
+}
+
+/// A fillfactor that an operator is setting while a node starts is kept: the
+/// node looks again once it has the lock.
+#[test]
+fn a_fillfactor_set_during_a_start_is_kept() {
+    let Some(url) = test_url() else { return };
+    let db = Database::new(&url);
+    db.install(V080);
+    db.execute("BEGIN; ALTER TABLE cabby_streams SET (fillfactor = 53)");
+    db.broker(true).start().unwrap();
+    let waiting = "FROM pg_locks WHERE relation = 'cabby_streams'::regclass AND NOT granted";
+    db.wait_for(&format!("SELECT EXISTS (SELECT {waiting})"));
+    let node: i32 = db.query(&format!("SELECT pid {waiting}"), &[]).get(0);
+    db.execute("COMMIT");
+    db.wait_for(&format!("SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = {node})"));
+    let options = "SELECT array_to_string(reloptions, ',') FROM pg_class WHERE oid = 'cabby_streams'::regclass";
+    assert_eq!("fillfactor=53", db.query(options, &[]).get::<_, String>(0));
 }
 
 /// Reads return what was stored, byte for byte and in order.
@@ -644,21 +762,28 @@ impl Handler for Received {
     fn execute_remote_command(&self, _command: &RemoteCommandMessage) {}
 }
 
+/// A started subscriber on `pg`, and its metrics.
+fn subscriber(pg: &PostgresConfig, node: Arc<Received>) -> (PostgresSubscriber, Arc<crate::metrics::Metrics>) {
+    let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
+    let pg = PostgresConfig { channel: pg.schema.clone(), ..pg.clone() };
+    let subscriber = PostgresSubscriber::new(node, &pg, Metrics::register(registry.clone())).unwrap();
+    subscriber.start(std::sync::mpsc::channel().0).unwrap();
+    (subscriber, registry)
+}
+
+fn broadcast(subscriber: &PostgresSubscriber, data: &str) {
+    let message = StreamMessage { stream: "chat".into(), data: data.into(), ..Default::default() };
+    Subscriber::broadcast(subscriber, &message);
+}
+
 /// Publishes `datas` at once through a subscriber of its own; returns what
 /// came back once `expected` messages have, and how many were not published.
 fn round_trip(pg: &PostgresConfig, datas: &[String], expected: usize) -> (Vec<String>, u64) {
     let received = Arc::new(Received::default());
-    let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
-    let subscriber = PostgresSubscriber::new(received.clone(), pg, Metrics::register(registry.clone())).unwrap();
-    subscriber.start(std::sync::mpsc::channel().0).unwrap();
+    let (subscriber, registry) = subscriber(pg, received.clone());
     Subscriber::subscribe(&subscriber, "chat");
     assert!(subscriber.probe().wait_stream("chat", Duration::from_secs(5)));
-    for data in datas {
-        Subscriber::broadcast(
-            &subscriber,
-            &StreamMessage { stream: "chat".into(), data: data.clone(), ..Default::default() },
-        );
-    }
+    datas.iter().for_each(|data| broadcast(&subscriber, data));
     let deadline = Instant::now() + Duration::from_secs(5);
     while received.0.lock().unwrap().len() < expected && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -669,6 +794,11 @@ fn round_trip(pg: &PostgresConfig, datas: &[String], expected: usize) -> (Vec<St
     (got, registry.counter(super::UNPUBLISHED).unwrap().value())
 }
 
+/// A message too large for a notification: it goes through the overflow table.
+fn large(name: &str) -> String {
+    format!("{name}{}", "l".repeat(super::pubsub::INLINE_LIMIT))
+}
+
 /// Messages published together arrive each once and in order: equal ones,
 /// which PostgreSQL would deliver once per transaction, and those too large
 /// for a notification.
@@ -676,15 +806,45 @@ fn round_trip(pg: &PostgresConfig, datas: &[String], expected: usize) -> (Vec<St
 fn messages_published_together_all_arrive_in_order() {
     let Some(url) = test_url() else { return };
     let db = Database::new(&url);
-    let pg = PostgresConfig { channel: db.pg.schema.clone(), ..db.pg.clone() };
     let datas: Vec<String> = (0..400)
         .map(|i| match i % 40 {
             0..6 => "equal".into(),
-            20 => format!("{i}{}", "l".repeat(super::pubsub::INLINE_LIMIT)),
+            20 => large(&i.to_string()),
             _ => i.to_string(),
         })
         .collect();
-    assert_eq!((datas.clone(), 0), round_trip(&pg, &datas, datas.len()));
+    assert_eq!((datas.clone(), 0), round_trip(&db.pg, &datas, datas.len()));
+}
+
+/// A database in LATIN1, whose server refuses messages it can't hold; dropped
+/// with this.
+struct Latin1 {
+    admin: Database,
+    url: String,
+}
+
+impl Latin1 {
+    /// A message that it refuses.
+    const REFUSED: &str = "\u{6f22}";
+
+    fn new(url: &str) -> Self {
+        let admin = Database::new(url);
+        let name = &admin.pg.schema;
+        admin.execute(&format!(
+            "CREATE DATABASE {name} ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"
+        ));
+        let (server, query) = url.split_once('?').unwrap();
+        let (server, _) = server.rsplit_once('/').unwrap();
+        let url = format!("{server}/{name}?{query}");
+        Self { admin, url }
+    }
+}
+
+impl Drop for Latin1 {
+    fn drop(&mut self) {
+        let sql = format!("DROP DATABASE {} WITH (FORCE)", self.admin.pg.schema);
+        let _ = runtime().block_on(self.admin.client.batch_execute(&sql));
+    }
 }
 
 /// A message the server refuses (its encoding can't hold it) is lost alone,
@@ -692,16 +852,54 @@ fn messages_published_together_all_arrive_in_order() {
 #[test]
 fn a_refused_message_does_not_take_others_with_it() {
     let Some(url) = test_url() else { return };
-    let admin = Database::new(&url);
-    let name = admin.pg.schema.clone();
-    admin.execute(&format!("CREATE DATABASE {name} ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"));
-    let (server, query) = url.split_once('?').unwrap();
-    let (server, _) = server.rsplit_once('/').unwrap();
-    let pg = PostgresConfig { url: format!("{server}/{name}?{query}"), channel: name.clone(), ..PostgresConfig::new() };
+    let latin1 = Latin1::new(&url);
+    let db = Database::new(&latin1.url);
     let datas: Vec<String> =
-        (0..200).map(|i| if i % 50 == 49 { format!("\u{6f22}{i}") } else { format!("\u{e9}{i}") }).collect();
-    let kept: Vec<String> = datas.iter().filter(|d| d.starts_with('\u{e9}')).cloned().collect();
-    let got = std::panic::catch_unwind(|| round_trip(&pg, &datas, kept.len()));
-    admin.execute(&format!("DROP DATABASE {name} WITH (FORCE)"));
-    assert_eq!((kept, 4), got.unwrap());
+        (0..200).map(|i| if i % 50 == 49 { format!("{}{i}", Latin1::REFUSED) } else { format!("\u{e9}{i}") }).collect();
+    let kept: Vec<String> = datas.iter().filter(|d| !d.starts_with(Latin1::REFUSED)).cloned().collect();
+    let got = round_trip(&db.pg, &datas, kept.len());
+    assert_eq!((kept, 4), got);
+}
+
+/// A publisher that a shutdown stops in the middle of a batch has counted the
+/// messages of the batch that had failed before, besides those it leaves.
+#[test]
+fn a_shutdown_mid_batch_counts_what_had_failed_and_what_is_left() {
+    const LOCK: &str = "BEGIN; LOCK TABLE cabby_pubsub_overflow IN ACCESS EXCLUSIVE MODE";
+    let Some(url) = test_url() else { return };
+    let latin1 = Latin1::new(&url);
+    let db = Database::new(&latin1.url);
+    let (subscriber, registry) = subscriber(&db.pg, Arc::default());
+    let locks = |held: usize, waiting: usize| {
+        db.wait_for(&format!(
+            "SELECT count(*) FILTER (WHERE granted) = {held} AND count(*) FILTER (WHERE NOT granted) = {waiting}
+               FROM pg_locks WHERE relation = 'cabby_pubsub_overflow'::regclass"
+        ));
+    };
+
+    // The publisher waits to store a large message; behind it, another
+    // session waits for the table.
+    db.execute(LOCK);
+    broadcast(&subscriber, &large("first"));
+    locks(1, 1);
+    let other = Arc::new(db.session());
+    let locked = {
+        let other = other.clone();
+        runtime().spawn(async move { other.batch_execute(LOCK).await })
+    };
+    locks(1, 2);
+    // One batch: a row of messages, one of which is refused, then a large one.
+    (0..7).for_each(|i| broadcast(&subscriber, &i.to_string()));
+    broadcast(&subscriber, Latin1::REFUSED);
+    broadcast(&subscriber, &large("second"));
+    // The first large message is stored, the other session has the table, and
+    // the publisher waits again, for the end of the batch.
+    db.execute("COMMIT");
+    runtime().block_on(locked).unwrap().unwrap();
+    locks(1, 1);
+
+    subscriber.shutdown_within(Duration::from_millis(100)).unwrap();
+    assert_eq!(2, registry.counter(super::UNPUBLISHED).unwrap().value(), "the refused one and the second large one");
+    assert_eq!(1, registry.counter(super::ERRORS).unwrap().value());
+    runtime().block_on(other.batch_execute("ROLLBACK")).unwrap();
 }
