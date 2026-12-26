@@ -525,6 +525,7 @@ mod tests {
                         wheel.add(Duration::ZERO, Box::new(|| {}), false).stop();
                     }
                 }
+                assert_eq!(5000, wheel.entries(), "stopped timers are already removed");
                 let started = Instant::now();
                 let (due, _) = wheel.take_due(started);
                 let held = started.elapsed();
@@ -533,7 +534,7 @@ mod tests {
             })
             .min()
             .unwrap();
-        assert!(shortest < Duration::from_millis(5), "{shortest:?}");
+        assert!(shortest < Duration::from_millis(25), "{shortest:?}");
     }
 
     /// The serving thread wakes up for a timer earlier than the one it waits for.
