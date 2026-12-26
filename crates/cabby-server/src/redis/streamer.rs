@@ -15,6 +15,7 @@ use redis::aio::ConnectionLike;
 use redis::{Cmd, RedisResult, Value};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::task::coop::unconstrained;
 use tokio_util::sync::CancellationToken;
 
 use super::connect::{self, Commands, ConnectSpec, Signal};
@@ -260,7 +261,15 @@ impl Streamer {
         log_debug!(inner.log, "shutting down Redis streamer");
 
         let block = Duration::from_millis(inner.block_ms as u64);
-        inner.finished.wait(remaining.min(block + SHUTDOWN_GRACE));
+        if !inner.finished.wait(remaining.min(block + SHUTDOWN_GRACE)) {
+            // The reader still handles entries of the consumer, or waits for
+            // Redis to remove some: the consumer is kept, and the reader, which
+            // can send nothing more, lets go of its connection when it ends.
+            client.closed.store(true, Ordering::SeqCst);
+            lock(&inner.client).take();
+            log_error!(inner.log, "failed to remove Redis stream consumer", "error" => "the reader is still running");
+            return Ok(());
+        }
 
         // Redis runs a connection's commands in order, and a read cut short
         // by the shutdown still blocks there: the reading connection, which
@@ -574,7 +583,7 @@ impl Inner {
     async fn read(&self, client: &Client) -> RedisResult<Vec<Entry>> {
         let mut removal = client.removal.lock().await;
         let read = client.query(self.read_command());
-        let ((), reply) = tokio::try_join!(self.removed(client, &mut removal), read)?;
+        let ((), reply) = tokio::try_join!(biased; self.removed(client, &mut removal), read)?;
         Ok(stream_entries(&reply, &self.stream))
     }
 
@@ -730,7 +739,7 @@ impl Inner {
         let ack = self.bounded(client, client.query(ack)).map(refusal);
         // Sent without waiting for the removal before it, whose outcome comes
         // first all the same.
-        let ((), refused) = tokio::try_join!(self.removed(client, &mut removal), ack)?;
+        let ((), refused) = tokio::try_join!(biased; self.removed(client, &mut removal), ack)?;
         match refused {
             None => *removal = Some(self.remove(client, entries)),
             Some(e) => {
@@ -754,8 +763,8 @@ impl Inner {
             entries.answered();
             Ok(refused)
         });
-        // The first poll sends it.
-        match (&mut removal).now_or_never() {
+        // The first poll sends it, also in a task that is due to yield.
+        match unconstrained(&mut removal).now_or_never() {
             Some(outcome) => Box::pin(std::future::ready(outcome)),
             None => removal,
         }
@@ -1001,7 +1010,7 @@ fn stream_entries(reply: &Value, stream: &str) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sentinel_tests::{Fake, Script, bulk as resp};
+    use super::super::sentinel_tests::{Fake, Script, bulk as resp, due_to_yield};
     use super::*;
 
     fn bulk(s: &str) -> Value {
@@ -1444,6 +1453,52 @@ mod tests {
         });
         assert!(server.received("EVAL"), "the consumer is not removed");
         shuts_down_at_once(&streamer, "shut down");
+    }
+
+    /// Shutdown keeps the consumer when its reader has not ended in time, on
+    /// the reading connection or another: here it waits for the removal of an
+    /// entry. The reader ends later, and sends nothing more.
+    #[test]
+    fn shutdown_keeps_the_consumer_of_a_reader_that_goes_on() {
+        for block_ms in [0, 100] {
+            let release = Arc::new(Signal::default());
+            let server = Fake::scripted(Script { held: vec![("XDEL", release.clone())], ..one_new_entry() });
+            let config =
+                RedisConfig { url: format!("redis://{}?write_timeout=30s", server.addr), ..RedisConfig::new() };
+            let options =
+                StreamerOptions { block_ms: Some(block_ms), consumer_name: Some("c1".to_owned()), handler: None };
+            let streamer = Streamer::new("s", "g", &config, options);
+            streamer.start().unwrap();
+            assert!(server.wait_stalled(Duration::from_secs(2)), "XDEL was not sent");
+
+            streamer.shutdown_within(Duration::from_millis(200)).unwrap();
+            assert!(!streamer.inner.finished.wait(Duration::ZERO));
+            // A removal would come on another connection, or once XDEL is
+            // answered.
+            std::thread::sleep(Duration::from_millis(200));
+            release.set();
+            assert!(streamer.inner.finished.wait(Duration::from_secs(2)), "{block_ms}: the reader goes on");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!server.received("EVAL"), "{block_ms}: the consumer is removed");
+        }
+    }
+
+    /// A removal is sent before anything waits for its reply, also by a task
+    /// that has used up its share of the thread, whose commands wait for its
+    /// next turn.
+    #[test]
+    fn a_removal_is_sent_by_a_task_that_is_due_to_yield() {
+        let server = redis_with(&[], 0);
+        let streamer = streamer(0);
+        let config = RedisConfig { url: format!("redis://{}", server.addr), ..RedisConfig::new() };
+        *lock(&streamer.inner.spec) = Some(config.connect_spec().unwrap());
+        connect::runtime().block_on(async {
+            let client = streamer.inner.init_client().await.unwrap();
+            lock(&streamer.inner.unsettled).extend(ids([1]));
+            due_to_yield().await;
+            let _removal = streamer.inner.remove(&client, Settling::new(&streamer.inner.unsettled));
+            eventually("XDEL is not sent", || server.arguments("XDEL s") == [ids([1])]);
+        });
     }
 
     /// The outcomes of the commands on a connection apply in their order: a

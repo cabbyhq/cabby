@@ -402,6 +402,12 @@ impl Fake {
         self.seen.received.lock().unwrap().iter().filter(|(_, args)| names(name, args)).count()
     }
 
+    /// The commands named in `all` ([`Script`]) that have arrived, in order.
+    pub(crate) fn order(&self, all: &[&'static str]) -> Vec<&'static str> {
+        let received = self.seen.received.lock().unwrap();
+        received.iter().filter_map(|(_, args)| all.iter().find(|name| names(name, args)).copied()).collect()
+    }
+
     /// The arguments after `name` ([`Script`]) of each such command, in the
     /// order they arrived.
     pub(crate) fn arguments(&self, name: &str) -> Vec<Vec<String>> {
@@ -442,6 +448,14 @@ fn slot_of(args: &[String]) -> Option<u16> {
     let key = args.get(1).filter(|_| keyed)?;
     let slot = Slot::for_key(key);
     (0..16384).find(|n| Slot::new(*n) == Some(slot))
+}
+
+/// Uses up the running task's share of the thread: what it polls next waits for
+/// its next turn, as in a task that had much to do.
+pub(crate) async fn due_to_yield() {
+    while tokio::task::coop::has_budget_remaining() {
+        tokio::task::coop::consume_budget().await;
+    }
 }
 
 /// Whether `args` is the command `name` ([`Script`]).
