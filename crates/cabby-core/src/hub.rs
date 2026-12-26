@@ -756,7 +756,18 @@ struct SessionInfo<S: ?Sized> {
 /// Keyed as in gates: several sessions may have the same id (D-077).
 type Registered<S> = BySession<Arc<SessionInfo<S>>>;
 /// The sessions registered with one connection identifier: mostly one.
-type OfIdentifier<S> = CompactMap<usize, Arc<SessionInfo<S>>, ByAddr>;
+struct OfIdentifier<S: ?Sized> {
+    sessions: CompactMap<usize, Arc<SessionInfo<S>>, ByAddr>,
+    /// Monotonic counter from [`HubState::membership_seq`], updated on each
+    /// genuine registration or removal for this identifier.
+    membership_seq: u64,
+}
+
+impl<S: ?Sized> Default for OfIdentifier<S> {
+    fn default() -> Self {
+        Self { sessions: CompactMap::default(), membership_seq: 0 }
+    }
+}
 
 /// How often [`Hub::find_session`] looks at the sessions of an identifier
 /// that others are being registered with.
@@ -776,6 +787,10 @@ struct SessionShard<S: ?Sized>(Mutex<Registered<S>>);
 struct HubState<S: ?Sized> {
     /// The latest [`SessionInfo::registration`].
     registrations: u64,
+    /// Monotonic counter incremented on every genuine registration or removal
+    /// (excluding same-identifier replacements), copied into the affected
+    /// identifier's [`OfIdentifier::membership_seq`].
+    membership_seq: u64,
     /// How many sessions are registered.
     size: usize,
     /// Connection identifiers -> their sessions.
@@ -791,16 +806,23 @@ impl<S: ?Sized> HubState<S> {
         key: usize,
         info: &Arc<SessionInfo<S>>,
     ) -> Option<Arc<SessionInfo<S>>> {
-        let replaced = self.remove(shard, key);
-        let registration = match &replaced {
-            Some(old) if old.identifiers == info.identifiers => old.registration.load(Ordering::Relaxed),
-            _ => {
-                self.registrations += 1;
-                self.registrations
+        if shard.get(&key).is_some_and(|old| old.identifiers == info.identifiers) {
+            let old = shard.insert(key, Arc::clone(info));
+            if let Some(old_info) = &old {
+                info.registration.store(old_info.registration.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-        };
-        info.registration.store(registration, Ordering::Relaxed);
-        self.identifiers.entry(Arc::clone(&info.identifiers)).or_default().insert(key, Arc::clone(info));
+            if let Some(entry) = self.identifiers.get_mut(&info.identifiers) {
+                entry.sessions.insert(key, Arc::clone(info));
+            }
+            return old;
+        }
+        let replaced = self.remove(shard, key);
+        self.registrations += 1;
+        self.membership_seq += 1;
+        info.registration.store(self.registrations, Ordering::Relaxed);
+        let entry = self.identifiers.entry(Arc::clone(&info.identifiers)).or_default();
+        entry.membership_seq = self.membership_seq;
+        entry.sessions.insert(key, Arc::clone(info));
         shard.insert(key, Arc::clone(info));
         self.size += 1;
         replaced
@@ -809,11 +831,14 @@ impl<S: ?Sized> HubState<S> {
     /// Unregisters the session's entry.
     fn remove(&mut self, shard: &mut Registered<S>, key: usize) -> Option<Arc<SessionInfo<S>>> {
         let info = shard.remove(&key)?;
-        if let Some(sessions) = self.identifiers.get_mut(&info.identifiers) {
-            sessions.remove(&key);
-            if sessions.is_empty() {
+        self.membership_seq += 1;
+        if let Some(entry) = self.identifiers.get_mut(&info.identifiers) {
+            entry.sessions.remove(&key);
+            if entry.sessions.is_empty() {
                 self.identifiers.remove(&info.identifiers);
                 shrink_sparse(&mut self.identifiers);
+            } else {
+                entry.membership_seq = self.membership_seq;
             }
         }
         shrink_sparse(shard);
@@ -823,7 +848,7 @@ impl<S: ?Sized> HubState<S> {
 
     /// The sessions registered with `identifier`.
     fn of(&self, identifier: &str) -> impl Iterator<Item = &Arc<SessionInfo<S>>> {
-        self.identifiers.get(identifier).into_iter().flat_map(CompactMap::values)
+        self.identifiers.get(identifier).into_iter().flat_map(|entry| entry.sessions.values())
     }
 }
 
@@ -1097,7 +1122,12 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
                 gates,
                 log,
                 ctx,
-                state: RwLock::new(HubState { registrations: 0, size: 0, identifiers: HashMap::new() }),
+                state: RwLock::new(HubState {
+                    registrations: 0,
+                    membership_seq: 0,
+                    size: 0,
+                    identifiers: HashMap::new(),
+                }),
                 sessions: std::array::from_fn(|_| SessionShard(Mutex::default())),
                 // Created eagerly, as upstream: it is listed by `utils::all_pools()`
                 // (the runner's "Go pools initialized" log line).
@@ -1511,9 +1541,10 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// most: it may miss one that came during the lookup if more keep coming.
     pub fn find_session(&self, identifier: &str, sid: &str) -> Option<Arc<S>> {
         for _ in 0..FIND_ATTEMPTS {
-            let (met, last) = {
+            let (met, seq) = {
                 let state = read(&self.inner.state);
-                (state.of(identifier).cloned().collect::<Vec<_>>(), state.registrations)
+                let entry = state.identifiers.get(identifier)?;
+                (entry.sessions.values().cloned().collect::<Vec<_>>(), entry.membership_seq)
             };
             // Asked with no lock held. One that has left since it was met may
             // have got the id only then.
@@ -1521,9 +1552,12 @@ impl<S: ?Sized + HubSession> Hub<S> {
             if let Some(info) = found.find(|info| self.inner.still_registered(info)) {
                 return Some(Arc::clone(&info.session));
             }
-            // One registered since may have had the id before another lost it.
-            let since = |info: &Arc<SessionInfo<S>>| info.registration.load(Ordering::Relaxed) > last;
-            if !read(&self.inner.state).of(identifier).any(since) {
+            // Retry if any session registered or left under this identifier
+            // since the pass began, even if a transient session left before
+            // this recheck.
+            let unchanged =
+                read(&self.inner.state).identifiers.get(identifier).is_none_or(|entry| entry.membership_seq == seq);
+            if unchanged {
                 break;
             }
         }
@@ -1534,7 +1568,9 @@ impl<S: ?Sized + HubSession> Hub<S> {
     pub fn sessions(&self) -> Vec<Arc<S>> {
         let state = read(&self.inner.state);
         let mut sessions = Vec::with_capacity(state.size);
-        sessions.extend(state.identifiers.values().flat_map(CompactMap::values).map(|info| Arc::clone(&info.session)));
+        sessions.extend(
+            state.identifiers.values().flat_map(|entry| entry.sessions.values()).map(|info| Arc::clone(&info.session)),
+        );
         sessions
     }
 }
@@ -2382,6 +2418,71 @@ mod tests {
             let first = Asked::register(&hub, "new", change);
             let found = hub.find_session("account", "new").unwrap_or_else(|| panic!("change {i}: none found"));
             assert!(!first.is(&found) && found.get_id() == "new", "change {i}");
+            hub.shutdown();
+        }
+    }
+
+    /// A transient registration that bridges a continuous match from a leaving
+    /// session to an already-scanned session, then leaves before the pass ends,
+    /// still causes a retry so the handed-off session is found.
+    #[test]
+    fn a_transient_registration_handoff_to_an_earlier_session_is_found() {
+        struct Handoff {
+            me: Weak<Self>,
+            hub: Weak<Hub>,
+            id: Mutex<&'static str>,
+            first: Arc<Mutex<Option<Arc<Self>>>>,
+        }
+
+        impl HubSession for Handoff {
+            fn get_id(&self) -> String {
+                let mut first = lock(&self.first);
+                if first.is_none() {
+                    *first = self.me.upgrade();
+                    return lock(&self.id).to_string();
+                }
+                let earlier = first.as_ref().unwrap().clone();
+                if Arc::ptr_eq(&earlier, &self.me.upgrade().unwrap()) {
+                    return lock(&self.id).to_string();
+                }
+                drop(first);
+
+                let hub = self.hub.upgrade().unwrap();
+                let transient = Asked::register(&hub, "new", |_, _, _| ());
+                let me: SessionRef = self.me.upgrade().unwrap();
+                assert!(hub.remove_session(&me));
+                *lock(&earlier.id) = "new";
+                transient.remove(&hub);
+                "new".into()
+            }
+
+            fn get_identifiers(&self) -> String {
+                "account".into()
+            }
+
+            fn send(&self, _msg: &EncodedMessage) {}
+
+            fn disconnect_with_message(&self, _msg: &EncodedMessage, _code: &str) {}
+        }
+
+        for _ in 0..20 {
+            let hub: Arc<Hub> = Arc::new(Hub::new(1));
+            let first = Arc::new(Mutex::new(None));
+            let make = || {
+                let s = Arc::new_cyclic(|me| Handoff {
+                    me: Weak::clone(me),
+                    hub: Arc::downgrade(&hub),
+                    id: Mutex::new("old"),
+                    first: Arc::clone(&first),
+                });
+                hub.add_session(s.clone());
+                s
+            };
+            let _a = make();
+            let _b = make();
+            let found = hub.find_session("account", "new").expect("handed-off session must be found");
+            let earlier = lock(&first).as_ref().unwrap().clone();
+            assert_eq!(session_key(&found), Arc::as_ptr(&earlier) as usize);
             hub.shutdown();
         }
     }
