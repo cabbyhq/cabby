@@ -703,8 +703,8 @@ impl Dispatcher {
 /// The publisher's queue, and the size of the batch it is sending (0
 /// between batches). When the publisher is stopped before it is done (at
 /// the shutdown's deadline), dropping it records in `count` what is left
-/// unsent: that batch, counted whole as a batch that times out is, and what
-/// is still queued.
+/// unsent: that batch, less its parts that ended ([`parts`]) and with the one
+/// being sent counted whole, as when it times out, and what is still queued.
 struct Unsent {
     rx: mpsc::Receiver<Publication>,
     batch: usize,
@@ -859,6 +859,24 @@ async fn send_each(conn: &Conn, sql: &Sql, publications: &[Publication]) -> (usi
     (usize::from(first.is_some()) + failed.count(), first)
 }
 
+/// The publications of a batch that failed. They are counted as each part of
+/// the batch ends, and logged together when this is dropped: at the end of
+/// the batch, or when a shutdown stops the publisher in the middle of it.
+struct Failures<'a> {
+    log: &'a Logger,
+    count: usize,
+    /// The first one's error.
+    first: Option<tokio_postgres::Error>,
+}
+
+impl Drop for Failures<'_> {
+    fn drop(&mut self) {
+        if let Some(first) = &self.first {
+            log_error!(self.log, "failed to publish messages", "count" => self.count, "error" => limit_text(first, &[]));
+        }
+    }
+}
+
 /// Sends queued publications in batches, in queue order: `pg_notify`, or an
 /// overflow insert plus notification for large envelopes ([`parts`]).
 ///
@@ -919,7 +937,7 @@ async fn publish_loop(
             metrics.spillover();
         }
         let started = std::time::Instant::now();
-        let (mut failed, mut error) = (0, None);
+        let mut failures = Failures { log: &log, count: 0, first: None };
         for Part { together, publications } in parts(&batch) {
             let sent = async {
                 if together {
@@ -939,20 +957,19 @@ async fn publish_loop(
                 pool.discard(&conn);
                 break;
             };
+            // The part leaves the batch and its failures are counted with no
+            // wait in between: a publisher stopped later counts neither twice.
             queue.batch -= publications.len();
-            failed += unsent;
-            error = error.or(first);
-        }
-        metrics.took(started.elapsed());
-        if let Some(first) = error {
-            for _ in 0..failed {
+            for _ in 0..unsent {
                 metrics.error();
             }
-            metrics.unpublished(failed);
-            log_error!(log, "failed to publish messages", "count" => failed, "error" => limit_text(&first, &[]));
-            if conn.client.is_closed() {
-                pool.discard(&conn);
-            }
+            metrics.unpublished(unsent);
+            failures.count += unsent;
+            failures.first = failures.first.take().or(first);
+        }
+        metrics.took(started.elapsed());
+        if failures.count > 0 && conn.client.is_closed() {
+            pool.discard(&conn);
         }
     }
 }

@@ -74,8 +74,10 @@ const ADDED_INDEXES: &[(&str, &str)] = &[(STREAMS, "streams_deadline_sec")];
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[(STREAMS, "epoch", "TEXT")];
 
 /// How full (percent) inserts leave the pages of `<prefix>streams`. Every
-/// broadcast updates its stream's row; with room for the new version in the
-/// row's page the update is heap-only (HOT) and touches no index.
+/// broadcast updates its stream's row. One that leaves `deadline_sec` as it
+/// is (counted in seconds: a further broadcast of the same second) and finds
+/// room for the new version in the row's page is heap-only (HOT): it touches
+/// no index.
 const STREAMS_FILLFACTOR: u32 = 70;
 
 /// How long a background build of an added index may take.
@@ -331,12 +333,12 @@ async fn prepare_within(
 
 /// Does what the migration left for the background (see the module
 /// documentation); a failure is logged.
-async fn finish_later(client: tokio_postgres::Client, n: Names, later: Later, log: Logger) {
+async fn finish_later(mut client: tokio_postgres::Client, n: Names, later: Later, log: Logger) {
     let failed = |what: &str, e: PgError| {
         log_warn!(log, &format!("failed to {what}, cause: {} (Cabby tries again at its next start)", e.0));
     };
     if later.fillfactor
-        && let Err(e) = try_set_fillfactor(&client, &n).await
+        && let Err(e) = try_set_fillfactor(&mut client, &n).await
     {
         failed("set the fillfactor of the streams table", e);
     }
@@ -347,21 +349,20 @@ async fn finish_later(client: tokio_postgres::Client, n: Names, later: Later, lo
     }
 }
 
-/// Sets [`STREAMS_FILLFACTOR`] unless another node just did. `ALTER TABLE`
-/// takes a `SHARE UPDATE EXCLUSIVE` lock for it, as `VACUUM` does.
-async fn try_set_fillfactor(client: &tokio_postgres::Client, n: &Names) -> Result<(), PgError> {
-    if has_fillfactor(client, &n.table(STREAMS)).await? {
-        return Ok(());
+/// Sets [`STREAMS_FILLFACTOR`] unless the table has a fillfactor by now. It
+/// looks once it has the lock `ALTER TABLE` takes (`SHARE UPDATE EXCLUSIVE`, as
+/// `VACUUM`): what another node or an operator set meanwhile, in a transaction
+/// it waited for, stays.
+async fn try_set_fillfactor(client: &mut tokio_postgres::Client, n: &Names) -> Result<(), PgError> {
+    let streams = n.table(STREAMS);
+    let tx = begin(client, &LIMITS, LIMITS.lock).await?;
+    let lock = format!("LOCK TABLE {streams} IN SHARE UPDATE EXCLUSIVE MODE");
+    tx.batch_execute(&lock).await.map_err(step(&format!("run {lock}"), LIMITS.lock))?;
+    if !has_fillfactor(&tx, &streams).await? {
+        let sql = fillfactor_sql(n);
+        tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), LIMITS.lock))?;
     }
-    let sql = fillfactor_sql(n);
-    let what = format!("run {sql}");
-    let limits = format!(
-        "SET statement_timeout = {}; SET lock_timeout = {}",
-        LIMITS.statement.as_millis(),
-        LIMITS.lock.as_millis()
-    );
-    client.batch_execute(&limits).await.map_err(db)?;
-    client.batch_execute(&sql).await.map_err(step(&what, LIMITS.lock))
+    tx.commit().await.map_err(db)
 }
 
 async fn try_build_added_indexes(client: &tokio_postgres::Client, n: &Names, later: &[String]) -> Result<(), PgError> {
@@ -502,12 +503,14 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
             tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
         }
     }
-    if new_streams {
-        // This transaction created the table: nothing else has a lock on it.
-        let sql = fillfactor_sql(n);
-        tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
-    } else {
-        later.fillfactor = !has_fillfactor(&tx, &n.table(STREAMS)).await?;
+    if !has_fillfactor(&tx, &n.table(STREAMS)).await? {
+        if new_streams {
+            // This transaction created the table: nothing else has a lock on it.
+            let sql = fillfactor_sql(n);
+            tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
+        } else {
+            later.fillfactor = true;
+        }
     }
     if !trigger_exists(&tx, n).await? {
         let sql = trigger_ddl(n);

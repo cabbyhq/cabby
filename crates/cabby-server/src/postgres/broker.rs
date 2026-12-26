@@ -6,9 +6,7 @@
 //!   feeding the insert into `<prefix>history`. The upsert locks the stream's
 //!   row, so offsets are monotonic per stream across nodes. A stream whose
 //!   row was pruned, or that expired (`EXCLUDED.last_ts_sec` is the
-//!   statement's `now`), starts again at offset 1, in an epoch of its own. A
-//!   row that expired and is not pruned yet takes a second statement, which
-//!   looks at the row it locks again: another node may have restarted it.
+//!   statement's `now`), starts again at offset 1, in an epoch of its own.
 //! - **Time.** Timestamps, TTLs and session expiry use the database clock
 //!   (`clock_timestamp()`), so nodes with skewed clocks agree. A stream's
 //!   timestamps never go backwards (`last_ts_sec`), which keeps retained
@@ -16,18 +14,13 @@
 //! - **Reads.** History reads match the memory broker: an entry is retained
 //!   while it is within `history_ttl` and among the last `history_limit`
 //!   offsets; a stream exists until `10 x history_ttl` after its last
-//!   message ([`alive`]). `history_from` reports a missing stream, an unknown epoch, an
+//!   message (`deadline_sec`, the later one when nodes differ in their TTL).
+//!   `history_from` reports a missing stream, an unknown epoch, an
 //!   offset older than the oldest retained one (a gap), an empty stream and
 //!   an offset past the latest one with the memory broker's error texts. Each
 //!   read is one statement, so it sees one consistent snapshot. Only offsets
 //!   up to the stream's last one are read: a history row left from an
 //!   earlier run of the stream is never served.
-//! - **Deadlines.** `deadline_sec`, which the stream pruning finds expired
-//!   rows by, is indexed, so moving it at every broadcast would write a new
-//!   entry into each of the table's indexes. A broadcast that finds less than
-//!   `10 x history_ttl` left moves it one `history_ttl` further than that, and
-//!   the broadcasts of the next `history_ttl` leave it alone. The stream
-//!   itself expires on time: [`alive`] takes the time added for it off again.
 //! - **Epochs.** Each stream has its own, a random 6-character ID stored in
 //!   its row (`epoch`) when the row is created, so a position names one
 //!   message: when the row is pruned and the stream written again, its new
@@ -55,7 +48,7 @@
 //!   the limit, streams, sessions, revocations); a step that fails is reported and
 //!   the next one runs. Reads filter by the same rules, so pruning only
 //!   reclaims space. Trimming looks at the streams written since this node's
-//!   last complete trim, whichever node wrote them ([`Trim`]), and at every
+//!   last complete trim, whichever node wrote them ([`trim_sql`]), and at every
 //!   stream the first time and after its connection was replaced.
 //! - **Errors.** Database failures are returned as broker errors (and counted
 //!   and logged); a failed `handle_broadcast` doesn't fan the message out. A
@@ -118,77 +111,56 @@ fn expired_rows(n: &Names) -> [String; 4] {
     ]
 }
 
-/// Whether the row `row` of `<prefix>streams` is a stream that exists at
-/// `now`: its last message is at most `lifetime` (10 x `history_ttl`) old. Its
-/// deadline is up to a tenth of that later than the stream's end (see the
-/// module documentation, "Deadlines"). A deadline this node's settings don't
-/// give (a longer `history_ttl` wrote it) stands as it is.
-fn alive(row: &str, now: &str, lifetime: &str) -> String {
-    format!(
-        "({row}.deadline_sec >= {now} AND ({row}.last_ts_sec >= {now} - {lifetime} \
-         OR {row}.deadline_sec > {row}.last_ts_sec + {lifetime} + {lifetime} / 10))"
-    )
-}
-
-/// The deletion of history entries beyond `history_limit`.
-struct Trim {
-    /// Every stream (`$1`: the limit).
-    all: String,
-    /// The streams written since (`$2`: a transaction ID, the oldest in
-    /// progress when the last complete trim began).
-    ///
-    /// Every broadcast, of any node and version, updates its stream's row, so
-    /// the row's `xmin` is the transaction of the last one. One before `$2`
-    /// had ended when that trim read the table, which saw its entries; any
-    /// other is looked at again. So no write is missed, however long its
-    /// transaction took and whatever the clocks say.
-    written: String,
-}
-
 /// The oldest transaction in progress, with its epoch (64 bits): every
 /// transaction before it has ended. Not `pg_snapshot_xmin`, which PostgreSQL
 /// 12 doesn't have.
 const TX_HORIZON: &str = "txid_snapshot_xmin(txid_current_snapshot())";
-impl Trim {
-    /// Per live stream that has more offsets than the limit, a range of its
-    /// primary key, oldest first, then each entry by its row address (a TID
-    /// scan, which [`TRIM_PLAN`] keeps), so a pass reads the streams table and
-    /// the entries it deletes, not the whole history table. The delete checks
-    /// the row it locks again: an entry rewritten meanwhile (a stream started
-    /// again at offset 1) has another row version (`xmin`) and is kept. An
-    /// expired stream is left to the stream pruning (it may start again).
-    ///
-    /// Returns how many entries it selected, those it kept included: fewer
-    /// than [`PRUNE_BATCH`] means it looked at every stream.
-    fn new(n: &Names) -> Self {
-        let (streams, history) = (n.table(STREAMS), n.table(HISTORY));
-        let sql = |written: &str| {
-            format!(
-                "WITH d AS MATERIALIZED \
-                 (SELECT h.tid, h.version FROM {streams} s CROSS JOIN LATERAL \
-                  (SELECT ctid AS tid, xmin AS version FROM {history} WHERE stream = s.stream AND seq <= s.max_seq - $1 \
-                   ORDER BY seq LIMIT {PRUNE_BATCH}) h \
-                  WHERE s.max_seq > $1 AND s.deadline_sec >= {TX_NOW_S}{written} LIMIT {PRUNE_BATCH}), \
-                 gone AS (DELETE FROM {history} t USING d WHERE t.ctid = d.tid AND t.xmin = d.version) \
-                 SELECT count(*) FROM d"
-            )
-        };
-        Self { all: sql(""), written: sql(" AND age(s.xmin) <= age($2::text::xid)") }
-    }
+
+/// The age of the transaction ID `$2`, which had an epoch (64 bits); NULL
+/// when `$2` is, and when `age` can't compare it with a row's. Those are 32
+/// bits wide and `age` counts back from the server's next one, which may be far
+/// ahead of the oldest in progress: it takes an ID 2^31 or more before the next
+/// one for a later one (its age is negative, or that of another ID).
+const TX_AGE: &str = "(SELECT CASE WHEN age(id) >= 0 AND \
+                      txid_snapshot_xmax(txid_current_snapshot()) - $2 BETWEEN 0 AND 2147483647 THEN age(id) END \
+                      FROM (SELECT ($2::bigint & 4294967295)::text::xid AS id) since)";
+
+/// The deletion of history entries beyond the limit (`$1`), in the streams
+/// written since the last complete trim: `$2` is what was [`TX_HORIZON`] when
+/// it began. In every stream when there was none, or too long ago to tell
+/// ([`TX_AGE`]).
+///
+/// Every broadcast, of any node and version, updates its stream's row, so the
+/// row's `xmin` is the transaction of the last one. One before `$2` had ended
+/// when that trim read the table, which saw its entries; any other is looked
+/// at again. So no write is missed, however long its transaction took and
+/// whatever the clocks say.
+///
+/// Per live stream that has more offsets than the limit, it reads a range of
+/// its primary key, oldest first, then each entry by its row address (a TID
+/// scan, which [`TRIM_PLAN`] keeps), so a pass reads the streams table and the
+/// entries it deletes, not the whole history table. The delete checks the row
+/// it locks again: an entry rewritten meanwhile (a stream started again at
+/// offset 1) has another row version (`xmin`) and is kept. An expired stream is
+/// left to the stream pruning (it may start again).
+///
+/// Returns how many entries it selected, those it kept included: fewer than
+/// [`PRUNE_BATCH`] means it looked at every stream it was to.
+fn trim_sql(n: &Names) -> String {
+    let (streams, history) = (n.table(STREAMS), n.table(HISTORY));
+    format!(
+        "WITH d AS MATERIALIZED \
+         (SELECT h.tid, h.version FROM {streams} s CROSS JOIN LATERAL \
+          (SELECT ctid AS tid, xmin AS version FROM {history} WHERE stream = s.stream AND seq <= s.max_seq - $1 \
+           ORDER BY seq LIMIT {PRUNE_BATCH}) h \
+          WHERE s.max_seq > $1 AND s.deadline_sec >= {TX_NOW_S} \
+          AND COALESCE(age(s.xmin) <= {TX_AGE}, true) LIMIT {PRUNE_BATCH}), \
+         gone AS (DELETE FROM {history} t USING d WHERE t.ctid = d.tid AND t.xmin = d.version) \
+         SELECT count(*) FROM d"
+    )
 }
 
-/// `$2` of [`Trim::written`], from what the last complete trim left
-/// ([`Maintenance::trimmed`]) and `horizon`, the [`TX_HORIZON`] now. `None`
-/// when every stream is to be looked at: no complete trim yet, or one too long
-/// ago (transaction IDs in a row are 32 bits wide, so `age` compares only
-/// those less than 2^31 apart).
-fn written_since(trimmed: Option<i64>, horizon: i64) -> Option<String> {
-    let since = trimmed.filter(|since| (0..1 << 31).contains(&(horizon - since)))?;
-    // As a row has it: without its epoch.
-    Some((since % (1 << 32)).to_string())
-}
-
-/// Planner settings for [`Trim`]'s transaction: with many streams
+/// Planner settings for [`trim_sql`]'s transaction: with many streams
 /// beyond the limit, PostgreSQL would otherwise hash the selected entries
 /// and scan the whole history table for them.
 const TRIM_PLAN: &str = "SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off";
@@ -209,22 +181,19 @@ const STREAM_EPOCH_LEN: usize = 6;
 /// The broker's statements for one set of names: the pool's, and the pruning
 /// steps of the maintenance connection.
 struct Sql {
-    /// `$1`: the stream, `$2`: the message, `$3`: the stream's lifetime,
-    /// `$4`: an epoch, should the stream start. Stores nothing, and returns no
-    /// row, when the stream has expired but still has its row.
+    /// `$1`: the stream, `$2`: the message, `$3`: how long the stream exists
+    /// from now, `$4`: an epoch, should the stream start.
     broadcast: Query,
-    /// The same for any stream: one that has expired starts again.
-    restart: Query,
-    /// The entries past the offset `$5`, with the retained offsets.
+    /// The entries past the offset `$4`, with the retained offsets.
     from: Query,
-    /// The entries from the time `$5` on, with the retained offsets.
+    /// The entries from the time `$4` on, with the retained offsets.
     since: Query,
     /// The newest retained entry's offset, then with its message.
     peak: Query,
     latest: Query,
     epoch_get: Query,
     epoch_ensure: Query,
-    /// `$1`: stream names, `$2`: a stream's lifetime. The shared epoch, and
+    /// `$1`: stream names. The shared epoch, and
     /// the names, last offsets and epochs of the live ones.
     positions: Query,
     commit: Query,
@@ -246,8 +215,8 @@ struct Sql {
 
 /// A pruning step; each statement deletes at most [`PRUNE_BATCH`] rows.
 enum Prune {
-    /// History beyond `history_limit`.
-    Limit(Trim),
+    /// History beyond `history_limit` ([`trim_sql`]).
+    Limit(String),
     /// History older than `history_ttl` (`$1`).
     Ttl(String),
     /// Expired streams, then their history (`$1`: the deleted streams).
@@ -301,12 +270,12 @@ impl Sql {
         // One time for the whole statement (PostgreSQL evaluates a volatile
         // expression of a subquery once per row of it).
         let clock = format!("(SELECT {NOW_S} AS now) clock");
-        // $1 stream, $2 history_ttl, $3 history_limit, $4 the lifetime; `st`
-        // is the stream, `retained` its history (rows past `max_seq` are left
-        // from an earlier run).
+        // $1 stream, $2 history_ttl, $3 history_limit; `st` is the stream,
+        // `retained` its history (rows past `max_seq` are left from an
+        // earlier run).
         let live = format!(
-            "WITH st AS (SELECT s.max_seq, s.epoch, clock.now FROM {streams} s, {clock} WHERE s.stream = $1 AND {})",
-            alive("s", "clock.now", "$4::bigint")
+            "WITH st AS (SELECT s.max_seq, s.epoch, clock.now FROM {streams} s, {clock} \
+             WHERE s.stream = $1 AND s.deadline_sec >= clock.now)"
         );
         let shared = format!("(SELECT value FROM {meta} WHERE key = 'epoch')");
         let retained = format!(
@@ -332,14 +301,17 @@ impl Sql {
                  (SELECT {columns} {retained} ORDER BY h.seq DESC LIMIT 1) newest ON true"
             )
         };
-        // Stores a message in one statement; `update` sets the row of a stream
-        // that has one.
-        let store = |update: &str| {
-            format!(
+        Self {
+            broadcast: query(format!(
                 "WITH next_seq AS ( \
                    INSERT INTO {streams} AS s (stream, max_seq, deadline_sec, last_ts_sec, epoch) \
-                   SELECT $1, 1, clock.now + $3::bigint + $3::bigint / 10, clock.now, $4 FROM {clock} \
-                   ON CONFLICT (stream) DO UPDATE SET {update} \
+                   SELECT $1, 1, clock.now + $3, clock.now, $4 FROM {clock} \
+                   ON CONFLICT (stream) DO UPDATE SET \
+                     max_seq = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec THEN s.max_seq + 1 ELSE 1 END, \
+                     deadline_sec = GREATEST(s.deadline_sec, EXCLUDED.deadline_sec), \
+                     last_ts_sec = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec \
+                       THEN GREATEST(s.last_ts_sec, EXCLUDED.last_ts_sec) ELSE EXCLUDED.last_ts_sec END, \
+                     epoch = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec THEN s.epoch ELSE EXCLUDED.epoch END \
                    RETURNING max_seq, last_ts_sec, epoch), \
                  ins AS ( \
                    INSERT INTO {history} (stream, seq, ts_sec, data) \
@@ -347,29 +319,15 @@ impl Sql {
                    ON CONFLICT (stream, seq) DO UPDATE SET ts_sec = EXCLUDED.ts_sec, data = EXCLUDED.data \
                    RETURNING seq) \
                  SELECT ins.seq, {shared}, (SELECT epoch FROM next_seq) FROM ins"
-            )
-        };
-        let alive_at_write = alive("s", "EXCLUDED.last_ts_sec", "$3::bigint");
-        // The same for a stream that starts again: no deadline is before its
-        // `last_ts_sec`, so that of an expired stream is before `now`.
-        let times = "last_ts_sec = GREATEST(s.last_ts_sec, EXCLUDED.last_ts_sec), \
-                     deadline_sec = CASE WHEN s.deadline_sec >= EXCLUDED.last_ts_sec + $3::bigint \
-                       THEN s.deadline_sec ELSE EXCLUDED.deadline_sec END";
-        Self {
-            broadcast: query(store(&format!("max_seq = s.max_seq + 1, {times} WHERE {alive_at_write}"))),
-            restart: query(store(&format!(
-                "max_seq = CASE WHEN {alive_at_write} THEN s.max_seq + 1 ELSE 1 END, \
-                 epoch = CASE WHEN {alive_at_write} THEN s.epoch ELSE EXCLUDED.epoch END, {times}"
-            ))),
-            from: query(entries("h.seq > $5")),
-            since: query(entries("h.ts_sec >= $5")),
+            )),
+            from: query(entries("h.seq > $4")),
+            since: query(entries("h.ts_sec >= $4")),
             peak: query(newest("h.seq")),
             latest: query(newest("h.seq, h.data")),
             epoch_get: query(format!("SELECT value FROM {meta} WHERE key = 'epoch'")),
             positions: query(format!(
                 "SELECT {shared}, array_agg(s.stream), array_agg(s.max_seq), array_agg(s.epoch) FROM {streams} s, {clock} \
-                 WHERE s.stream = ANY($1) AND {}",
-                alive("s", "clock.now", "$2::bigint")
+                 WHERE s.stream = ANY($1) AND s.deadline_sec >= clock.now"
             )),
             // DO UPDATE (to the same value) returns the row even when another
             // node inserted it concurrently: DO NOTHING would return nothing,
@@ -408,7 +366,7 @@ impl Sql {
                 // Each delete checks the row it locks again (its version, its
                 // time): an entry rewritten meanwhile (a stream started again
                 // at offset 1) is kept.
-                Prune::Limit(Trim::new(n)),
+                Prune::Limit(trim_sql(n)),
                 Prune::Ttl(format!(
                     "DELETE FROM {history} WHERE ctid IN ({expired_history}) AND ts_sec < {NOW_S} - $1"
                 )),
@@ -450,7 +408,7 @@ struct State {
 /// whose transaction IDs have nothing to do with these.
 struct Maintenance {
     client: tokio_postgres::Client,
-    /// [`TX_HORIZON`] when the last complete trim began ([`Trim::written`]).
+    /// [`TX_HORIZON`] when the last complete trim began ([`trim_sql`]).
     trimmed: Option<i64>,
 }
 
@@ -489,11 +447,6 @@ pub struct PostgresBroker {
 
 fn ttl(secs: i64) -> i64 {
     secs.max(0)
-}
-
-/// How long a stream exists after its last message.
-fn lifetime(conf: &BrokerConfig) -> i64 {
-    ttl(conf.history_ttl).saturating_mul(10)
 }
 
 impl PostgresBroker {
@@ -576,7 +529,7 @@ impl PostgresBroker {
     /// runs with (tests read its plan).
     #[doc(hidden)]
     pub fn trim_to_limit_sql(pg: &PostgresConfig) -> Result<(&'static str, String), BrokerError> {
-        Names::from_config(pg).map(|n| (TRIM_PLAN, Trim::new(&n).all)).map_err(err)
+        Names::from_config(pg).map(|n| (TRIM_PLAN, trim_sql(&n).replace("$2", "NULL"))).map_err(err)
     }
 
     /// The shared epoch as this node last saw it (the epoch of the streams
@@ -585,7 +538,7 @@ impl PostgresBroker {
         self.inner.epoch()
     }
 
-    /// One history read of `stream` with `select` (`$5`: `arg`).
+    /// One history read of `stream` with `select` (`$4`: `arg`).
     fn state(&self, select: fn(&Sql) -> &Query, stream: &str, arg: i64) -> Result<State, BrokerError> {
         let name = stream.to_owned();
         run(&self.inner, |inner| async move { inner.state(select(&inner.sql), &name, arg).await })
@@ -622,6 +575,13 @@ impl PostgresBroker {
         let inner = self.inner.clone();
         connect::block_on(async move { inner.prune().await })
             .map_err(|e| decorate("failed to prune Postgres broker", &e))
+    }
+
+    /// Where the next pruning pass goes on trimming from
+    /// ([`Maintenance::trimmed`]), to read or to replace, after a first pass.
+    #[cfg(test)]
+    pub(super) fn trimmed<T>(&self, f: impl FnOnce(&mut Option<i64>) -> T) -> T {
+        f(&mut self.inner.maintenance.blocking_lock().as_mut().expect("a pass before").trimmed)
     }
 
     /// Checks the shared epoch now (the background task does it every second).
@@ -675,16 +635,11 @@ impl Inner {
         self.epoch_or_new(rows.first().map(|r| r.try_get(0)).transpose()?).await
     }
 
-    /// The parameters every history read takes: the stream, the TTL, the
-    /// limit and a stream's lifetime.
+    /// The parameters every history read takes: the stream, the TTL and the
+    /// limit.
     fn read_params(&self, stream: &str) -> Params {
         let limit = i64::try_from(self.conf.history_limit).unwrap_or(i64::MAX);
-        vec![
-            Box::new(stream.to_owned()),
-            Box::new(ttl(self.conf.history_ttl)),
-            Box::new(limit),
-            Box::new(lifetime(&self.conf)),
-        ]
+        vec![Box::new(stream.to_owned()), Box::new(ttl(self.conf.history_ttl)), Box::new(limit)]
     }
 
     async fn state(&self, sql: &Query, stream: &str, arg: i64) -> Result<State, PgError> {
@@ -737,19 +692,13 @@ impl Inner {
         let params: Params = vec![
             Box::new(msg.stream.clone()),
             Box::new(msg.data.clone()),
-            Box::new(lifetime(&self.conf)),
+            Box::new(ttl(self.conf.history_ttl).saturating_mul(10)),
             Box::new(nanoid(STREAM_EPOCH_LEN)),
         ];
-        let store = async |sql| {
-            self.pool.query_coded(sql, &params).await.map_err(|e| match e.code {
-                Some(code) if unstorable(&code) => PgError(format!("{UNSTORABLE}: {}", e.error.0)),
-                _ => e.error,
-            })
-        };
-        let mut rows = store(&self.sql.broadcast).await?;
-        if rows.is_empty() {
-            rows = store(&self.sql.restart).await?;
-        }
+        let rows = self.pool.query_coded(&self.sql.broadcast, &params).await.map_err(|e| match e.code {
+            Some(code) if unstorable(&code) => PgError(format!("{UNSTORABLE}: {}", e.error.0)),
+            _ => e.error,
+        })?;
         let row = rows.first().ok_or_else(|| PgError("no offset returned".into()))?;
         let (seq, shared, own): (i64, Option<String>, Option<String>) =
             (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
@@ -869,13 +818,7 @@ impl Inner {
         let limit = i64::try_from(self.conf.history_limit).unwrap_or(i64::MAX);
         let ttl = ttl(self.conf.history_ttl);
         let found = match step {
-            Prune::Limit(trim) => {
-                let row = match written_since(*trimmed, horizon) {
-                    None => tx.query_one(&trim.all, &[&limit]).await?,
-                    Some(since) => tx.query_one(&trim.written, &[&limit, &since]).await?,
-                };
-                row.try_get(0)?
-            }
+            Prune::Limit(sql) => tx.query_one(sql.as_str(), &[&limit, &*trimmed]).await?.try_get(0)?,
             Prune::Ttl(sql) => count(tx.execute(sql.as_str(), &[&ttl]).await?),
             Prune::Expired { sql, .. } => count(tx.execute(sql.as_str(), &[]).await?),
             Prune::Streams { streams, history } => {
@@ -1187,7 +1130,7 @@ impl Broker for PostgresBroker {
         }
         let names: Vec<String> = streams.iter().map(|s| (*s).to_owned()).collect();
         let (epoch, found) = run(&self.inner, |inner| async move {
-            let params: Params = vec![Box::new(names), Box::new(lifetime(&inner.conf))];
+            let params: Params = vec![Box::new(names)];
             let rows = inner.pool.query(&inner.sql.positions, &params).await?;
             let row = rows.first().ok_or_else(|| PgError("no result".into()))?;
             let epoch = row.try_get::<_, Option<String>>(0)?.map(|e| inner.observe_epoch(&e));
@@ -1244,28 +1187,13 @@ mod tests {
         let sql = Sql::new(&Names::from_config(&PostgresConfig::new()).unwrap());
         for step in &sql.prune {
             match step {
-                Prune::Limit(Trim { all, written }) => {
-                    for limit in [all, written] {
-                        assert!(limit.contains("WHERE t.ctid = d.tid AND t.xmin = d.version)"), "{limit}");
-                    }
+                Prune::Limit(limit) => {
+                    assert!(limit.contains("WHERE t.ctid = d.tid AND t.xmin = d.version)"), "{limit}");
                 }
                 Prune::Ttl(ttl) => assert!(ttl.ends_with(&format!(") AND ts_sec < {NOW_S} - $1")), "{ttl}"),
                 _ => {}
             }
         }
-    }
-
-    #[test]
-    fn a_trim_goes_on_from_the_last_complete_one_while_their_ids_compare() {
-        const EPOCH: i64 = 1 << 32;
-        assert_eq!(None, written_since(None, 700));
-        assert_eq!(Some("700".into()), written_since(Some(700), 700));
-        assert_eq!(Some("7".into()), written_since(Some(EPOCH + 7), EPOCH + 9));
-        // Across the end of an epoch.
-        assert_eq!(Some((EPOCH - 5).to_string()), written_since(Some(EPOCH - 5), EPOCH + 9));
-        assert_eq!(Some("3".into()), written_since(Some(3), (1 << 31) + 2));
-        assert_eq!(None, written_since(Some(3), (1 << 31) + 3), "too far apart");
-        assert_eq!(None, written_since(Some(700), 699), "another server's");
     }
 
     /// Observing the epoch it already has takes only the read lock: it
