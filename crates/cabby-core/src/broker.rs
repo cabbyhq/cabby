@@ -488,6 +488,15 @@ impl StreamsTracker {
         lock(&self.store).contains_key(name)
     }
 
+    /// Calls `work` if `name` has a reference, whose last one cannot go
+    /// meanwhile (`on_last` is called before this, or after it).
+    fn while_tracked(&self, name: &str, work: impl FnOnce()) {
+        let store = lock(&self.store);
+        if store.contains_key(name) {
+            work();
+        }
+    }
+
     /// Drops a reference; calls `on_last` and returns true for the last one.
     pub fn remove(&self, name: &str, on_last: &mut dyn FnMut()) -> bool {
         let mut store = lock(&self.store);

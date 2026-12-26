@@ -680,10 +680,15 @@ impl StreamSync {
 ///
 /// The entry of a stream is the sync state of the consumer that copied it
 /// last, so a consumer that goes (or that could not be made) takes its own
-/// entry with it, and never that of the one after it.
+/// entry with it, and never that of the one after it. One that a broadcast
+/// adds has no consumer: only the stream's last subscriber removes it, so a
+/// broadcast adds one only while there is a subscriber.
 #[derive(Default)]
 struct StreamsSynchronizer {
     entries: RwLock<HashMap<String, Arc<StreamSync>>>,
+    /// Called when a broadcast is about to add an entry (tests).
+    #[cfg(test)]
+    before_added: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl StreamsSynchronizer {
@@ -699,6 +704,13 @@ impl StreamsSynchronizer {
         match syncer {
             Some(s) => s.restart(),
             None => {
+                #[cfg(test)]
+                {
+                    let hook = lock(&self.before_added).take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
                 write(&self.entries).entry(stream.to_owned()).or_insert_with(|| Arc::new(StreamSync::new())).restart()
             }
         }
@@ -789,6 +801,10 @@ struct Inner {
     /// with the consumer's name (tests).
     #[cfg(test)]
     during_open: Mutex<Option<OpenHook>>,
+    /// Called once the next first consumer of a copy works, before the cache
+    /// has it, with the consumer's name (tests).
+    #[cfg(test)]
+    before_cached: Mutex<Option<OpenHook>>,
 }
 
 impl Nats {
@@ -827,6 +843,8 @@ impl Nats {
                 deletion_delay: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 during_open: Mutex::new(None),
+                #[cfg(test)]
+                before_cached: Mutex::new(None),
             }),
         }
     }
@@ -982,12 +1000,15 @@ struct ConsumerRequests {
 
 #[derive(Default)]
 struct RequestsState {
-    /// The broker is shut down, or about to be: no request starts any more.
-    closed: bool,
+    /// The broker is being shut down: no consumer is made any more, and those
+    /// in `uncached` are the shutdown's to delete.
+    closing: bool,
+    /// The shutdown is done with the requests: none starts any more.
+    ended: bool,
     tasks: JoinSet<()>,
-    /// The consumers NATS has made that no [`CopyState`] names yet
+    /// The consumers NATS has made that are not in the broker's cache yet
     /// ([`NewConsumer`]), by name, each with its JetStream stream.
-    unnamed: HashMap<String, (jetstream::Context, String)>,
+    uncached: HashMap<String, (jetstream::Context, String)>,
 }
 
 impl RequestsState {
@@ -1002,14 +1023,16 @@ impl RequestsState {
         output
     }
 
-    /// Ready once no task is left, nor any consumer without a name: those
-    /// there are, or that a task still makes, are deleted.
+    /// Ready, and no request starts any more, once no task is left, nor any
+    /// consumer that is not in the cache: those there are, or that a task
+    /// still makes, are deleted.
     fn poll_settled(&mut self, timeout: Duration, cx: &mut Context<'_>) -> Poll<()> {
         loop {
-            for (name, (js, stream)) in std::mem::take(&mut self.unnamed) {
+            for (name, (js, stream)) in std::mem::take(&mut self.uncached) {
                 self.start(delete_consumer(js, stream, name, timeout));
             }
             if ready!(self.tasks.poll_join_next(cx)).is_none() {
+                self.ended = true;
                 return Poll::Ready(());
             }
         }
@@ -1021,14 +1044,15 @@ impl ConsumerRequests {
         Self { timeout, state: Mutex::default() }
     }
 
-    /// [`RequestsState::start`], unless the broker is shut down: the receiver
-    /// fails then too.
-    fn start<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> oneshot::Receiver<T> {
+    /// Runs `work`, which deletes consumers, unless the broker is shut down:
+    /// the receiver fails then.
+    fn start_deleting(&self, work: impl Future<Output = ()> + Send + 'static) -> oneshot::Receiver<()> {
         let state = &mut *lock(&self.state);
-        if state.closed { oneshot::channel().1 } else { state.start(work) }
+        if state.ended { oneshot::channel().1 } else { state.start(work) }
     }
 
-    /// Has NATS make a consumer of the JetStream stream `stream`.
+    /// Has NATS make a consumer of the JetStream stream `stream`, unless the
+    /// broker is being shut down.
     async fn create(
         self: &Arc<Self>,
         js: &jetstream::Context,
@@ -1036,37 +1060,55 @@ impl ConsumerRequests {
         config: pull::Config,
     ) -> Result<(NewConsumer, consumer::Consumer<pull::Config>), BoxError> {
         let (requests, js, stream) = (Arc::clone(self), js.clone(), stream.to_owned());
-        let made = self.start(async move {
+        let work = async move {
             let made = tokio::time::timeout(requests.timeout, js.create_consumer_on_stream(config, &stream)).await;
             let cons = made.map_err(|_| "timed out waiting for NATS to make the consumer")??;
             let name = cons.cached_info().name.clone();
-            lock(&requests.state).unnamed.insert(name.clone(), (js, stream));
+            lock(&requests.state).uncached.insert(name.clone(), (js, stream));
             Ok((NewConsumer { requests, name }, cons))
-        });
-        made.await.unwrap_or_else(|_| Err("the broker is shut down".into()))
+        };
+        let made = {
+            let state = &mut *lock(&self.state);
+            (!state.closing).then(|| state.start(work))
+        };
+        let shut_down = || Err("the broker is shut down".into());
+        let Some(made) = made else { return shut_down() };
+        made.await.unwrap_or_else(|_| shut_down())
     }
 
     /// Has NATS delete the consumer `name` of the JetStream stream `stream`.
     fn delete(&self, js: &jetstream::Context, stream: String, name: String) -> oneshot::Receiver<()> {
-        self.start(delete_consumer(js.clone(), stream, name, self.timeout))
+        self.start_deleting(delete_consumer(js.clone(), stream, name, self.timeout))
     }
 
-    /// Ends the requests: none starts any more, and none is left once this
-    /// returns. While the client is `connected`, those under way have until
-    /// `deadline`, and the consumers made that no copy has taken are deleted.
-    /// The others are cancelled: a client that is not connected, or has no
-    /// room for them, may keep them waiting for good.
+    /// Has no consumer made from now on, nor taken by the cache:
+    /// [`ConsumerRequests::close`] deletes those that are not in it. The
+    /// broker empties the cache only after this, so that a consumer is either
+    /// there or one to delete.
+    fn begin_close(&self) {
+        lock(&self.state).closing = true;
+    }
+
+    /// Ends the requests, after [`ConsumerRequests::begin_close`]: none is
+    /// left once this returns, and none starts any more. While the client is
+    /// `connected`, those under way have until `deadline`, and the consumers
+    /// made that are not in the cache are deleted. The others are cancelled: a
+    /// client that is not connected, or has no room for them, may keep them
+    /// waiting for good.
     async fn close(&self, connected: bool, deadline: tokio::time::Instant) {
-        lock(&self.state).closed = true;
         if connected {
             let settled = std::future::poll_fn(|cx| lock(&self.state).poll_settled(self.timeout, cx));
             let _ = tokio::time::timeout_at(deadline, settled).await;
         }
-        lock(&self.state).tasks.abort_all();
+        {
+            let state = &mut *lock(&self.state);
+            state.ended = true;
+            state.tasks.abort_all();
+        }
         std::future::poll_fn(|cx| {
             let state = &mut *lock(&self.state);
             while ready!(state.tasks.poll_join_next(cx)).is_some() {}
-            state.unnamed.clear();
+            state.uncached.clear();
             Poll::Ready(())
         })
         .await;
@@ -1079,24 +1121,23 @@ async fn delete_consumer(js: jetstream::Context, stream: String, name: String, t
     let _ = tokio::time::timeout(timeout, js.delete_consumer_from_stream(name, stream)).await;
 }
 
-/// A consumer NATS has made that no [`CopyState`] names yet. Dropped before
-/// one does (the attempt it was made for failed, or was cancelled, wherever
-/// it was), it is deleted: NATS would keep it until it is inactive. A
-/// shutdown deletes it without waiting for that.
+/// A consumer NATS has made that is not in the broker's cache yet. Dropped
+/// before it is ([`NewConsumer::cached`]: the attempt it was made for failed,
+/// or was cancelled, wherever it was), it is deleted: NATS would keep it until
+/// it is inactive. A shutdown deletes it without waiting for that.
 struct NewConsumer {
     requests: Arc<ConsumerRequests>,
     name: String,
 }
 
 impl NewConsumer {
-    /// Its name, for the copy that takes it; none once the broker is shut
-    /// down, as the consumer is deleted.
-    fn adopt(self) -> Option<String> {
+    /// Leaves it to the cache, which has it now, or to a deletion that has
+    /// started; a shutdown under way deletes it all the same.
+    fn cached(self) {
         let state = &mut *lock(&self.requests.state);
-        if state.closed {
-            return None;
+        if !state.closing {
+            state.uncached.remove(&self.name);
         }
-        state.unnamed.remove(&self.name).map(|_| self.name.clone())
     }
 
     /// Has NATS delete it, and returns once it has.
@@ -1106,13 +1147,13 @@ impl NewConsumer {
         }
     }
 
-    /// Has NATS delete it, unless a copy has taken it or a shutdown sees to it.
+    /// Has NATS delete it, unless the cache has it or a shutdown sees to it.
     fn discard(&self) -> Option<oneshot::Receiver<()>> {
         let state = &mut *lock(&self.requests.state);
-        if state.closed {
+        if state.closing {
             return None;
         }
-        let (js, stream) = state.unnamed.remove(&self.name)?;
+        let (js, stream) = state.uncached.remove(&self.name)?;
         Some(state.start(delete_consumer(js, stream, self.name.clone(), self.requests.timeout)))
     }
 }
@@ -1431,10 +1472,9 @@ impl Inner {
         let made = |e| decorate("failed to create JetStream Stream", e);
         self.ensure_stream_exists(&js.js, &stream).await.map_err(made)?;
         // Touch on publish so that a following history read sees this message,
-        // for a stream copied here (others leave no entry behind).
-        if self.tracker.has(&stream) {
-            self.stream_sync.touch(&stream);
-        }
+        // for a stream copied here (others leave no entry behind). The last
+        // subscriber takes the entry with it, and cannot leave in between.
+        self.tracker.while_tracked(&stream, || self.stream_sync.touch(&stream));
         let subject = format!("{STREAM_PREFIX}{stream}");
         let payload = bytes::Bytes::from(data);
         let ack = match publish_to(&js.js, &subject, payload.clone()).await {
@@ -1580,12 +1620,27 @@ impl Inner {
         let mut attempts = 5;
         loop {
             let in_use = |s: &str| self.tracker.has(s);
-            let (res, evicted) = self.jconsumers.fetch(stream, in_use, || self.create_consumer(js, stream)).await;
-            self.drop_in_background(js, evicted);
-            if self.closed.load(Ordering::SeqCst) {
-                if let Ok(handle) = res {
-                    self.drop_in_background(js, vec![handle]);
+            let mut made = None;
+            let create = {
+                let made = &mut made;
+                move || async move {
+                    let (handle, new) = self.create_consumer(js, stream).await?;
+                    *made = Some(new);
+                    Ok::<_, BoxError>(handle)
                 }
+            };
+            let (res, mut dropped) = self.jconsumers.fetch(stream, in_use, create).await;
+            let closed = self.closed.load(Ordering::SeqCst);
+            if closed {
+                dropped.extend(res.as_ref().ok().cloned());
+            }
+            self.drop_in_background(js, dropped);
+            // Not before: a shutdown that finds it neither in the cache nor
+            // here would leave it in NATS.
+            if let Some(new) = made {
+                new.cached();
+            }
+            if closed {
                 return false;
             }
             match res {
@@ -1631,9 +1686,15 @@ impl Inner {
         }
     }
 
-    async fn create_consumer(self: &Arc<Self>, js: &Js, stream: &str) -> Result<ConsumerHandle, BoxError> {
+    /// Makes the first consumer of a copy of `stream`: its handle, for the
+    /// cache, and the consumer, which is [`NewConsumer::cached`] after that.
+    async fn create_consumer(
+        self: &Arc<Self>,
+        js: &Js,
+        stream: &str,
+    ) -> Result<(ConsumerHandle, NewConsumer), BoxError> {
         let mut attempt = FirstAttempt { inner: self, stream, state: Arc::default(), succeeded: false };
-        let (messages, created) = self.open_consumer(js, stream, None, &attempt.state).await.map_err(|e| {
+        let (messages, created, new) = self.open_consumer(js, stream, None, &attempt.state).await.map_err(|e| {
             e.log(Level::Error, stream);
             e.into_cause()
         })?;
@@ -1642,7 +1703,14 @@ impl Inner {
         let copy =
             copy_messages(Arc::downgrade(self), js.clone(), stream.to_owned(), created, Arc::clone(&state), messages);
         let task = runtime().spawn(copy);
-        Ok(ConsumerHandle { stream: stream.to_owned(), state, task: task.abort_handle() })
+        #[cfg(test)]
+        {
+            let hook = lock(&self.before_cached).take();
+            if let Some(hook) = hook {
+                hook(self, &new.name);
+            }
+        }
+        Ok((ConsumerHandle { stream: stream.to_owned(), state, task: task.abort_handle() }, new))
     }
 
     /// Makes a consumer that goes on with the copy of `stream`: from the
@@ -1652,9 +1720,9 @@ impl Inner {
     /// as the consumer being made again knows). A copy without that (its
     /// consumer was dropped unused, or failed after copying) may come from a
     /// stream made again too, so it is copied again from the start. Copies
-    /// the messages there are, and returns the consumer's later messages and
-    /// when NATS created the stream. `state` names the consumer once it works;
-    /// one made for an attempt that then fails, is cancelled, or finds `state`
+    /// the messages there are, and returns the consumer's later messages, when
+    /// NATS created the stream, and the consumer, which `state` names now. One
+    /// made for an attempt that then fails, is cancelled, or finds `state`
     /// retired is deleted.
     async fn open_consumer(
         self: &Arc<Self>,
@@ -1662,7 +1730,7 @@ impl Inner {
         stream: &str,
         copied_from: Option<i128>,
         state: &CopyState,
-    ) -> Result<(pull::Stream, i128), ConsumerError> {
+    ) -> Result<(pull::Stream, i128, NewConsumer), ConsumerError> {
         let prefixed = format!("{STREAM_PREFIX}{stream}");
         let mut epochs = self.epochs.load(Ordering::SeqCst);
         let mut last = self.local.last_offset(stream);
@@ -1716,11 +1784,10 @@ impl Inner {
             Ok(messages) => {
                 // Whoever retires it deletes the consumer it names then.
                 let named = state.change_copy(|| {
-                    *lock(&state.name) = new.adopt()?;
+                    new.name.clone_into(&mut lock(&state.name));
                     state.epochs.store(epochs, Ordering::SeqCst);
-                    Some(())
                 });
-                named.flatten().map(|()| (messages, created)).ok_or_else(ConsumerError::retired)
+                named.map(|()| (messages, created, new)).ok_or_else(ConsumerError::retired)
             }
             Err(e) => {
                 new.delete().await;
@@ -1786,9 +1853,12 @@ impl Inner {
             let inner = inner.upgrade().filter(|i| !i.closed.load(Ordering::SeqCst) && !state.is_retired())?;
             if client.connection_state() == State::Connected {
                 match inner.open_consumer(js, stream, Some(copied_from), state).await {
-                    Ok(opened) => {
+                    Ok((messages, created, new)) => {
+                        // The cache has had its handle all along, or has let
+                        // go of it, by the name it has now.
+                        new.cached();
                         let _ = inner.consumer_requests.delete(&js.js, format!("{STREAM_PREFIX}{stream}"), old).await;
-                        return Some(opened);
+                        return Some((messages, created));
                     }
                     Err(_) if state.is_retired() => return None,
                     Err(e) => e.log(if attempt == 0 { Level::Error } else { Level::Debug }, stream),
@@ -1811,7 +1881,7 @@ impl Inner {
         let (js, timeout) = (js.js.clone(), self.consumer_requests.timeout);
         #[cfg(test)]
         let delay = Duration::from_millis(self.deletion_delay.load(Ordering::SeqCst));
-        self.consumer_requests.start(async move {
+        self.consumer_requests.start_deleting(async move {
             for (name, stream) in dropped {
                 log_debug!(log(), "deleting JetStream consumer", "consumer" => &name, "stream" => &stream);
                 #[cfg(test)]
@@ -1933,6 +2003,8 @@ impl Inner {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Before the cache is emptied: see there.
+        self.consumer_requests.begin_close();
         // Never published now: their memory goes back.
         *lock(&self.backlog) = Backlog::default();
         for task in lock(&self.tasks).drain(..) {
@@ -1943,6 +2015,7 @@ impl Inner {
         }
         for handle in self.jconsumers.drain() {
             self.stop_copy(&handle);
+            self.stream_sync.remove(&handle.stream);
         }
         self.jstreams.drain();
         *write(&self.js) = None;
@@ -3940,12 +4013,15 @@ mod tests {
             });
             made_again.push((epoch, again.is_some()));
         }
+        let requests = &broker.inner.consumer_requests;
+        let in_use = eventually(Duration::from_secs(5), || (requests.uncached() == 0).then_some(()));
         let got = history(&broker, "s");
         let epoch = broker.epoch();
         broker.shutdown().unwrap();
         drop(server);
 
         assert_eq!(vec![("second", true), ("third", true)], made_again, "made again after each epoch");
+        assert!(in_use.is_some(), "the consumers in use are not the shutdown's to delete");
         assert_eq!("third", epoch);
         assert_eq!(vec![("1".to_owned(), 1), ("2".to_owned(), 2)], got, "the history in the last epoch");
     }
@@ -4018,10 +4094,11 @@ mod tests {
         let live = broker.inner.jconsumers.peek("s").expect("the stream's consumer").state;
         let (inner, js) = (broker.inner.clone(), broker.inner.js_ready().unwrap());
         let kept = block_on(async move {
-            let second = inner.create_consumer(&js, "s").await.expect("a second consumer");
+            let (second, new) = inner.create_consumer(&js, "s").await.expect("a second consumer");
             // The live consumer has just copied a message.
             inner.stream_sync.touch_as("s", &live.sync);
             inner.drop_in_background(&js, vec![second]);
+            new.cached();
             read(&inner.stream_sync.entries).get("s").map(|s| lock(&s.state).active)
         });
         broker.shutdown().unwrap();
@@ -4814,6 +4891,11 @@ mod tests {
     }
 
     impl ConsumerRequests {
+        /// How many consumers a shutdown would delete.
+        fn uncached(&self) -> usize {
+            lock(&self.state).uncached.len()
+        }
+
         /// How many have not ended yet.
         fn pending(&self) -> usize {
             let tasks = &mut lock(&self.state).tasks;
@@ -4827,13 +4909,15 @@ mod tests {
         read(&broker.inner.stream_sync.entries).keys().cloned().collect()
     }
 
-    /// Has the next consumer made wait in [`Inner::during_open`]: the name of
-    /// the consumer comes once it does, and it goes on once it is told to.
-    fn pause_next_open(broker: &Nats) -> (std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>) {
+    /// Has the next consumer made wait in `hook` ([`Inner::during_open`] or
+    /// [`Inner::before_cached`]): the name of the consumer comes once it does,
+    /// and it goes on once it is told to. The runtime's few workers, which the
+    /// other tests need too, go on meanwhile.
+    fn pause_next(hook: &Mutex<Option<OpenHook>>) -> (std::sync::mpsc::Receiver<String>, std::sync::mpsc::Sender<()>) {
         let ((paused, opened), (resume, resumed)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-        *lock(&broker.inner.during_open) = Some(Box::new(move |_: &Inner, name: &str| {
+        *lock(hook) = Some(Box::new(move |_: &Inner, name: &str| {
             paused.send(name.to_owned()).unwrap();
-            let _ = resumed.recv_timeout(Duration::from_secs(20));
+            let _ = tokio::task::block_in_place(|| resumed.recv_timeout(Duration::from_secs(20)));
         }));
         (opened, resume)
     }
@@ -4861,7 +4945,7 @@ mod tests {
         let first = lock(&old.state.name).clone();
         broker.unsubscribe("s");
 
-        let (opened, resume) = pause_next_open(&broker);
+        let (opened, resume) = pause_next(&broker.inner.during_open);
         old.state.lost.notify_one();
         let second = opened.recv_timeout(Duration::from_secs(10)).expect("a consumer is made again");
         expire_now(&inner.jconsumers, "s");
@@ -4959,7 +5043,7 @@ mod tests {
                 broker.subscribe("s");
                 broker.inner.jconsumers.peek("s").expect("a consumer")
             });
-            let (opened, resume) = pause_next_open(&broker);
+            let (opened, resume) = pause_next(&broker.inner.during_open);
             let (took, made, left, ended) = std::thread::scope(|scope| {
                 let subscriber = match &task {
                     None => Some(scope.spawn(|| broker.subscribe("s"))),
@@ -4992,8 +5076,8 @@ mod tests {
     }
 
     /// A shutdown that begins as a consumer has just been made leaves nothing
-    /// behind either: the copy may no longer take the consumer once the
-    /// shutdown sees to it, and one it took before is dropped.
+    /// behind either: one the cache takes once the shutdown sees to it is
+    /// deleted all the same, and one it took before is dropped.
     #[test]
     fn a_consumer_made_as_the_shutdown_begins_leaves_nothing_behind() {
         let Some(bin) = nats_server_binary() else { return };
@@ -5014,12 +5098,12 @@ mod tests {
         let synced = synced(&broker);
         inner.closed.store(false, Ordering::SeqCst);
 
-        let taken = block_on({
+        block_on({
             let (requests, js) = (Arc::clone(&inner.consumer_requests), js.js.clone());
             async move {
                 let (new, _) = requests.create(&js, &prefixed, pull::Config::default()).await.unwrap();
-                lock(&requests.state).closed = true;
-                new.adopt()
+                requests.begin_close();
+                new.cached();
             }
         });
         broker.shutdown().unwrap();
@@ -5029,7 +5113,65 @@ mod tests {
         assert_eq!((false, Some((true, "s".to_owned()))), (made, state), "retired");
         assert!(dropped.is_some(), "NATS deletes it");
         assert_eq!(Vec::<String>::new(), synced);
-        assert_eq!((None, vec![]), (taken, left), "taken from the shutdown, and left in NATS");
+        assert_eq!(Vec::<String>::new(), left, "the consumer taken once the shutdown sees to it");
+    }
+
+    /// A stream's first consumer that its copy takes as the broker shuts down,
+    /// before the shutdown empties the cache or after it, and that is not in
+    /// the cache until the shutdown is over, leaves nothing behind either. The
+    /// shutdown used to find it neither in the cache nor among those being
+    /// made, and then to refuse its deletion.
+    #[test]
+    fn a_consumer_on_its_way_to_the_cache_at_the_shutdown_leaves_nothing_behind() {
+        let Some(bin) = nats_server_binary() else { return };
+        for after_drain in [false, true] {
+            let server = NatsProcess::start(&bin, true, "taken-at-shutdown");
+            let url = server.url();
+            let broker = ready_broker(&url);
+            broker.handle_broadcast(&message("s", "1")).unwrap();
+            let inner = &broker.inner;
+            let (opened, resume_open) = pause_next(&inner.during_open);
+            let (taken, resume) = pause_next(&inner.before_cached);
+            let (made, before, took, left, ended) = std::thread::scope(|scope| {
+                let subscriber = scope.spawn(|| broker.subscribe("s"));
+                let made = opened.recv_timeout(Duration::from_secs(10)).expect("a consumer is made");
+                let take = || {
+                    resume_open.send(()).unwrap();
+                    taken.recv_timeout(Duration::from_secs(10)).expect("the copy takes it");
+                };
+                let shut_down = || {
+                    let started = Instant::now();
+                    broker.shutdown().unwrap();
+                    started.elapsed()
+                };
+                let (before, took) = if after_drain {
+                    // The shutdown waits for this once it has emptied the cache.
+                    let connection = read(&inner.js);
+                    let shutdown = scope.spawn(shut_down);
+                    let drained = || (!inner.jconsumers.contains("s")).then_some(());
+                    eventually(Duration::from_secs(10), drained).expect("the cache is emptied");
+                    take();
+                    let before = consumers(&url, "s");
+                    drop(connection);
+                    (before, shutdown.join().unwrap())
+                } else {
+                    take();
+                    (consumers(&url, "s"), shut_down())
+                };
+                let left = consumers(&url, "s");
+                resume.send(()).unwrap();
+                let ended = eventually(Duration::from_secs(10), || subscriber.is_finished().then_some(()));
+                (made, before, took, left, ended)
+            });
+            let after = (synced(&broker), inner.consumer_requests.pending(), inner.jconsumers.contains("s"));
+            drop(server);
+
+            assert_eq!(vec![made], before, "after the drain: {after_drain}: the consumer taken");
+            assert_eq!(Vec::<String>::new(), left, "after the drain: {after_drain}: the consumers left");
+            assert!(ended.is_some(), "after the drain: {after_drain}: the subscriber goes on");
+            assert_eq!((Vec::new(), 0, false), after, "after the drain: {after_drain}");
+            assert!(took < DRAIN_TIMEOUT, "after the drain: {after_drain}: the shutdown took {took:?}");
+        }
     }
 
     /// A broker whose client has lost its server and has no room for another
@@ -5088,7 +5230,7 @@ mod tests {
             (ended, started.elapsed())
         });
         let after = requests.pending();
-        let refused = block_on(requests.start(async {})).is_err();
+        let refused = block_on(requests.start_deleting(async {})).is_err();
 
         assert!(stuck.is_some() && before.0 == 2 && before.1 != State::Connected, "both wait: {before:?}");
         assert!(ended.is_some(), "they end at once");
@@ -5128,7 +5270,7 @@ mod tests {
         broker.subscribe("s");
         let first = (inner.jconsumers.contains("s"), synced(&broker));
 
-        let (opened, resume) = pause_next_open(&broker);
+        let (opened, resume) = pause_next(&broker.inner.during_open);
         broker.subscribe("s");
         opened.recv_timeout(Duration::from_secs(10)).expect("a retry in the background");
         broker.unsubscribe("s");
@@ -5161,6 +5303,51 @@ mod tests {
         assert_eq!((false, vec![]), first, "a first attempt that failed, with its subscriber there");
         assert_eq!((false, false), cancelled, "an attempt cancelled during its first fetch");
         assert!(left.is_some(), "NATS has no consumer");
+    }
+
+    /// The last subscriber of a stream whose consumer is kept leaves just as a
+    /// broadcast, which NATS then refuses (here for its size), is about to add
+    /// a sync state: none is left. The broadcast had found the subscriber just
+    /// before, and the state it added used to stay for good, as it is no
+    /// consumer's.
+    #[test]
+    fn a_failed_broadcast_as_the_last_subscriber_leaves_adds_no_sync_state() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "failed-broadcast");
+        let broker = ready_broker(&server.url());
+        let inner = &broker.inner;
+        broker.subscribe("s");
+        broker.unsubscribe("s");
+        broker.subscribe("s");
+        let kept = (inner.jconsumers.contains("s"), synced(&broker));
+
+        let refused = message("s", &"x".repeat(2 << 20));
+        let ((adds, adding), (left, leaving)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        *lock(&inner.stream_sync.before_added) = Some(Box::new(move || {
+            adds.send(()).unwrap();
+            // The subscriber cannot leave before the state is added.
+            let _ = tokio::task::block_in_place(|| leaving.recv_timeout(Duration::from_millis(300)));
+        }));
+        let sent = std::thread::scope(|scope| {
+            let broadcast = scope.spawn(|| broker.handle_broadcast(&refused).map_err(|e| e.to_string()));
+            adding.recv_timeout(Duration::from_secs(10)).expect("the broadcast adds a sync state");
+            broker.unsubscribe("s");
+            let _ = left.send(());
+            broadcast.join().unwrap()
+        });
+        let after = (inner.jconsumers.contains("s"), synced(&broker));
+
+        broker.subscribe("s");
+        broker.handle_broadcast(&refused).unwrap_err();
+        let subscribed = synced(&broker);
+        broker.shutdown().unwrap();
+        let shut_down = synced(&broker);
+        drop(server);
+
+        assert_eq!((true, vec![]), kept, "the consumer is kept, without a sync state");
+        assert!(sent.is_err(), "NATS refuses the broadcast");
+        assert_eq!((true, vec![]), after, "the sync state left without a subscriber");
+        assert_eq!((vec!["s".to_owned()], vec![]), (subscribed, shut_down), "with a subscriber, until the shutdown");
     }
 
     /// A consumer that goes takes the stream's sync state with it only if no
