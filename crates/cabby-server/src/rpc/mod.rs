@@ -21,7 +21,7 @@ use cabby_core::utils::MessageVerifier;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::metrics::Instrumenter;
+use crate::metrics::{CounterHandle, Instrumenter};
 
 mod barrier;
 mod config;
@@ -340,6 +340,7 @@ enum Transport {
 pub struct Controller {
     config: Config,
     metrics: Arc<dyn Instrumenter>,
+    calls: CounterHandle,
     barrier: Arc<dyn Barrier>,
     dialed: OnceLock<(Transport, Arc<dyn ClientHelper>)>,
     /// Timeout of a single request (zero: none).
@@ -437,6 +438,7 @@ impl Controller {
 
         Ok(Self {
             config,
+            calls: CounterHandle::new(&metrics, RPC_CALLS),
             metrics,
             barrier,
             dialed: OnceLock::new(),
@@ -563,8 +565,11 @@ impl Controller {
     }
 
     /// Takes a slot within the wait timeout. `Ok(None)`: the session was cancelled.
+    /// Only a call that waits for its slot is pending.
     async fn acquire(&self, ctx: &Context) -> Result<Option<Slot<'_>>, RpcError> {
-        let result = {
+        let result = if self.barrier.try_acquire() {
+            Ok(())
+        } else {
             let _pending = Pending::new(self.metrics.as_ref());
             if self.wait_timeout.is_zero() {
                 self.barrier.acquire(ctx).await
@@ -755,7 +760,7 @@ impl Controller {
         };
 
         let request = || protocol::new_connect_message(env);
-        self.metrics.counter_increment(RPC_CALLS);
+        self.calls.inc();
 
         match self.retry(ctx, sid, "connect", request, |client, c, req| client.connect(c, req)).await {
             Err(CallError::Canceled) => {
@@ -792,7 +797,7 @@ impl Controller {
             self.metrics.counter_increment(RPC_CANCELED);
             return RpcOutcome::none();
         }
-        self.metrics.counter_increment(RPC_CALLS);
+        self.calls.inc();
         match response {
             Err(CallError::Failed(e)) => {
                 self.metrics.counter_increment(RPC_FAILURES);
@@ -869,7 +874,7 @@ impl Controller {
         }
 
         let request = || protocol::new_disconnect_message(env, id, subscriptions);
-        self.metrics.counter_increment(RPC_CALLS);
+        self.calls.inc();
 
         match self.retry(ctx, sid, "disconnect", request, |client, c, req| client.disconnect(c, req)).await {
             Err(CallError::Canceled) => {
@@ -980,6 +985,34 @@ mod tests {
         let controller = Controller::new(metrics.clone(), config).unwrap();
         controller.start().unwrap();
         (controller, metrics)
+    }
+
+    /// `rpc_pending_num` counts the calls that wait for a slot.
+    #[tokio::test(start_paused = true)]
+    async fn only_calls_that_wait_for_a_slot_are_pending() {
+        use futures_util::FutureExt;
+        for dynamic_concurrency in [false, true] {
+            let config = Config { dynamic_concurrency, min_concurrency: 1, concurrency: 1, ..Config::new() };
+            let (controller, metrics) = controller_with_config(false, config);
+            let pending = metrics.gauge(RPC_PENDING).unwrap();
+            let ctx = Context::default();
+            let slot = controller.acquire(&ctx).await.unwrap().unwrap();
+            assert_eq!(pending.value(), 0);
+            {
+                let mut waiting = std::pin::pin!(controller.acquire(&ctx));
+                assert!(waiting.as_mut().now_or_never().is_none());
+                assert_eq!(pending.value(), 1);
+                drop(slot);
+                assert!(waiting.await.unwrap().is_some());
+            }
+            assert_eq!((pending.value(), controller.barrier.busy_count()), (0, 0));
+
+            // A session that has ended takes no slot, even a free one.
+            ctx.cancel.cancel();
+            assert!(controller.acquire(&ctx).await.unwrap().is_none());
+            assert_eq!(controller.barrier.busy_count(), 0);
+            assert_eq!(metrics.counter(RPC_CANCELED).unwrap().value(), 1);
+        }
     }
 
     #[tokio::test]

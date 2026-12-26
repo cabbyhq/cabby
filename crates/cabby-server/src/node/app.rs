@@ -3,9 +3,10 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use cabby_core::broadcast::Undelivered;
 use cabby_core::broker::{
     Broker, BrokerError, Cacheable, DeliveredPresence, PresenceInfoOptions, Presenter, SESSION_KEPT_CHANGING,
@@ -35,7 +36,7 @@ use super::touches::Touches;
 use super::*;
 use crate::cli::SubscriberHandler;
 use crate::debug_console::{DebugTape, Kind, NewEvent};
-use crate::metrics::{Instrumenter, NoopMetrics};
+use crate::metrics::{CounterHandle, Instrumenter, NoopMetrics};
 use crate::pusher::cache::Replay;
 use crate::pusher::users::{self, SignedIn, USER_COMMAND, UserSubscription};
 use crate::rpc::Context;
@@ -280,14 +281,6 @@ impl Broker for UnsetBroker {
     fn peak(&self, _stream: &str) -> Result<Option<StreamMessage>, BrokerError> {
         Ok(None)
     }
-}
-
-fn read<T: Clone>(l: &RwLock<T>) -> T {
-    l.read().unwrap_or_else(PoisonError::into_inner).clone()
-}
-
-fn replace<T>(l: &RwLock<T>, v: T) {
-    *l.write().unwrap_or_else(PoisonError::into_inner) = v;
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -566,17 +559,23 @@ pub struct Node {
     log: Logger,
     config: Config,
     metrics: Arc<dyn Instrumenter>,
+    /// The counters of every publication and every message delivered.
+    publications: CounterHandle,
+    broadcast_msg: CounterHandle,
     clock: Arc<dyn Clock>,
     hub: Hub,
     webhooks: OnceLock<Arc<crate::pusher::webhooks::Hooks>>,
     /// The debug console's events; `None` unless the console is on (D-248).
     debug_tape: Option<Arc<DebugTape>>,
-    broker: RwLock<Arc<dyn Broker>>,
+    /// Set once at startup and read for every publication and command, like
+    /// the controller.
+    broker: ArcSwap<Arc<dyn Broker>>,
     /// The pub/sub subscriber, asked which streams it cannot carry (D-178).
     /// Set only for the pub/sub that refuses streams (Redis, NATS).
     subscriber: OnceLock<Arc<dyn PubSubSubscriber>>,
-    controller: RwLock<Arc<dyn Controller>>,
-    disconnector: RwLock<Option<Arc<dyn Disconnector>>>,
+    controller: ArcSwap<Arc<dyn Controller>>,
+    /// A no-op one until [`Node::set_disconnector`].
+    disconnector: ArcSwap<Arc<dyn Disconnector>>,
     lifecycle: Mutex<Lifecycle>,
     lifecycle_changed: Condvar,
     /// The drain's disconnects still in progress when it ends; the shutdown
@@ -650,20 +649,25 @@ impl Node {
         }
         let touches_log = log.clone();
 
-        let registered = metrics.is_some();
-        let node = Arc::new_cyclic(|me| Node {
+        if let Some(metrics) = &metrics {
+            Self::register_metrics(metrics);
+        }
+        let metrics = metrics.unwrap_or_else(|| Arc::new(NoopMetrics));
+        Arc::new_cyclic(|me| Node {
             id,
             log,
             config,
-            metrics: metrics.unwrap_or_else(|| Arc::new(NoopMetrics)),
+            publications: CounterHandle::new(&metrics, METRICS_PUBLICATIONS),
+            broadcast_msg: CounterHandle::new(&metrics, METRICS_BROADCAST_MSG),
+            metrics,
             clock,
             hub,
             webhooks: OnceLock::new(),
             debug_tape,
-            broker: RwLock::new(Arc::new(UnsetBroker)),
+            broker: ArcSwap::from_pointee(Arc::new(UnsetBroker)),
             subscriber: OnceLock::new(),
-            controller: RwLock::new(controller),
-            disconnector: RwLock::new(None),
+            controller: ArcSwap::from_pointee(controller),
+            disconnector: ArcSwap::from_pointee(Arc::new(NoopDisconnectQueue)),
             lifecycle: Mutex::new(Lifecycle::default()),
             lifecycle_changed: Condvar::new(),
             draining: InFlight::default(),
@@ -681,12 +685,7 @@ impl Node {
             limits,
             session_settings: SettingsCache::default(),
             weak: Arc::new(WeakNode(me.clone())),
-        });
-
-        if registered {
-            node.register_metrics();
-        }
-        node
+        })
     }
 
     /// Starts the hub and the stats collector (upstream `Start`).
@@ -743,12 +742,10 @@ impl Node {
         self.metrics.gauge_set(METRICS_CLIENTS_NUM, self.hub.size() as u64);
         self.metrics.gauge_set(METRICS_UNIQ_CLIENTS_NUM, self.hub.uniq_size() as u64);
         self.metrics.gauge_set(METRICS_STREAMS_NUM, self.hub.streams_size() as u64);
-        let queued = read(&self.disconnector).map_or(0, |d| d.size());
-        self.metrics.gauge_set(METRICS_DISCONNECT_QUEUE, queued as u64);
+        self.metrics.gauge_set(METRICS_DISCONNECT_QUEUE, self.disconnector.load().size() as u64);
     }
 
-    fn register_metrics(&self) {
-        let m = &self.metrics;
+    fn register_metrics(m: &Arc<dyn Instrumenter>) {
         m.register_gauge(METRICS_GOROUTINES, "The number of Go routines");
         m.register_gauge(METRICS_MEM_SYS, "The total bytes of memory obtained from the OS");
 
@@ -855,9 +852,7 @@ impl Node {
         self.touches.shutdown();
         self.hub.shutdown();
 
-        if let Some(d) = read(&self.disconnector)
-            && let Err(e) = d.shutdown(ctx)
-        {
+        if let Err(e) = self.disconnector().shutdown(ctx) {
             log_warn!(self.log, "failed to shutdown disconnector gracefully", "error" => e.0);
         }
         // After the queue, which holds the oldest sessions.
@@ -1035,15 +1030,15 @@ impl Node {
     }
 
     fn controller(&self) -> Arc<dyn Controller> {
-        read(&self.controller)
+        Arc::clone(&self.controller.load())
     }
 
     pub fn set_disconnector(&self, d: Arc<dyn Disconnector>) {
-        replace(&self.disconnector, Some(d));
+        self.disconnector.store(Arc::new(d));
     }
 
     pub fn set_broker(&self, b: Arc<dyn Broker>) {
-        replace(&self.broker, b);
+        self.broker.store(Arc::new(b));
     }
 
     /// The pub/sub subscriber whose refused streams reject subscriptions
@@ -1054,7 +1049,7 @@ impl Node {
 
     /// Replaces the controller (upstream tests assign the unexported `controller` field).
     pub fn set_controller(&self, c: Arc<dyn Controller>) {
-        replace(&self.controller, c);
+        self.controller.store(Arc::new(c));
     }
 
     pub fn instrumenter(&self) -> Arc<dyn Instrumenter> {
@@ -1063,7 +1058,7 @@ impl Node {
 
     /// The node's broker (upstream unexported field `broker`).
     pub fn broker(&self) -> Arc<dyn Broker> {
-        read(&self.broker)
+        Arc::clone(&self.broker.load())
     }
 
     /// Where the node records events for the debug console, when it is on.
@@ -1098,7 +1093,7 @@ impl Node {
     /// The node's disconnector (upstream unexported field `disconnector`); a
     /// no-op one until [`Node::set_disconnector`].
     pub fn disconnector(&self) -> Arc<dyn Disconnector> {
-        read(&self.disconnector).unwrap_or_else(|| Arc::new(NoopDisconnectQueue))
+        Arc::clone(&self.disconnector.load())
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -1193,9 +1188,9 @@ impl Node {
 
     /// Passes a parsed application broadcast to the broker.
     fn publish_broadcast(&self, msg: PubSubMessage) -> Result<(), NodeError> {
-        self.metrics.counter_increment(METRICS_PUBLICATIONS);
+        self.publications.inc();
 
-        let broker = self.broker();
+        let broker = self.broker.load();
         match msg {
             PubSubMessage::Stream(mut m) => {
                 users::keep_no_history(&mut m);
@@ -2474,7 +2469,7 @@ impl Node {
     /// already, or that is older than one it delivered for the same member,
     /// is dropped.
     pub fn broadcast(&self, msg: &StreamMessage) {
-        self.metrics.counter_increment(METRICS_BROADCAST_MSG);
+        self.broadcast_msg.inc();
         log_debug!(self.log, "incoming broadcast message", "payload" => msg.log_value());
         if let Some(seq) = msg.meta.as_ref().map(|m| m.presence_seq).filter(|seq| *seq != 0)
             && let Ok(event) = serde_json::from_str::<serde_json::Value>(&msg.data)
@@ -2583,7 +2578,7 @@ impl Node {
             self.disconnect_now(s)
         } else {
             // Upstream has no disconnector until `SetDisconnector` (a nil field).
-            read(&self.disconnector).map_or(Ok(()), |d| d.enqueue(s.clone()))
+            self.disconnector.load().enqueue(s.clone())
         }
     }
 
@@ -2633,7 +2628,7 @@ impl Node {
     /// application instead of restored (D-084). The broker keeps it too
     /// ([`Node::record_revocation_later`]).
     pub fn remote_disconnect(&self, msg: &RemoteDisconnectMessage) {
-        self.metrics.counter_increment(METRICS_BROADCAST_MSG);
+        self.broadcast_msg.inc();
         log_debug!(self.log, "incoming pubsub command", "data" => msg.log_value());
         // A command that names no identifiers revokes nothing.
         if !msg.identifier.is_empty() {
@@ -2651,7 +2646,7 @@ impl Node {
     /// (D-251), unless this node has carried it out already, as the one asked
     /// has. It may come late: it ends the connections made before it.
     fn end_user(&self, msg: &RemoteDisconnectMessage, at: i64) {
-        self.metrics.counter_increment(METRICS_BROADCAST_MSG);
+        self.broadcast_msg.inc();
         let (now, ttl) = (self.clock.now(), self.sessions_ttl());
         if self.revocations.revoke_late(&msg.identifier, at, msg.reconnect, now, ttl) {
             self.record_revocation_later(&msg.identifier, at);
@@ -3250,6 +3245,7 @@ impl Controller for NullController {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::Fixture;
     use super::*;
     use serde_json::json;
 
@@ -3529,7 +3525,7 @@ mod tests {
     /// streams are confirmed.
     #[test]
     fn deviation_d178_streams_pubsub_cannot_carry_reject_the_subscription() {
-        let f = super::super::test_support::Fixture::new();
+        let f = Fixture::new();
         let config = crate::pubsub::NatsConfig::new();
         let nats = crate::pubsub::NatsSubscriber::new(f.node.weak(), &config).unwrap().with_broadcast_channel("bcast");
         f.node.set_subscriber(Arc::new(nats));
@@ -3566,6 +3562,23 @@ mod tests {
         // Frames are written on the session's own thread.
         conn.wait_frames(frames.len());
         assert_eq!(frames, conn.frames());
+    }
+
+    /// A second node on the same registry starts its counters again, and both
+    /// nodes count in the ones that are exposed.
+    #[test]
+    fn nodes_sharing_a_registry_count_in_it() {
+        let f = Fixture::new();
+        let msg = StreamMessage { stream: "s".into(), data: "1".into(), ..Default::default() };
+        f.node.broadcast(&msg);
+        let counted = || f.metrics.counter(METRICS_BROADCAST_MSG).unwrap().value();
+        assert_eq!(1, counted());
+        let second = Node::new(Config::new(), vec![NodeOption::Instrumenter(f.metrics.clone())]);
+        assert_eq!(0, counted());
+        f.node.broadcast(&msg);
+        second.broadcast(&msg);
+        assert_eq!(2, counted());
+        second.shutdown(&Context::default()).unwrap();
     }
 
     #[test]

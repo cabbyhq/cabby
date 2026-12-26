@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -94,7 +94,7 @@ impl<T> Lifecycle<T> {
         Self(Mutex::new(Stage::Running(value)))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Stage<T>> {
+    fn lock(&self) -> MutexGuard<'_, Stage<T>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -161,6 +161,38 @@ impl Instrumenter for NoopMetrics {
     fn register_gauge(&self, _name: &str, _desc: &str) {}
     fn register_labeled_counter(&self, _: &str, _: &str, _: &'static str, _: &'static [&'static str]) {}
     fn labeled_counter_increment(&self, _name: &str, _value: &str) {}
+}
+
+/// A counter that a path running on every message updates: looked up in its
+/// [`Instrumenter`] once, or by name each time when that has no
+/// [handle](Instrumenter::counter_handle) for it.
+#[derive(Clone)]
+pub(crate) enum CounterHandle {
+    Direct(Arc<Counter>),
+    Named(Arc<dyn Instrumenter>, &'static str),
+}
+
+impl CounterHandle {
+    /// The counter `name`, registered already, of `metrics`.
+    pub(crate) fn new(metrics: &Arc<dyn Instrumenter>, name: &'static str) -> Self {
+        metrics.counter_handle(name).map_or_else(|| Self::Named(Arc::clone(metrics), name), Self::Direct)
+    }
+
+    #[inline]
+    pub(crate) fn inc(&self) {
+        match self {
+            Self::Direct(counter) => counter.count(1),
+            Self::Named(metrics, name) => metrics.counter_increment(name),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add(&self, n: u64) {
+        match self {
+            Self::Direct(counter) => counter.count(n),
+            Self::Named(metrics, name) => metrics.counter_add(name, n),
+        }
+    }
 }
 
 /// Upstream `NewCustomPrinter`: the mruby log formatter.
@@ -529,7 +561,7 @@ impl Metrics {
     /// Updates every counter's interval delta (upstream unexported `rotate`).
     pub fn rotate(&self) {
         // Rotation and registration are serialized, as upstream (one lock).
-        let _guard = self.registering.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.registering();
         for c in self.shared.counters.load().values() {
             c.update_delta();
         }
@@ -548,26 +580,35 @@ impl Metrics {
         prometheus::response(self.prometheus())
     }
 
-    fn register<T>(&self, registry: &Registry<T>, name: &str, metric: T) {
-        let _guard = self.registering.lock().unwrap_or_else(|e| e.into_inner());
-        let mut next = HashMap::clone(&registry.load());
-        // Re-registering replaces the metric, as upstream.
-        next.insert(name.to_owned(), Arc::new(metric));
-        registry.store(Arc::new(next));
+    fn registering(&self) -> MutexGuard<'_, ()> {
+        self.registering.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn register<T>(&self, registry: &Registry<T>, name: &str, metric: T) {
+        let _guard = self.registering();
+        publish(registry, name, metric);
+    }
+}
+
+/// Puts `metric` in the registry, whose [`Metrics::registering`] lock the
+/// caller holds. It replaces one of the same name, as upstream.
+fn publish<T>(registry: &Registry<T>, name: &str, metric: T) {
+    let mut next = HashMap::clone(&registry.load());
+    next.insert(name.to_owned(), Arc::new(metric));
+    registry.store(Arc::new(next));
 }
 
 impl Instrumenter for Metrics {
     #[inline]
     fn counter_increment(&self, name: &str) {
         if let Some(c) = self.shared.counters.load().get(name) {
-            c.inc();
+            c.count(1);
         }
     }
     #[inline]
     fn counter_add(&self, name: &str, value: u64) {
         if let Some(c) = self.shared.counters.load().get(name) {
-            c.add(value);
+            c.count(value);
         }
     }
     #[inline]
@@ -589,7 +630,13 @@ impl Instrumenter for Metrics {
         }
     }
     fn register_counter(&self, name: &str, desc: &str) {
-        self.register(&self.shared.counters, name, Counter::new(name, desc));
+        let _guard = self.registering();
+        match self.counter(name) {
+            // The same counter from 0, as if replaced: who has a handle to it
+            // still counts in the one that is exposed.
+            Some(counter) if counter.desc() == desc => counter.restart(),
+            _ => publish(&self.shared.counters, name, Counter::new(name, desc)),
+        }
     }
     fn register_gauge(&self, name: &str, desc: &str) {
         self.register(&self.shared.gauges, name, Gauge::new(name, desc));
@@ -599,7 +646,7 @@ impl Instrumenter for Metrics {
     }
     fn labeled_counter_increment(&self, name: &str, value: &str) {
         if let Some(c) = self.shared.labeled.load().get(name).and_then(|c| c.get(value)) {
-            c.inc();
+            c.count(1);
         }
     }
     fn counter_handle(&self, name: &str) -> Option<Arc<Counter>> {
@@ -859,5 +906,60 @@ mod labeled_counter_tests {
         );
         assert_eq!(vec!["disconnects_total.origin=2"], printed(Some(vec!["disconnects_total.origin".into()])));
         assert_eq!(Vec::<String>::new(), printed(Some(vec!["other".into()])));
+    }
+}
+
+#[cfg(test)]
+mod counter_handle_tests {
+    use super::*;
+
+    /// Registered again, a counter starts from 0, and a handle taken before
+    /// still counts in the one that is exposed.
+    #[test]
+    fn a_handle_outlives_another_registration() {
+        let metrics = Arc::new(Metrics::new(Vec::new(), 0));
+        metrics.register_counter("a_total", "A");
+        let instrumenter: Arc<dyn Instrumenter> = metrics.clone();
+        let handle = CounterHandle::new(&instrumenter, "a_total");
+        handle.add(5);
+        metrics.register_counter("a_total", "A");
+        assert_eq!(0, metrics.counter("a_total").unwrap().value());
+        handle.inc();
+        metrics.counter_increment("a_total");
+        assert_eq!(2, metrics.counter("a_total").unwrap().value());
+
+        metrics.register_counter("a_total", "Another");
+        assert!(metrics.prometheus().contains("# HELP anycable_go_a_total Another\n"));
+        assert_eq!(0, metrics.counter("a_total").unwrap().value());
+    }
+
+    /// An instrumenter that has no handles to give.
+    #[derive(Default)]
+    struct ByName(Mutex<Vec<(String, u64)>>);
+
+    impl Instrumenter for ByName {
+        fn counter_increment(&self, name: &str) {
+            self.counter_add(name, 1);
+        }
+        fn counter_add(&self, name: &str, value: u64) {
+            self.0.lock().unwrap().push((name.into(), value));
+        }
+        fn gauge_increment(&self, _: &str) {}
+        fn gauge_decrement(&self, _: &str) {}
+        fn gauge_set(&self, _: &str, _: u64) {}
+        fn register_counter(&self, _: &str, _: &str) {}
+        fn register_gauge(&self, _: &str, _: &str) {}
+        fn register_labeled_counter(&self, _: &str, _: &str, _: &'static str, _: &'static [&'static str]) {}
+        fn labeled_counter_increment(&self, _: &str, _: &str) {}
+    }
+
+    #[test]
+    fn an_instrumenter_without_handles_is_called_by_name() {
+        let metrics = Arc::new(ByName::default());
+        let instrumenter: Arc<dyn Instrumenter> = metrics.clone();
+        let handle = CounterHandle::new(&instrumenter, "a_total");
+        handle.inc();
+        handle.add(3);
+        assert_eq!(vec![("a_total".to_owned(), 1), ("a_total".to_owned(), 3)], *metrics.0.lock().unwrap());
     }
 }

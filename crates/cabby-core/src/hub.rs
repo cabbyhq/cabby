@@ -29,12 +29,14 @@
 //!   subscribe the stream), and sessions fetch their encoder's frame from it, so a
 //!   frame is encoded once per encoder and shared (`Arc<SentFrame>`) across
 //!   sessions.
-//! * **Locks.** Hub-level bookkeeping (sessions, identifiers) is one `RwLock`; each
-//!   session's list of subscriptions has its own mutex, so subscribing different
-//!   sessions does not serialize on a hub-wide write lock. Lock order is
-//!   hub state, then session list, then gate. Session methods (`get_id`, `send`, ...) are never
-//!   called while any hub or gate lock is held, so sessions may call into the
-//!   hub while holding their own locks.
+//! * **Locks.** Hub-level bookkeeping (which sessions are registered, their
+//!   identifiers) is one `RwLock`, taken to register, unregister and find sessions.
+//!   A subscription looks its session up in one of [`SESSION_SHARDS`] tables, each
+//!   with its own lock, and each session's list of subscriptions has its own mutex,
+//!   so subscribing different sessions shares no hub-wide lock. Lock order is hub
+//!   state, then session shard, then session list, then gate. Session methods
+//!   (`get_id`, `send`, ...) are never called while any hub or gate lock is held,
+//!   so sessions may call into the hub while holding their own locks.
 //! * **Memory per subscription.** Most streams have one subscriber and most
 //!   subscribers one identifier, so those collections are [`CompactMap`]s, which keep
 //!   one entry without an allocation. A name (a session id, a stream, an identifier)
@@ -48,9 +50,9 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -64,7 +66,7 @@ use crate::common::{
 /// the `encoders.JSON` payload.
 pub use crate::encoders::CachedEncodedMessage as EncodedMessage;
 pub use crate::encoders::{CachedEncodedMessage, SharedFrame};
-use crate::logger::{LogValuer, Logger};
+use crate::logger::{Level, LogValuer, Logger};
 use crate::utils::{CompactMap, GoPool, SPAWN_RETRY, blocking, shrink_sparse};
 use crate::{log_debug, log_error, log_warn};
 
@@ -354,6 +356,10 @@ pub struct ActiveStream {
     pub identifier_matches: bool,
 }
 
+/// Up to how many identifiers of a stream a snapshot is built by comparing
+/// them rather than hashing them.
+const SCANNED_GROUPS: usize = 4;
+
 struct StreamSubscribers<S: ?Sized> {
     sessions: CompactMap<usize, Subscriber<S>, ByAddr>,
     /// Built lazily by the broadcast loop; reset whenever `sessions` changes.
@@ -374,17 +380,32 @@ impl<S: ?Sized> StreamSubscribers<S> {
 
     fn snapshot(&self) -> Arc<Snapshot<S>> {
         Arc::clone(self.snapshot.get_or_init(|| {
-            let mut index: HashMap<&str, usize> = HashMap::new();
+            // Of every group, once there are more than are compared.
+            let mut index: HashMap<Arc<str>, usize> = HashMap::new();
             let mut groups: Vec<Group<S>> = Vec::new();
             for sub in self.sessions.values() {
                 for id in sub.identifiers.keys() {
-                    let i = *index.entry(id).or_insert_with(|| {
-                        groups.push(Group { identifier: Arc::clone(id), members: Vec::new() });
+                    let known = if groups.len() <= SCANNED_GROUPS {
+                        // The subscribers mostly share the identifier itself.
+                        let same = |g: &Group<S>| Arc::ptr_eq(&g.identifier, id) || g.identifier == *id;
+                        groups.iter().position(same)
+                    } else {
+                        index.get(id).copied()
+                    };
+                    let i = known.unwrap_or_else(|| {
+                        // Most streams have one identifier, with every subscriber.
+                        let members = if groups.is_empty() { self.sessions.len() } else { 0 };
+                        groups.push(Group { identifier: Arc::clone(id), members: Vec::with_capacity(members) });
+                        if groups.len() > SCANNED_GROUPS {
+                            let new = groups.iter().enumerate().skip(index.len());
+                            index.extend(new.map(|(i, g)| (Arc::clone(&g.identifier), i)));
+                        }
                         groups.len() - 1
                     });
                     groups[i].members.push(Member { sid: Arc::clone(&sub.sid), session: Arc::clone(&sub.session) });
                 }
             }
+            groups.iter_mut().for_each(|g| g.members.shrink_to_fit());
             Arc::new(Snapshot { groups })
         }))
     }
@@ -726,48 +747,78 @@ struct SessionInfo<S: ?Sized> {
     identifiers: Arc<str>,
     /// Its place in the order in which sessions were registered with their
     /// identifiers: a remote disconnect ends those registered before it.
-    registration: u64,
+    /// Written and read under the lock of [`HubState`].
+    registration: AtomicU64,
     streams: Mutex<SessionStreams>,
 }
 
+/// Keyed as in gates: several sessions may have the same id (D-077).
+type Registered<S> = BySession<Arc<SessionInfo<S>>>;
+/// The sessions registered with one connection identifier: mostly one.
+type OfIdentifier<S> = CompactMap<usize, Arc<SessionInfo<S>>, ByAddr>;
+
+/// How many parts the registered sessions are looked up in.
+const SESSION_SHARDS: usize = 16;
+
+/// The registered sessions of some addresses ([`HubInner::shard`]), on cache
+/// lines of its own: each subscription and unsubscription looks its session up
+/// here, without waiting for those of other sessions.
+#[repr(align(128))]
+struct SessionShard<S: ?Sized>(Mutex<Registered<S>>);
+
+/// Which sessions are registered. Changed together with their
+/// [`SessionShard`], under both locks.
 struct HubState<S: ?Sized> {
     /// The latest [`SessionInfo::registration`].
     registrations: u64,
-    /// Keyed as in gates: several sessions may have the same id (D-077).
-    sessions: BySession<Arc<SessionInfo<S>>>,
-    /// Connection identifiers -> session keys.
-    identifiers: HashMap<Arc<str>, CompactMap<usize, (), ByAddr>>,
+    /// How many sessions are registered.
+    size: usize,
+    /// Connection identifiers -> their sessions.
+    identifiers: HashMap<Arc<str>, OfIdentifier<S>>,
 }
 
 impl<S: ?Sized> HubState<S> {
     /// Registers the session's entry, returning the one it replaces, whose
     /// place it takes if it has the same identifiers.
-    fn insert(&mut self, key: usize, mut info: SessionInfo<S>) -> Option<Arc<SessionInfo<S>>> {
-        let replaced = self.remove(key);
-        info.registration = match &replaced {
-            Some(old) if old.identifiers == info.identifiers => old.registration,
+    fn insert(
+        &mut self,
+        shard: &mut Registered<S>,
+        key: usize,
+        info: &Arc<SessionInfo<S>>,
+    ) -> Option<Arc<SessionInfo<S>>> {
+        let replaced = self.remove(shard, key);
+        let registration = match &replaced {
+            Some(old) if old.identifiers == info.identifiers => old.registration.load(Ordering::Relaxed),
             _ => {
                 self.registrations += 1;
                 self.registrations
             }
         };
-        self.identifiers.entry(Arc::clone(&info.identifiers)).or_default().insert(key, ());
-        self.sessions.insert(key, Arc::new(info));
+        info.registration.store(registration, Ordering::Relaxed);
+        self.identifiers.entry(Arc::clone(&info.identifiers)).or_default().insert(key, Arc::clone(info));
+        shard.insert(key, Arc::clone(info));
+        self.size += 1;
         replaced
     }
 
     /// Unregisters the session's entry.
-    fn remove(&mut self, key: usize) -> Option<Arc<SessionInfo<S>>> {
-        let info = self.sessions.remove(&key)?;
-        if let Some(keys) = self.identifiers.get_mut(&info.identifiers) {
-            keys.remove(&key);
-            if keys.is_empty() {
+    fn remove(&mut self, shard: &mut Registered<S>, key: usize) -> Option<Arc<SessionInfo<S>>> {
+        let info = shard.remove(&key)?;
+        if let Some(sessions) = self.identifiers.get_mut(&info.identifiers) {
+            sessions.remove(&key);
+            if sessions.is_empty() {
                 self.identifiers.remove(&info.identifiers);
                 shrink_sparse(&mut self.identifiers);
             }
         }
-        shrink_sparse(&mut self.sessions);
+        shrink_sparse(shard);
+        self.size -= 1;
         Some(info)
+    }
+
+    /// The sessions registered with `identifier`.
+    fn of(&self, identifier: &str) -> impl Iterator<Item = &Arc<SessionInfo<S>>> {
+        self.identifiers.get(identifier).into_iter().flat_map(CompactMap::values)
     }
 }
 
@@ -920,6 +971,7 @@ struct HubInner<S: ?Sized> {
     log: Logger,
     ctx: GateContext,
     state: RwLock<HubState<S>>,
+    sessions: [SessionShard<S>; SESSION_SHARDS],
     pool: GoPool,
     /// Remote disconnects waiting for the pool's workers
     /// ([`Hub::remote_disconnect`]).
@@ -933,8 +985,15 @@ impl<S: ?Sized + HubSession> HubInner<S> {
         &self.gates[gate_index(stream, self.gates.len())]
     }
 
+    /// The part of the registered sessions that has the session `key`.
+    fn shard(&self, key: usize) -> &Mutex<Registered<S>> {
+        // Bits the tables themselves do not start from.
+        &self.sessions[(ByAddr::default().hash_one(key) >> 40) as usize % SESSION_SHARDS].0
+    }
+
     fn info(&self, session: &Arc<S>) -> Option<Arc<SessionInfo<S>>> {
-        let info = read(&self.state).sessions.get(&session_key(session)).cloned();
+        let key = session_key(session);
+        let info = lock(self.shard(key)).get(&key).cloned();
         #[cfg(test)]
         tests::AFTER_LOOKUP.with(|hook| hook.borrow_mut().take().map(|hook| hook()));
         info
@@ -980,8 +1039,7 @@ impl<S: ?Sized + HubSession> HubInner<S> {
     fn disconnect_sessions(&self, identifier: &str, reconnect: bool, last: u64) {
         let sessions: Vec<Arc<S>> = {
             let state = read(&self.state);
-            let keys = state.identifiers.get(identifier).into_iter().flat_map(CompactMap::keys);
-            let infos = keys.filter_map(|key| state.sessions.get(key)).filter(|info| info.registration <= last);
+            let infos = state.of(identifier).filter(|info| info.registration.load(Ordering::Relaxed) <= last);
             infos.map(|info| Arc::clone(&info.session)).collect()
         };
         if sessions.is_empty() {
@@ -1027,11 +1085,8 @@ impl<S: ?Sized + HubSession + 'static> Hub<S> {
                 gates,
                 log,
                 ctx,
-                state: RwLock::new(HubState {
-                    registrations: 0,
-                    sessions: BySession::default(),
-                    identifiers: HashMap::new(),
-                }),
+                state: RwLock::new(HubState { registrations: 0, size: 0, identifiers: HashMap::new() }),
+                sessions: std::array::from_fn(|_| SessionShard(Mutex::default())),
                 // Created eagerly, as upstream: it is listed by `utils::all_pools()`
                 // (the runner's "Go pools initialized" log line).
                 pool: GoPool::new("remote commands", REMOTE_COMMANDS_POOL_SIZE),
@@ -1159,7 +1214,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
 
     /// Number of registered sessions.
     pub fn size(&self) -> usize {
-        read(&self.inner.state).sessions.len()
+        read(&self.inner.state).size
     }
 
     /// Number of unique connection identifiers.
@@ -1257,46 +1312,50 @@ impl<S: ?Sized + HubSession> Hub<S> {
     /// Registers a session. A session registered again keeps its
     /// subscriptions: they are removed with it.
     pub fn add_session(&self, session: Arc<S>) {
-        let uid = session.get_id();
+        let uid = self.inner.log.enabled(Level::Debug).then(|| session.get_id());
         let identifiers: Arc<str> = session.get_identifiers().into();
         let key = session_key(&session);
-        let info = SessionInfo {
+        let info = Arc::new(SessionInfo {
             session,
             identifiers: Arc::clone(&identifiers),
-            registration: 0,
+            registration: AtomicU64::new(0),
             streams: Mutex::new(SessionStreams::default()),
-        };
+        });
 
         let mut state = write(&self.inner.state);
-        let replaced = state.insert(key, info);
-        if let (Some(old), Some(new)) = (&replaced, state.sessions.get(&key)) {
+        let mut shard = lock(self.inner.shard(key));
+        let replaced = state.insert(&mut shard, key, &info);
+        if let Some(old) = &replaced {
             // Registered again under other identifiers, the session may have
             // been the last one of its old identifiers.
             self.inner.drop_disconnects_of(&state, old);
             // The gates keep the session's subscriptions, so the new entry
             // takes over their list, and the replaced one (which a
             // subscription in progress may hold) takes no more. No one else
-            // sees the new entry before the state's lock is released.
+            // sees the new entry before the shard's lock is released.
             let mut old = lock(&old.streams);
             old.removed = true;
             old.replaced = true;
-            lock(&new.streams).list = std::mem::take(&mut old.list);
+            lock(&info.streams).list = std::mem::take(&mut old.list);
         }
+        drop(shard);
         drop(state);
-        // Dropped outside the lock.
+        // Dropped outside the locks.
         drop(replaced);
         self.inner.retry_queued();
 
-        log_debug!(self.inner.log, "registered", "sid" => uid, "ids" => &*identifiers);
+        if let Some(uid) = uid {
+            log_debug!(self.inner.log, "registered", "sid" => uid, "ids" => &*identifiers);
+        }
     }
 
     /// Unsubscribes the session from all its streams and unregisters it;
     /// returns whether it was registered.
     pub fn remove_session(&self, session: &Arc<S>) -> bool {
-        let uid = session.get_id();
+        let key = session_key(session);
         let removed = {
             let mut state = write(&self.inner.state);
-            let removed = state.remove(session_key(session));
+            let removed = state.remove(&mut lock(self.inner.shard(key)), key);
             if let Some(info) = &removed {
                 self.inner.drop_disconnects_of(&state, info);
             }
@@ -1304,7 +1363,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
         };
         self.inner.retry_queued();
         let Some(info) = removed else {
-            log_warn!(self.inner.log, "session hasn't been registered", "sid" => uid);
+            log_warn!(self.inner.log, "session hasn't been registered", "sid" => session.get_id());
             return false;
         };
 
@@ -1317,7 +1376,7 @@ impl<S: ?Sized + HubSession> Hub<S> {
             self.remove_subscription(session, stream, identifier);
         }
 
-        log_debug!(self.inner.log, "unregistered", "sid" => uid);
+        log_debug!(self.inner.log, "unregistered", "sid" => session.get_id());
         true
     }
 
@@ -1428,25 +1487,23 @@ impl<S: ?Sized + HubSession> Hub<S> {
 
     /// A session registered with the connection `identifier`, if any.
     pub fn find_by_identifier(&self, identifier: &str) -> Option<Arc<S>> {
-        let state = read(&self.inner.state);
-        let keys = state.identifiers.get(identifier)?;
-        keys.keys().find_map(|key| state.sessions.get(key)).map(|info| Arc::clone(&info.session))
+        read(&self.inner.state).of(identifier).next().map(|info| Arc::clone(&info.session))
     }
 
     /// The session registered with the connection `identifier` and the id
     /// `sid`, if any.
     pub fn find_session(&self, identifier: &str, sid: &str) -> Option<Arc<S>> {
-        let state = read(&self.inner.state);
-        let keys = state.identifiers.get(identifier)?;
-        keys.keys()
-            .filter_map(|key| state.sessions.get(key))
-            .find(|info| info.session.get_id() == sid)
-            .map(|info| Arc::clone(&info.session))
+        // Asked for their ids once the lock is released.
+        let sessions: Vec<_> = read(&self.inner.state).of(identifier).map(|info| Arc::clone(&info.session)).collect();
+        sessions.into_iter().find(|session| *session.shared_id() == *sid)
     }
 
     /// All registered sessions.
     pub fn sessions(&self) -> Vec<Arc<S>> {
-        read(&self.inner.state).sessions.values().map(|info| Arc::clone(&info.session)).collect()
+        let state = read(&self.inner.state);
+        let mut sessions = Vec::with_capacity(state.size);
+        sessions.extend(state.identifiers.values().flat_map(CompactMap::values).map(|info| Arc::clone(&info.session)));
+        sessions
     }
 }
 
@@ -1734,11 +1791,14 @@ mod tests {
             hub.add_session(Arc::clone(session));
             hub.subscribe_session(session, &format!("room {i}"), "chat");
         }
+        // Of each table of sessions, and of the streams.
         let room = || {
-            let state = read(&hub.inner.state);
-            [state.sessions.capacity(), read(&hub.inner.gates[0].shared.state).streams.capacity()]
+            let mut room: Vec<usize> = hub.inner.sessions.iter().map(|shard| lock(&shard.0).capacity()).collect();
+            room.push(read(&hub.inner.gates[0].shared.state).streams.capacity());
+            room
         };
-        assert!(room().iter().all(|n| *n >= 5000), "{:?}", room());
+        let peak = room();
+        assert!(peak[..SESSION_SHARDS].iter().sum::<usize>() >= 5000 && peak[SESSION_SHARDS] >= 5000, "{peak:?}");
         for session in &sessions {
             assert!(hub.remove_session(session));
         }
@@ -1900,6 +1960,36 @@ mod tests {
         counts.sort();
         assert_eq!(vec![("a".into(), 2), ("b".into(), 1)], counts);
         hub.shutdown();
+    }
+
+    /// Every subscription is delivered to, whether its identifiers are few
+    /// enough to be compared or are looked up.
+    #[test]
+    fn broadcasts_reach_the_subscriptions_of_many_identifiers() {
+        for identifiers in [1, SCANNED_GROUPS, SCANNED_GROUPS + 1, 3 * SCANNED_GROUPS] {
+            let hub: Hub = Hub::new(1);
+            let mut sent = Vec::new();
+            for i in 0..identifiers + 2 {
+                let (tx, frames) = std::sync::mpsc::channel();
+                let session: SessionRef = Arc::new(Recorder { sid: i.to_string(), frames: tx });
+                hub.add_session(Arc::clone(&session));
+                // Two of them each, from another one on.
+                let mut ids = [i % identifiers, (i + 1) % identifiers].map(|id| format!("c{id}")).to_vec();
+                ids.sort();
+                ids.dedup();
+                ids.iter().for_each(|id| hub.subscribe_session(&session, "s", id));
+                sent.push((ids, frames));
+            }
+            hub.broadcast("s", "1");
+            for (ids, frames) in sent {
+                let frame = || frames.recv_timeout(std::time::Duration::from_secs(5)).expect("a frame");
+                let mut got: Vec<_> = ids.iter().map(|_| String::from_utf8(frame()).unwrap()).collect();
+                got.sort();
+                let want: Vec<_> = ids.iter().map(|id| format!(r#"{{"identifier":"{id}","message":1}}"#)).collect();
+                assert_eq!(want, got, "{identifiers} identifiers");
+            }
+            hub.shutdown();
+        }
     }
 
     /// Registers the session again once the next call has looked its entry up.
