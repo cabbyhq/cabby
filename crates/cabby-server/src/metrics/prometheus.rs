@@ -92,8 +92,9 @@ pub(super) fn render(
         let _ = write!(buf, "\n# HELP {namespace}_{name} {desc}\n# TYPE {namespace}_{name} {kind}\n");
     };
     for c in sorted(counters) {
-        header(&mut buf, c.name(), c.desc(), "counter");
-        let _ = writeln!(buf, "{namespace}_{}{plain_tags} {}", c.name(), c.value());
+        let counts = c.current();
+        header(&mut buf, c.name(), counts.desc(), "counter");
+        let _ = writeln!(buf, "{namespace}_{}{plain_tags} {}", c.name(), counts.value());
     }
     for c in sorted(labeled) {
         header(&mut buf, c.name(), c.desc(), "counter");
