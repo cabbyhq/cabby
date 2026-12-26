@@ -21,9 +21,8 @@
 //! shared NATS runtime and the calling thread waits for it
 //! ([`crate::nats::client::block_on`], see that module for the rationale).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,12 +30,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_nats::connection::State;
 use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::context::{GetStreamErrorKind, PublishErrorKind};
+use async_nats::jetstream::response::Response;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use async_nats::jetstream::{self, consumer, kv, stream};
 use async_nats::{Client, jetstream::ErrorCode};
 use serde_json::Value;
 use tokio::sync::OnceCell;
-use tokio::task::{AbortHandle, JoinError};
+use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 
 use super::{
@@ -82,6 +82,10 @@ pub const BACKLOG_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// How many requests of one batch (session touches, stream positions) wait for
 /// JetStream at once.
 const REQUESTS_IN_FLIGHT: usize = 64;
+
+/// How long JetStream has to answer a stream position request, as long as the
+/// client's own requests wait.
+const POSITION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the streams and consumers unused for `--history_ttl` are looked for.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -248,6 +252,31 @@ struct CopyState {
     /// [`Inner::epochs`] when the attempt that made the consumer started:
     /// the copy is behind once the broker has taken an epoch since.
     epochs: AtomicU64,
+    /// Set once another consumer may take the copy over ([`ConsumerHandle`]
+    /// leaves the cache). Held for each change this one makes to the copy, so
+    /// that none comes after that: aborting the task does not stop a message
+    /// it is storing, and one stored in the copy the next consumer has just
+    /// started again would have it refuse the messages before.
+    retired: Mutex<bool>,
+}
+
+impl CopyState {
+    /// Makes `change` to the copy, unless the consumer is retired.
+    fn change_copy(&self, change: impl FnOnce()) {
+        let retired = lock(&self.retired);
+        if !*retired {
+            change();
+        }
+    }
+
+    /// Waits for the change being made, if any, and refuses the later ones.
+    fn retire(&self) {
+        *lock(&self.retired) = true;
+    }
+
+    fn is_retired(&self) -> bool {
+        *lock(&self.retired)
+    }
 }
 
 /// The subscribed streams whose consumer could not be made, and when a
@@ -300,9 +329,28 @@ impl ConsumerRetries {
     }
 }
 
+/// A value of an [`Lru`].
+trait Cached: Clone {
+    /// Ends the value's work that one made after it for the same key would
+    /// repeat. It runs as the value leaves the map, under the map's lock: no
+    /// other is made before it returns.
+    fn retire(&self) {}
+}
+
+impl Cached for i128 {}
+
+impl Cached for ConsumerHandle {
+    fn retire(&self) {
+        self.state.retire();
+        self.task.abort();
+    }
+}
+
 /// Upstream `lru`: values created on first use and dropped (handed back to the
 /// caller for cleanup) once unused for the TTL. Creation runs without the map
-/// lock held; concurrent fetches of one key share a single creation.
+/// lock held; concurrent fetches of one key share a single creation, and when
+/// it fails or is cancelled, one of those still waiting makes the value. No
+/// key has two creations under way, unless the first is invalidated.
 ///
 /// A value is used once its use has worked: callers [`Lru::touch`] it then,
 /// so a failed use does not keep a value NATS may no longer have, and
@@ -311,7 +359,7 @@ impl ConsumerRetries {
 /// A [`Lru::sweep`] drops the unused values. One runs with each creation, and
 /// the broker runs one every [`SWEEP_INTERVAL`], so that they go when nothing
 /// new is made too.
-struct Lru<T: Clone> {
+struct Lru<T: Cached> {
     ttl: Duration,
     /// The deadlines count from here, in nanoseconds.
     start: Instant,
@@ -325,6 +373,8 @@ struct LruState<T> {
 
 struct LruEntry<T> {
     cell: Arc<OnceCell<T>>,
+    /// The fetches that wait for the value to be made ([`Making`]).
+    fetches: usize,
     /// Its deadline in [`LruState::expiration`].
     slot: usize,
 }
@@ -338,21 +388,41 @@ impl<T> Default for LruState<T> {
     }
 }
 
-impl<T: Clone> LruState<T> {
-    fn insert(&mut self, key: &str, cell: &Arc<OnceCell<T>>, deadline: i64) {
-        let key: Arc<str> = key.into();
-        let slot = self.expiration.add(Arc::clone(&key), deadline);
-        self.entries.insert(key, LruEntry { cell: Arc::clone(cell), slot });
-    }
-
+impl<T: Cached> LruState<T> {
+    /// Removes the entry of `key`, and returns its value, retired.
     fn remove(&mut self, key: &str) -> Option<T> {
         let entry = self.entries.remove(key)?;
         self.expiration.remove(entry.slot);
-        entry.cell.get().cloned()
+        entry.cell.get().cloned().inspect(Cached::retire)
+    }
+
+    /// The entry of `key`, if it still is the one of `cell`.
+    fn entry_of(&mut self, key: &str, cell: &Arc<OnceCell<T>>) -> Option<&mut LruEntry<T>> {
+        self.entries.get_mut(key).filter(|entry| Arc::ptr_eq(&entry.cell, cell))
     }
 }
 
-impl<T: Clone> Lru<T> {
+/// A fetch that waits for the value of `key` to be made in `cell`. The last
+/// one to end without a value removes the entry, whether its creation failed or
+/// the fetch was cancelled: nothing else would make the value.
+struct Making<'a, T: Cached> {
+    lru: &'a Lru<T>,
+    key: &'a str,
+    cell: Arc<OnceCell<T>>,
+}
+
+impl<T: Cached> Drop for Making<'_, T> {
+    fn drop(&mut self) {
+        let state = &mut *lock(&self.lru.state);
+        let Some(entry) = state.entry_of(self.key, &self.cell) else { return };
+        entry.fetches -= 1;
+        if entry.fetches == 0 && !entry.cell.initialized() {
+            state.remove(self.key);
+        }
+    }
+}
+
+impl<T: Cached> Lru<T> {
     fn new(ttl: Duration) -> Self {
         Self { ttl, start: Instant::now(), state: Mutex::default() }
     }
@@ -368,7 +438,7 @@ impl<T: Clone> Lru<T> {
 
     /// Returns the value for `key` (creating it when missing or expired) and
     /// the values evicted on the way, which the caller must clean up. A value
-    /// whose key is `in_use` does not expire.
+    /// whose key is `in_use`, or that is still being made, does not expire.
     async fn fetch<E, Fut>(
         &self,
         key: &str,
@@ -379,55 +449,41 @@ impl<T: Clone> Lru<T> {
         Fut: Future<Output = Result<T, E>>,
     {
         let mut evicted = Vec::new();
-        let cell = {
+        let making = {
             let state = &mut *lock(&self.state);
             let now = self.now();
-            match state.entries.get(key) {
-                Some(entry) if state.expiration.at[entry.slot] >= now => Arc::clone(&entry.cell),
-                Some(entry) if in_use(key) => {
+            let kept = state.entries.get(key).is_some_and(|entry| {
+                let fresh = state.expiration.at[entry.slot] >= now;
+                if !fresh && (!entry.cell.initialized() || in_use(key)) {
                     // A sweep may have found it unused just before: it stays.
                     state.expiration.set(entry.slot, self.deadline(now));
-                    Arc::clone(&entry.cell)
+                    return true;
                 }
-                _ => {
-                    let cell = Arc::new(OnceCell::new());
-                    evicted.extend(state.remove(key));
-                    state.insert(key, &cell, self.deadline(now));
-                    cell
-                }
+                fresh
+            });
+            if !kept {
+                evicted.extend(state.remove(key));
+                let key: Arc<str> = key.into();
+                let slot = state.expiration.add(Arc::clone(&key), self.deadline(now));
+                state.entries.insert(key, LruEntry { cell: Arc::default(), fetches: 0, slot });
             }
+            let entry = state.entries.get_mut(key).expect("kept or just inserted");
+            if let Some(v) = entry.cell.get() {
+                return (Ok(v.clone()), evicted);
+            }
+            entry.fetches += 1;
+            Making { lru: self, key, cell: Arc::clone(&entry.cell) }
         };
-        if let Some(v) = cell.get() {
-            return (Ok(v.clone()), evicted);
-        }
-        match cell.get_or_try_init(create).await {
-            Ok(v) => {
-                let v = v.clone();
-                self.keep(key, &cell, &v, &mut evicted);
-                evicted.extend(self.sweep(|k| k == key || in_use(k)));
-                (Ok(v), evicted)
+        let made = making.cell.get_or_try_init(create).await.cloned();
+        if let Ok(v) = &made {
+            if lock(&self.state).entry_of(key, &making.cell).is_none() {
+                // Invalidated meanwhile: the next fetch makes the value again, or has.
+                v.retire();
+                evicted.push(v.clone());
             }
-            Err(e) => {
-                let state = &mut *lock(&self.state);
-                if state.entries.get(key).is_some_and(|entry| Arc::ptr_eq(&entry.cell, &cell)) {
-                    state.remove(key);
-                }
-                (Err(e), evicted)
-            }
+            evicted.extend(self.sweep(|k| k == key || in_use(k)));
         }
-    }
-
-    /// Keeps `value`, just made in `cell`, as the value of `key`. A creation
-    /// this fetch waited for may have failed and removed the entry meanwhile
-    /// (the fetch then made the value itself): the cell goes back in. If the
-    /// key has a new entry by now, that one stays and `value` is evicted.
-    fn keep(&self, key: &str, cell: &Arc<OnceCell<T>>, value: &T, evicted: &mut Vec<T>) {
-        let state = &mut *lock(&self.state);
-        match state.entries.get(key) {
-            Some(entry) if Arc::ptr_eq(&entry.cell, cell) => {}
-            Some(_) => evicted.push(value.clone()),
-            None => state.insert(key, cell, self.deadline(self.now())),
-        }
+        (made, evicted)
     }
 
     /// Marks the value of `key` as used now.
@@ -878,7 +934,7 @@ async fn copy_messages(
                 tokio::select! {
                     msg = messages.next() => match msg {
                         Some(Ok(m)) => match inner.upgrade() {
-                            Some(inner) => inner.consume_message(&stream, &m),
+                            Some(inner) => inner.consume_message(&state, &stream, &m),
                             None => return,
                         },
                         Some(Err(e)) => break e.to_string(),
@@ -1379,7 +1435,7 @@ impl Inner {
                     "stream" => stream);
             }
             if made_again || copied_from.is_none() {
-                self.restart_copy(stream, 0);
+                state.change_copy(|| self.restart_copy(stream, 0));
                 last = 0;
             }
             created
@@ -1399,7 +1455,7 @@ impl Inner {
                 hook(self, &name);
             }
         }
-        match self.start_copy(stream, &cons).await {
+        match self.start_copy(stream, &cons, state).await {
             Ok(messages) => {
                 *lock(&state.name) = name;
                 state.epochs.store(epochs, Ordering::SeqCst);
@@ -1421,6 +1477,7 @@ impl Inner {
         &self,
         stream: &str,
         cons: &consumer::Consumer<pull::Config>,
+        state: &CopyState,
     ) -> Result<pull::Stream, ConsumerError> {
         self.stream_sync.touch(stream);
         #[cfg(test)]
@@ -1436,7 +1493,7 @@ impl Inner {
             .map_err(|e| ConsumerError::FirstMessages(e.into()))?;
         loop {
             match tokio::time::timeout(FIRST_FETCH_TIMEOUT, batch.next()).await {
-                Ok(Some(Ok(m))) => self.consume_message(stream, &m),
+                Ok(Some(Ok(m))) => self.consume_message(state, stream, &m),
                 Ok(Some(Err(e))) => return Err(ConsumerError::FirstMessages(e)),
                 Ok(None) => break,
                 Err(_) => {
@@ -1464,8 +1521,9 @@ impl Inner {
         let client = js.js.client();
         let old = lock(&state.name).clone();
         for attempt in 0u32.. {
-            // A broker shut down (or gone) never connects again.
-            let inner = inner.upgrade().filter(|i| !i.closed.load(Ordering::SeqCst))?;
+            // A broker shut down (or gone) never connects again, and another
+            // consumer has the copy of a retired one.
+            let inner = inner.upgrade().filter(|i| !i.closed.load(Ordering::SeqCst) && !state.is_retired())?;
             if client.connection_state() == State::Connected {
                 match inner.open_consumer(js, stream, Some(copied_from), state).await {
                     Ok(opened) => {
@@ -1481,15 +1539,12 @@ impl Inner {
         None
     }
 
-    /// Drops consumers evicted from the cache: their copies stop now, and
-    /// NATS deletes them in the background, so that no subscriber waits for
-    /// it (one request each).
+    /// Drops consumers evicted from the cache, whose copies have stopped
+    /// ([`Cached::retire`]): NATS deletes them in the background, so that no
+    /// subscriber waits for it (one request each).
     fn drop_in_background(self: &Arc<Self>, js: &Js, evicted: Vec<ConsumerHandle>) {
         if evicted.is_empty() {
             return;
-        }
-        for handle in &evicted {
-            handle.task.abort();
         }
         let (inner, js) = (Arc::clone(self), js.clone());
         let task = runtime().spawn(async move {
@@ -1515,7 +1570,9 @@ impl Inner {
         let _ = js.js.delete_consumer_from_stream(&name, format!("{STREAM_PREFIX}{}", handle.stream)).await;
     }
 
-    fn consume_message(&self, stream: &str, msg: &jetstream::Message) {
+    /// Stores a message that the consumer of `state` delivered in the copy of
+    /// `stream`, unless the consumer is retired.
+    fn consume_message(&self, state: &CopyState, stream: &str, msg: &jetstream::Message) {
         self.stream_sync.touch(stream);
         let info = match msg.info() {
             Ok(info) => info,
@@ -1526,7 +1583,7 @@ impl Inner {
         };
         let nanos = info.published.unix_timestamp_nanos();
         let ts = u64::try_from(nanos).map(|n| UNIX_EPOCH + Duration::from_nanos(n)).unwrap_or(UNIX_EPOCH);
-        self.copy_message(stream, &msg.payload, info.stream_sequence, ts);
+        state.change_copy(|| self.copy_message(stream, &msg.payload, info.stream_sequence, ts));
     }
 
     /// Stores a message of `stream` in the copy at `offset`. When the copy
@@ -1718,72 +1775,81 @@ async fn write_back_session(
     Ok(())
 }
 
-/// Makes the requests `request` returns for `items`, at most
-/// [`REQUESTS_IN_FLIGHT`] at once, each in a task of its own. `done` is given
-/// the index of each one's item and its result as they come, in any order;
-/// when it breaks, the others are not waited for (those under way are aborted).
-async fn request_each<I, F>(
-    items: impl IntoIterator<Item = I>,
-    request: impl Fn(I) -> F,
-    mut done: impl FnMut(usize, Result<F::Output, JoinError>) -> ControlFlow<()>,
-) where
-    F: Future<Output: Send + 'static> + Send + 'static,
-{
-    let mut indices = HashMap::new();
-    let mut items = items.into_iter().enumerate();
-    let mut running = tokio::task::JoinSet::new();
-    loop {
-        while running.len() < REQUESTS_IN_FLIGHT
-            && let Some((index, item)) = items.next()
-        {
-            indices.insert(running.spawn(request(item)).id(), index);
-        }
-        let Some(result) = running.join_next_with_id().await else { return };
-        let (id, result) = match result {
-            Ok((id, output)) => (id, Ok(output)),
-            Err(e) => (e.id(), Err(e)),
-        };
-        if done(indices.remove(&id).expect("a scheduled request"), result).is_break() {
-            return;
-        }
-    }
-}
-
-/// [`refresh_session`] for each of `keys`, several at once ([`request_each`]),
-/// each on its own: one that fails does not stop the others. The results
-/// retain request order so moved IDs match.
+/// [`refresh_session`] for each of `keys`, at most [`REQUESTS_IN_FLIGHT`] at
+/// once, each on its own: one that fails does not stop the others. The
+/// results retain request order so moved IDs match.
 async fn refresh_sessions<K>(kv: Arc<K>, keys: Vec<String>) -> Vec<Result<(), BrokerError>>
 where
     K: SessionKv + Send + Sync + 'static,
 {
     let mut results = vec![Ok(()); keys.len()];
-    let refresh = |key: String| {
-        let kv = Arc::clone(&kv);
-        async move { refresh_session(&*kv, &key).await }
-    };
-    request_each(keys, refresh, |index, result| {
-        results[index] = result.unwrap_or_else(|e| Err(decorate("failed to touch session in NATS", e)));
-        ControlFlow::Continue(())
-    })
-    .await;
-    results
-}
-
-/// The last sequence of the JetStream stream `name` (one `STREAM.INFO`
-/// request): 0 when there is none, `None` for a name JetStream refuses.
-async fn last_sequence(js: jetstream::Context, name: String) -> Result<Option<u64>, BrokerError> {
-    match js.get_stream(&name).await {
-        Ok(stream) => Ok(Some(stream.cached_info().state.last_sequence)),
-        Err(e) => match e.kind() {
-            GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND => Ok(Some(0)),
-            GetStreamErrorKind::EmptyName | GetStreamErrorKind::InvalidStreamName => Ok(None),
-            _ => Err(decorate(POSITIONS_FAILED, e)),
-        },
+    let mut indices = HashMap::new();
+    let mut keys = keys.into_iter().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < REQUESTS_IN_FLIGHT
+            && let Some((index, key)) = keys.next()
+        {
+            let kv = Arc::clone(&kv);
+            let task = running.spawn(async move { refresh_session(&*kv, &key).await });
+            indices.insert(task.id(), index);
+        }
+        let Some(done) = running.join_next_with_id().await else { return results };
+        let (id, result) = done.unwrap_or_else(|e| (e.id(), Err(decorate("failed to touch session in NATS", e))));
+        results[indices.remove(&id).expect("scheduled session")] = result;
     }
 }
 
-/// The error of [`Broker::stream_positions`].
-const POSITIONS_FAILED: &str = "failed to read stream positions from JetStream";
+/// The last sequence of each of the JetStream streams `names`: 0 for one that
+/// does not exist, `None` for a name JetStream refuses. One `STREAM.INFO`
+/// request each, at most [`REQUESTS_IN_FLIGHT`] unanswered at once; the first
+/// that fails, or is not answered within `timeout`, fails the call.
+///
+/// The answers come to a subscription of the call's own, which goes when the
+/// call ends, dropped or not. The client's own requests (`get_stream`) share
+/// one that stays, and leave an entry in the client for each request never
+/// answered, until the connection is gone: up to a batch of them for each
+/// call that fails.
+async fn last_sequences(
+    js: &jetstream::Context,
+    names: &[String],
+    timeout: Duration,
+) -> Result<Vec<Option<u64>>, BoxError> {
+    let deadline = || tokio::time::Instant::now() + timeout;
+    let client = js.client();
+    let inbox = client.new_inbox();
+    let mut answers = tokio::time::timeout_at(deadline(), client.subscribe(format!("{inbox}.*"))).await??;
+    let mut last = vec![None; names.len()];
+    let mut names = names.iter().enumerate();
+    // The deadlines by index: the first request was sent first.
+    let mut unanswered = BTreeMap::new();
+    loop {
+        while unanswered.len() < REQUESTS_IN_FLIGHT
+            && let Some((index, name)) = names.next()
+        {
+            // Makes no request: it only checks the name.
+            if js.get_stream_no_info(name).await.is_err() {
+                continue;
+            }
+            let request = async_nats::Request::new().inbox(format!("{inbox}.{index}")).payload("null".into());
+            let deadline = deadline();
+            tokio::time::timeout_at(deadline, js.send_request(format!("STREAM.INFO.{name}"), request)).await??;
+            unanswered.insert(index, deadline);
+        }
+        let Some((_, &deadline)) = unanswered.first_key_value() else { return Ok(last) };
+        let answer = tokio::time::timeout_at(deadline, answers.next()).await?.ok_or("the connection is closed")?;
+        let index = answer.subject.rsplit('.').next().and_then(|index| index.parse().ok());
+        let Some(index) = index.filter(|index| unanswered.remove(index).is_some()) else { continue };
+        if answer.status == Some(async_nats::StatusCode::NO_RESPONDERS) {
+            return Err("no responders: is JetStream enabled?".into());
+        }
+        last[index] = match serde_json::from_slice::<Response<stream::Info>>(&answer.payload)? {
+            Response::Ok(info) => Some(info.state.last_sequence),
+            Response::Err { error } if error.error_code() == ErrorCode::STREAM_NOT_FOUND => Some(0),
+            Response::Err { error } => return Err(error.into()),
+        };
+    }
+}
 
 /// A create or compare-and-set, never an unconditional put over a move.
 async fn save_session(kv: &kv::Store, key: &str, data: bytes::Bytes) -> Result<(), BrokerError> {
@@ -2090,7 +2156,12 @@ impl Broker for Nats {
     }
 
     fn unsubscribe(&self, stream: &str) -> String {
-        let last = self.inner.tracker.remove(stream, &mut || {
+        // Its consumer was in use until now: a subscriber that comes back
+        // within the TTL finds it. Before the tracker lets the stream go, as
+        // the sweep evicts the consumers of the streams it does not have; and
+        // not under the tracker's lock, which a fetch takes under the cache's.
+        self.inner.jconsumers.touch(stream);
+        self.inner.tracker.remove(stream, &mut || {
             self.inner.consumer_retries.forget(stream);
             // No history read waits for the stream now (a kept consumer's
             // messages touch it again; dropping it removes that).
@@ -2099,11 +2170,6 @@ impl Broker for Nats {
                 b.unsubscribe(stream);
             }
         });
-        if last {
-            // Unused from now on, however long it was in use: a subscriber
-            // that comes back within the TTL finds its consumer.
-            self.inner.jconsumers.touch(stream);
-        }
         stream.to_owned()
     }
 
@@ -2293,7 +2359,7 @@ impl Broker for Nats {
     }
 
     /// The last sequence of each stream's JetStream stream (one `STREAM.INFO`
-    /// request per stream, several at once, [`request_each`]) with the shared
+    /// request per stream, several at once, [`last_sequences`]) with the shared
     /// epoch. Reads no message and creates no consumer; a stream without a
     /// JetStream stream is empty, and one whose name JetStream refuses unknown.
     /// A request that fails otherwise (not answered in time, refused) fails the
@@ -2303,23 +2369,8 @@ impl Broker for Nats {
         let js = self.inner.js_ready()?.js;
         let epoch = self.epoch();
         let names: Vec<String> = streams.iter().map(|s| format!("{STREAM_PREFIX}{s}")).collect();
-        let last = block_on(async move {
-            let mut last = vec![None; names.len()];
-            let mut failed = None;
-            request_each(
-                names,
-                |name| last_sequence(js.clone(), name),
-                |index, result| {
-                    match result.unwrap_or_else(|e| Err(decorate(POSITIONS_FAILED, e))) {
-                        Ok(sequence) => last[index] = sequence,
-                        Err(e) => failed = Some(e),
-                    }
-                    if failed.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-                },
-            )
-            .await;
-            failed.map_or(Ok(last), Err)
-        })?;
+        let last = block_on(async move { last_sequences(&js, &names, POSITION_TIMEOUT).await })
+            .map_err(|e| decorate("failed to read stream positions from JetStream", e))?;
         Ok(last
             .into_iter()
             .map(|seq| match seq {
@@ -4072,9 +4123,9 @@ mod tests {
     }
 
     /// A fetch that waited for another one's creation, which failed, creates
-    /// the value itself: the value stays in the map although the failed
-    /// creation removed the entry meanwhile. It used to be kept nowhere: a
-    /// consumer made so was never evicted, and the next fetch made another.
+    /// the value itself, and the value stays in the map. It used to be kept
+    /// nowhere: a consumer made so was never evicted, and the next fetch made
+    /// another.
     #[test]
     fn a_value_made_after_a_failed_creation_is_kept() {
         let lru = Lru::<u32>::new(Duration::from_secs(60));
@@ -4102,17 +4153,17 @@ mod tests {
         assert_eq!(Some(2), lru.peek("k"), "the value made is kept");
     }
 
-    /// When a fetch's creation ends after the key got a new entry (the
-    /// creation it waited for failed and another fetch made the entry), the
-    /// value it made is handed back as evicted, for the caller to clean up:
-    /// the map's entry stays the value.
+    /// When a creation fails while another fetch waits for it, that one makes
+    /// the value, and a fetch that comes then waits for it too: a key never
+    /// has two creations under way, which for a consumer would be two writers
+    /// of one copy. The failed creation used to remove the entry, and the
+    /// later fetch made a second value.
     #[test]
-    fn a_value_made_for_a_replaced_entry_is_handed_back() {
+    fn a_fetch_after_a_failed_creation_joins_the_one_that_took_over() {
         let lru = Lru::<u32>::new(Duration::from_secs(60));
         let unused = |_: &str| false;
         let (refuse, refused) = tokio::sync::oneshot::channel::<()>();
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
-        let (go_on, gone_on) = tokio::sync::oneshot::channel::<()>();
         run(async {
             let failing = lru.fetch("k", unused, || async {
                 let _ = refused.await;
@@ -4126,32 +4177,100 @@ mod tests {
                 })
                 .await
             };
-            let replacing = async {
+            let joining = async {
                 for _ in 0..3 {
                     tokio::task::yield_now().await;
                 }
                 let _ = refuse.send(());
-                // The failed creation removed the entry; this fetch makes a new one.
                 for _ in 0..3 {
                     tokio::task::yield_now().await;
                 }
-                lru.fetch("k", unused, || async {
-                    let _ = finish.send(());
-                    let _ = gone_on.await;
-                    Ok::<_, &str>(3)
-                })
-                .await
+                // Its TTL passing changes nothing while it is being made.
+                expire_now(&lru, "k");
+                lru.fetch("k", unused, || async { Ok::<_, &str>(3) }).await
             };
             let trigger = async {
                 for _ in 0..12 {
                     tokio::task::yield_now().await;
                 }
-                let _ = go_on.send(());
+                let _ = finish.send(());
             };
-            let ((failed, _), (made, evicted), (replaced, _), ()) = tokio::join!(failing, waiting, replacing, trigger);
-            assert_eq!((Err("refused"), Ok(2), vec![2], Ok(3)), (failed, made, evicted, replaced));
+            let ((failed, _), made, joined, ()) = tokio::join!(failing, waiting, joining, trigger);
+            assert_eq!((Err("refused"), (Ok(2), vec![]), (Ok(2), vec![])), (failed, made, joined));
         });
-        assert_eq!(Some(3), lru.peek("k"), "the map's entry stays");
+        assert_eq!(Some(2), lru.peek("k"));
+    }
+
+    /// When a fetch's creation ends after the key's entry was invalidated, the
+    /// value it made is handed back as evicted, for the caller to clean up,
+    /// and does not stay in the map or take the place of a newer one.
+    #[test]
+    fn a_value_made_for_an_invalidated_entry_is_handed_back() {
+        for made_again in [false, true] {
+            let lru = Lru::<u32>::new(Duration::from_secs(60));
+            let unused = |_: &str| false;
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            run(async {
+                let making = lru.fetch("k", unused, || async {
+                    let _ = finished.await;
+                    Ok::<_, &str>(2)
+                });
+                let replacing = async {
+                    tokio::task::yield_now().await;
+                    assert_eq!(None, lru.invalidate("k"), "still being made");
+                    if made_again {
+                        assert_eq!((Ok(3), vec![]), lru.fetch("k", unused, || async { Ok::<_, &str>(3) }).await);
+                    }
+                    let _ = finish.send(());
+                };
+                assert_eq!((Ok(2), vec![2]), tokio::join!(making, replacing).0);
+            });
+            assert_eq!(made_again.then_some(3), lru.peek("k"));
+        }
+    }
+
+    /// A fetch cancelled while it makes the value leaves nothing in the map,
+    /// unless another waits for the value: that one makes it. The entry used
+    /// to stay for good, each sweep taking it for one still being made.
+    #[test]
+    fn a_cancelled_fetch_leaves_no_entry() {
+        let lru = Lru::<u32>::new(Duration::from_secs(60));
+        let unused = |_: &str| false;
+        let never = std::future::pending::<Result<u32, &str>>;
+        run(async {
+            for expired in [false, true] {
+                let mut making = Box::pin(lru.fetch("k", unused, never));
+                tokio::select! {
+                    biased;
+                    _ = &mut making => unreachable!("never made"),
+                    () = tokio::task::yield_now() => {}
+                }
+                if expired {
+                    expire_now(&lru, "k");
+                    assert_eq!(Vec::<u32>::new(), lru.sweep(unused));
+                }
+                assert!(lru.contains("k"), "being made");
+                drop(making);
+                assert!(!lru.contains("k"), "cancelled");
+                assert_eq!(0, lock(&lru.state).expiration.at.len(), "no deadline is left either");
+            }
+
+            let mut first = Box::pin(lru.fetch("k", unused, never));
+            let mut second = Box::pin(lru.fetch("k", unused, || async { Ok::<_, &str>(2) }));
+            tokio::select! {
+                biased;
+                _ = &mut first => unreachable!("never made"),
+                _ = &mut second => unreachable!("waits for the first"),
+                () = tokio::task::yield_now() => {}
+            }
+            drop(first);
+            assert!(lru.contains("k"), "the second one makes it");
+            assert_eq!((Ok(2), vec![]), second.await);
+        });
+        assert_eq!(Some(2), lru.peek("k"));
+        expire_now(&lru, "k");
+        assert_eq!(vec![2], lru.sweep(unused), "made, it expires as any other");
+        assert_eq!(0, lock(&lru.state).expiration.at.len());
     }
 
     /// When NATS no longer has the messages between the copy's last one and
@@ -4197,8 +4316,11 @@ mod tests {
         });
     }
 
+    impl Cached for u32 {}
+    impl Cached for usize {}
+
     /// Lets the TTL of `key`'s value pass.
-    fn expire_now<T: Clone>(lru: &Lru<T>, key: &str) {
+    fn expire_now<T: Cached>(lru: &Lru<T>, key: &str) {
         let state = &mut *lock(&lru.state);
         state.expiration.set(state.entries[key].slot, -1);
     }
@@ -4326,40 +4448,212 @@ mod tests {
         assert_eq!(0, evicted, "just left");
     }
 
-    /// Each request's result comes with its item's index, a panic's too; at
-    /// most [`REQUESTS_IN_FLIGHT`] run at once; a break ends the batch without
-    /// the requests under way.
-    #[test]
-    fn requests_of_a_batch_are_bounded_and_told_apart() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-        let n = 3 * REQUESTS_IN_FLIGHT;
-        let (running, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let request = |i: usize| {
-            let (running, most) = (Arc::clone(&running), Arc::clone(&most));
-            async move {
-                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis([3, 1, 2][i % 3])).await;
-                running.fetch_sub(1, Ordering::SeqCst);
-                assert_ne!(5, i, "this request panics");
-                i
-            }
-        };
-        let mut results = vec![None; n];
-        rt.block_on(request_each(0..n, request, |index, result| {
-            assert_eq!(None, results[index].replace(result.ok()));
-            ControlFlow::Continue(())
-        }));
-        assert_eq!((0..n).map(|i| Some((i != 5).then_some(i))).collect::<Vec<_>>(), results);
-        assert_eq!(REQUESTS_IN_FLIGHT as u64, most.load(Ordering::SeqCst));
+    /// A consumer that copies nothing.
+    fn idle_consumer(stream: &str) -> ConsumerHandle {
+        let task = runtime().spawn(std::future::pending::<()>()).abort_handle();
+        ConsumerHandle { stream: stream.into(), state: Arc::default(), task }
+    }
 
-        let (started, mut done) = (Instant::now(), Vec::new());
-        let sleep = |ms| tokio::time::sleep(Duration::from_millis(ms));
-        rt.block_on(request_each([60_000, 1, 60_000], sleep, |index, _| {
-            done.push(index);
-            ControlFlow::Break(())
+    /// `data` as a consumer of `stream` delivers it, at `offset`.
+    fn delivered(js: &Js, stream: &str, data: &str, offset: u64) -> jetstream::Message {
+        let reply = format!("$JS.ACK.{STREAM_PREFIX}{stream}.consumer.1.{offset}.{offset}.1700000000000000000.0");
+        let message = async_nats::Message {
+            subject: format!("{STREAM_PREFIX}{stream}").into(),
+            reply: Some(reply.into()),
+            payload: data.to_owned().into(),
+            headers: None,
+            status: None,
+            description: None,
+            length: data.len(),
+        };
+        jetstream::Message { message, context: js.js.clone() }
+    }
+
+    /// Pins D-152 while a sweep evicts more consumers than it looks at
+    /// together: a subscriber comes back to a stream of the first part before
+    /// the sweep looks at the second. The new consumer starts the copy again,
+    /// and before it has copied anything the evicted one, whose task a sweep
+    /// used to stop only at its end (and which may be storing a message as it
+    /// is stopped), delivers message 3. The copy then held 3 alone, as it
+    /// refused 1 and 2 after it.
+    #[test]
+    fn deviation_d152_an_evicted_consumer_writes_nothing_in_the_copy_of_the_next_one() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "fence");
+        let broker = ready_broker(&server.url());
+        let inner = &broker.inner;
+        broker.subscribe("s");
+        for data in ["1", "2", "3"] {
+            broker.handle_broadcast(&message("s", data)).unwrap();
+        }
+        let copied = eventually(Duration::from_secs(10), || (history(&broker, "s").len() == 3).then_some(()));
+        let (js, old) = (inner.js().unwrap(), inner.jconsumers.peek("s").expect("a consumer"));
+        broker.unsubscribe("s");
+        let idle: Vec<String> = (0..SWEPT_AT_ONCE).map(|i| format!("idle{i}")).collect();
+        for stream in &idle {
+            let _ = run(inner.jconsumers.fetch(stream, |_| true, || async { Ok::<_, ()>(idle_consumer(stream)) }));
+        }
+        for stream in idle.iter().map(String::as_str).chain(["s"]) {
+            expire_now(&inner.jconsumers, stream);
+        }
+
+        let (late, writer) = (delivered(&js, "s", "3", 3), Arc::clone(&old.state));
+        let (wrote, written) = std::sync::mpsc::channel();
+        *lock(&inner.during_open) = Some(Box::new(move |inner: &Inner, _: &str| {
+            inner.consume_message(&writer, "s", &late);
+            let _ = wrote.send(inner.local.last_offset("s"));
         }));
-        assert_eq!(vec![1], done);
-        assert!(started.elapsed() < Duration::from_secs(30), "the others are not waited for");
+        let came_back = std::cell::Cell::new(false);
+        let evicted = inner.jconsumers.sweep(|stream| {
+            if !inner.jconsumers.contains("s") && !came_back.replace(true) {
+                broker.subscribe("s");
+            }
+            inner.tracker.has(stream)
+        });
+        let stopped = eventually(Duration::from_secs(5), || old.task.is_finished().then_some(()));
+        let during = written.recv_timeout(Duration::from_secs(5));
+        let messages = history(&broker, "s");
+        // Nor does it take the copy back by being made again.
+        let reopened = block_on({
+            let (inner, js, state) = (Arc::downgrade(inner), js.clone(), Arc::clone(&old.state));
+            async move { Inner::reopen(&inner, &js, "s", 0, &state).await.is_some() }
+        });
+        let after = history(&broker, "s");
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(copied.is_some(), "the first consumer copies the stream");
+        assert!(came_back.get() && evicted.iter().any(|handle| handle.stream == "s"), "evicted before the second part");
+        let all: Vec<(String, u64)> = (1..=3).map(|i| (i.to_string(), i)).collect();
+        assert_eq!((&all, Ok(0)), (&messages, during), "the evicted consumer's message is refused");
+        assert!(stopped.is_some(), "its task stops as it is evicted");
+        assert_eq!((false, &all), (reopened, &after));
+    }
+
+    /// The last subscriber leaves a consumer the TTL, whenever a sweep comes:
+    /// by the time the stream has no subscriber any more, the consumer counts
+    /// as just used. It was marked so only after that, and a sweep in between
+    /// evicted it.
+    #[test]
+    fn a_sweep_as_the_last_subscriber_leaves_keeps_the_consumer() {
+        /// Sweeps when the broker has let go of a stream, before anything else.
+        #[derive(Default)]
+        struct Sweeping(OnceLock<Weak<Inner>>, Mutex<Vec<usize>>);
+        impl Broadcaster for Sweeping {
+            fn broadcast(&self, _: &StreamMessage) {}
+            fn broadcast_command(&self, _: &RemoteCommandMessage) {}
+            fn subscribe(&self, _: &str) {}
+            fn unsubscribe(&self, _: &str) {
+                let inner = self.0.get().and_then(Weak::upgrade).expect("the broker");
+                lock(&self.1).push(inner.jconsumers.sweep(|_| false).len());
+            }
+        }
+        let sweeping = Arc::new(Sweeping::default());
+        let broker = Nats::new(Some(sweeping.clone()), &Config::new(), &nats_config(unique_port()));
+        let inner = Arc::clone(&broker.inner);
+        sweeping.0.set(Arc::downgrade(&inner)).unwrap();
+        let _ = run(inner.jconsumers.fetch("s", |_| true, || async { Ok::<_, ()>(idle_consumer("s")) }));
+        inner.tracker.add("s", &mut || {});
+        expire_now(&inner.jconsumers, "s");
+        broker.unsubscribe("s");
+        assert_eq!((vec![0], true), (lock(&sweeping.1).clone(), inner.jconsumers.contains("s")));
+
+        // The same with sweeps at any moment, and fetches, which take both
+        // locks. A stream each time: a deadline only ever moves on in the
+        // broker, and a sweep that asked before it did relies on that.
+        let (kept, evicted) = std::thread::scope(|scope| {
+            let subscriber = scope.spawn(|| {
+                let kept = (0..2_000).filter(|i| {
+                    let stream = format!("s{i}");
+                    inner.tracker.add(&stream, &mut || {});
+                    let has = |stream: &str| inner.tracker.has(stream);
+                    let _ = run(inner.jconsumers.fetch(&stream, has, || async { Ok::<_, ()>(idle_consumer(&stream)) }));
+                    expire_now(&inner.jconsumers, &stream);
+                    broker.unsubscribe(&stream);
+                    inner.jconsumers.invalidate(&stream).is_some()
+                });
+                kept.count()
+            });
+            let mut evicted = 0;
+            while !subscriber.is_finished() {
+                evicted += inner.jconsumers.sweep(|stream| inner.tracker.has(stream)).len();
+            }
+            (subscriber.join().unwrap(), evicted)
+        });
+        assert_eq!((2_000, 0), (kept, evicted));
+        broker.shutdown().unwrap();
+    }
+
+    /// A batch of position requests that fails (one refused, none answered in
+    /// time) or is dropped leaves nothing behind: its answers' subscription is
+    /// gone, and with it every request not answered. The client's own requests
+    /// share a subscription that stays, and each one given up left an entry in
+    /// the client. At most [`REQUESTS_IN_FLIGHT`] wait at once.
+    #[test]
+    fn position_requests_given_up_leave_nothing_in_the_client() {
+        let Some(bin) = nats_server_binary() else { return };
+        // Without JetStream: the test answers the requests, or does not.
+        let server = NatsProcess::start(&bin, false, "given-up");
+        let url = server.url();
+        let names: Vec<String> = (0..3 * REQUESTS_IN_FLIGHT).map(|i| format!("s{i}")).collect();
+        let given_up = block_on(async move {
+            let client = async_nats::connect(&url).await.unwrap();
+            let answering = async_nats::connect(&url).await.unwrap();
+            let js = jetstream::new(client);
+            let mut given_up = Vec::new();
+            for how in ["refused", "not answered", "dropped"] {
+                let mut requests = answering.subscribe("$JS.API.STREAM.INFO.*").await.unwrap();
+                answering.flush().await.unwrap();
+                let timeout = Duration::from_secs(if how == "not answered" { 1 } else { 60 });
+                let (task, mut replies) = {
+                    let (js, names) = (js.clone(), names.clone());
+                    let task =
+                        tokio::spawn(
+                            async move { last_sequences(&js, &names, timeout).await.map_err(|e| e.to_string()) },
+                        );
+                    (task, Vec::new())
+                };
+                // The whole batch, however slow, and then any request too many.
+                let mut wait = Duration::from_secs(10);
+                while let Ok(Some(request)) = tokio::time::timeout(wait, requests.next()).await {
+                    replies.push(request.reply.expect("a reply subject"));
+                    if replies.len() >= REQUESTS_IN_FLIGHT {
+                        wait = Duration::from_millis(200);
+                    }
+                }
+                let error = r#"{"error":{"code":503,"err_code":10008,"description":"unavailable"}}"#;
+                match how {
+                    "refused" => answering.publish(replies[5].clone(), error.into()).await.unwrap(),
+                    "dropped" => task.abort(),
+                    _ => {}
+                }
+                let failed = tokio::time::timeout(Duration::from_secs(10), task).await.expect("the call ends");
+                // A subject no one subscribes to any more answers at once.
+                let mut left = replies.len();
+                for _ in 0..50 {
+                    left = 0;
+                    for reply in &replies {
+                        let asked = answering.request(reply.clone(), "".into());
+                        let answer = tokio::time::timeout(Duration::from_millis(100), asked).await;
+                        let gone = |e: async_nats::RequestError| e.kind() == async_nats::RequestErrorKind::NoResponders;
+                        if !answer.is_ok_and(|answer| answer.is_err_and(gone)) {
+                            left += 1;
+                            break;
+                        }
+                    }
+                    if left == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let failed = !matches!(failed, Ok(Ok(_)));
+                given_up.push((how, replies.len(), failed, left));
+            }
+            given_up
+        });
+        drop(server);
+        let expected = |how| (how, REQUESTS_IN_FLIGHT, true, 0);
+        assert_eq!(["refused", "not answered", "dropped"].map(expected).to_vec(), given_up);
     }
 
     /// The positions of more streams than are asked for at once come in the
