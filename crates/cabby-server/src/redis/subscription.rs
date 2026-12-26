@@ -64,7 +64,7 @@
 //! channel's confirmation resets the attempt count.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -487,9 +487,13 @@ struct Session {
     pushes: Outbox<PushInfo>,
     /// Channels Redis reported as subscribed on this connection.
     confirmed: HashSet<String>,
-    /// Channels of our own `UNSUBSCRIBE`s, each with the number of the last
-    /// push that may confirm it ([`Self::arrived`]).
-    releases: HashMap<String, u64>,
+    /// Channels of our own `UNSUBSCRIBE`s that are still to be applied, each
+    /// with the number of the last push that may confirm it
+    /// ([`Self::arrived`]).
+    releases: HashMap<Arc<str>, u64>,
+    /// The same by `UNSUBSCRIBE`, the oldest first: the number of that push,
+    /// and the channels.
+    release_order: VecDeque<(u64, Vec<Arc<str>>)>,
     /// Redis' subscription count disagreed with `confirmed`.
     mismatch: bool,
     /// Channels Redis dropped on its own, re-subscribed at `dropped_at`.
@@ -505,7 +509,7 @@ struct Session {
     /// How many of them had come when replies were last known to be those of
     /// their commands.
     aligned_at: u64,
-    /// The `PING`s sent by [`Self::echo`].
+    /// The commands sent by [`Self::echo`].
     echoes: u64,
 }
 
@@ -515,6 +519,11 @@ fn text(v: &Value) -> Option<Cow<'_, str>> {
         Value::SimpleString(s) => Some(s.into()),
         _ => None,
     }
+}
+
+/// Whether `e` refuses the user a `PING`: Redis names the command.
+fn refuses_ping(e: &redis::RedisError) -> bool {
+    e.code() == Some("NOPERM") && e.detail().is_some_and(|detail| detail.contains("the 'ping' command"))
 }
 
 /// Server errors (e.g. `NOPERM`) leave the connection usable; anything else
@@ -530,6 +539,7 @@ impl Session {
             pushes,
             confirmed: HashSet::new(),
             releases: HashMap::new(),
+            release_order: VecDeque::new(),
             mismatch: false,
             dropped: HashSet::new(),
             dropped_at: None,
@@ -682,7 +692,7 @@ impl Session {
                 self.applied += 1;
                 let Some(channel) = push.data.first().and_then(text).map(Cow::into_owned) else { return Ok(()) };
                 shared.log(Level::Debug, "unsubscribe", Some(&channel));
-                let solicited = self.releases.get(&channel).is_some_and(|last| self.applied <= *last);
+                let solicited = self.releases.get(channel.as_str()).is_some_and(|last| self.applied <= *last);
                 self.confirmed.remove(&channel);
                 self.check_count(&push.data);
                 if !solicited && shared.is_desired(&channel) {
@@ -692,16 +702,29 @@ impl Session {
                 } else {
                     touched.insert(channel);
                 }
-                if self.applied == self.arrived() {
-                    // No `UNSUBSCRIBE` is left to be confirmed: a channel still
-                    // subscribed is one that Redis refused to release, unnoticed.
-                    touched.extend(self.releases.drain().map(|(c, _)| c).filter(|c| self.confirmed.contains(c)));
-                }
+                self.retire_releases(touched);
             }
             PushKind::Disconnection => return Err(End::Lost("connection closed".to_owned())),
             _ => {}
         }
         Ok(())
+    }
+
+    /// Forgets the `UNSUBSCRIBE`s that no push still to be applied confirms. A
+    /// channel of theirs that is still subscribed is one that Redis refused to
+    /// release, unnoticed: it is added to `touched`.
+    fn retire_releases(&mut self, touched: &mut HashSet<String>) {
+        while let Some((last, channels)) = self.release_order.pop_front_if(|(last, _)| *last <= self.applied) {
+            for channel in channels {
+                // Not released again since.
+                if self.releases.get(&channel) == Some(&last) {
+                    self.releases.remove(&channel);
+                    if self.confirmed.contains(&*channel) {
+                        touched.insert(channel.to_string());
+                    }
+                }
+            }
+        }
     }
 
     /// Compares Redis' subscription count (the last push element) with ours.
@@ -840,15 +863,18 @@ impl Session {
         self.releases.get(channel).is_some_and(|last| self.applied < *last)
     }
 
-    /// Sends a `PING` with a message of its own: whether its reply has it. Then
-    /// no reply to a command before it is left to come.
-    fn echo(&mut self) -> impl Future<Output = Result<bool, End>> + use<> {
+    /// Sends `cmd` with a message of its own as the last argument: whether its
+    /// reply has it. Then no reply to a command before it is left to come. An
+    /// error reply that does not quote the message is returned.
+    fn echo(&mut self, mut cmd: redis::Cmd) -> impl Future<Output = Result<redis::RedisResult<bool>, End>> + use<> {
         self.echoes += 1;
         let (mut conn, message) = (self.conn.clone(), self.echoes.to_string());
         async move {
-            match redis::cmd("PING").arg(&message).query_async::<Value>(&mut conn).await {
+            match cmd.arg(&message).query_async::<Value>(&mut conn).await {
+                Ok(reply) => Ok(Ok(text(&reply).is_some_and(|answer| answer == message))),
                 Err(e) if is_fatal(&e) => Err(End::Lost(e.to_string())),
-                reply => Ok(reply.is_ok_and(|reply| text(&reply).is_some_and(|answer| answer == message))),
+                Err(e) if e.detail().is_some_and(|detail| detail.contains(&format!("'{message}'"))) => Ok(Ok(true)),
+                Err(e) => Ok(Err(e)),
             }
         }
     }
@@ -861,10 +887,17 @@ impl Session {
 
     /// Waits until replies are again those of their commands: until a `PING`
     /// gets its own answer. The replies left over arrive in the waits in
-    /// between, with no command in flight to be taken for the reply of.
+    /// between, with no command in flight to be taken for the reply of. When
+    /// `PING` is refused, `HELLO` stands in for it: Redis lets every user run
+    /// it, and with an option it does not know it changes nothing and quotes
+    /// that option in its error.
     async fn realign(&mut self) -> Result<(), End> {
         for n in 0..REALIGN_PINGS {
-            if self.echo().await? {
+            let mut echoed = self.echo(redis::cmd("PING")).await?;
+            if echoed.is_err() {
+                echoed = self.echo(redis::cmd("HELLO").arg(3).to_owned()).await?;
+            }
+            if matches!(echoed, Ok(true)) {
                 self.aligned_at = self.arrived();
                 return Ok(());
             }
@@ -876,21 +909,32 @@ impl Session {
     /// Sends `UNSUBSCRIBE` for `channels` in batches, one at a time. An error
     /// reply is that of its batch, but the confirmation of one may be a push
     /// that Redis sent on its own, and an error reply still to come: the `PING`
-    /// sent along then gets another reply than its own. The pushes that have
-    /// come by the time replies are aligned again tell which channels were
-    /// released ([`Self::on_push`]).
+    /// sent right after it then gets another reply than its own, which may be
+    /// an error too ([`refuses_ping`]). The pushes that have come by the time
+    /// replies are aligned again tell which channels were released
+    /// ([`Self::on_push`]).
     async fn unsubscribe(&mut self, engine: &mut Engine, channels: Vec<String>) -> Result<(), End> {
         for batch in channels.chunks(BATCH_SIZE) {
             self.align().await?;
-            let echo = self.echo();
-            let (reply, echoed) = tokio::join!(self.conn.unsubscribe(batch), echo);
-            if echoed? {
+            let echo = self.echo(redis::cmd("PING"));
+            // In this order at every poll: the first may send neither.
+            let (reply, echoed) = tokio::join!(biased; self.conn.unsubscribe(batch), echo);
+            let aligned = match echoed? {
+                Ok(own) => own,
+                Err(e) => reply.is_err() || refuses_ping(&e),
+            };
+            if aligned {
                 self.aligned_at = self.arrived();
             } else {
                 self.realign().await?;
             }
             match reply {
-                Ok(()) => self.releases.extend(batch.iter().map(|c| (c.clone(), self.aligned_at))),
+                Ok(()) => {
+                    let last = self.aligned_at;
+                    let channels: Vec<Arc<str>> = batch.iter().map(|c| Arc::from(c.as_str())).collect();
+                    self.releases.extend(channels.iter().map(|c| (Arc::clone(c), last)));
+                    self.release_order.push_back((last, channels));
+                }
                 Err(e) if is_fatal(&e) => return Err(End::Lost(e.to_string())),
                 // Refused (`NOPERM`, say): no confirmation is coming, and the
                 // channels stay subscribed.
@@ -948,7 +992,7 @@ mod tests {
     use crate::pubsub::delivery_support::Missed;
     use crate::reconnect::PROBE_INTERVAL;
     use crate::redis::RedisConfig;
-    use crate::redis::sentinel_tests::{Fake, PAUSE, Script, bulk};
+    use crate::redis::sentinel_tests::{Fake, PAUSE, Script, bulk, due_to_yield};
 
     struct Ignore;
 
@@ -1344,12 +1388,17 @@ mod tests {
     /// An engine that is not running, with the session of a connection to
     /// `fake`.
     fn session(subscriptions: &Subscriptions, fake: &Fake) -> (Engine, Session) {
+        session_of(subscriptions, spec_for(fake.addr))
+    }
+
+    /// [`session`] of a connection with `spec`.
+    fn session_of(subscriptions: &Subscriptions, spec: ConnectSpec) -> (Engine, Session) {
         let (shared, sink) = (subscriptions.shared.clone(), Arc::new(Ignore));
         let rx = shared.rx.lock().unwrap().take().unwrap();
         let (inbox, pushes) = shared.receiving.queue(inbox::Limits::new(false));
         let unsubscribed = Arc::<AtomicU64>::default();
         let push_sender = Pushes { inbox, sink: sink.clone(), unsubscribed: unsubscribed.clone() };
-        let (spec, on_fatal, retry) = (spec_for(fake.addr), Box::new(|_| {}), connect::next_retry);
+        let (on_fatal, retry) = (Box::new(|_| {}), connect::next_retry);
         let conn = connect::runtime().block_on(spec.subscriber(push_sender, RESPONSE_TIMEOUT)).unwrap();
         let engine = Engine { shared, spec, sink, on_fatal, rx, attempt: 0, early: None, checks: 0, retry };
         (engine, Session::new(conn, pushes, unsubscribed))
@@ -1429,7 +1478,10 @@ mod tests {
             let (mut engine, mut session) = session(&subscriptions, &fake);
             session.confirmed.insert("gone".to_owned());
             connect::runtime().block_on(async {
+                // The `PING` comes after all the same.
+                due_to_yield().await;
                 assert!(session.unsubscribe(&mut engine, vec!["gone".to_owned()]).await.is_ok(), "{dropped}");
+                assert_eq!(["UNSUBSCRIBE", "PING"], fake.order(&["UNSUBSCRIBE", "PING"])[..2], "{dropped}");
                 channels.iter().for_each(|c| engine.shared.requested(c));
                 assert!(session.subscribe(&mut engine, channels.clone()).await.is_ok(), "{dropped}");
                 assert!(!activations.any_pending(std::slice::from_ref(last)), "{dropped}: c256 is still pending");
@@ -1485,11 +1537,168 @@ mod tests {
 
             assert!(session.subscribe(&mut engine, a()).await.is_ok());
             fake.push_all(&confirmation("unsubscribe", "a", 0));
-            assert!(session.echo().await.is_ok());
+            assert!(session.echo(redis::cmd("PING")).await.is_ok());
             assert!(session.drain(&mut engine, &mut HashSet::new()).is_ok());
             assert!(!pending());
             assert!(session.dropped.contains("a"));
         });
+    }
+
+    /// What is kept about the channels released does not outlast the pushes that
+    /// confirm it, though there are always more to apply.
+    #[test]
+    fn releases_are_forgotten_while_others_are_to_be_applied() {
+        const BACKLOG: usize = 10;
+        let fake = Fake::scripted(Script {
+            counting: vec![("UNSUBSCRIBE", ">3\r\n+unsubscribe\r\n+c#\r\n:0\r\n".to_owned())],
+            ..Script::default()
+        });
+        let subscriptions = Subscriptions::new(settings());
+        let (mut engine, mut session) = session(&subscriptions, &fake);
+        connect::runtime().block_on(async {
+            for i in 1..=1000 {
+                assert!(session.unsubscribe(&mut engine, vec![format!("c{i}")]).await.is_ok());
+                while session.pushes.len() > BACKLOG {
+                    let push = session.pushes.try_recv().unwrap();
+                    assert!(session.on_push(&mut engine, push, &mut HashSet::new()).is_ok());
+                }
+                let pending = i.min(BACKLOG);
+                assert_eq!((pending, pending), (session.releases.len(), session.release_order.len()));
+                assert!(session.releasing(&format!("c{i}")));
+            }
+            assert!(session.drain(&mut engine, &mut HashSet::new()).is_ok());
+        });
+        assert!(session.releases.is_empty() && session.release_order.is_empty());
+    }
+
+    /// The Redis servers for tests, `CABBY_TEST_REDIS_URL` and
+    /// `CABBY_TEST_REDIS62_URL`: those that are set.
+    fn test_redis_urls() -> impl Iterator<Item = String> {
+        ["CABBY_TEST_REDIS_URL", "CABBY_TEST_REDIS62_URL"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|url| url.into_string().ok().filter(|url| !url.is_empty()))
+    }
+
+    /// A `PING` that Redis refuses is known to have got its own reply, after an
+    /// `UNSUBSCRIBE` that it refuses too as well as after one it confirms: no
+    /// other is sent.
+    #[test]
+    fn a_refused_ping_after_an_unsubscribe_is_enough() {
+        for confirmed in [false, true] {
+            let refused = |command| format!("-NOPERM User u has no permissions to run the '{command}' command\r\n");
+            let reply = if confirmed { confirmation("unsubscribe", "a", 0) } else { refused("unsubscribe") };
+            let fake = Fake::scripted(Script {
+                replies: vec![("UNSUBSCRIBE", reply), ("PING", refused("ping"))],
+                ..Script::default()
+            });
+            let subscriptions = Subscriptions::new(settings());
+            let (mut engine, mut session) = session(&subscriptions, &fake);
+            let unsubscribed = session.unsubscribe(&mut engine, vec!["a".to_owned()]);
+            assert!(connect::runtime().block_on(unsubscribed).is_ok());
+            assert_eq!(["UNSUBSCRIBE", "PING"], fake.order(&["UNSUBSCRIBE", "PING", "HELLO 3 2"]).as_slice());
+            assert_eq!(confirmed, session.releasing("a"));
+        }
+    }
+
+    /// What the users of the tests below may not do.
+    const DENIED: [&[&str]; 3] = [&["-ping"], &["-unsubscribe"], &["-ping", "-unsubscribe"]];
+
+    /// Creates `user` on `admin`'s Redis, or has it do what `rules` say.
+    fn set_user(admin: &mut redis::Connection, user: &str, rules: &[&str]) {
+        let _: () = redis::cmd("ACL").arg("SETUSER").arg(user).arg(rules).query(admin).unwrap();
+    }
+
+    /// The configuration to connect to the Redis at `url` as `user`.
+    fn spec_as(url: &str, user: &str) -> ConnectSpec {
+        let address = url.rsplit(['@', '/']).find(|part| !part.is_empty()).unwrap();
+        RedisConfig { url: format!("redis://{user}:pw@{address}"), ..RedisConfig::new() }.connect_spec().unwrap()
+    }
+
+    /// On real servers ([`test_redis_urls`]): a subscriber whose user may not
+    /// run `UNSUBSCRIBE`, or `PING`, or either, stays connected when a channel
+    /// is released, and gets the messages of the others.
+    #[test]
+    fn a_subscriber_without_permission_to_release_or_ping_stays_connected() {
+        for (url, denied) in test_redis_urls().flat_map(|url| DENIED.map(|denied| (url.clone(), denied))) {
+            let mut admin = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
+            let user = unique("user");
+            set_user(&mut admin, &user, &["on", ">pw", "~*", "&*", "+@all"]);
+            set_user(&mut admin, &user, denied);
+            let (primary, released) = (unique("primary"), unique("released"));
+            let subscriptions =
+                Subscriptions::new(Settings { primary: primary.clone(), max_reconnect_attempts: 0, ..settings() });
+            subscriptions.subscribe(&primary);
+            subscriptions.subscribe(&released);
+            let (sink, lost) = (Arc::new(Slow::default()), Arc::new(AtomicBool::new(false)));
+            let fatal = lost.clone();
+            subscriptions.start(
+                spec_as(&url, &user),
+                sink.clone(),
+                Box::new(move |_| fatal.store(true, Ordering::SeqCst)),
+            );
+            let receivers = |admin: &mut redis::Connection, channel: &str| -> usize {
+                redis::cmd("PUBLISH").arg(channel).arg("m").query(admin).unwrap()
+            };
+            let wait_for = |what: &str, admin: &mut redis::Connection, channel: &str, n: usize| {
+                let until = std::time::Instant::now() + Duration::from_secs(2);
+                while receivers(admin, channel) != n {
+                    assert!(std::time::Instant::now() < until, "{url} {denied:?}: {what}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            wait_for("not subscribed", &mut admin, &released, 1);
+            wait_for("not subscribed", &mut admin, &primary, 1);
+            let connection = |admin: &mut redis::Connection| -> Vec<String> {
+                let list: String = redis::cmd("CLIENT").arg("LIST").arg("TYPE").arg("pubsub").query(admin).unwrap();
+                let of_user = list.lines().filter(|line| line.contains(&format!("user={user} ")));
+                of_user.filter_map(|line| line.split(' ').next()).map(str::to_owned).collect()
+            };
+            let before = connection(&mut admin);
+            assert_eq!(1, before.len());
+
+            subscriptions.unsubscribe(&released);
+            if !denied.contains(&"-unsubscribe") {
+                wait_for("not released", &mut admin, &released, 0);
+            }
+            // The engine goes on at once with what comes next.
+            let next = unique("next");
+            subscriptions.subscribe(&next);
+            wait_for("the engine is busy", &mut admin, &next, 1);
+            assert_eq!(before, connection(&mut admin), "{url} {denied:?}");
+            assert_eq!(1, receivers(&mut admin, &primary));
+            assert!(!lost.load(Ordering::SeqCst));
+            subscriptions.shutdown(Duration::from_secs(5));
+            let _: () = redis::cmd("ACL").arg("DELUSER").arg(&user).query(&mut admin).unwrap();
+        }
+    }
+
+    /// On real servers ([`test_redis_urls`]): replies are found to be those of
+    /// their commands again after an unsubscribe push that nobody asked for,
+    /// whatever the user may not run. It is asked for here behind the session's
+    /// back.
+    #[test]
+    fn replies_are_realigned_without_permission_to_release_or_ping() {
+        for (url, denied) in test_redis_urls().flat_map(|url| DENIED.map(|denied| (url.clone(), denied))) {
+            let mut admin = redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
+            let user = unique("user");
+            set_user(&mut admin, &user, &["on", ">pw", "~*", "&*", "+@all"]);
+            let subscriptions = Subscriptions::new(settings());
+            let (mut engine, mut session) = session_of(&subscriptions, spec_as(&url, &user));
+            let started = std::time::Instant::now();
+            connect::runtime().block_on(async {
+                assert!(session.conn.clone().unsubscribe("other").await.is_ok());
+                set_user(&mut admin, &user, denied);
+                assert_ne!(session.aligned_at, session.arrived());
+                let channels = vec![unique("a"), unique("b")];
+                assert!(session.subscribe(&mut engine, channels.clone()).await.is_ok(), "{url} {denied:?}");
+                assert_eq!(session.aligned_at, session.arrived());
+                assert!(session.drain(&mut engine, &mut HashSet::new()).is_ok());
+                assert_eq!(channels.into_iter().collect::<HashSet<_>>(), session.confirmed);
+            });
+            assert!(started.elapsed() < Duration::from_secs(1), "{url} {denied:?}: {:?}", started.elapsed());
+            let _: () = redis::cmd("ACL").arg("DELUSER").arg(&user).query(&mut admin).unwrap();
+        }
     }
 
     /// Takes 1 ms per message, off the runtime's worker (the connection goes
