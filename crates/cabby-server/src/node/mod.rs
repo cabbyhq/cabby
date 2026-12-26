@@ -9,7 +9,7 @@
 //!
 //! The node is shared (`Arc<Node>`) by transports, the hub, brokers and the
 //! disconnect queue. Its collaborators (broker, controller, disconnector) sit
-//! behind read-mostly locks that are only held to clone an `Arc`; no node lock
+//! behind atomic swaps (`ArcSwap`) that are loaded without locking; no node lock
 //! is ever held while a controller, broker or session is called. Per-session
 //! ordering comes from the session itself (see [`Session`]): the registration
 //! lock serializes hub registration against disconnects, and commands of one

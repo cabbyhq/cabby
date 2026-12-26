@@ -94,6 +94,12 @@ last write; the maintenance pass deletes expired rows with the expired sessions.
 index (see [Creating the tables yourself](#creating-the-tables-yourself)) before upgrading, or the
 start stops with an error naming the table.
 
+Cabby 1.4.0 sets `fillfactor = 70` on `<prefix>streams` when no fillfactor is configured (leaving
+any operator-chosen value untouched, and applying it best-effort in the background on existing
+tables under a bounded `SHARE UPDATE EXCLUSIVE` lock, retried at the next start if the lock times
+out). With `--postgres_auto_migrate=false`, operators who want the same room for same-second HOT
+updates can run `ALTER TABLE "public"."cabby_streams" SET (fillfactor = 70);` themselves.
+
 ## Settings
 
 Cabby-only settings: they have no `ANYCABLE_*` names.
@@ -208,8 +214,12 @@ the memory or SQLite broker they don't reach this node's clients ([After a pub/s
 outage](delivery.md#after-a-pubsub-outage), D-146).
 
 Publications wait in a queue of 1024 per node; when Postgres is slower than the broadcasts, the
-broadcasting caller waits for room, so memory stays bounded. They are sent in batches; a batch
-that fails (no connection, a timeout, an error from the server) is logged as `failed to publish
+broadcasting caller waits for room, so memory stays bounded. A batch of two or more distinct inline
+publications—or a run of at least eight consecutive distinct inline publications within a mixed
+batch—is sent together in one statement (shorter inline runs use single-message statements, equal
+`(channel, payload)` pairs are split across statements so Postgres delivers every duplicate
+notification, and if a server error rejects a batch, Cabby retries messages individually so one
+rejected message does not take healthy ones with it). A publication that fails (no connection, a timeout, an error from the server) is logged as `failed to publish
 messages` with its `count` and is not sent again, and each of its messages is counted in
 `postgres_unpublished_total`. A retry could publish a message twice: a `pg_notify` whose reply
 was lost has been committed. A shutdown sends the publications still queued first, waiting at

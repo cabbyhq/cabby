@@ -94,11 +94,12 @@ come back through pub/sub.
 **What it costs.** Delivery does one lookup and one uncontended lock per message. Learning a
 quiet stream's position is one small request per stream that keeps a subscriber for a second
 without a message (Redis: one `HMGET` of the stream's state, pipelined; Postgres: one query by
-primary key for up to 100 streams; NATS: one `STREAM.INFO` per stream), sent by one thread, one
-request at a time, at most once a minute per stream: a page that subscribes and leaves within the
-second costs nothing. At most 10,000 streams wait for theirs; the rest are counted in a warning
-and are caught up only once they get a message. Reads of missed messages happen only after an
-outage.
+primary key for up to 100 streams; NATS: one `STREAM.INFO` per stream, up to 64 in flight in
+input order), sent by one thread, one batch at a time, at most once a minute per stream: a page
+that subscribes and leaves within the second costs nothing. At most 10,000 streams wait for
+theirs; the rest are counted in a warning and are caught up only once they get a message. Reads of
+missed messages happen after an outage, when a slow server drops messages from its pub/sub queue
+(see below), or when a Postgres pub/sub overflow row expires or cannot be read.
 
 **A client that returns during a catch-up.** A client that reconnects to the server while it is
 catching a stream up, and asks for the history itself, gets the missed messages twice: in its
