@@ -23,7 +23,10 @@
 //! pub/sub: the broker publishes, and every node, this one included, delivers
 //! the message to its clients when it comes back. Publications wait in a
 //! bounded queue ([`QUEUE_CAPACITY`]); a caller that finds it full blocks
-//! until there is room. A shutdown sends the queued publications first,
+//! until there is room. Those waiting are sent in batches: envelopes that go
+//! inline share one statement, so one transaction ([`parts`]), except that an
+//! envelope sent again is in another one, as PostgreSQL delivers equal
+//! notifications of a transaction once. A shutdown sends the queued publications first,
 //! waiting at most [`DRAIN_TIMEOUT`]; what is left then is dropped, counted
 //! as unpublished and logged.
 //!
@@ -76,7 +79,7 @@ use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::connect::{self, ConnectSpec, ListenSink, Listener, Params, Pool};
+use super::connect::{self, Conn, ConnectSpec, ListenSink, Listener, Params, Pool, Query, Statements};
 use super::{Metrics, Names, OVERFLOW, PgError, PostgresConfig, SHARDS, limit_text, no_answer, schema, shard};
 use crate::inbox::{self, Inbox, Outbox};
 
@@ -88,8 +91,12 @@ pub const REF_STREAM_LIMIT: usize = 1024;
 /// Publications that may wait for Postgres before callers are held back (as
 /// the Redis publisher, D-040).
 pub const QUEUE_CAPACITY: usize = 1024;
-/// Most publications sent in one pipelined batch.
+/// Most publications sent in one batch.
 const MAX_BATCH: usize = 64;
+/// How many envelopes in a row share a statement when the batch has others
+/// too. Each part of a batch waits for the answer to the one before it, which
+/// fewer saved transactions may not make up for.
+const MIN_TOGETHER: usize = 8;
 /// How long a spilled payload is kept.
 const OVERFLOW_TTL_SECS: i64 = 60;
 /// How often expired overflow rows are deleted.
@@ -143,7 +150,7 @@ struct RawEnvelope<'a> {
 /// for an envelope that spills over, the stream its notification names.
 #[derive(Debug)]
 struct Publication {
-    channel: String,
+    channel: Arc<str>,
     envelope: String,
     stream: Option<String>,
 }
@@ -208,6 +215,9 @@ struct Running {
 struct Subscriptions {
     streams: HashSet<String>,
     shards: [usize; SHARDS],
+    /// The streams reported to the node's activations until their shard is
+    /// listened to (D-105).
+    pending: HashSet<String>,
 }
 
 /// Cross-node pub/sub over PostgreSQL `LISTEN`/`NOTIFY`.
@@ -247,7 +257,7 @@ impl ListenProbe {
         if !self.subscriptions.lock().unwrap_or_else(PoisonError::into_inner).streams.contains(stream) {
             return true;
         }
-        self.waiter().is_some_and(|w| w.wait_listening(&self.names.stream_channel(stream), timeout))
+        self.waiter().is_some_and(|w| w.wait_listening(self.names.stream_channel(stream), timeout))
     }
 
     /// Waits up to `timeout` until every wanted channel is listened to.
@@ -302,7 +312,7 @@ impl PostgresSubscriber {
 
     /// Queues `envelope` for `channel`; `stream` is the stream of a stream
     /// message or whisper, which a spilled envelope's notification names.
-    fn publish(&self, channel: String, msg: Published<'_>, envelope: String, stream: Option<&str>) {
+    fn publish(&self, channel: Arc<str>, msg: Published<'_>, envelope: String, stream: Option<&str>) {
         log_publish(&self.log, &channel, msg);
         let stream = ref_stream(stream, &envelope);
         // Publishing may wait for room in the queue: not under the lock.
@@ -316,7 +326,7 @@ impl PostgresSubscriber {
     /// The channels to listen to: commands plus every shard in use.
     fn channels(&self, subs: &Subscriptions) -> Vec<String> {
         let mut out = vec![self.names.command_channel()];
-        out.extend((0..SHARDS).filter(|i| subs.shards[*i] > 0).map(|i| self.names.shard_channel(i)));
+        out.extend((0..SHARDS).filter(|i| subs.shards[*i] > 0).map(|i| self.names.shard_channel(i).to_string()));
         out
     }
 }
@@ -354,10 +364,14 @@ impl ListenSink for Forward {
 
     fn listening(&self, channels: &BTreeSet<String>) {
         let Some(a) = self.activations.as_ref().filter(|a| !a.is_empty()) else { return };
-        let subs = self.subscriptions.lock().unwrap_or_else(PoisonError::into_inner);
-        for stream in subs.streams.iter().filter(|s| channels.contains(&self.names.stream_channel(s))) {
-            a.settled(stream);
-        }
+        let mut subs = self.subscriptions.lock().unwrap_or_else(PoisonError::into_inner);
+        subs.pending.retain(|stream| {
+            let listened = channels.contains(&**self.names.stream_channel(stream));
+            if listened {
+                a.settled(stream);
+            }
+            !listened
+        });
     }
 
     fn connected(&self, _reconnected: bool) {
@@ -368,6 +382,7 @@ impl ListenSink for Forward {
 
     fn lost(&self) {
         if let Some(a) = &self.activations {
+            self.subscriptions.lock().unwrap_or_else(PoisonError::into_inner).pending.clear();
             a.settle_all();
         }
         self.catch_up.lost();
@@ -381,7 +396,7 @@ struct Dispatcher {
     pool: Arc<Pool>,
     subscriptions: Arc<Mutex<Subscriptions>>,
     names: Names,
-    overflow_select: String,
+    sql: Arc<Sql>,
     log: Logger,
 }
 
@@ -548,9 +563,9 @@ impl Dispatcher {
     fn dropped(&self, waiting: &mut Waiting, channels: &inbox::Channels) {
         let shards = channels.map(|c| self.names.shard_of(c)).unwrap_or_else(|| (0..SHARDS).collect());
         let (later, now): (Vec<usize>, Vec<usize>) =
-            shards.into_iter().partition(|n| waiting.lanes.contains_key(&self.names.shard_channel(*n)));
+            shards.into_iter().partition(|n| waiting.lanes.contains_key(&**self.names.shard_channel(*n)));
         for n in later {
-            waiting.dropped(self.names.shard_channel(n));
+            waiting.dropped(self.names.shard_channel(n).to_string());
         }
         if !now.is_empty() {
             self.read_back(Some(now));
@@ -643,7 +658,7 @@ impl Dispatcher {
 
     async fn fetch(&self, id: i64) -> Result<Option<String>, PgError> {
         let params: Params = vec![Box::new(id)];
-        let rows = self.pool.query(&self.overflow_select, &params).await?;
+        let rows = self.pool.query(&self.sql.overflow, &params).await?;
         Ok(rows.first().map(|r| r.try_get(0)).transpose()?)
     }
 
@@ -725,19 +740,137 @@ async fn finish_publishing(
     unsent.load(Ordering::Relaxed)
 }
 
-/// Sends queued publications: pipelined `pg_notify` calls, or an overflow
-/// insert plus notification for large envelopes, in queue order.
+/// The statements of the pub/sub's command connections.
+struct Sql {
+    /// `$1`: the channel, `$2`: the payload.
+    notify: Query,
+    /// `$1`: the channels, `$2`: their payloads: one notification for each,
+    /// in order.
+    notify_all: Query,
+    /// `$1`: the channel, `$2`: the envelope to store, `$3`: its stream.
+    spill: Query,
+    /// The payload of the overflow row `$1`.
+    overflow: Query,
+}
+
+impl Sql {
+    fn new(n: &Names) -> Self {
+        let overflow = n.table(OVERFLOW);
+        let mut statements = Statements::default();
+        Self {
+            notify: statements.add("SELECT pg_notify($1, $2)"),
+            notify_all: statements.add("SELECT count(pg_notify(c, p)) FROM unnest($1::text[], $2::text[]) AS n(c, p)"),
+            spill: statements.add(format!(
+                "WITH o AS (INSERT INTO {overflow} (payload, expires_at) VALUES ($2, NOW() + INTERVAL '{OVERFLOW_TTL_SECS} seconds') RETURNING id) \
+                 SELECT pg_notify($1, json_build_object('t', 'ref', 'id', id, 's', $3::text)::text) FROM o"
+            )),
+            overflow: statements.add(format!("SELECT payload FROM {overflow} WHERE id = $1")),
+        }
+    }
+
+    /// Prepares the statements that publish. All are prepared before a batch
+    /// is sent: a first spill preparing its statement mid-batch would let the
+    /// messages after it overtake it.
+    async fn prepare(&self, conn: &Conn) -> Result<(), tokio_postgres::Error> {
+        for sql in [&self.notify, &self.notify_all, &self.spill] {
+            conn.prepare(sql).await?;
+        }
+        Ok(())
+    }
+}
+
+/// A part of a batch, sent once the part before it is answered.
+#[derive(Debug)]
+struct Part<'a> {
+    /// In one statement; otherwise in one each, pipelined.
+    together: bool,
+    publications: &'a [Publication],
+}
+
+/// Splits a batch into its [`Part`]s, in order.
 ///
-/// A batch that fails is logged with its size and dropped, and each of its
-/// messages is counted as unpublished; it is not sent again. Once `drain` is
+/// Envelopes in a row that go inline are sent together, up to one that an
+/// earlier one of them equals: PostgreSQL delivers equal notifications of a
+/// transaction once. Rows shorter than [`MIN_TOGETHER`] go with the spilled
+/// envelopes around them, one statement each, unless they are the whole batch.
+fn parts(batch: &[Publication]) -> Vec<Part<'_>> {
+    let mut rows = Vec::new();
+    let mut row = 0..0;
+    for (i, p) in batch.iter().enumerate() {
+        if spills(&p.envelope) {
+            rows.push(std::mem::replace(&mut row, i + 1..i + 1));
+        } else if batch[row.clone()].iter().any(|q| q.envelope == p.envelope && q.channel == p.channel) {
+            rows.push(std::mem::replace(&mut row, i..i + 1));
+        } else {
+            row.end = i + 1;
+        }
+    }
+    rows.push(row);
+    let enough = if rows.len() == 1 { 2 } else { MIN_TOGETHER };
+    let mut parts = Vec::new();
+    let mut split = 0;
+    for row in rows.into_iter().filter(|row| row.len() >= enough) {
+        if split < row.start {
+            parts.push(Part { together: false, publications: &batch[split..row.start] });
+        }
+        split = row.end;
+        parts.push(Part { together: true, publications: &batch[row] });
+    }
+    if split < batch.len() {
+        parts.push(Part { together: false, publications: &batch[split..] });
+    }
+    parts
+}
+
+/// Whether the server refused a statement and rolled it back, on a connection
+/// that goes on. After any other failure the statement may have run.
+fn refused(e: &tokio_postgres::Error) -> bool {
+    use tokio_postgres::error::Severity;
+    e.as_db_error().is_some_and(|db| db.parsed_severity() == Some(Severity::Error))
+}
+
+/// Sends `publications` in one statement, or one by one when the server
+/// refuses it (one of them it can't convert to its encoding, for example): so
+/// that only those it refuses are lost. Returns how many were not published,
+/// and the first error.
+async fn send_together(conn: &Conn, sql: &Sql, publications: &[Publication]) -> (usize, Option<tokio_postgres::Error>) {
+    let channels: Vec<&str> = publications.iter().map(|p| &*p.channel).collect();
+    let envelopes: Vec<&str> = publications.iter().map(|p| p.envelope.as_str()).collect();
+    match conn.query(&sql.notify_all, &[&channels, &envelopes]).await {
+        Ok(_) => (0, None),
+        Err(e) if refused(&e) => send_each(conn, sql, publications).await,
+        Err(e) => (publications.len(), Some(e)),
+    }
+}
+
+/// Sends `publications` in a statement each, pipelined; returns as
+/// [`send_together`] does.
+async fn send_each(conn: &Conn, sql: &Sql, publications: &[Publication]) -> (usize, Option<tokio_postgres::Error>) {
+    let sends = publications.iter().map(|Publication { channel, envelope, stream }| async move {
+        let channel = &**channel;
+        if spills(envelope) {
+            conn.query(&sql.spill, &[&channel, envelope, stream]).await
+        } else {
+            conn.query(&sql.notify, &[&channel, envelope]).await
+        }
+    });
+    let mut failed = futures_util::future::join_all(sends).await.into_iter().filter_map(Result::err);
+    let first = failed.next();
+    (usize::from(first.is_some()) + failed.count(), first)
+}
+
+/// Sends queued publications in batches, in queue order: `pg_notify`, or an
+/// overflow insert plus notification for large envelopes ([`parts`]).
+///
+/// Messages that fail are logged with their number and dropped, and each is
+/// counted as unpublished; they are not sent again. Once `drain` is
 /// cancelled, the loop ends when the queue is empty. The pool has
 /// already replaced a connection found closed before the batch is sent, so a
 /// retry would only help after a failure mid-batch, where it may publish
 /// twice: a `pg_notify` whose reply was lost has been committed.
 async fn publish_loop(
     pool: Arc<Pool>,
-    notify_sql: String,
-    spill_sql: String,
+    sql: Arc<Sql>,
     mut queue: Unsent,
     metrics: Metrics,
     log: Logger,
@@ -770,15 +903,8 @@ async fn publish_loop(
                 continue;
             }
         };
-        // Both statements are prepared before the batch is sent: a first
-        // spill preparing its statement mid-batch would let the messages after
-        // it overtake it.
-        let prepared = tokio::time::timeout_at(deadline, async {
-            conn.prepare(&notify_sql).await?;
-            conn.prepare(&spill_sql).await
-        })
-        .await;
-        if !matches!(prepared, Ok(Ok(_))) {
+        let prepared = tokio::time::timeout_at(deadline, sql.prepare(&conn)).await;
+        if !matches!(prepared, Ok(Ok(()))) {
             metrics.error();
             metrics.unpublished(batch.len());
             let error = match prepared {
@@ -789,46 +915,42 @@ async fn publish_loop(
             pool.discard(&conn);
             continue;
         }
-        let sends = batch.iter().map(|Publication { channel, envelope, stream }| {
-            let conn = conn.clone();
-            let spill = spills(envelope);
-            if spill {
-                metrics.spillover();
-            }
-            let (notify_sql, spill_sql) = (&notify_sql, &spill_sql);
-            async move {
-                if spill {
-                    conn.query(spill_sql, &[channel, envelope, stream]).await.map(drop)
-                } else {
-                    conn.query(notify_sql, &[channel, envelope]).await.map(drop)
-                }
-            }
-        });
+        for _ in batch.iter().filter(|p| spills(&p.envelope)) {
+            metrics.spillover();
+        }
         let started = std::time::Instant::now();
-        let results = tokio::time::timeout_at(deadline, futures_util::future::join_all(sends)).await;
-        metrics.took(started.elapsed());
-        match results {
-            Ok(results) => {
-                let failed: Vec<String> =
-                    results.into_iter().filter_map(Result::err).map(|e| limit_text(&e, &[])).collect();
-                if let Some(first) = failed.first() {
-                    for _ in &failed {
-                        metrics.error();
-                    }
-                    metrics.unpublished(failed.len());
-                    log_error!(log, "failed to publish messages", "count" => failed.len(), "error" => first.clone());
-                    if conn.client.is_closed() {
-                        pool.discard(&conn);
-                    }
+        let (mut failed, mut error) = (0, None);
+        for Part { together, publications } in parts(&batch) {
+            let sent = async {
+                if together {
+                    send_together(&conn, &sql, publications).await
+                } else {
+                    send_each(&conn, &sql, publications).await
                 }
-            }
-            Err(_) => {
-                // Some of the batch may have been published: the timeout
-                // doesn't tell which, so all of it is counted.
+            };
+            let Ok((unsent, first)) = tokio::time::timeout_at(deadline, sent).await else {
+                // Some of the part may have been published: the timeout
+                // doesn't tell which, so all of it is counted, and what is
+                // left of the batch is not sent.
                 metrics.error();
-                metrics.unpublished(batch.len());
+                metrics.unpublished(queue.batch);
                 let error = no_answer("publishing", connect::QUERY_TIMEOUT, &pool.description()).0;
-                log_error!(log, "failed to publish messages", "count" => batch.len(), "error" => error);
+                log_error!(log, "failed to publish messages", "count" => queue.batch, "error" => error);
+                pool.discard(&conn);
+                break;
+            };
+            queue.batch -= publications.len();
+            failed += unsent;
+            error = error.or(first);
+        }
+        metrics.took(started.elapsed());
+        if let Some(first) = error {
+            for _ in 0..failed {
+                metrics.error();
+            }
+            metrics.unpublished(failed);
+            log_error!(log, "failed to publish messages", "count" => failed, "error" => limit_text(&first, &[]));
+            if conn.client.is_closed() {
                 pool.discard(&conn);
             }
         }
@@ -936,26 +1058,16 @@ impl Subscriber for PostgresSubscriber {
             self.metrics.clone(),
         );
         let overflow = self.names.table(OVERFLOW);
-
-        let notify_sql = "SELECT pg_notify($1, $2)".to_owned();
-        let spill_sql = format!(
-            "WITH o AS (INSERT INTO {overflow} (payload, expires_at) VALUES ($2, NOW() + INTERVAL '{OVERFLOW_TTL_SECS} seconds') RETURNING id) \
-             SELECT pg_notify($1, json_build_object('t', 'ref', 'id', id, 's', $3::text)::text) FROM o"
-        );
+        let sql = Arc::new(Sql::new(&self.names));
         // The publish connection opens now, alongside the LISTEN connection, so
         // the first broadcast doesn't wait for a connection.
         let warm_up = {
-            let (pool, notify_sql, spill_sql) = (pool.clone(), notify_sql.clone(), spill_sql.clone());
+            let (pool, sql) = (pool.clone(), sql.clone());
             connect::runtime().spawn(async move {
                 let deadline = tokio::time::Instant::now() + START_WAIT;
                 let conn = pool.get(deadline).await?;
-                let prepared = tokio::time::timeout_at(deadline, async {
-                    conn.prepare(&notify_sql).await?;
-                    conn.prepare(&spill_sql).await
-                })
-                .await;
-                match prepared {
-                    Ok(Ok(_)) => Ok(()),
+                match tokio::time::timeout_at(deadline, sql.prepare(&conn)).await {
+                    Ok(Ok(())) => Ok(()),
                     Ok(Err(e)) => Err(PgError(limit_text(&e, &[]))),
                     Err(_) => Err(no_answer("preparing the publish statements", START_WAIT, &pool.description())),
                 }
@@ -967,8 +1079,7 @@ impl Subscriber for PostgresSubscriber {
         let unsent = Arc::new(AtomicUsize::new(0));
         let publisher = connect::runtime().spawn(publish_loop(
             pool.clone(),
-            notify_sql,
-            spill_sql,
+            sql.clone(),
             Unsent::new(rx, unsent.clone()),
             self.metrics.clone(),
             self.log.clone(),
@@ -998,7 +1109,7 @@ impl Subscriber for PostgresSubscriber {
             pool,
             subscriptions: self.subscriptions.clone(),
             names: self.names.clone(),
-            overflow_select: format!("SELECT payload FROM {overflow} WHERE id = $1"),
+            sql,
             log: self.log.clone(),
         };
         connect::runtime().spawn(dispatcher.run(nrx, stop.clone()));
@@ -1063,13 +1174,14 @@ impl Subscriber for PostgresSubscriber {
     fn broadcast(&self, msg: &StreamMessage) {
         cabby_core::pubsub::stream_publication(msg, |published, json| {
             let kind = if matches!(published, Published::Command(_)) { "c" } else { "s" };
-            self.publish(self.names.stream_channel(&msg.stream), published, encode(kind, &json), Some(&msg.stream));
+            let channel = self.names.stream_channel(&msg.stream).clone();
+            self.publish(channel, published, encode(kind, &json), Some(&msg.stream));
         });
     }
 
     fn broadcast_command(&self, cmd: &RemoteCommandMessage) {
         let envelope = encode("c", &cabby_core::gojson::to_vec(cmd));
-        self.publish(self.names.command_channel(), Published::Command(cmd), envelope, None);
+        self.publish(self.names.command_channel().into(), Published::Command(cmd), envelope, None);
     }
 
     /// Registers the stream and, for a shard's first stream, asks the
@@ -1086,9 +1198,11 @@ impl Subscriber for PostgresSubscriber {
         log_debug!(self.log, "subscribing", "channel" => stream);
         let i = shard(stream);
         subs.shards[i] += 1;
+        let first = subs.shards[i] == 1;
         if let Some(r) = self.running().as_ref() {
-            r.listener.listen_tracked(&self.names.shard_channel(i), subs.shards[i] == 1, || {
+            r.listener.listen_tracked(self.names.shard_channel(i), first, || {
                 if let Some(a) = &self.activations {
+                    subs.pending.insert(stream.to_owned());
                     a.requested(stream);
                 }
             });
@@ -1102,6 +1216,7 @@ impl Subscriber for PostgresSubscriber {
         }
         self.catch_up.unsubscribed(stream);
         if let Some(a) = &self.activations {
+            subs.pending.remove(stream);
             a.settled(stream);
         }
         log_debug!(self.log, "unsubscribing", "channel" => stream);
@@ -1110,7 +1225,7 @@ impl Subscriber for PostgresSubscriber {
         if subs.shards[i] == 0
             && let Some(r) = self.running().as_ref()
         {
-            r.listener.unlisten(&self.names.shard_channel(i));
+            r.listener.unlisten(self.names.shard_channel(i));
         }
     }
 
@@ -1168,14 +1283,13 @@ mod tests {
         let pool = Pool::new(spec, "test", 1, metrics.clone());
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         for i in 0..5 {
-            tx.try_send(Publication { channel: "c".to_owned(), envelope: format!("m{i}"), stream: None }).unwrap();
+            tx.try_send(Publication { channel: "c".into(), envelope: format!("m{i}"), stream: None }).unwrap();
         }
         let drain = CancellationToken::new();
         let log = super::super::logger("pubsub");
         connect::runtime().spawn(publish_loop(
             pool,
-            "SELECT 1".into(),
-            "SELECT 1".into(),
+            Arc::new(Sql::new(&names())),
             Unsent::new(rx, Arc::default()),
             metrics,
             log,
@@ -1189,6 +1303,79 @@ mod tests {
         drain.cancel();
         assert_eq!(5, unpublished());
         assert!(registry.counter(super::super::ERRORS).unwrap().value() >= 1);
+    }
+
+    /// Inline envelopes share a statement, but never two equal ones, and none
+    /// overtakes a spilled one; short rows are not worth a wait of their own.
+    #[test]
+    fn a_batch_is_sent_in_parts() {
+        let publication = |channel: &str, envelope: &str| Publication {
+            channel: channel.into(),
+            envelope: envelope.replace('L', &"l".repeat(INLINE_LIMIT + 1)),
+            stream: None,
+        };
+        // Each part's length, "+" when it goes together; the parts are the batch.
+        let sizes = |batch: &[Publication]| {
+            let parts = parts(batch);
+            let sent = parts.iter().flat_map(|p| p.publications).map(std::ptr::from_ref);
+            assert!(sent.eq(batch.iter().map(std::ptr::from_ref)), "every publication once, in order");
+            parts
+                .iter()
+                .map(|p| format!("{}{}", p.publications.len(), if p.together { "+" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        // Distinct messages m0..m<n>.
+        let row = |n: usize| (0..n).map(|i| publication("a", &format!("m{i}"))).collect::<Vec<_>>();
+        let batch = |rows: Vec<Vec<Publication>>| rows.into_iter().flatten().collect::<Vec<_>>();
+        let large = || vec![publication("a", "L")];
+
+        assert_eq!("1", sizes(&row(1)));
+        assert_eq!("2+", sizes(&row(2)));
+        assert_eq!(format!("{MAX_BATCH}+"), sizes(&row(MAX_BATCH)));
+        assert_eq!("1", sizes(&large()));
+        assert_eq!("8+ 1 9+", sizes(&batch(vec![row(8), large(), row(9)])));
+        assert_eq!("8 9+ 1", sizes(&batch(vec![row(7), large(), row(9), large()])), "7 are too few");
+        assert_eq!("8+ 8+", sizes(&batch(vec![row(8), row(8)])), "an equal one is in another transaction");
+        assert_eq!("9+ 1", sizes(&batch(vec![row(9), row(1)])));
+        assert_eq!("2", sizes(&batch(vec![row(1), row(1)])));
+        assert_eq!("2+", sizes(&[publication("a", "m"), publication("b", "m")]), "on two channels");
+    }
+
+    /// Only the streams whose `LISTEN` is awaited are looked at when a shard
+    /// is listened to: each is settled once, by its own shard.
+    #[test]
+    fn a_listened_shard_settles_the_streams_waiting_for_it() {
+        let other = (0..).map(|i| format!("other{i}")).find(|s| shard(s) != shard("chat")).unwrap();
+        let activations = Arc::new(Activations::new());
+        let pending: HashSet<String> = ["chat".to_owned(), other.clone()].into();
+        pending.iter().for_each(|s| activations.requested(s));
+        let forward = Forward {
+            inbox: queue(1).1,
+            metrics: Metrics::none(),
+            names: names(),
+            subscriptions: Arc::new(Mutex::new(Subscriptions { pending, ..Default::default() })),
+            activations: Some(activations.clone()),
+            catch_up: CatchUp::new(Arc::new(Delivered::default()), Logger::default()),
+        };
+        let waiting = || {
+            let subs = forward.subscriptions.lock().unwrap();
+            let mut waiting: Vec<String> = subs.pending.iter().cloned().collect();
+            waiting.sort();
+            let of_node = ["chat".to_owned(), other.clone()]
+                .into_iter()
+                .filter(|s| activations.any_pending(std::slice::from_ref(s)));
+            assert_eq!(waiting, of_node.collect::<Vec<_>>(), "as the node's activations have it");
+            waiting
+        };
+        let listened = |stream: &str| BTreeSet::from([names().stream_channel(stream).to_string()]);
+
+        forward.listening(&BTreeSet::from([names().command_channel()]));
+        assert_eq!(vec!["chat".to_owned(), other.clone()], waiting());
+        forward.listening(&listened("chat"));
+        assert_eq!(vec![other.clone()], waiting());
+        forward.lost();
+        assert_eq!(Vec::<String>::new(), waiting(), "nothing waits for a lost connection");
     }
 
     /// A publisher still busy at the shutdown's deadline is stopped, and what
@@ -1207,14 +1394,13 @@ mod tests {
         let pool = Pool::new(spec, "test", 1, metrics.clone());
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         for i in 0..MAX_BATCH + 3 {
-            tx.try_send(Publication { channel: "c".to_owned(), envelope: format!("m{i}"), stream: None }).unwrap();
+            tx.try_send(Publication { channel: "c".into(), envelope: format!("m{i}"), stream: None }).unwrap();
         }
         let (drain, unsent) = (CancellationToken::new(), Arc::new(AtomicUsize::new(0)));
         let log = super::super::logger("pubsub");
         let publisher = connect::runtime().spawn(publish_loop(
             pool,
-            "SELECT 1".into(),
-            "SELECT 1".into(),
+            Arc::new(Sql::new(&names())),
             Unsent::new(rx, unsent.clone()),
             metrics,
             log,
@@ -1254,7 +1440,7 @@ mod tests {
             pool: Pool::new(spec, "test", 1, metrics),
             subscriptions: Arc::new(Mutex::new(subscriptions)),
             names: names(),
-            overflow_select: String::new(),
+            sql: Arc::new(Sql::new(&names())),
             log: super::super::logger("pubsub"),
         }
     }
@@ -1271,7 +1457,7 @@ mod tests {
         let other = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
             .find(|s| shard(s) == shard("chat"))
             .unwrap();
-        let on = names().stream_channel("chat");
+        let on = names().stream_channel("chat").to_string();
         for stream in [other.as_str(), "chat"] {
             dispatcher.deliver(&on, &message(stream));
             dispatcher.deliver(&on, &whisper(stream));
@@ -1307,7 +1493,7 @@ mod tests {
         let other = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
             .find(|s| shard(s) == shard("chat"))
             .unwrap();
-        let on = names().stream_channel("chat");
+        let on = names().stream_channel("chat").to_string();
         let (_, tx, rx) = queue(8);
         let stop = CancellationToken::new();
         connect::runtime().spawn(dispatcher.run(rx, stop.clone()));
@@ -1343,7 +1529,7 @@ mod tests {
             activations: None,
             catch_up: missed.catch_up.clone(),
         };
-        let on = names().stream_channel(Missed::STREAM);
+        let on = names().stream_channel(Missed::STREAM).to_string();
         for offset in 2..=BURST {
             forward.notification(&on, &encode("s", &missed.live_json(offset)));
         }
@@ -1425,7 +1611,7 @@ mod tests {
         let registry = Arc::new(crate::metrics::Metrics::new(Vec::new(), 0));
         let mut dispatcher = dispatcher(Arc::new(Delivered::default()), &[Missed::STREAM]);
         (dispatcher.node, dispatcher.metrics) = (missed.catch_up.clone(), Metrics::register(registry.clone()));
-        let on = names().stream_channel(Missed::STREAM);
+        let on = names().stream_channel(Missed::STREAM).to_string();
         dispatcher.deliver_row(&on, 7, Some(Missed::STREAM), Ok(None));
         dispatcher.deliver(&on, &missed.live_json(3));
         assert_eq!(1, missed.assert_every_message_once(1), "the first only");
@@ -1443,7 +1629,7 @@ mod tests {
         let same = std::iter::successors(Some("other".to_owned()), |s| Some(format!("{s}_")))
             .find(|s| shard(s) == shard(Missed::STREAM))
             .unwrap();
-        let on = names().stream_channel(Missed::STREAM);
+        let on = names().stream_channel(Missed::STREAM).to_string();
         let mut waiting = Waiting::new(names().command_channel());
         let item = |payload: String| inbox::Received::Item((on.clone(), payload));
         assert_eq!(0, dispatcher.take(&mut waiting, item(reference(9, None))), "a row to read");
@@ -1482,10 +1668,10 @@ mod tests {
         let (receiving, tx, rx) = queue(8);
         let stop = CancellationToken::new();
         connect::runtime().spawn(dispatcher.run(rx, stop.clone()));
-        let chat = names().stream_channel("chat");
+        let chat = names().stream_channel("chat").to_string();
         assert!(tx.push((chat.clone(), reference(1, Some("chat")))));
         assert!(tx.push((chat, encode("s", &message("chat")))));
-        assert!(tx.push((names().stream_channel(&elsewhere), encode("s", &message(&elsewhere)))));
+        assert!(tx.push((names().stream_channel(&elsewhere).to_string(), encode("s", &message(&elsewhere)))));
 
         // The notifications are taken in order: once the last one is handed
         // over, the other two were taken before it, and wait.
@@ -1514,9 +1700,9 @@ mod tests {
             .find(|s| shard(s) != shard("chat"))
             .unwrap();
         let on = n.stream_channel("chat");
-        assert!(dispatcher.not_delivered_here(&on, &same));
-        assert!(!dispatcher.not_delivered_here(&on, "chat"), "subscribed here");
-        assert!(!dispatcher.not_delivered_here(&on, &elsewhere), "another shard");
+        assert!(dispatcher.not_delivered_here(on, &same));
+        assert!(!dispatcher.not_delivered_here(on, "chat"), "subscribed here");
+        assert!(!dispatcher.not_delivered_here(on, &elsewhere), "another shard");
         assert!(!dispatcher.not_delivered_here(&n.command_channel(), &same), "the commands channel");
         assert_eq!(Ok(Envelope::Ref { id: 1, stream: None }), decode("{\"t\":\"ref\",\"id\":1}"), "no stream: read");
     }
@@ -1533,7 +1719,7 @@ mod tests {
             .find(|s| shard(s) != shard("chat"))
             .unwrap();
         let dispatcher = dispatcher(Arc::clone(&delivered), &["chat", &elsewhere]);
-        let on = names().stream_channel("chat");
+        let on = names().stream_channel("chat").to_string();
         for json in [
             message(&elsewhere),
             whisper(&elsewhere),

@@ -13,7 +13,7 @@
 //! `NOTIFY`, `INSERT`, `SELECT` and cleanup queries use separate command
 //! connections, so they never wait behind notifications.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -28,7 +28,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::runtime::Runtime;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use tokio::task::AbortHandle;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{AsyncMessage, Client, Row, Statement};
@@ -794,30 +794,60 @@ pub(crate) fn describe(config: &tokio_postgres::Config) -> String {
     format!("{hosts}/{}", config.get_dbname().unwrap_or_default())
 }
 
-/// A command connection with its prepared statements.
+/// The most statements a [`Pool`]'s users prepare ([`Statements`]).
+const STATEMENT_SLOTS: usize = 16;
+
+/// A statement a [`Pool`]'s connections run: its text, and its place in each
+/// connection's cache of prepared statements ([`Conn`]). Only [`Statements`]
+/// makes one.
+pub(crate) struct Query {
+    slot: usize,
+    text: String,
+}
+
+impl std::ops::Deref for Query {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Numbers the statements of one [`Pool`]: each has a slot of its own.
+#[derive(Default)]
+pub(crate) struct Statements(usize);
+
+impl Statements {
+    pub fn add(&mut self, text: impl Into<String>) -> Query {
+        let slot = self.0;
+        assert!(slot < STATEMENT_SLOTS, "a pool has more than {STATEMENT_SLOTS} statements");
+        self.0 += 1;
+        Query { slot, text: text.into() }
+    }
+}
+
+/// A command connection with its prepared statements, by [`Query`] slot: a
+/// query finds its statement without a lock and without hashing its text. A
+/// connection that replaces this one prepares its own.
 pub(crate) struct Conn {
     pub client: Client,
-    statements: Mutex<HashMap<String, Statement>>,
+    statements: [OnceCell<Statement>; STATEMENT_SLOTS],
 }
 
 impl Conn {
     pub fn new(client: Client) -> Self {
-        Self { client, statements: Mutex::new(HashMap::new()) }
+        Self { client, statements: Default::default() }
     }
 
-    /// The prepared statement for `sql` (prepared once per connection).
-    pub async fn prepare(&self, sql: &str) -> Result<Statement, tokio_postgres::Error> {
-        if let Some(s) = self.statements.lock().unwrap_or_else(PoisonError::into_inner).get(sql) {
-            return Ok(s.clone());
-        }
-        let statement = self.client.prepare(sql).await?;
-        self.statements.lock().unwrap_or_else(PoisonError::into_inner).insert(sql.to_owned(), statement.clone());
-        Ok(statement)
+    /// The prepared statement for `sql`, prepared once per connection: calls
+    /// that need it meanwhile wait for it, and one that failed or was
+    /// dropped is prepared again by the next call.
+    pub async fn prepare(&self, sql: &Query) -> Result<&Statement, tokio_postgres::Error> {
+        self.statements[sql.slot].get_or_try_init(|| self.client.prepare(&sql.text)).await
     }
 
-    pub async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, tokio_postgres::Error> {
-        let statement = self.prepare(sql).await?;
-        self.client.query(&statement, params).await
+    pub async fn query(&self, sql: &Query, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, tokio_postgres::Error> {
+        self.client.query(self.prepare(sql).await?, params).await
     }
 }
 
@@ -1020,12 +1050,12 @@ impl Pool {
 
     /// Runs one query within one deadline (connect included); failures are
     /// counted, and a connection that timed out or closed is dropped.
-    pub async fn query(self: &Arc<Self>, sql: &str, params: &Params) -> Result<Vec<Row>, PgError> {
+    pub async fn query(self: &Arc<Self>, sql: &Query, params: &Params) -> Result<Vec<Row>, PgError> {
         self.query_coded(sql, params).await.map_err(|e| e.error)
     }
 
     /// [`Pool::query`], keeping the SQLSTATE of an error the server reported.
-    pub async fn query_coded(self: &Arc<Self>, sql: &str, params: &Params) -> Result<Vec<Row>, QueryError> {
+    pub async fn query_coded(self: &Arc<Self>, sql: &Query, params: &Params) -> Result<Vec<Row>, QueryError> {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + QUERY_TIMEOUT;
         let conn = match self.get(deadline).await {
@@ -1427,6 +1457,14 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_statement_of_a_pool_has_a_slot_of_its_own() {
+        let mut statements = Statements::default();
+        let slots: Vec<usize> = (0..STATEMENT_SLOTS).map(|_| statements.add("SELECT 1").slot).collect();
+        assert_eq!((0..STATEMENT_SLOTS).collect::<Vec<_>>(), slots);
+        assert!(std::panic::catch_unwind(move || statements.add("SELECT 1")).is_err(), "no slot is left");
+    }
 
     #[test]
     fn sslmode_is_taken_out_of_uris() {
