@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use cabby_core::broker::{Broker, Config, revocation_key};
 use cabby_core::common::{StreamMessage, StreamMessageMetadata};
+use cabby_core::gojson;
 use cabby_testkit::clock::ManualClock;
 use cabby_testkit::jwt::unix_from_now;
 use cabby_testkit::redis_broker::{self as rb, Recorder, RedisBroker};
@@ -612,8 +613,13 @@ fn positions_are_unknown_after_an_instance_change_until_the_next_broadcast() {
 #[test]
 fn a_resent_broadcast_is_stored_once() {
     rb::rust_only();
-    let scope = scope();
-    let (meta, hist) = (meta_key(&scope, "test"), hist_key(&scope, "test"));
+    resent_broadcasts_are_stored_once(&scope());
+}
+
+/// Runs the broadcast script itself, twice with one token, then with another.
+/// It is given no instance, as on Redis Cluster, so it reads `INFO`.
+fn resent_broadcasts_are_stored_once(scope: &RedisScope) {
+    let (meta, hist) = (meta_key(scope, "test"), hist_key(scope, "test"));
     let add = |token: &str| {
         let reply = scope
             .command(&[
@@ -645,6 +651,77 @@ fn a_resent_broadcast_is_stored_once() {
     assert_eq!(Some(1), scope.command(&["XLEN", &hist]).expect("XLEN").as_int());
     assert_eq!(vec!["2", "E1new", "0"], add("token-2"));
     assert_eq!(Some(2), scope.command(&["XLEN", &hist]).expect("XLEN").as_int());
+}
+
+/// A scope on Redis 6.2 that replicates scripts as scripts.
+fn scope62() -> RedisScope {
+    let scope = services::redis62().scope("rbroker62");
+    let setting = scope.command(&["CONFIG", "GET", "lua-replicate-commands"]).expect("CONFIG GET");
+    assert_eq!(Some("no".to_owned()), setting.items().get(1).and_then(|v| v.as_text()), "lua-replicate-commands");
+    scope
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistoryFrom/With_current_epoch
+/// regression-for: broker/nats_test.go#TestNATSBroker_HistorySince_with_limit
+/// note: Deviation D-069: Redis 6.2 started with `lua-replicate-commands no` (`CABBY_TEST_REDIS62_URL`) refuses a script's write after a command it counts as nondeterministic (`TIME`, `INFO`, `XINFO`, `XADD`) unless the script calls `redis.replicate_commands()` first, as the broadcast script does: broadcasts are stored, published and read by another broker, also with the instance read by the script and after the stream's state was lost; not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn broadcasts_are_stored_and_read_on_redis_6_2() {
+    rb::rust_only();
+    let scope = scope62();
+    let (broker, sent, epoch) = three_messages(&scope);
+    let other = started(&scope, &Config::new());
+
+    let history = other.history_from("test", &epoch, 1).expect("history");
+    assert_eq!(vec![(2, "b"), (3, "c")], offsets_and_data(&history));
+    let since = other.history_since("test", 0).expect("history").unwrap_or_default();
+    assert_eq!(vec![(1, "a"), (2, "b"), (3, "c")], offsets_and_data(&since));
+    assert_eq!(Some((3, epoch.clone())), other.peak("test").expect("peak").map(|m| (m.offset, m.epoch)));
+    latest_message::newest_without_a_subscription(&broker, &other, "latest");
+
+    // The history stayed: the script reads the last offset with `XINFO`.
+    scope.command(&["DEL", &meta_key(&scope, "test")]).expect("DEL");
+    let d = send(&broker, &sent, "test", "d");
+    assert_eq!(4, d.offset);
+    assert_ne!(epoch, d.epoch);
+
+    // The script publishes what it stores.
+    let stream = scope.name("published");
+    let mut subscriber = scope.subscriber(&stream).expect("subscriber");
+    let publishing = rb::new_broker(&scope, &Config::new(), None).publishing();
+    publishing.start().expect("start");
+    publishing.handle_broadcast(&msg(&stream, "e")).expect("broadcast");
+    let stored = other.latest_message(&stream).expect("latest").expect("a message");
+    assert_eq!((1, "e"), (stored.offset, stored.data.as_str()));
+    let push = subscriber.read().expect("a published message");
+    let payload = push.items().get(2).and_then(|v| v.as_text()).expect("a payload");
+    assert_eq!(String::from_utf8_lossy(&gojson::to_vec(&stored)), payload);
+
+    // The script reads the instance with `INFO`.
+    resent_broadcasts_are_stored_once(&scope62());
+}
+
+/// regression-for: broker/nats_test.go#TestNATSBroker_Sessions
+/// regression-for: broker/memory_test.go#TestMemory_RestoreSession
+/// note: Deviation D-069: sessions and remote disconnects (D-084) on Redis 6.2 started with `lua-replicate-commands no` (`CABBY_TEST_REDIS62_URL`), between two brokers: a session is committed, touched, restored and moved once, and the later time of a remote disconnect stays; not_observable on Go: AnyCable rejects --broker=redis.
+#[test]
+fn sessions_and_revocations_are_kept_on_redis_6_2() {
+    rb::rust_only();
+    let scope = scope62();
+    let config = Config { sessions_ttl: 30, ..Config::new() };
+    let (a, b) = (started(&scope, &config), started(&scope, &config));
+
+    a.commit_session("sid", &TestCacheable("state".into())).expect("commit");
+    let key = format!("{}:sess:sid", scope.prefix);
+    scope.command(&["EXPIRE", &key, "5"]).expect("EXPIRE");
+    b.touch_session("sid").expect("touch");
+    let touched = ttl(&scope, &key);
+    assert!((25..=30).contains(&touched), "session TTL {touched}");
+    assert_eq!(Ok(Some(b"state".to_vec())), b.restore_session("sid"));
+    assert_eq!(Ok(true), b.move_session("sid"));
+    assert_eq!(Ok(false), a.move_session("sid"), "moved once");
+    session_take::taken_once(&a, &b, "take");
+
+    revocations::keeps_the_later_time(&a, &b, "redis62");
 }
 
 /// regression-for: broker/nats_test.go#TestNATSBroker_Epoch

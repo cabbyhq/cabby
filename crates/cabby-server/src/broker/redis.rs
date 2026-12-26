@@ -504,7 +504,12 @@ end
 /// channel, the message is published once it is stored; Redis 7 and later
 /// check first that the user may publish on it, so a broadcast it may not
 /// publish is not stored either. Public for tests.
+///
+/// Redis 6.2 with `lua-replicate-commands no` refuses a write after `INFO`,
+/// `TIME`, `XINFO` or `XADD` unless the script replicates its commands, as
+/// Redis 7 always does.
 pub const ADD_LUA: &str = concat!(
+    "redis.replicate_commands()",
     instance_lua!(),
     r#"
 local meta = redis.call('HMGET', KEYS[1], 'offset', 'epoch', 'instance', 'token')
@@ -559,7 +564,8 @@ return {offset, epoch, change}
 /// entries asked for, newest first, as `{offset, ts, data, epoch}`: `from`
 /// those of the window after `after` (none when the client's epoch is not
 /// the stream's, or the stream is stale: written on another instance);
-/// `since` every kept entry at or after `since`, whatever its epoch.
+/// `since` every kept entry at or after `since`, whatever its epoch. It
+/// writes nothing, so it can read `INFO` and `TIME` however scripts replicate.
 pub const READ_LUA: &str = concat!(
     instance_lua!(),
     r#"
@@ -3271,6 +3277,21 @@ mod tests {
                     "{lua:?} calls {command} on a key it wasn't given: {call}"
                 );
             }
+        }
+    }
+
+    /// Redis 6.2 with `lua-replicate-commands no` refuses a write after a
+    /// command it flags `random`, unless the script replicates its commands
+    /// from the start. [`READ_LUA`] writes nothing.
+    #[test]
+    fn scripts_that_write_after_a_nondeterministic_command_replicate_their_commands() {
+        /// The commands of [`ACL_COMMANDS`] that Redis 6.2 flags `random`.
+        const RANDOM: [&str; 5] = ["HGETALL", "INFO", "TIME", "XADD", "XINFO"];
+        for lua in Lua::CORE.iter().chain(&Lua::PUSHER).filter(|lua| **lua != Lua::Read) {
+            let body = lua.body();
+            let random = RANDOM.iter().any(|command| body.contains(&format!("redis.call('{command}'")));
+            let start = body.split("redis.call(").next().unwrap_or("");
+            assert!(!random || start.contains("redis.replicate_commands()"), "{lua:?}");
         }
     }
 
