@@ -310,6 +310,11 @@ pub(crate) struct Script {
     pub(crate) closing: &'static [&'static str],
     /// Replies (RESP) to commands, in place of the usual ones.
     pub(crate) replies: Vec<(&'static str, String)>,
+    /// Replies in place of those to the first such command only.
+    pub(crate) first_replies: Vec<(&'static str, String)>,
+    /// Replies in which each `#` is how many times the command has come (one
+    /// digit).
+    pub(crate) counting: Vec<(&'static str, String)>,
     /// Commands whose reply waits until their signal is set.
     pub(crate) held: Vec<(&'static str, Arc<connect::Signal>)>,
     /// A command whose reply comes after the delay, as that of a blocking
@@ -451,6 +456,7 @@ fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()>
     loop {
         let args = read_command(&mut reader)?;
         seen.received.lock().unwrap().push((id, args.clone()));
+        let times = |name| seen.received.lock().unwrap().iter().filter(|(_, args)| names(name, args)).count();
         if script.closing.iter().any(|name| names(name, &args)) {
             return None;
         }
@@ -477,7 +483,12 @@ fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()>
             continue;
         }
         seen.answered.fetch_add(1, Ordering::SeqCst);
-        if let Some((_, reply)) = script.replies.iter().find(|(name, _)| names(name, &args)) {
+        if let Some((name, reply)) = script.counting.iter().find(|(name, _)| names(name, &args)) {
+            writer.write_all(reply.replace('#', &times(name).to_string()).as_bytes()).ok()?;
+            continue;
+        }
+        let first = script.first_replies.iter().find(|(name, _)| names(name, &args) && times(name) == 1);
+        if let Some((_, reply)) = first.or_else(|| script.replies.iter().find(|(name, _)| names(name, &args))) {
             writer.write_all(reply.as_bytes()).ok()?;
             continue;
         }

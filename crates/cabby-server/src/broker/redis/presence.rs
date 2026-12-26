@@ -1480,51 +1480,51 @@ impl Presence {
                 .cloned()
                 .collect()
         };
-        let keys = &inner.keys;
         let mut calls: Vec<Call> =
-            reindex.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.timing.ttl_ms, c)).collect();
+            reindex.chunks(INDEX_STREAMS).map(|c| self.index_call(&inner.keys, self.timing.ttl_ms, c)).collect();
         let indexes = calls.len();
-        let touches: Vec<(&str, &[String])> = touches
+        let mut touches: Vec<(&str, &[String])> = touches
             .iter()
             .flat_map(|(stream, sids)| sids.chunks(TOUCH_LIMIT).map(|sids| (stream.as_str(), sids)))
             .collect();
-        calls.extend(touches.iter().map(|(stream, sids)| {
-            let mut a = vec![arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)];
-            a.extend(sids.iter().map(|sid| sid.as_bytes().to_vec()));
-            Self::script(Lua::Touch, self.keys(keys, stream), a)
-        }));
-        let mut ok = true;
-        let mut replies = Vec::with_capacity(calls.len());
-        let mut calls = calls.into_iter().peekable();
-        while calls.peek().is_some() {
-            let chunk: Vec<Call> = calls.by_ref().take(BATCH_CALLS).collect();
-            let n = chunk.len();
-            let what = || "failed to touch presence in Redis".to_owned();
-            match self.batch(inner, what, chunk, Mode { idempotent: true, parallel: true }) {
-                Ok(r) => replies.extend(r),
-                Err(_) => {
-                    ok = false;
-                    replies.extend((0..n).map(|_| Err(err("not touched"))));
-                }
-            }
-        }
-        if replies[..indexes].iter().all(Result::is_ok) {
+        calls.extend(touches.iter().map(|(stream, sids)| self.touch_call(&inner.keys, stream, sids)));
+        let mut replies = self.touch_replies(inner, calls);
+        if replies.drain(..indexes).all(|reply| matches!(reply, Some(Ok(_)))) {
             self.indexed(&reindex);
         }
+        let mut ok = true;
         let mut missing: Vec<(String, String)> = Vec::new();
         let mut moved: Vec<(String, String)> = Vec::new();
-        for ((stream, sids), reply) in touches.into_iter().zip(replies.into_iter().skip(indexes)) {
-            let answers = reply.as_ref().ok().and_then(items).unwrap_or_default();
-            for (sid, answer) in sids.iter().zip(answers) {
-                let touch = || (sid.clone(), stream.to_owned());
-                match int(answer) {
-                    Some(0 | 2) => missing.push(touch()),
-                    Some(3) => moved.push(touch()),
-                    // A replace whose outcome is unknown runs again.
-                    Some(1) if !unsettled.is_empty() && unsettled.contains(&touch()) => missing.push(touch()),
-                    _ => {}
+        while !touches.is_empty() {
+            // The sessions of the calls that failed, each to touch on its own:
+            // what is wrong with one of them does not keep the others, whose
+            // touches a failed call may not have made, from being touched.
+            let mut alone: Vec<(&str, &[String])> = Vec::new();
+            for ((stream, sids), reply) in touches.into_iter().zip(replies) {
+                let Some(reply) = reply else {
+                    ok = false;
+                    continue;
+                };
+                let Some(answers) = reply.ok().and_then(|reply| touch_answers(&reply, sids.len())) else {
+                    if sids.len() > 1 {
+                        alone.extend(sids.chunks(1).map(|sid| (stream, sid)));
+                    }
+                    continue;
+                };
+                for (sid, answer) in sids.iter().zip(answers) {
+                    let touch = || (sid.clone(), stream.to_owned());
+                    match answer {
+                        0 | 2 => missing.push(touch()),
+                        3 => moved.push(touch()),
+                        // A replace whose outcome is unknown runs again.
+                        1 if !unsettled.is_empty() && unsettled.contains(&touch()) => missing.push(touch()),
+                        _ => {}
+                    }
                 }
             }
+            touches = alone;
+            let calls = touches.iter().map(|(stream, sids)| self.touch_call(&inner.keys, stream, sids));
+            replies = self.touch_replies(inner, calls.collect());
         }
         if !moved.is_empty() {
             self.forget_moved(&moved);
@@ -1533,6 +1533,31 @@ impl Presence {
             self.add_back(inner, missing);
         }
         ok
+    }
+
+    /// A touch of `sids` in `stream` (see [`TOUCH_LUA`]).
+    fn touch_call(&self, keys: &Keys, stream: &str, sids: &[String]) -> Call {
+        let mut a = vec![arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)];
+        a.extend(sids.iter().map(|sid| sid.as_bytes().to_vec()));
+        Self::script(Lua::Touch, self.keys(keys, stream), a)
+    }
+
+    /// Runs the `calls` of a touch, in operations of [`BATCH_CALLS`] at most:
+    /// the reply of each, reported when the call failed; `None` for those of
+    /// an operation that failed.
+    fn touch_replies(&self, inner: &Arc<Inner>, calls: Vec<Call>) -> Vec<Option<Result<Value, BrokerError>>> {
+        let mut replies = Vec::with_capacity(calls.len());
+        let mut calls = calls.into_iter().peekable();
+        while calls.peek().is_some() {
+            let chunk: Vec<Call> = calls.by_ref().take(BATCH_CALLS).collect();
+            let n = chunk.len();
+            let what = || "failed to touch presence in Redis".to_owned();
+            match self.batch(inner, what, chunk, Mode { idempotent: true, parallel: true }) {
+                Ok(r) => replies.extend(r.into_iter().map(Some)),
+                Err(_) => replies.extend((0..n).map(|_| None)),
+            }
+        }
+        replies
     }
 
     /// Forgets the streams whose presence a restore on another node moved
@@ -1775,6 +1800,13 @@ impl Presence {
             }
         }
     }
+}
+
+/// The answers of a [`TOUCH_LUA`] call for `sessions` sessions; `None` unless
+/// there is one for each.
+fn touch_answers(reply: &Value, sessions: usize) -> Option<Vec<i64>> {
+    let answers: Vec<i64> = items(reply)?.iter().map(int).collect::<Option<_>>()?;
+    (answers.len() == sessions).then_some(answers)
 }
 
 #[cfg(test)]

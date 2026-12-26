@@ -28,7 +28,8 @@ fn stored(broker: &RedisBroker) -> (String, String) {
 /// its epoch while the stored instance is its node's, and gets a new one
 /// after a failover or restart (another `master_replid`, here rewritten in
 /// Redis). Until then no position in it is known. Both a read and a broadcast
-/// notice, and the broadcast stores the node's whole instance.
+/// notice, and the broadcast stores the node's whole instance. A stored value
+/// that is not a whole instance is another one, whatever it ends with.
 #[test]
 fn deviation_d069_an_instance_change_is_noticed_on_every_server() {
     on_redis(|server| {
@@ -43,7 +44,16 @@ fn deviation_d069_an_instance_change_is_noticed_on_every_server() {
         assert_eq!(1, broker.history_from("room", &first, 1).unwrap().len());
 
         let other: String = replid.chars().map(|c| if c == '0' { '1' } else { '0' }).collect();
-        for changed in [format!("{run_id}:{other}"), format!("{run_id}:"), String::new()] {
+        // The last ones name the node's `master_replid`, but are no instance.
+        for changed in [
+            format!("{run_id}:{other}"),
+            format!("{run_id}:"),
+            String::new(),
+            format!(":{replid}"),
+            format!("invalid:{replid}"),
+            format!("{}:{replid}", &run_id[1..]),
+            format!(" {run_id}:{replid}"),
+        ] {
             let (epoch, _) = stored(broker);
             run(broker, Call::keyed("HSET", broker.inner.keys.meta("room")).arg("instance").arg(&changed));
             let e = broker.history_from("room", &epoch, 1).unwrap_err();
@@ -95,6 +105,47 @@ fn one_operation_reads_the_instance_for_all() {
     });
     assert_eq!(2, reads(), "one read for 16 broadcasts");
     assert!(node.arguments("EVAL").iter().all(|args| args.last().is_some_and(|i| i == "r1:m1")));
+    let _ = broker.shutdown();
+}
+
+/// A read of the instance that takes longer than [`INSTANCE_REFRESH`] stays
+/// the only one under way: the operations that come meanwhile, also once
+/// another would be due, wait for it, and Redis never gets an older instance
+/// after a newer one. The instance is as old as the end of its read.
+#[test]
+fn a_slow_read_of_the_instance_is_not_overtaken() {
+    const SLOW: Duration = Duration::from_millis(1300);
+    let node = Fake::scripted(Script {
+        replies: vec![
+            ("CLUSTER SLOTS", "-ERR This instance has cluster support disabled\r\n".to_owned()),
+            ("EVAL", format!("*3\r\n:1\r\n{}:0\r\n", bulk("epoch1"))),
+        ],
+        counting: vec![
+            ("INFO server", "$11\r\nrun_id:a#\r\n\r\n".to_owned()),
+            ("INFO replication", "$17\r\nmaster_replid:#\r\n\r\n".to_owned()),
+        ],
+        delayed: Some(("INFO replication", SLOW)),
+        ..Script::default()
+    });
+    let mut redis = RedisConfig::new();
+    redis.url = format!("redis://{}", node.addr);
+    let broker = RedisBroker::new(None, None, &Config::new(), &redis, &RedisBrokerConfig::new(), None).unwrap();
+    assert!(broker.inner.open(Duration::from_secs(5)).is_ok(), "the connection opens");
+    std::thread::sleep(INSTANCE_REFRESH);
+
+    let send = || broker.handle_broadcast(&message("a")).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(send);
+        std::thread::sleep(INSTANCE_REFRESH + Duration::from_millis(50));
+        assert_eq!(0, node.count("EVAL"), "the first read is under way");
+        for _ in 0..8 {
+            s.spawn(send);
+        }
+    });
+    send();
+    let used: Vec<_> = node.arguments("EVAL").into_iter().filter_map(|mut args| args.pop()).collect();
+    assert_eq!(vec!["a2:2"; 10], used);
+    assert_eq!(2, node.count("INFO server"));
     let _ = broker.shutdown();
 }
 
