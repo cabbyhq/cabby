@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,13 +35,14 @@ use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use async_nats::jetstream::{self, consumer, kv, stream};
 use async_nats::{Client, jetstream::ErrorCode};
 use serde_json::Value;
-use tokio::task::AbortHandle;
+use tokio::sync::OnceCell;
+use tokio::task::{AbortHandle, JoinError};
 use tokio_stream::StreamExt;
 
 use super::{
-    Broadcaster, Broker, BrokerError, Cacheable, Config, DeliveryOrder, Memory, NatsConfig, PresenceInfoOptions,
-    StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, read, revocation_key, revocation_ttl,
-    take_by_compare, write,
+    Broadcaster, Broker, BrokerError, Cacheable, Config, Deadlines, DeliveryOrder, Memory, NatsConfig,
+    PresenceInfoOptions, StreamPosition, StreamsTracker, SystemClock, TouchFailures, lock, read, revocation_key,
+    revocation_ttl, take_by_compare, write,
 };
 use crate::common::{PresenceEvent, PresenceInfo, RemoteCommandMessage, StreamMessage};
 use crate::logger::{Level, Logger};
@@ -77,8 +79,12 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// does not fit fails (D-227).
 pub const BACKLOG_MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// How many session touches of one batch wait for JetStream at once.
-const TOUCHES_IN_FLIGHT: usize = 64;
+/// How many requests of one batch (session touches, stream positions) wait for
+/// JetStream at once.
+const REQUESTS_IN_FLIGHT: usize = 64;
+
+/// How often the streams and consumers unused for `--history_ttl` are looked for.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 fn err(message: impl Into<String>) -> BrokerError {
     BrokerError { message: message.into() }
@@ -152,13 +158,14 @@ struct Backlog {
     full_logged: bool,
 }
 
-/// JetStream handles, available once initialized.
+/// JetStream handles, available once initialized. Every operation takes a copy:
+/// the buckets, which hold their stream's whole configuration, are shared.
 #[derive(Clone)]
 struct Js {
     js: jetstream::Context,
-    kv: kv::Store,
+    kv: Arc<kv::Store>,
     /// The remote disconnects kept ([`REVOCATIONS_BUCKET`]).
-    revocations: kv::Store,
+    revocations: Arc<kv::Store>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,16 +178,29 @@ enum ReadyState {
 /// Upstream `readyCtx`: resolved once JetStream initialization finishes.
 struct Ready {
     state: Mutex<ReadyState>,
+    /// Set once the state is [`ReadyState::Ready`], which it then stays: every
+    /// operation asks, so it is answered without the lock.
+    ready: AtomicBool,
     cv: Condvar,
 }
 
 impl Ready {
+    fn new(state: ReadyState) -> Self {
+        Self { ready: AtomicBool::new(state == ReadyState::Ready), state: Mutex::new(state), cv: Condvar::new() }
+    }
+
     fn set(&self, state: ReadyState) {
-        *lock(&self.state) = state;
+        let mut current = lock(&self.state);
+        self.ready.store(state == ReadyState::Ready, Ordering::Release);
+        *current = state;
+        drop(current);
         self.cv.notify_all();
     }
 
     fn state(&self) -> ReadyState {
+        if self.ready.load(Ordering::Acquire) {
+            return ReadyState::Ready;
+        }
         lock(&self.state).clone()
     }
 
@@ -287,23 +307,63 @@ impl ConsumerRetries {
 /// A value is used once its use has worked: callers [`Lru::touch`] it then,
 /// so a failed use does not keep a value NATS may no longer have, and
 /// [`Lru::invalidate`] one that NATS no longer has.
+///
+/// A [`Lru::sweep`] drops the unused values. One runs with each creation, and
+/// the broker runs one every [`SWEEP_INTERVAL`], so that they go when nothing
+/// new is made too.
 struct Lru<T: Clone> {
     ttl: Duration,
-    entries: Mutex<HashMap<String, Slot<T>>>,
+    /// The deadlines count from here, in nanoseconds.
+    start: Instant,
+    state: Mutex<LruState<T>>,
 }
 
-struct Slot<T> {
-    cell: Arc<tokio::sync::OnceCell<T>>,
-    last_active: Instant,
+struct LruState<T> {
+    entries: HashMap<Arc<str>, LruEntry<T>>,
+    expiration: Deadlines,
+}
+
+struct LruEntry<T> {
+    cell: Arc<OnceCell<T>>,
+    /// Its deadline in [`LruState::expiration`].
+    slot: usize,
+}
+
+/// How many values a sweep looks at each time it takes the map's lock.
+const SWEPT_AT_ONCE: usize = 256;
+
+impl<T> Default for LruState<T> {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), expiration: Deadlines::default() }
+    }
+}
+
+impl<T: Clone> LruState<T> {
+    fn insert(&mut self, key: &str, cell: &Arc<OnceCell<T>>, deadline: i64) {
+        let key: Arc<str> = key.into();
+        let slot = self.expiration.add(Arc::clone(&key), deadline);
+        self.entries.insert(key, LruEntry { cell: Arc::clone(cell), slot });
+    }
+
+    fn remove(&mut self, key: &str) -> Option<T> {
+        let entry = self.entries.remove(key)?;
+        self.expiration.remove(entry.slot);
+        entry.cell.get().cloned()
+    }
 }
 
 impl<T: Clone> Lru<T> {
     fn new(ttl: Duration) -> Self {
-        Self { ttl, entries: Mutex::new(HashMap::new()) }
+        Self { ttl, start: Instant::now(), state: Mutex::default() }
     }
 
-    fn expired(&self, slot: &Slot<T>, now: Instant) -> bool {
-        slot.last_active + self.ttl < now
+    fn now(&self) -> i64 {
+        i64::try_from(self.start.elapsed().as_nanos()).unwrap_or(i64::MAX)
+    }
+
+    /// When a value used at `now` expires: once this has passed.
+    fn deadline(&self, now: i64) -> i64 {
+        now.saturating_add(i64::try_from(self.ttl.as_nanos()).unwrap_or(i64::MAX))
     }
 
     /// Returns the value for `key` (creating it when missing or expired) and
@@ -320,14 +380,19 @@ impl<T: Clone> Lru<T> {
     {
         let mut evicted = Vec::new();
         let cell = {
-            let mut entries = lock(&self.entries);
-            let now = Instant::now();
-            match entries.get(key) {
-                Some(slot) if !self.expired(slot, now) || in_use(key) => slot.cell.clone(),
+            let state = &mut *lock(&self.state);
+            let now = self.now();
+            match state.entries.get(key) {
+                Some(entry) if state.expiration.at[entry.slot] >= now => Arc::clone(&entry.cell),
+                Some(entry) if in_use(key) => {
+                    // A sweep may have found it unused just before: it stays.
+                    state.expiration.set(entry.slot, self.deadline(now));
+                    Arc::clone(&entry.cell)
+                }
                 _ => {
-                    let cell = Arc::new(tokio::sync::OnceCell::new());
-                    let old = entries.insert(key.to_owned(), Slot { cell: cell.clone(), last_active: now });
-                    evicted.extend(old.and_then(|s| s.cell.get().cloned()));
+                    let cell = Arc::new(OnceCell::new());
+                    evicted.extend(state.remove(key));
+                    state.insert(key, &cell, self.deadline(now));
                     cell
                 }
             }
@@ -339,13 +404,13 @@ impl<T: Clone> Lru<T> {
             Ok(v) => {
                 let v = v.clone();
                 self.keep(key, &cell, &v, &mut evicted);
-                evicted.extend(self.expire(key, in_use));
+                evicted.extend(self.sweep(|k| k == key || in_use(k)));
                 (Ok(v), evicted)
             }
             Err(e) => {
-                let mut entries = lock(&self.entries);
-                if entries.get(key).is_some_and(|s| Arc::ptr_eq(&s.cell, &cell)) {
-                    entries.remove(key);
+                let state = &mut *lock(&self.state);
+                if state.entries.get(key).is_some_and(|entry| Arc::ptr_eq(&entry.cell, &cell)) {
+                    state.remove(key);
                 }
                 (Err(e), evicted)
             }
@@ -356,58 +421,78 @@ impl<T: Clone> Lru<T> {
     /// this fetch waited for may have failed and removed the entry meanwhile
     /// (the fetch then made the value itself): the cell goes back in. If the
     /// key has a new entry by now, that one stays and `value` is evicted.
-    fn keep(&self, key: &str, cell: &Arc<tokio::sync::OnceCell<T>>, value: &T, evicted: &mut Vec<T>) {
-        let mut entries = lock(&self.entries);
-        match entries.get(key) {
-            Some(slot) if Arc::ptr_eq(&slot.cell, cell) => {}
+    fn keep(&self, key: &str, cell: &Arc<OnceCell<T>>, value: &T, evicted: &mut Vec<T>) {
+        let state = &mut *lock(&self.state);
+        match state.entries.get(key) {
+            Some(entry) if Arc::ptr_eq(&entry.cell, cell) => {}
             Some(_) => evicted.push(value.clone()),
-            None => {
-                entries.insert(key.to_owned(), Slot { cell: Arc::clone(cell), last_active: Instant::now() });
-            }
+            None => state.insert(key, cell, self.deadline(self.now())),
         }
     }
 
     /// Marks the value of `key` as used now.
     fn touch(&self, key: &str) {
-        if let Some(slot) = lock(&self.entries).get_mut(key) {
-            slot.last_active = Instant::now();
+        let state = &mut *lock(&self.state);
+        if let Some(entry) = state.entries.get(key) {
+            state.expiration.set(entry.slot, self.deadline(self.now()));
         }
     }
 
     /// Whether `key` has a value, or one being made (not a use).
     fn contains(&self, key: &str) -> bool {
-        lock(&self.entries).contains_key(key)
+        lock(&self.state).entries.contains_key(key)
     }
 
     /// The value of `key`, if it has one (not a use).
     fn peek(&self, key: &str) -> Option<T> {
-        lock(&self.entries).get(key).and_then(|s| s.cell.get().cloned())
+        lock(&self.state).entries.get(key).and_then(|entry| entry.cell.get().cloned())
     }
 
     /// Every value (not a use).
     fn values(&self) -> Vec<T> {
-        lock(&self.entries).values().filter_map(|s| s.cell.get().cloned()).collect()
+        lock(&self.state).entries.values().filter_map(|entry| entry.cell.get().cloned()).collect()
     }
 
     /// Forgets the value of `key`: the next fetch creates it again.
     fn invalidate(&self, key: &str) -> Option<T> {
-        lock(&self.entries).remove(key).and_then(|s| s.cell.get().cloned())
+        lock(&self.state).remove(key)
     }
 
-    /// Removes expired, initialized entries other than `keep` and those `in_use`.
-    fn expire(&self, keep: &str, in_use: impl Fn(&str) -> bool) -> Vec<T> {
-        let now = Instant::now();
-        let mut entries = lock(&self.entries);
-        let stale: Vec<String> = entries
-            .iter()
-            .filter(|(k, s)| k.as_str() != keep && s.cell.initialized() && self.expired(s, now) && !in_use(k))
-            .map(|(k, _)| k.clone())
-            .collect();
-        stale.into_iter().filter_map(|k| entries.remove(&k).and_then(|s| s.cell.get().cloned())).collect()
+    /// Removes the values unused for the TTL and returns them for the caller
+    /// to clean up. One that is `in_use` or still being made counts as used
+    /// now. `in_use` is asked without the map's lock, as it takes a lock of
+    /// its own that every subscriber needs. A value that a fetch or a touch
+    /// finds in use meanwhile has a later deadline by the time it would be
+    /// removed, and stays.
+    fn sweep(&self, in_use: impl Fn(&str) -> bool) -> Vec<T> {
+        let now = self.now();
+        let due = {
+            let expiration = &mut lock(&self.state).expiration;
+            let slots = expiration.due(now - 1);
+            slots.into_iter().filter_map(|slot| expiration.keys[slot].clone()).collect::<Vec<_>>()
+        };
+        let mut evicted = Vec::new();
+        for keys in due.chunks(SWEPT_AT_ONCE) {
+            let used: Vec<bool> = keys.iter().map(|key| in_use(key)).collect();
+            let state = &mut *lock(&self.state);
+            for (key, in_use) in keys.iter().zip(used) {
+                let Some(entry) = state.entries.get(key) else { continue };
+                if state.expiration.at[entry.slot] >= now {
+                    continue;
+                }
+                if in_use || !entry.cell.initialized() {
+                    state.expiration.set(entry.slot, self.deadline(now));
+                } else {
+                    evicted.extend(state.remove(key));
+                }
+            }
+        }
+        evicted
     }
 
     fn drain(&self) -> Vec<T> {
-        lock(&self.entries).drain().filter_map(|(_, s)| s.cell.get().cloned()).collect()
+        let entries = std::mem::take(&mut *lock(&self.state)).entries;
+        entries.into_values().filter_map(|entry| entry.cell.get().cloned()).collect()
     }
 }
 
@@ -591,7 +676,7 @@ impl Nats {
                 tracker: StreamsTracker::new(),
                 local: Memory::new(None, None, config, Arc::new(SystemClock)),
                 epoch: RwLock::new(String::new()),
-                ready: Ready { state: Mutex::new(ReadyState::Pending), cv: Condvar::new() },
+                ready: Ready::new(ReadyState::Pending),
                 client: Mutex::new(None),
                 js: RwLock::new(None),
                 backlog: Mutex::default(),
@@ -904,7 +989,8 @@ impl Inner {
             self.calculate_epoch(&js).await.map_err(|e| format!("failed to calculate epoch, cause: {e}"))?;
         self.write_epoch(&epoch);
         self.local.start().map_err(|e| format!("failed to start internal memory broker, cause: {e}"))?;
-        *write(&self.js) = Some(Js { js, kv, revocations });
+        *write(&self.js) = Some(Js { js, kv: Arc::new(kv), revocations: Arc::new(revocations) });
+        self.sweep_unused();
         // A failed watcher is not fatal.
         match epoch_kv.watch_with_history(EPOCH_KEY).await {
             Err(e) => log_warn!(log(), "failed to set up epoch watcher", "error" => e.to_string()),
@@ -912,6 +998,24 @@ impl Inner {
         }
         log_info!(log(), "NATS broker is ready", "epoch" => epoch);
         Ok(())
+    }
+
+    /// Drops the streams and consumers unused for `--history_ttl` every
+    /// [`SWEEP_INTERVAL`], until the broker is gone. Those of streams no
+    /// client here subscribes to any more used to stay, each with its task and
+    /// its consumer in NATS, until the next new stream.
+    fn sweep_unused(self: &Arc<Self>) {
+        let inner = Arc::downgrade(self);
+        let task = runtime().spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+                let Some(inner) = inner.upgrade() else { return };
+                let Some(js) = inner.js() else { return };
+                inner.jstreams.sweep(|_| false);
+                inner.drop_in_background(&js, inner.jconsumers.sweep(|stream| inner.tracker.has(stream)));
+            }
+        });
+        self.track(task.abort_handle());
     }
 
     /// Upstream `watchEpoch`'s goroutine: follows epoch changes made by other nodes.
@@ -1614,30 +1718,72 @@ async fn write_back_session(
     Ok(())
 }
 
-/// [`refresh_session`] for each of `keys`, at most [`TOUCHES_IN_FLIGHT`] at
-/// once, each on its own: one that fails does not stop the others. The
-/// results retain request order so moved IDs match.
+/// Makes the requests `request` returns for `items`, at most
+/// [`REQUESTS_IN_FLIGHT`] at once, each in a task of its own. `done` is given
+/// the index of each one's item and its result as they come, in any order;
+/// when it breaks, the others are not waited for (those under way are aborted).
+async fn request_each<I, F>(
+    items: impl IntoIterator<Item = I>,
+    request: impl Fn(I) -> F,
+    mut done: impl FnMut(usize, Result<F::Output, JoinError>) -> ControlFlow<()>,
+) where
+    F: Future<Output: Send + 'static> + Send + 'static,
+{
+    let mut indices = HashMap::new();
+    let mut items = items.into_iter().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < REQUESTS_IN_FLIGHT
+            && let Some((index, item)) = items.next()
+        {
+            indices.insert(running.spawn(request(item)).id(), index);
+        }
+        let Some(result) = running.join_next_with_id().await else { return };
+        let (id, result) = match result {
+            Ok((id, output)) => (id, Ok(output)),
+            Err(e) => (e.id(), Err(e)),
+        };
+        if done(indices.remove(&id).expect("a scheduled request"), result).is_break() {
+            return;
+        }
+    }
+}
+
+/// [`refresh_session`] for each of `keys`, several at once ([`request_each`]),
+/// each on its own: one that fails does not stop the others. The results
+/// retain request order so moved IDs match.
 async fn refresh_sessions<K>(kv: Arc<K>, keys: Vec<String>) -> Vec<Result<(), BrokerError>>
 where
     K: SessionKv + Send + Sync + 'static,
 {
     let mut results = vec![Ok(()); keys.len()];
-    let mut indices = HashMap::new();
-    let mut keys = keys.into_iter().enumerate();
-    let mut running = tokio::task::JoinSet::new();
-    loop {
-        while running.len() < TOUCHES_IN_FLIGHT
-            && let Some((index, key)) = keys.next()
-        {
-            let kv = Arc::clone(&kv);
-            let task = running.spawn(async move { refresh_session(&*kv, &key).await });
-            indices.insert(task.id(), index);
-        }
-        let Some(done) = running.join_next_with_id().await else { return results };
-        let (id, result) = done.unwrap_or_else(|e| (e.id(), Err(decorate("failed to touch session in NATS", e))));
-        results[indices.remove(&id).expect("scheduled session")] = result;
+    let refresh = |key: String| {
+        let kv = Arc::clone(&kv);
+        async move { refresh_session(&*kv, &key).await }
+    };
+    request_each(keys, refresh, |index, result| {
+        results[index] = result.unwrap_or_else(|e| Err(decorate("failed to touch session in NATS", e)));
+        ControlFlow::Continue(())
+    })
+    .await;
+    results
+}
+
+/// The last sequence of the JetStream stream `name` (one `STREAM.INFO`
+/// request): 0 when there is none, `None` for a name JetStream refuses.
+async fn last_sequence(js: jetstream::Context, name: String) -> Result<Option<u64>, BrokerError> {
+    match js.get_stream(&name).await {
+        Ok(stream) => Ok(Some(stream.cached_info().state.last_sequence)),
+        Err(e) => match e.kind() {
+            GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND => Ok(Some(0)),
+            GetStreamErrorKind::EmptyName | GetStreamErrorKind::InvalidStreamName => Ok(None),
+            _ => Err(decorate(POSITIONS_FAILED, e)),
+        },
     }
 }
+
+/// The error of [`Broker::stream_positions`].
+const POSITIONS_FAILED: &str = "failed to read stream positions from JetStream";
 
 /// A create or compare-and-set, never an unconditional put over a move.
 async fn save_session(kv: &kv::Store, key: &str, data: bytes::Bytes) -> Result<(), BrokerError> {
@@ -1944,7 +2090,7 @@ impl Broker for Nats {
     }
 
     fn unsubscribe(&self, stream: &str) -> String {
-        self.inner.tracker.remove(stream, &mut || {
+        let last = self.inner.tracker.remove(stream, &mut || {
             self.inner.consumer_retries.forget(stream);
             // No history read waits for the stream now (a kept consumer's
             // messages touch it again; dropping it removes that).
@@ -1953,6 +2099,11 @@ impl Broker for Nats {
                 b.unsubscribe(stream);
             }
         });
+        if last {
+            // Unused from now on, however long it was in use: a subscriber
+            // that comes back within the TTL finds its consumer.
+            self.inner.jconsumers.touch(stream);
+        }
         stream.to_owned()
     }
 
@@ -2002,7 +2153,7 @@ impl Broker for Nats {
             |_, revision| {
                 let (kv, key) = (kv.clone(), key.clone());
                 block_on(async move {
-                    SessionKv::update(&kv, &key, bytes::Bytes::from_static(super::MOVED_SESSION), revision)
+                    SessionKv::update(&*kv, &key, bytes::Bytes::from_static(super::MOVED_SESSION), revision)
                         .await
                         .map_err(|e| decorate("failed to move session in NATS", e))
                 })
@@ -2013,7 +2164,7 @@ impl Broker for Nats {
     fn touch_session(&self, sid: &str) -> Result<(), BrokerError> {
         let js = self.inner.js_ready()?;
         let key = format!("{SESSIONS_PREFIX}{sid}");
-        block_on(async move { refresh_session(&js.kv, &key).await })
+        block_on(async move { refresh_session(&*js.kv, &key).await })
     }
 
     /// The touches run on the NATS runtime, several at once
@@ -2024,7 +2175,7 @@ impl Broker for Nats {
         }
         let js = self.inner.js_ready().map_err(|e| TouchFailures::all(sids.len(), e))?;
         let keys = sids.iter().map(|sid| format!("{SESSIONS_PREFIX}{sid}")).collect();
-        TouchFailures::of(sids, block_on(refresh_sessions(Arc::new(js.kv), keys)))
+        TouchFailures::of(sids, block_on(refresh_sessions(js.kv, keys)))
     }
 
     /// A read, then a write of the later time at the revision read
@@ -2142,29 +2293,32 @@ impl Broker for Nats {
     }
 
     /// The last sequence of each stream's JetStream stream (one `STREAM.INFO`
-    /// request per stream, one at a time) with the shared epoch. Reads no
-    /// message and creates no consumer; a stream without a JetStream stream
-    /// is empty, and one whose name JetStream refuses unknown. A request that
-    /// fails otherwise (not answered in time, refused) fails the call there,
-    /// without waiting for the next streams' requests: the catch-up asks for
-    /// them again later.
+    /// request per stream, several at once, [`request_each`]) with the shared
+    /// epoch. Reads no message and creates no consumer; a stream without a
+    /// JetStream stream is empty, and one whose name JetStream refuses unknown.
+    /// A request that fails otherwise (not answered in time, refused) fails the
+    /// call there, without waiting for the other streams' requests: the
+    /// catch-up asks for them again later.
     fn stream_positions(&self, streams: &[&str]) -> Result<Vec<StreamPosition>, BrokerError> {
-        let js = self.inner.js_ready()?;
+        let js = self.inner.js_ready()?.js;
         let epoch = self.epoch();
         let names: Vec<String> = streams.iter().map(|s| format!("{STREAM_PREFIX}{s}")).collect();
         let last = block_on(async move {
-            let mut last = Vec::with_capacity(names.len());
-            for name in names {
-                last.push(match js.js.get_stream(&name).await {
-                    Ok(stream) => Some(stream.cached_info().state.last_sequence),
-                    Err(e) => match e.kind() {
-                        GetStreamErrorKind::JetStream(js) if js.error_code() == ErrorCode::STREAM_NOT_FOUND => Some(0),
-                        GetStreamErrorKind::EmptyName | GetStreamErrorKind::InvalidStreamName => None,
-                        _ => return Err(decorate("failed to read stream positions from JetStream", e)),
-                    },
-                });
-            }
-            Ok(last)
+            let mut last = vec![None; names.len()];
+            let mut failed = None;
+            request_each(
+                names,
+                |name| last_sequence(js.clone(), name),
+                |index, result| {
+                    match result.unwrap_or_else(|e| Err(decorate(POSITIONS_FAILED, e))) {
+                        Ok(sequence) => last[index] = sequence,
+                        Err(e) => failed = Some(e),
+                    }
+                    if failed.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                },
+            )
+            .await;
+            failed.map_or(Ok(last), Err)
         })?;
         Ok(last
             .into_iter()
@@ -2220,7 +2374,7 @@ mod tests {
         }
         let waits = || WAITS.with(std::cell::Cell::get);
         blocking::set_thread_hook(Some(hook));
-        let ready = |state| Ready { state: Mutex::new(state), cv: Condvar::new() };
+        let ready = Ready::new;
         let lapsed = StreamSync::new();
         lapsed.restart();
         std::thread::sleep(STREAM_HISTORY_SYNC_PERIOD);
@@ -2930,7 +3084,11 @@ mod tests {
             revocations.put("k", "1".into()).await.expect("put");
             let kv =
                 fetch_bucket_with_ttl(&admin, KV_BUCKET, Duration::from_secs(300), NewTtl::Recreate).await.unwrap();
-            let js = Js { js: jetstream::new(client_as(&url, "limited", "l").await), kv, revocations };
+            let js = Js {
+                js: jetstream::new(client_as(&url, "limited", "l").await),
+                kv: kv.into(),
+                revocations: revocations.into(),
+            };
             let refreshed = inner.refresh_after_loss(&js).await;
             (refreshed, bucket_state(&admin, REVOCATIONS_BUCKET, "k").await)
         });
@@ -3001,12 +3159,12 @@ mod tests {
     }
 
     /// A batch's touches wait for the bucket several at once, at most
-    /// [`TOUCHES_IN_FLIGHT`]; each session is touched on its own, so one
+    /// [`REQUESTS_IN_FLIGHT`]; each session is touched on its own, so one
     /// without a key fails alone.
     #[test]
     fn a_batch_of_touches_runs_several_at_once() {
         let kv = Arc::new(FakeKv::default());
-        let keys: Vec<String> = (0..3 * TOUCHES_IN_FLIGHT).map(|i| format!("sid-{i}")).collect();
+        let keys: Vec<String> = (0..3 * REQUESTS_IN_FLIGHT).map(|i| format!("sid-{i}")).collect();
         let committed = keys.iter().map(|key| kv.commit(key, "a")).max().unwrap();
         let batch = std::iter::once("missing".to_owned()).chain(keys.iter().cloned()).collect();
 
@@ -3016,7 +3174,7 @@ mod tests {
         assert_eq!(vec!["failed to restore session from NATS, cause: nats: key not found"], failed);
         assert!(keys.iter().all(|key| kv.value(key).is_some_and(|(_, r)| r > committed)), "every key is written back");
         let most = lock(&kv.reading).1;
-        assert!((2..=TOUCHES_IN_FLIGHT).contains(&most), "{most} touches waited at once");
+        assert!((2..=REQUESTS_IN_FLIGHT).contains(&most), "{most} touches waited at once");
     }
 
     /// Connects to the server at `url`, retrying until the start deadline,
@@ -4035,7 +4193,205 @@ mod tests {
             assert_eq!((Ok(3), vec![1]), (v, ev));
             let (v, _) = lru.fetch("c", unused, || async { Err::<u32, _>("boom") }).await;
             assert_eq!(Err("boom"), v);
-            assert!(!lock(&lru.entries).contains_key("c"));
+            assert!(!lru.contains("c"));
         });
+    }
+
+    /// Lets the TTL of `key`'s value pass.
+    fn expire_now<T: Clone>(lru: &Lru<T>, key: &str) {
+        let state = &mut *lock(&lru.state);
+        state.expiration.set(state.entries[key].slot, -1);
+    }
+
+    /// A sweep hands back the values unused for the TTL though nothing was
+    /// fetched since, once, and leaves those touched, in use or still being
+    /// made. They used to stay until the next value was made.
+    #[test]
+    fn lru_sweeps_the_unused_values_without_a_miss() {
+        let lru = Lru::<u32>::new(Duration::from_secs(60));
+        let in_use = |key: &str| key == "in use";
+        run(async {
+            for (value, key) in (1..).zip(["idle", "touched", "in use", "new"]) {
+                let _ = lru.fetch(key, in_use, || async { Ok::<_, ()>(value) }).await;
+            }
+            assert_eq!(Vec::<u32>::new(), lru.sweep(in_use));
+            for key in ["idle", "touched", "in use"] {
+                expire_now(&lru, key);
+            }
+            lru.touch("touched");
+            let making = lru.fetch("being made", in_use, || async {
+                expire_now(&lru, "being made");
+                assert_eq!(vec![1], lru.sweep(in_use));
+                assert!(lru.contains("being made"), "another fetch waits for it");
+                Ok::<_, ()>(5)
+            });
+            assert_eq!((Ok(5), vec![]), making.await);
+        });
+        let mut left = lru.values();
+        left.sort_unstable();
+        assert_eq!(vec![2, 3, 4, 5], left);
+        assert_eq!(Vec::<u32>::new(), lru.sweep(|_| false), "one found in use has the TTL from then");
+        assert_eq!(left.len(), lock(&lru.state).expiration.at.iter().filter(|at| **at != i64::MAX).count());
+    }
+
+    /// A sweep asks whether a value is in use without the map's lock, so no
+    /// subscriber waits for it; one that finds the value meanwhile keeps it.
+    #[test]
+    fn lru_sweeps_leave_the_map_free_and_keep_what_is_fetched_meanwhile() {
+        let lru = Lru::<u32>::new(Duration::from_secs(60));
+        let unused = |_: &str| false;
+        run(async {
+            for key in ["fetched", "touched", "idle"] {
+                let _ = lru.fetch(key, unused, || async { Ok::<_, ()>(1) }).await;
+            }
+        });
+        for key in ["fetched", "touched", "idle"] {
+            expire_now(&lru, key);
+        }
+        let asked = std::cell::Cell::new(0);
+        let evicted = lru.sweep(|key| {
+            asked.set(asked.get() + 1);
+            assert!(lru.state.try_lock().is_ok(), "the map's lock is held");
+            match key {
+                // Its first subscriber comes right after the sweep asked.
+                "fetched" => {
+                    assert_eq!((Ok(1), vec![]), run(lru.fetch(key, |_| true, || async { Err::<u32, _>("made again") })))
+                }
+                "touched" => lru.touch(key),
+                _ => {}
+            }
+            false
+        });
+        assert_eq!((3, vec![1]), (asked.get(), evicted));
+        assert!(lru.contains("fetched") && lru.contains("touched") && !lru.contains("idle"));
+    }
+
+    /// A sweep of more values than it looks at together evicts every idle one.
+    #[test]
+    fn lru_sweeps_go_through_every_due_value() {
+        let lru = Lru::<usize>::new(Duration::from_secs(60));
+        let n = 3 * SWEPT_AT_ONCE + 7;
+        run(async {
+            for i in 0..n {
+                let _ = lru.fetch(&i.to_string(), |_| false, || async { Ok::<_, ()>(i) }).await;
+            }
+        });
+        for i in 0..n {
+            expire_now(&lru, &i.to_string());
+        }
+        let odd = |key: &str| key.parse::<usize>().unwrap() % 2 == 1;
+        let mut evicted = lru.sweep(odd);
+        evicted.sort_unstable();
+        assert_eq!((0..n).step_by(2).collect::<Vec<_>>(), evicted);
+        assert_eq!(n / 2, lru.values().len());
+    }
+
+    /// The consumer of a stream no client subscribes to any more goes after
+    /// `--history_ttl`, here and in NATS, though nothing else is asked of the
+    /// broker; that of a subscribed one stays. It used to stay, with its task
+    /// and its messages in memory, until the next stream without a consumer.
+    #[test]
+    fn an_idle_consumer_is_dropped_without_another_subscription() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "idle");
+        let url = server.url();
+        let config = Config { history_ttl: 1, ..Config::new() };
+        let broker = Nats::new(None, &config, &NatsConfig { servers: url.clone(), ..NatsConfig::new() });
+        broker.start().unwrap();
+        broker.ready(SERVER_START).unwrap();
+        for stream in ["idle", "kept"] {
+            broker.subscribe(stream);
+        }
+        let task = broker.inner.jconsumers.peek("idle").expect("a consumer").task;
+        let kept = consumers(&url, "kept");
+        broker.unsubscribe("idle");
+
+        let dropped = eventually(Duration::from_secs(15), || {
+            (broker.inner.jconsumers.peek("idle").is_none() && task.is_finished()).then_some(())
+        });
+        let deleted = eventually(Duration::from_secs(15), || consumers(&url, "idle").is_empty().then_some(()));
+        let streams = eventually(Duration::from_secs(5), || broker.inner.jstreams.values().is_empty().then_some(()));
+        let still = (broker.inner.jconsumers.peek("kept").is_some(), consumers(&url, "kept"));
+        // However long it was in use, it has the TTL from its last subscriber.
+        expire_now(&broker.inner.jconsumers, "kept");
+        broker.unsubscribe("kept");
+        let evicted = broker.inner.jconsumers.sweep(|stream| broker.inner.tracker.has(stream)).len();
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert!(dropped.is_some(), "the idle consumer's entry and task are gone");
+        assert!(deleted.is_some(), "NATS deletes it");
+        assert!(streams.is_some(), "the unused streams' entries are gone");
+        assert_eq!((1, (true, kept.clone())), (kept.len(), still), "the subscribed stream keeps its consumer");
+        assert_eq!(0, evicted, "just left");
+    }
+
+    /// Each request's result comes with its item's index, a panic's too; at
+    /// most [`REQUESTS_IN_FLIGHT`] run at once; a break ends the batch without
+    /// the requests under way.
+    #[test]
+    fn requests_of_a_batch_are_bounded_and_told_apart() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let n = 3 * REQUESTS_IN_FLIGHT;
+        let (running, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let request = |i: usize| {
+            let (running, most) = (Arc::clone(&running), Arc::clone(&most));
+            async move {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis([3, 1, 2][i % 3])).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                assert_ne!(5, i, "this request panics");
+                i
+            }
+        };
+        let mut results = vec![None; n];
+        rt.block_on(request_each(0..n, request, |index, result| {
+            assert_eq!(None, results[index].replace(result.ok()));
+            ControlFlow::Continue(())
+        }));
+        assert_eq!((0..n).map(|i| Some((i != 5).then_some(i))).collect::<Vec<_>>(), results);
+        assert_eq!(REQUESTS_IN_FLIGHT as u64, most.load(Ordering::SeqCst));
+
+        let (started, mut done) = (Instant::now(), Vec::new());
+        let sleep = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        rt.block_on(request_each([60_000, 1, 60_000], sleep, |index, _| {
+            done.push(index);
+            ControlFlow::Break(())
+        }));
+        assert_eq!(vec![1], done);
+        assert!(started.elapsed() < Duration::from_secs(30), "the others are not waited for");
+    }
+
+    /// The positions of more streams than are asked for at once come in the
+    /// order of the streams, whichever answer comes first.
+    #[test]
+    fn stream_positions_keep_the_order_of_the_streams() {
+        let Some(bin) = nats_server_binary() else { return };
+        let server = NatsProcess::start(&bin, true, "order");
+        let broker = ready_broker(&server.url());
+        let names: Vec<String> = (0..2 * REQUESTS_IN_FLIGHT + 5)
+            .map(|i| if i % 5 == 4 { format!("refused.{i}") } else { format!("s{i}") })
+            .collect();
+        let offset = |i: usize| if i % 5 < 3 { i as u64 % 5 + 1 } else { 0 };
+        for (i, name) in names.iter().enumerate() {
+            for _ in 0..offset(i) {
+                broker.handle_broadcast(&message(name, "x")).unwrap();
+            }
+        }
+        let epoch = broker.epoch();
+        let expected: Vec<StreamPosition> = (0..names.len())
+            .map(|i| match i % 5 {
+                3 => StreamPosition::Empty,
+                4 => StreamPosition::Unknown,
+                _ => StreamPosition::At { epoch: epoch.clone(), offset: offset(i) },
+            })
+            .collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (read, none) = (broker.stream_positions(&refs), broker.stream_positions(&[]));
+        broker.shutdown().unwrap();
+        drop(server);
+
+        assert_eq!(Ok(expected), read);
+        assert_eq!(Ok(vec![]), none);
     }
 }
