@@ -299,6 +299,10 @@ struct Seen {
     closed: std::sync::Mutex<Vec<usize>>,
 }
 
+/// Where a [`Fake`] waits a little before it sends the rest of a reply of its
+/// [`Script`].
+pub(crate) const PAUSE: char = '\u{1}';
+
 /// What a [`Fake`] answers. Commands are named by their name, or by their
 /// name and first argument (`"XGROUP CREATE"`).
 #[derive(Default)]
@@ -489,7 +493,12 @@ fn serve(conn: TcpStream, id: usize, script: &Script, seen: &Seen) -> Option<()>
         }
         let first = script.first_replies.iter().find(|(name, _)| names(name, &args) && times(name) == 1);
         if let Some((_, reply)) = first.or_else(|| script.replies.iter().find(|(name, _)| names(name, &args))) {
-            writer.write_all(reply.as_bytes()).ok()?;
+            for (i, part) in reply.split(PAUSE).enumerate() {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                writer.write_all(part.as_bytes()).ok()?;
+            }
             continue;
         }
         let reply = match (args.first()?.to_uppercase().as_str(), script.master) {
