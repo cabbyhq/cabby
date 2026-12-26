@@ -23,7 +23,10 @@
 //! Commands on the connection are sent one at a time, except the `SUBSCRIBE`s
 //! of many channels ([`SUBSCRIBES_AT_ONCE`]), and replies are never used for
 //! state (pushes are): an unsolicited push can be taken by the client library
-//! as the reply of a command in flight, which is harmless here.
+//! as the reply of a command in flight, and each reply after it is then taken
+//! for the next command's. Only a `SUBSCRIBE` that Redis refuses must be told
+//! from the others: when such a push comes, the `SUBSCRIBE`s in flight are
+//! sent again once replies are those of their commands ([`Session::realign`]).
 //!
 //! While a connection is up, a channel that becomes desired is reported to the
 //! owner's [`Activations`] until Redis confirms it (or the `SUBSCRIBE` fails,
@@ -60,7 +63,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -94,6 +97,13 @@ const BATCH_SIZE: usize = 256;
 /// How many `SUBSCRIBE`s of [`BATCH_SIZE`] channels may wait for their reply at
 /// once: a reconnect with many channels takes a fraction of their round trips.
 const SUBSCRIBES_AT_ONCE: usize = 16;
+/// How many times `SUBSCRIBE`s are sent when Redis sends unsubscribe pushes on
+/// its own each time, before the connection is given up
+/// ([`Session::subscribe`]).
+const SUBSCRIBE_ROUNDS: usize = 5;
+/// The most `PING`s of [`Session::realign`], 1, 2, 4 ms and so on apart: about
+/// 4 s in all, more than a reply takes on a connection that works.
+const REALIGN_PINGS: u32 = 12;
 /// At most this many pushes are applied in one pass (`Session::drain`).
 const DRAIN_MAX: usize = 1024;
 
@@ -111,11 +121,16 @@ pub(crate) trait Sink: Send + Sync + 'static {
 struct Pushes {
     inbox: Inbox<PushInfo>,
     sink: Arc<dyn Sink>,
+    /// The unsubscribe pushes so far ([`Session::strays`]).
+    unsubscribed: Arc<AtomicU64>,
 }
 
 impl AsyncPushSender for Pushes {
     fn send(&self, push: PushInfo) -> Result<(), SendError> {
         if push.kind != PushKind::Message {
+            if push.kind == PushKind::Unsubscribe {
+                self.unsubscribed.fetch_add(1, Ordering::Release);
+            }
             self.inbox.keep(push);
         } else if !self.inbox.push(push) {
             self.sink.dropped();
@@ -376,7 +391,8 @@ impl Engine {
             // Bounded by bytes only when nothing reads dropped messages back.
             let reading_back = self.shared.settings.catch_up.as_ref().is_some_and(|c| c.is_enabled());
             let (inbox, pushes) = self.shared.receiving.queue(inbox::Limits::new(reading_back));
-            let push_sender = Pushes { inbox, sink: Arc::clone(&self.sink) };
+            let unsubscribed = Arc::<AtomicU64>::default();
+            let push_sender = Pushes { inbox, sink: Arc::clone(&self.sink), unsubscribed: Arc::clone(&unsubscribed) };
             let conn = tokio::select! {
                 () = self.shared.stop.cancelled() => break,
                 conn = self.spec.subscriber(push_sender, RESPONSE_TIMEOUT) => conn,
@@ -387,7 +403,7 @@ impl Engine {
                 }
                 Ok(conn) => {
                     self.shared.log(Level::Debug, "initialized pub/sub client", None);
-                    let mut session = Session::new(conn, pushes);
+                    let mut session = Session::new(conn, pushes, unsubscribed);
                     let end = session.run(&mut self).await;
                     self.shared.go_offline();
                     match end {
@@ -478,6 +494,13 @@ struct Session {
     dropped_at: Option<Instant>,
     /// The primary channel's confirmation was logged on this connection.
     announced: bool,
+    /// The unsubscribe pushes received, counted as they arrive: before they
+    /// can be taken for a reply, and before they are handed over in `pushes`.
+    unsubscribed: Arc<AtomicU64>,
+    /// How many of them our own `UNSUBSCRIBE`s have asked for.
+    solicited: u64,
+    /// [`Self::strays`] when replies were last those of their commands.
+    aligned_at: u64,
 }
 
 fn text(v: &Value) -> Option<Cow<'_, str>> {
@@ -501,12 +524,12 @@ fn take_expected(expected: &mut HashMap<String, u32>, channel: &str) -> bool {
 
 /// Server errors (e.g. `NOPERM`) leave the connection usable; anything else
 /// (I/O, timeout, closed connection) means it is gone.
-fn is_fatal(e: &redis::RedisError) -> bool {
+pub(super) fn is_fatal(e: &redis::RedisError) -> bool {
     e.code().is_none() || e.is_io_error() || e.is_timeout() || e.is_connection_dropped()
 }
 
 impl Session {
-    fn new(conn: MultiplexedConnection, pushes: Outbox<PushInfo>) -> Self {
+    fn new(conn: MultiplexedConnection, pushes: Outbox<PushInfo>, unsubscribed: Arc<AtomicU64>) -> Self {
         Self {
             conn,
             pushes,
@@ -516,6 +539,9 @@ impl Session {
             dropped: HashSet::new(),
             dropped_at: None,
             announced: false,
+            unsubscribed,
+            solicited: 0,
+            aligned_at: 0,
         }
     }
 
@@ -757,25 +783,73 @@ impl Session {
     }
 
     /// Sends `SUBSCRIBE` for `channels` in batches, [`SUBSCRIBES_AT_ONCE`] at a
-    /// time.
+    /// time. When Redis sends an unsubscribe push on its own meanwhile, which
+    /// of them it refused is not known (see the module docs): all are sent
+    /// again, which changes nothing for the channels it confirmed.
     async fn subscribe(&mut self, engine: &mut Engine, channels: Vec<String>) -> Result<(), End> {
+        for _ in 0..SUBSCRIBE_ROUNDS {
+            if channels.is_empty() {
+                return Ok(());
+            }
+            if self.strays() != self.aligned_at {
+                self.realign().await?;
+                self.aligned_at = self.strays();
+            }
+            let refused = self.subscribe_batches(&channels).await?;
+            if self.strays() == self.aligned_at {
+                for (batch, e) in refused {
+                    engine.shared.log_error(Level::Error, engine.shared.settings.subscribe_failed, e);
+                    // No confirmation is coming: nobody waits for these.
+                    batch.iter().for_each(|c| engine.shared.settled(c));
+                }
+                return Ok(());
+            }
+        }
+        Err(End::Lost("Redis keeps dropping subscriptions on its own".to_owned()))
+    }
+
+    /// Sends the `SUBSCRIBE`s for `channels`; returns the batches that got an
+    /// error reply.
+    async fn subscribe_batches<'a>(
+        &self,
+        channels: &'a [String],
+    ) -> Result<Vec<(&'a [String], redis::RedisError)>, End> {
         let conn = &self.conn;
         let requests =
             channels.chunks(BATCH_SIZE).map(|batch| async move { (batch, conn.clone().subscribe(batch).await) });
         // Collected first: each is sent only once it is polled.
         let requests: Vec<_> = requests.collect();
         let mut replies = futures_util::stream::iter(requests).buffered(SUBSCRIBES_AT_ONCE);
+        let mut refused = Vec::new();
         while let Some((batch, reply)) = replies.next().await {
-            if let Err(e) = reply {
-                if is_fatal(&e) {
-                    return Err(End::Lost(e.to_string()));
-                }
-                engine.shared.log_error(Level::Error, engine.shared.settings.subscribe_failed, e);
-                // No confirmation is coming: nobody waits for these.
-                batch.iter().for_each(|c| engine.shared.settled(c));
+            match reply {
+                Err(e) if is_fatal(&e) => return Err(End::Lost(e.to_string())),
+                Err(e) => refused.push((batch, e)),
+                Ok(()) => {}
             }
         }
-        Ok(())
+        Ok(refused)
+    }
+
+    /// How many unsubscribe pushes Redis has sent on its own. One that comes
+    /// while a command is in flight is taken for its reply.
+    fn strays(&self) -> u64 {
+        self.unsubscribed.load(Ordering::Acquire).wrapping_sub(self.solicited)
+    }
+
+    /// Waits until replies are again those of their commands: until a `PING`
+    /// gets its own answer. The replies left over arrive in the waits in
+    /// between, with no command in flight to be taken for the reply of.
+    async fn realign(&mut self) -> Result<(), End> {
+        for n in 0..REALIGN_PINGS {
+            let message = n.to_string();
+            match redis::cmd("PING").arg(&message).query_async::<Value>(&mut self.conn).await {
+                Ok(reply) if text(&reply).is_some_and(|answer| answer == message) => return Ok(()),
+                Err(e) if is_fatal(&e) => return Err(End::Lost(e.to_string())),
+                _ => tokio::time::sleep(Duration::from_millis(1 << n)).await,
+            }
+        }
+        Err(End::Lost("the replies to PING are not its own".to_owned()))
     }
 
     async fn unsubscribe(&mut self, engine: &mut Engine, channels: Vec<String>) -> Result<(), End> {
@@ -783,16 +857,17 @@ impl Session {
             for c in batch {
                 *self.expected_unsub.entry(c.clone()).or_default() += 1;
             }
-            if let Err(e) = self.conn.unsubscribe(batch).await {
-                if is_fatal(&e) {
-                    return Err(End::Lost(e.to_string()));
+            match self.conn.unsubscribe(batch).await {
+                Ok(()) => self.solicited += batch.len() as u64,
+                Err(e) if is_fatal(&e) => return Err(End::Lost(e.to_string())),
+                Err(e) => {
+                    engine.shared.log_error(Level::Error, "failed to unsubscribe", e);
+                    // Refused (`NOPERM`, say): no confirmation is coming, and the
+                    // channels stay subscribed.
+                    batch.iter().for_each(|c| {
+                        take_expected(&mut self.expected_unsub, c);
+                    });
                 }
-                engine.shared.log_error(Level::Error, "failed to unsubscribe", e);
-                // Refused (`NOPERM`, say): no confirmation is coming, and the
-                // channels stay subscribed.
-                batch.iter().for_each(|c| {
-                    take_expected(&mut self.expected_unsub, c);
-                });
             }
         }
         Ok(())
@@ -1231,6 +1306,51 @@ mod tests {
                 "desired {desired:?}, confirmed {confirmed:?}"
             );
         }
+    }
+
+    /// A `SUBSCRIBE` that Redis refuses is noticed also when an unsubscribe
+    /// push that Redis sent on its own is taken for a confirmation of an
+    /// earlier one: the last confirmation of that one is then taken for the
+    /// reply of the refused one. The channels of the refused one are not left
+    /// pending, the others are confirmed, and the connection stays.
+    #[test]
+    fn a_push_redis_sends_on_its_own_does_not_hide_a_refused_batch() {
+        let confirmation =
+            |kind, channel: &str, count: usize| format!(">3\r\n{}{}:{count}\r\n", bulk(kind), bulk(channel));
+        let channels: Vec<String> = (0..=BATCH_SIZE).map(|i| format!("c{i}")).collect();
+        let (last, first) = channels.split_last().unwrap();
+        let confirmed: String = (1..).zip(first).map(|(n, c)| confirmation("subscribe", c, n)).collect();
+        let fake = Fake::scripted(Script {
+            first_replies: vec![("SUBSCRIBE c0", confirmation("unsubscribe", "other", 0) + &confirmed)],
+            replies: vec![
+                ("SUBSCRIBE c0", confirmed),
+                ("SUBSCRIBE c256", "-NOPERM No permissions to access a channel\r\n".to_owned()),
+            ],
+            ..Script::default()
+        });
+
+        let activations = Arc::new(Activations::default());
+        let settings = Settings { activations: Some(activations.clone()), ..settings() };
+        let subscriptions = Subscriptions::new(settings);
+        let (shared, sink) = (subscriptions.shared.clone(), Arc::new(Ignore));
+        let rx = shared.rx.lock().unwrap().take().unwrap();
+        let (inbox, pushes) = shared.receiving.queue(inbox::Limits::new(false));
+        let spec = spec_for(fake.addr);
+        let (on_fatal, retry) = (Box::new(|_| {}), connect::next_retry);
+        let mut engine =
+            Engine { shared, spec, sink: sink.clone(), on_fatal, rx, attempt: 0, early: None, checks: 0, retry };
+        connect::runtime().block_on(async {
+            let unsubscribed = Arc::<AtomicU64>::default();
+            let push_sender = Pushes { inbox, sink, unsubscribed: unsubscribed.clone() };
+            let conn = engine.spec.subscriber(push_sender, RESPONSE_TIMEOUT).await.unwrap();
+            let mut session = Session::new(conn, pushes, unsubscribed);
+            channels.iter().for_each(|c| engine.shared.requested(c));
+            assert!(session.subscribe(&mut engine, channels.clone()).await.is_ok(), "the connection is given up");
+            assert!(!activations.any_pending(std::slice::from_ref(last)), "the refused channel is still pending");
+            assert!(session.drain(&mut engine, &mut HashSet::new()).is_ok());
+            assert_eq!(first.iter().cloned().collect::<HashSet<_>>(), session.confirmed);
+        });
+        assert!(activations.is_empty());
     }
 
     /// An unsubscribe confirmation counts against our own `UNSUBSCRIBE`s of

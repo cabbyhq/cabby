@@ -81,3 +81,45 @@ fn every_session_of_a_large_stream_is_touched() {
         }
     });
 }
+
+/// A call that fails because of one of its sessions touches the others all
+/// the same: each is then touched on its own. Here the stream's `pmoved` key,
+/// read only for a session the stream does not have, is of another type. The
+/// node goes on expiring presence: only that session's touch failed.
+#[test]
+fn a_session_whose_touch_fails_does_not_keep_the_others_from_theirs() {
+    on_redis(|server| {
+        let broker = &server.broker;
+        let sids = ["lost", "healthy", "healthy-too"].map(str::to_owned);
+        for sid in &sids {
+            join(broker, sid, sid);
+        }
+        run(broker, on_key(broker, "ZREM", 4).arg("lost"));
+        run(broker, on_key(broker, "HDEL", 3).arg("lost"));
+        run(broker, on_key(broker, "DEL", 8));
+        run(broker, on_key(broker, "SET", 8).arg("not a sorted set"));
+        let joined = deadline(broker, "healthy");
+        std::thread::sleep(Duration::from_millis(5));
+
+        assert!(broker.presence.touch_batch(&broker.inner, &sids));
+        for sid in &sids[1..] {
+            assert!(deadline(broker, sid) > joined, "{sid}");
+        }
+        assert_eq!(None, deadline(broker, "lost"));
+        assert!(!broker.presence.troubled.load(Ordering::SeqCst));
+
+        run(broker, on_key(broker, "DEL", 8));
+        assert!(broker.presence.touch_batch(&broker.inner, &sids));
+        assert!(deadline(broker, "lost") > joined, "added back once its touch works");
+    });
+}
+
+#[test]
+fn a_touch_has_an_answer_for_each_session() {
+    let reply = |answers: &[i64]| Value::Array(answers.iter().copied().map(Value::Int).collect());
+    assert_eq!(Some(vec![1, 0]), touch_answers(&reply(&[1, 0]), 2));
+    assert_eq!(None, touch_answers(&reply(&[1]), 2));
+    assert_eq!(None, touch_answers(&reply(&[1, 0, 1]), 2));
+    assert_eq!(None, touch_answers(&Value::Array(vec![Value::Int(1), Value::Nil]), 2));
+    assert_eq!(None, touch_answers(&Value::Nil, 2));
+}

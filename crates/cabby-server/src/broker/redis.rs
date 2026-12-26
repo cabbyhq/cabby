@@ -71,7 +71,6 @@ use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use redis::Value;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo, Slot as ClusterSlot};
-use tokio::sync::OnceCell;
 
 #[cfg(test)]
 mod instance_tests;
@@ -495,16 +494,18 @@ enum Lua {
 }
 
 /// The node's instance, read in a script, given the one stored with the
-/// stream (`false`: none): the stored one when its `master_replid` is the
-/// node's (see the module docs), which saves reading `INFO server`. Two
-/// single-section `INFO` calls: they work on every Redis version and measured
-/// faster than one `INFO server replication` (Redis 8.12, 16 clients).
+/// stream (`false`: none): the stored one when it is a whole instance (two IDs
+/// of 40 hex digits) whose `master_replid` is the node's (see the module
+/// docs), which saves reading `INFO server`. Two single-section `INFO` calls:
+/// they work on every Redis version and measured faster than one `INFO server
+/// replication` (Redis 8.12, 16 clients).
 macro_rules! instance_lua {
     () => {
         r#"
 local function current_instance(stored)
   local replid = string.match(redis.call('INFO', 'replication'), 'master_replid:(%x+)')
-  if stored and replid and string.match(stored, ':(%x+)$') == replid then
+  local run_id, written_on = string.match(stored or '', '^(%x+):(%x+)$')
+  if run_id and #run_id == 40 and #written_on == 40 and written_on == replid then
     return stored
   end
   return (string.match(redis.call('INFO', 'server'), 'run_id:(%x+)') or '') .. ':' .. (replid or '')
@@ -928,39 +929,32 @@ async fn read_instance(conn: &mut Commands) -> redis::RedisResult<(String, bool)
 type Connecting = futures_util::future::Shared<BoxFuture<'static, Opened>>;
 
 /// What came of a connection attempt: the connection and the instance of
-/// its node (empty for a cluster), or why it failed.
-type Opened = Result<(Commands, String), String>;
+/// its node (`None` for a cluster: the scripts check it on their node), or why
+/// it failed.
+type Opened = Result<(Commands, Option<Arc<Instance>>), String>;
 
-/// The instance of a connection to a single node: read when it opened, then
-/// again at most once a [`INSTANCE_REFRESH`] while operations need it.
-struct Instance {
-    /// Empty from when a read is due until it is done: the first operation
-    /// reads it, and those that need it meanwhile wait for that read.
-    read: Arc<OnceCell<String>>,
-    /// When it is read again.
-    due: Instant,
-}
+/// The instance of a connection to a single node, and when its read ended:
+/// read when the connection opened, then again when an operation needs one
+/// older than [`INSTANCE_REFRESH`].
+struct Instance(tokio::sync::Mutex<(String, Instant)>);
 
 impl Instance {
-    fn new(read: OnceCell<String>) -> Self {
-        Self { read: Arc::new(read), due: Instant::now() + INSTANCE_REFRESH }
+    async fn read(commands: &mut Commands) -> redis::RedisResult<(String, Instant)> {
+        let (instance, _) = read_instance(commands).await?;
+        Ok((instance, Instant::now()))
     }
 
-    /// The instance read when `commands` was opened; `None` for a cluster
-    /// connection (the scripts check it on their node).
-    fn opened(commands: &Commands, instance: &str) -> Option<Self> {
-        match commands {
-            Commands::Cluster(_) => None,
-            Commands::Single(_) => Some(Self::new(OnceCell::new_with(Some(instance.to_owned())))),
+    /// The instance for an operation on `commands`. The operation that finds
+    /// it too old reads it with the lock held: one read is under way at a
+    /// time, those that need the instance meanwhile wait for it, however long
+    /// it takes, and no older read can end after a newer one. A read given up
+    /// (its operation timed out) or failed leaves the next operation to read.
+    async fn current(&self, commands: &mut Commands) -> redis::RedisResult<String> {
+        let mut instance = self.0.lock().await;
+        if instance.1.elapsed() >= INSTANCE_REFRESH {
+            *instance = Self::read(commands).await?;
         }
-    }
-
-    /// The instance for an operation that needs it.
-    fn current(&mut self) -> Arc<OnceCell<String>> {
-        if Instant::now() >= self.due {
-            *self = Self::new(OnceCell::new());
-        }
-        self.read.clone()
+        Ok(instance.0.clone())
     }
 }
 
@@ -1129,22 +1123,25 @@ struct Ready {
     generation: u64,
     commands: Commands,
     /// `None` for a cluster connection.
-    instance: Option<Instance>,
+    instance: Option<Arc<Instance>>,
     replacement: Replacement,
     timed_out: TimedOut,
 }
 
 impl Ready {
-    /// Connection `generation`, opened on the node of `instance` (a single
-    /// node; ignored for a cluster).
-    fn new(generation: u64, commands: Commands, instance: &str, replacement: Replacement) -> Self {
-        let instance = Instance::opened(&commands, instance);
+    /// Connection `generation`, as it was opened.
+    fn new(
+        generation: u64,
+        (commands, instance): &(Commands, Option<Arc<Instance>>),
+        replacement: Replacement,
+    ) -> Self {
+        let (commands, instance) = (commands.clone(), instance.clone());
         Ready { generation, commands, instance, replacement, timed_out: TimedOut::default() }
     }
 
     /// The connection for an operation of `calls`.
-    fn conn(&mut self, calls: &[Call]) -> Conn {
-        let instance = self.instance.as_mut().filter(|_| take_instance(calls)).map(Instance::current);
+    fn conn(&self, calls: &[Call]) -> Conn {
+        let instance = self.instance.clone().filter(|_| take_instance(calls));
         Conn { generation: self.generation, commands: self.commands.clone(), instance, fresh: false }
     }
 }
@@ -1216,13 +1213,12 @@ impl Used {
 }
 
 /// A connection as an operation got it: its generation, the connection, the
-/// instance to pass to the scripts (read first while it is empty; `None` on a
-/// cluster connection, or when no call takes it), and whether this operation
-/// waited for it to open.
+/// instance to pass to the scripts (`None` on a cluster connection, or when no
+/// call takes it), and whether this operation waited for it to open.
 struct Conn {
     generation: u64,
     commands: Commands,
-    instance: Option<Arc<OnceCell<String>>>,
+    instance: Option<Arc<Instance>>,
     fresh: bool,
 }
 
@@ -1319,7 +1315,6 @@ impl Inner {
         used.set(Use::Awaiting(generation));
         let (commands, instance) = attempt.await.map_err(Failure::Connect)?;
         used.set(Use::Holding(generation));
-        let instance = Instance::opened(&commands, &instance).map(|instance| instance.read);
         Ok(Conn { generation, commands, instance, fresh: true })
     }
 
@@ -1343,9 +1338,10 @@ impl Inner {
                 // the check the operation timeout, operations their own.
                 let mut c = spec.commands(None).await.map_err(|e| e.to_string())?;
                 let instance = match c {
-                    Commands::Cluster(_) => String::new(),
+                    Commands::Cluster(_) => None,
                     Commands::Single(_) => {
-                        connect::within(timeout, read_instance(&mut c)).await.map_err(|e| e.to_string())?.0
+                        let read = connect::within(timeout, Instance::read(&mut c)).await.map_err(|e| e.to_string())?;
+                        Some(Arc::new(Instance(read.into())))
                     }
                 };
                 Ok((c, instance))
@@ -1426,8 +1422,8 @@ impl Inner {
         self.paused("opened");
         match &mut *slot {
             Slot::Connecting { generation: g, .. } if *g == generation => match opened {
-                Ok((commands, instance)) => {
-                    *slot = Slot::Ready(Ready::new(generation, commands.clone(), instance, Replacement::default()));
+                Ok(opened) => {
+                    *slot = Slot::Ready(Ready::new(generation, opened, Replacement::default()));
                     drop(slot);
                     if self.lost.swap(false, Ordering::SeqCst) {
                         self.count(METRIC_RECONNECTS);
@@ -1444,15 +1440,15 @@ impl Inner {
                     ready.replacement.rounds += 1;
                     return more;
                 }
-                let outcome: Result<&(Commands, String), &str> = match opened {
+                let outcome = match opened {
                     Ok(_) if !more.is_empty() => Err("other slots timed out while it was opened and checked"),
                     Ok(opened) => Ok(opened),
-                    Err(e) => Err(e),
+                    Err(e) => Err(e.as_str()),
                 };
                 let replacement = ready.replacement.ended(more.is_empty());
                 match outcome {
-                    Ok((commands, instance)) => {
-                        *slot = Slot::Ready(Ready::new(generation, commands.clone(), instance, replacement));
+                    Ok(opened) => {
+                        *slot = Slot::Ready(Ready::new(generation, opened, replacement));
                         drop(slot);
                         self.count(METRIC_RECONNECTS);
                         log_info!(
@@ -1618,22 +1614,18 @@ impl Inner {
         Ok(out)
     }
 
-    /// Runs the calls on `conn`, reading its instance first when they take it
-    /// and it is due.
+    /// Runs the calls on `conn`, with its instance when they take it.
     async fn exec_with(
         &self,
         conn: &mut Conn,
         calls: &[Call],
         parallel: bool,
     ) -> redis::RedisResult<Vec<redis::RedisResult<Value>>> {
-        let commands = &mut conn.commands;
         let instance = match &conn.instance {
-            Some(instance) => {
-                instance.get_or_try_init(|| async { read_instance(commands).await.map(|(i, _)| i) }).await?
-            }
-            None => "",
+            Some(instance) => instance.current(&mut conn.commands).await?,
+            None => String::new(),
         };
-        self.exec_on(commands, calls, instance, parallel).await
+        self.exec_on(&mut conn.commands, calls, &instance, parallel).await
     }
 
     /// Runs the calls. After a connection error the connection is dropped,
@@ -2717,7 +2709,7 @@ mod tests {
         let (current, commands, _) = cluster.ready();
         let (older, newer) = (inner.next_generation(), inner.next_generation());
         expect_candidate(inner, newer);
-        let opened: Opened = Ok((commands, String::new()));
+        let opened: Opened = Ok((commands, None));
 
         inner.opened(older, &opened);
         inner.opened(older, &Err("late".to_owned()));
@@ -2800,7 +2792,7 @@ mod tests {
             })
         };
         meet(&timing_out);
-        let (resume, replaced) = pause_opened(&inner, candidate, Ok((commands, String::new())));
+        let (resume, replaced) = pause_opened(&inner, candidate, Ok((commands, None)));
         meet(&timing_out);
         let other = {
             let (inner, call) = (inner.clone(), cluster.broker.touch_call(&cluster.sids(false).next().unwrap()));
@@ -2907,7 +2899,7 @@ mod tests {
         let (_, commands, _) = cluster.ready();
         let candidate = inner.next_generation();
         expect_candidate(&inner, candidate);
-        inner.opened(candidate, &Ok((commands, String::new())));
+        inner.opened(candidate, &Ok((commands, None)));
         cluster.frozen.store(false, Ordering::SeqCst);
         cluster.succeeds(&sid);
         let _ = cluster.broker.shutdown();
@@ -3062,7 +3054,7 @@ mod tests {
         cluster.set_replacement(Replacement { tried: 2, ..Replacement::default() });
         let candidate = inner.next_generation();
         expect_candidate(&inner, candidate);
-        let opened: Opened = Ok((commands, String::new()));
+        let opened: Opened = Ok((commands, None));
         let mut stalled = cluster.sids(true);
         for round in 1..=MAX_CHECK_ROUNDS + 1 {
             let sid = stalled.next().unwrap();
@@ -3183,7 +3175,7 @@ mod tests {
             let (_, commands, _) = cluster.ready();
             let candidate = inner.next_generation();
             expect_candidate(&inner, candidate);
-            let opened: Opened = Ok((commands, String::new()));
+            let opened: Opened = Ok((commands, None));
             let broker = Arc::new(cluster.broker);
             if late {
                 broker.shutdown().unwrap();
