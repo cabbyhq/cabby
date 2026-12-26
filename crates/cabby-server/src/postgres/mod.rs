@@ -300,6 +300,9 @@ pub struct Names {
     schema: String,
     prefix: String,
     channel: String,
+    /// The shards' channels ([`Names::shard_channel`]), named once: every
+    /// publication takes one.
+    shards: [Arc<str>; SHARDS],
     unlogged: bool,
 }
 
@@ -330,6 +333,7 @@ impl Names {
             schema: c.schema.clone(),
             prefix: c.table_prefix.clone(),
             channel: c.channel.clone(),
+            shards: std::array::from_fn(|i| format!("{}_{i}", c.channel).into()),
             unlogged: c.unlogged,
         })
     }
@@ -366,12 +370,12 @@ impl Names {
     }
 
     /// The `LISTEN` channel of stream shard `i`.
-    pub fn shard_channel(&self, i: usize) -> String {
-        format!("{}_{i}", self.channel)
+    pub fn shard_channel(&self, i: usize) -> &Arc<str> {
+        &self.shards[i]
     }
 
     /// The channel stream `name` is published on.
-    pub fn stream_channel(&self, name: &str) -> String {
+    pub fn stream_channel(&self, name: &str) -> &Arc<str> {
         self.shard_channel(shard(name))
     }
 
@@ -598,7 +602,7 @@ mod tests {
     #[test]
     fn a_shard_is_found_by_its_channel_only() {
         let names = Names::from_config(&PostgresConfig::new()).unwrap();
-        let shards: Vec<_> = (0..SHARDS).map(|i| names.shard_of(&names.shard_channel(i))).collect();
+        let shards: Vec<_> = (0..SHARDS).map(|i| names.shard_of(names.shard_channel(i))).collect();
         assert_eq!((0..SHARDS).map(Some).collect::<Vec<_>>(), shards);
         for other in ["_00", "_+0", "_01", "_16", "_cmd", "_in", ""] {
             assert_eq!(None, names.shard_of(&format!("{}{other}", names.channel)), "{other}");
@@ -675,7 +679,7 @@ mod tests {
         assert_eq!("App.cabby_history", n.table_display(HISTORY));
         assert_eq!("cabby_internal_cmd", n.command_channel());
         assert_eq!("cabby_internal_in", n.ingest_channel());
-        assert_eq!(format!("cabby_internal_{}", shard("chat")), n.stream_channel("chat"));
+        assert_eq!(format!("cabby_internal_{}", shard("chat")), **n.stream_channel("chat"));
     }
 
     #[test]

@@ -40,6 +40,7 @@ use cabby_core::broadcast::{BroadcastError, Broadcaster, Handler};
 use cabby_core::logger::{LogValuer, Logger, compact_value_bytes};
 use cabby_core::{log_debug, log_error, log_info, log_warn};
 use tokio::sync::Notify;
+use tokio_postgres::Statement;
 use tokio_util::sync::CancellationToken;
 
 use super::connect::{self, ConnectSpec, ListenSink, Listener};
@@ -214,16 +215,23 @@ struct Claimer {
     table: String,
     /// The outbox table as messages name it.
     outbox: String,
-    /// The claim statement for the current connection's server encoding
-    /// ([`select_sql`]).
-    select_sql: String,
-    delete_sql: String,
     lock_key: i64,
     metrics: Metrics,
     log: Logger,
     /// Failed handler calls in a row (for the log).
     failures: u64,
     timing: ClaimTiming,
+}
+
+/// The claim connection, with its statements prepared.
+struct ClaimConn {
+    client: tokio_postgres::Client,
+    /// Takes the claim lock for the transaction, if it is free.
+    lock: Statement,
+    /// [`select_sql`] for the server's encoding.
+    select: Statement,
+    /// Deletes the rows `$1`.
+    delete: Statement,
 }
 
 /// The claim statement. Payloads are read as bytes in UTF-8: the server
@@ -263,7 +271,7 @@ fn retry_delay(n: u32) -> Duration {
 
 impl Claimer {
     async fn run(mut self, wake: Arc<Notify>, stop: CancellationToken) {
-        let mut client: Option<tokio_postgres::Client> = None;
+        let mut conn: Option<ClaimConn> = None;
         // When to try again without a notification.
         let mut next = self.timing.poll_interval;
         let mut retries: u32 = 0;
@@ -281,9 +289,9 @@ impl Claimer {
                 return;
             }
             busy = false;
-            if client.as_ref().is_none_or(tokio_postgres::Client::is_closed) {
+            if conn.as_ref().is_none_or(|c| c.client.is_closed()) {
                 match self.connect().await {
-                    Ok(c) => client = Some(c),
+                    Ok(c) => conn = Some(c),
                     Err(e) => {
                         self.metrics.error();
                         log_error!(self.log, "failed to claim broadcasts", "error" => e.0);
@@ -292,7 +300,7 @@ impl Claimer {
                     }
                 }
             }
-            let Some(c) = client.as_mut() else { continue };
+            let Some(c) = conn.as_mut() else { continue };
             next = match self.drain(c, &stop).await {
                 Ok(Round::Drained) => {
                     retries = 0;
@@ -313,7 +321,7 @@ impl Claimer {
                     self.metrics.error();
                     log_error!(self.log, "failed to claim broadcasts", "error" => e.0);
                     // A broken transaction or connection: reconnect next time.
-                    client = None;
+                    conn = None;
                     retries = 0;
                     self.timing.poll_interval
                 }
@@ -337,14 +345,22 @@ impl Claimer {
         }
     }
 
-    /// Opens the claim connection and picks the claim statement for its
-    /// server encoding.
-    async fn connect(&mut self) -> Result<tokio_postgres::Client, PgError> {
+    /// Opens the claim connection: limits how long the server lets its
+    /// transactions sit idle, and prepares the statements, the claim for the
+    /// server's encoding.
+    async fn connect(&self) -> Result<ClaimConn, PgError> {
         let client = self.spec.connect(&self.app).await?;
+        let setting =
+            format!("SET idle_in_transaction_session_timeout = '{}'", pg_interval(self.timing.idle_in_transaction));
+        self.sql("SET", client.batch_execute(&setting)).await?;
         let row = self.sql("SHOW server_encoding", client.query_one("SHOW server_encoding", &[])).await?;
         let encoding: String = row.try_get(0).map_err(PgError::from)?;
-        self.select_sql = select_sql(&self.table, &encoding);
-        Ok(client)
+        let (select, delete) =
+            (select_sql(&self.table, &encoding), format!("DELETE FROM {} WHERE id = ANY($1)", self.table));
+        let prepare = |sql| self.sql("preparing the claim statements", client.prepare(sql));
+        let lock = prepare("SELECT pg_try_advisory_xact_lock($1)").await?;
+        let (select, delete) = (prepare(&select).await?, prepare(&delete).await?);
+        Ok(ClaimConn { client, lock, select, delete })
     }
 
     /// Claims and handles batches until the outbox is empty. Each batch is
@@ -352,10 +368,10 @@ impl Claimer {
     /// so one node drains at a time, in id order; a row is deleted in the
     /// transaction that handled it, so a crash mid-batch rolls the batch
     /// back and its rows are delivered again (at least once).
-    async fn drain(&mut self, client: &mut tokio_postgres::Client, stop: &CancellationToken) -> Result<Round, PgError> {
+    async fn drain(&mut self, conn: &mut ClaimConn, stop: &CancellationToken) -> Result<Round, PgError> {
         while !stop.is_cancelled() {
             let started = std::time::Instant::now();
-            let round = self.batch(client, stop).await;
+            let round = self.batch(conn, stop).await;
             self.metrics.took(started.elapsed());
             if let Some(round) = round? {
                 return Ok(round);
@@ -371,25 +387,16 @@ impl Claimer {
     /// are deleted and the others released for the next claim.
     async fn batch(
         &mut self,
-        client: &mut tokio_postgres::Client,
+        ClaimConn { client, lock, select, delete }: &mut ClaimConn,
         stop: &CancellationToken,
     ) -> Result<Option<Round>, PgError> {
         let tx = self.sql("BEGIN", client.transaction()).await?;
-        let settings = format!(
-            "SET LOCAL idle_in_transaction_session_timeout = '{}'",
-            pg_interval(self.timing.idle_in_transaction)
-        );
-        self.sql("SET LOCAL", tx.batch_execute(&settings)).await?;
-        let locked: bool = self
-            .sql("the claim lock", tx.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&self.lock_key]))
-            .await?
-            .get(0);
+        let locked: bool = self.sql("the claim lock", tx.query_one(&*lock, &[&self.lock_key])).await?.get(0);
         if !locked {
             self.sql("ROLLBACK", tx.rollback()).await?;
             return Ok(Some(Round::Busy));
         }
-        let rows =
-            self.sql("SELECT ... FOR UPDATE SKIP LOCKED", tx.query(self.select_sql.as_str(), &[&CLAIM_BATCH])).await?;
+        let rows = self.sql("SELECT ... FOR UPDATE SKIP LOCKED", tx.query(&*select, &[&CLAIM_BATCH])).await?;
         let claimed = rows
             .iter()
             .map(|r| Ok((r.try_get::<_, i64>(0)?, r.try_get::<_, Vec<u8>>(1)?)))
@@ -470,7 +477,7 @@ impl Claimer {
             }
         };
         if !done.is_empty() {
-            self.sql("DELETE", tx.execute(self.delete_sql.as_str(), &[&done])).await?;
+            self.sql("DELETE", tx.execute(&*delete, &[&done])).await?;
         }
         self.sql("COMMIT", tx.commit()).await?;
         Ok(match round {
@@ -548,8 +555,6 @@ impl Broadcaster for PostgresBroadcaster {
             spec: self.spec.clone(),
             app: format!("cabby broadcast {}", self.names.channel),
             lock_key: claim_lock_key(&self.names),
-            select_sql: select_sql(&table, "UTF8"),
-            delete_sql: format!("DELETE FROM {table} WHERE id = ANY($1)"),
             table,
             outbox: self.names.table_display(BROADCASTS),
             metrics: self.metrics.clone(),

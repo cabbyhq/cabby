@@ -36,6 +36,13 @@
 //! start's lock limits) and leaves the table alone otherwise. Without
 //! `auto_migrate` a missing column fails the start, naming the statement that
 //! adds it.
+//!
+//! `<prefix>streams` leaves room in its pages ([`STREAMS_FILLFACTOR`]): set
+//! with the table when it is new, and on a table that exists in the
+//! background after the start, under a lock that neither readers nor writers
+//! wait for. It is a hint, not part of the schema version: a table without it
+//! works, one that has another value (an operator's) keeps it, and without
+//! `auto_migrate` nothing sets or checks it.
 
 use std::time::Duration;
 
@@ -65,6 +72,11 @@ const ADDED_INDEXES: &[(&str, &str)] = &[(STREAMS, "streams_deadline_sec")];
 /// column, type)`: nullable, so that older nodes, which don't write them,
 /// keep working.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[(STREAMS, "epoch", "TEXT")];
+
+/// How full (percent) inserts leave the pages of `<prefix>streams`. Every
+/// broadcast updates its stream's row; with room for the new version in the
+/// row's page the update is heap-only (HOT) and touches no index.
+const STREAMS_FILLFACTOR: u32 = 70;
 
 /// How long a background build of an added index may take.
 const INDEX_BUILD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -156,6 +168,20 @@ pub(crate) fn version_sql(n: &Names) -> String {
 /// The statement that adds an [`ADDED_COLUMNS`] column to its table.
 fn add_column_sql(n: &Names, table: &str, column: &str, kind: &str) -> String {
     format!("ALTER TABLE {} ADD COLUMN {column} {kind}", n.table(table))
+}
+
+/// The statement that sets [`STREAMS_FILLFACTOR`].
+fn fillfactor_sql(n: &Names) -> String {
+    format!("ALTER TABLE {} SET (fillfactor = {STREAMS_FILLFACTOR})", n.table(STREAMS))
+}
+
+/// What a migration leaves for the background, on tables that existed.
+#[derive(Default)]
+struct Later {
+    /// `<prefix>streams` has no fillfactor.
+    fillfactor: bool,
+    /// The [`ADDED_INDEXES`] statements.
+    indexes: Vec<String>,
 }
 
 /// How long preparing the schema may take. The lock limits are well below
@@ -285,14 +311,14 @@ async fn prepare_within(
             migrate(&mut client, names, limits).await?
         } else {
             check(&mut client, names, needed, log, limits).await?;
-            Vec::new()
+            Later::default()
         };
         Ok::<_, PgError>((client, later))
     };
     match tokio::time::timeout(limits.total, work).await {
         Ok(Ok((client, later))) => {
-            if !later.is_empty() {
-                super::connect::runtime().spawn(build_added_indexes(client, names.clone(), later, log.clone()));
+            if later.fillfactor || !later.indexes.is_empty() {
+                super::connect::runtime().spawn(finish_later(client, names.clone(), later, log.clone()));
             }
             Ok(())
         }
@@ -303,12 +329,39 @@ async fn prepare_within(
     }
 }
 
-/// Builds the [`ADDED_INDEXES`] statements `later` concurrently (see the
-/// module documentation); a failure is logged.
-async fn build_added_indexes(client: tokio_postgres::Client, n: Names, later: Vec<String>, log: Logger) {
-    if let Err(e) = try_build_added_indexes(&client, &n, &later).await {
-        log_warn!(log, &format!("failed to create an index, cause: {} (Cabby tries again at its next start)", e.0));
+/// Does what the migration left for the background (see the module
+/// documentation); a failure is logged.
+async fn finish_later(client: tokio_postgres::Client, n: Names, later: Later, log: Logger) {
+    let failed = |what: &str, e: PgError| {
+        log_warn!(log, &format!("failed to {what}, cause: {} (Cabby tries again at its next start)", e.0));
+    };
+    if later.fillfactor
+        && let Err(e) = try_set_fillfactor(&client, &n).await
+    {
+        failed("set the fillfactor of the streams table", e);
     }
+    if !later.indexes.is_empty()
+        && let Err(e) = try_build_added_indexes(&client, &n, &later.indexes).await
+    {
+        failed("create an index", e);
+    }
+}
+
+/// Sets [`STREAMS_FILLFACTOR`] unless another node just did. `ALTER TABLE`
+/// takes a `SHARE UPDATE EXCLUSIVE` lock for it, as `VACUUM` does.
+async fn try_set_fillfactor(client: &tokio_postgres::Client, n: &Names) -> Result<(), PgError> {
+    if has_fillfactor(client, &n.table(STREAMS)).await? {
+        return Ok(());
+    }
+    let sql = fillfactor_sql(n);
+    let what = format!("run {sql}");
+    let limits = format!(
+        "SET statement_timeout = {}; SET lock_timeout = {}",
+        LIMITS.statement.as_millis(),
+        LIMITS.lock.as_millis()
+    );
+    client.batch_execute(&limits).await.map_err(db)?;
+    client.batch_execute(&sql).await.map_err(step(&what, LIMITS.lock))
 }
 
 async fn try_build_added_indexes(client: &tokio_postgres::Client, n: &Names, later: &[String]) -> Result<(), PgError> {
@@ -406,9 +459,9 @@ fn newer(n: &Names, version: i64) -> PgError {
     ))
 }
 
-/// Runs the migration; returns the [`ADDED_INDEXES`] statements left for a
-/// background build because their table existed.
-async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits) -> Result<Vec<String>, PgError> {
+/// Runs the migration; returns what is left for the background because its
+/// table existed.
+async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits) -> Result<Later, PgError> {
     let tx = begin(client, limits, limits.migration).await?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&n.lock_key(Lock::Migration)])
         .await
@@ -428,11 +481,12 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
             added_on_existing.push(format!("{}{index}", n.prefix));
         }
     }
-    let mut later = Vec::new();
+    let new_streams = !relation_exists(&tx, &n.table(STREAMS)).await?;
+    let mut later = Later::default();
     for statement in ddl(n) {
         if let Some(index) = created_index(&statement) {
             if added_on_existing.iter().any(|a| a == index) {
-                later.push(statement);
+                later.indexes.push(statement);
                 continue;
             }
             if relation_exists(&tx, &format!("{}.{}", quote(&n.schema), quote(index))).await? {
@@ -447,6 +501,13 @@ async fn migrate(client: &mut tokio_postgres::Client, n: &Names, limits: &Limits
             let sql = add_column_sql(n, table, column, kind);
             tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
         }
+    }
+    if new_streams {
+        // This transaction created the table: nothing else has a lock on it.
+        let sql = fillfactor_sql(n);
+        tx.batch_execute(&sql).await.map_err(step(&format!("run {sql}"), limits.lock))?;
+    } else {
+        later.fillfactor = !has_fillfactor(&tx, &n.table(STREAMS)).await?;
     }
     if !trigger_exists(&tx, n).await? {
         let sql = trigger_ddl(n);
@@ -471,6 +532,13 @@ async fn column_exists(
 ) -> Result<bool, PgError> {
     let sql = "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped)";
     Ok(client.query_one(sql, &[&table, &column]).await.map_err(db)?.get(0))
+}
+
+/// Whether the table of this quoted name has a fillfactor set, Cabby's or an
+/// operator's; takes no lock on it.
+async fn has_fillfactor(client: &impl tokio_postgres::GenericClient, table: &str) -> Result<bool, PgError> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM pg_class c, unnest(c.reloptions) o WHERE c.oid = to_regclass($1) AND o LIKE 'fillfactor=%')";
+    Ok(client.query_one(sql, &[&table]).await.map_err(db)?.get(0))
 }
 
 async fn trigger_exists(client: &impl tokio_postgres::GenericClient, n: &Names) -> Result<bool, PgError> {
