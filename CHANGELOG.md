@@ -9,14 +9,55 @@ commitment in [`docs/stability.md`](docs/stability.md).
 Differences from the AnyCable Go server are listed by ID in
 [`compat/deviations.md`](compat/deviations.md).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-26
+
+Cabby 1.4.0 is a multi-node broker, pub/sub, and multi-core contention release covering Redis,
+PostgreSQL, NATS, the in-memory broker, and core server hot paths. Configuration, wire protocols,
+Prometheus metrics, and storage schemas remain 1.x compatible.
+
+### Changed
+
+- **Redis Streams (`--broadcast_adapter=redisx`):** handled entries are acknowledged (`XACK`) and
+  removed (`XDEL`) in adaptive batches up to 1,000 entries with a ~10 ms background flush timer
+  (D-109, D-188). On two dedicated `c-8` machines over a private network, draining a 10,000-entry
+  backlog increased from 6,038 to 122,909 entries/s (20.4×). At shutdown, if the reader has not
+  finished within the shutdown budget, consumer removal is skipped with an error log (D-188).
+- **Redis broker and pub/sub:** single-node instance refreshes run one at a time for broadcasts
+  and history reads, Redis Cluster scripts validate stored identities and compare replication IDs
+  with a single `INFO` call (D-069), presence touches are grouped per stream with individual
+  fallback, and pub/sub reconciliation diffs only changed channels with pipelined `SUBSCRIBE`
+  batches and numbered `PING` alignment on `UNSUBSCRIBE`.
+- **PostgreSQL broker, pub/sub, and outbox:** limit trimming inspects only streams written since
+  the previous completed pass's oldest open transaction (falling back to a full pass after a
+  restart, reconnect, or negative/incomparable transaction age; D-071), `cabby_streams` gets
+  `fillfactor = 70` unless an operator already set one, history reads return native binary arrays
+  from a single pass (100 × 2 KB `/ds` reads over a private network increased from 1,018 to 1,724
+  req/s, p50 6.90 → 3.64 ms, p99 18.27 → 10.05 ms), `peak` reads a single row, connections use a
+  fixed-slot prepared statement cache, inline `pg_notify` batches distinct runs (D-070), and the
+  outbox claimer sets its idle-in-transaction timeout once per session.
+- **Memory broker, NATS broker, and catch-up:** the memory broker shards stream and session maps
+  64 ways with `ArcSwap` epoch reads, compact serialized presence state (−71% RAM per member),
+  a dense deadline table, batched `touch_sessions`, and shrinking stream buffers. The NATS broker
+  runs a once-a-second background sweep to evict idle JetStream consumers outside the tracker lock
+  with retirement fencing (D-152) and issues up to 64 concurrent `STREAM.INFO` position requests
+  in input order on a drop-cleaned batch inbox (D-146). Catch-up seeds use a `BinaryHeap` with
+  FIFO tie-breaking.
+- **Multi-core contention:** hot counters spread across 16 padded slots behind an `ArcSwap`
+  generation with cached handles on `Node`, `Session`, and `rpc::Controller`; the hub shards
+  registered sessions 16 ways with per-identifier membership tracking for `find_session()`; `Node`
+  collaborators use `ArcSwap`; RPC fixed barriers fast-path `try_acquire()` before touching
+  `rpc_pending_num`; and `Revocations` uses ordered indexes for O(log N) expiry and eviction.
 
 ### Fixed
 
-- With `--broker=redis`, broadcasts are stored on Redis 6.2 with `lua-replicate-commands no`. The
-  broadcast script did not replicate its commands, so Redis refused its writes and each broadcast
-  failed with `Write commands not allowed after non deterministic commands`. Redis 7 and later, and
-  Redis 6.2 with the default `lua-replicate-commands yes`, were not affected (D-069).
+- With `--broker=redis`, non-transient broadcasts are stored on Redis 6.2 with
+  `lua-replicate-commands no`. The broadcast script did not replicate its commands, so Redis
+  refused its writes and each non-transient broadcast failed with
+  `Write commands not allowed after non deterministic commands`. Redis 7 and later, and Redis 6.2
+  with the default `lua-replicate-commands yes`, were not affected (D-069).
+- With `--broker=nats`, idle JetStream consumers are now evicted and deleted by a background
+  sweep even when no new cache misses arrive, and in-flight consumer creation and deletion
+  requests are bounded and tracked through shutdown (D-152).
 
 ## [1.3.0] - 2026-12-23
 
