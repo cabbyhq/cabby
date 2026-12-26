@@ -5393,13 +5393,14 @@ mod tests {
         broker.unsubscribe("s");
         broker.subscribe("s");
         let before = synced(&broker);
+        let refused = message("s", &"x".repeat(2 << 20));
         let ((adds, adding), (shut_down, shutdown)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
         *lock(&inner.stream_sync.before_added) = Some(Box::new(move || {
             adds.send(()).unwrap();
             let _ = tokio::task::block_in_place(|| shutdown.recv_timeout(Duration::from_secs(20)));
         }));
         let sent = std::thread::scope(|scope| {
-            let broadcast = scope.spawn(|| broker.handle_broadcast(&message("s", "1")).map_err(|e| e.to_string()));
+            let broadcast = scope.spawn(|| broker.handle_broadcast(&refused).map_err(|e| e.to_string()));
             adding.recv_timeout(Duration::from_secs(10)).expect("the broadcast adds a sync state");
             broker.shutdown().unwrap();
             shut_down.send(()).unwrap();
@@ -5409,7 +5410,7 @@ mod tests {
         drop(server);
 
         assert_eq!(Vec::<String>::new(), before, "a kept consumer has no sync state");
-        assert!(sent.is_err(), "the connection is closed");
+        assert!(sent.is_err(), "NATS refuses the broadcast");
         assert_eq!(Vec::<String>::new(), after, "the sync state added after the shutdown");
     }
 
