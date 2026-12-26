@@ -91,6 +91,9 @@ use super::pusher_cluster::signed;
 use super::{Call, Inner, Keys, Lua, Mode, REPORT_GRACE, bytes, err, int, items, lock, log, text, unexpected};
 use crate::pusher::cluster::Cluster;
 
+#[cfg(test)]
+mod touch_tests;
+
 /// The current time on the Redis clock, in unix milliseconds; the stream's
 /// next announcement number (see the module docs); recording an
 /// announcement; and the repair of a stream whose keys were lost one by one
@@ -250,29 +253,33 @@ return {1, pid, announce(pid, 'leave', '', '', tonumber(ARGV[2]))}
 "#
 );
 
-/// A session is touched. KEYS: as [`JOIN_LUA`]. ARGV: session, TTL (ms), key
-/// lifetime (ms), lease (ms). Returns 1; 0 when the session
+/// Sessions are touched. KEYS: as [`JOIN_LUA`]. ARGV: TTL (ms), key lifetime
+/// (ms), lease (ms), then the sessions (at most [`TOUCH_LIMIT`]). Returns one
+/// answer per session: 1; 0 when the session
 /// is not in the stream (nothing is added); 2 when it is but its ID's info is
 /// missing (the node adds it again, which announces nothing); 3 when it is
 /// not because a restore moved its presence to another session (`pmoved`).
 pub(crate) const TOUCH_LUA: &str = concat!(
     stream_lua!(),
     r#"
-repair(tonumber(ARGV[2]), tonumber(ARGV[4]))
-local pid = redis.call('HGET', KEYS[3], ARGV[1])
-if not pid or not redis.call('ZSCORE', KEYS[4], ARGV[1]) then
-  local moved = redis.call('ZSCORE', KEYS[8], ARGV[1])
-  if moved and tonumber(moved) > now then
-    return 3
+repair(tonumber(ARGV[1]), tonumber(ARGV[3]))
+local deadline = string.format('%d', now + tonumber(ARGV[1]))
+local answers, touched = {}, false
+for i = 4, #ARGV do
+  local pid = redis.call('HGET', KEYS[3], ARGV[i])
+  if pid and redis.call('ZSCORE', KEYS[4], ARGV[i]) then
+    redis.call('ZADD', KEYS[4], deadline, ARGV[i])
+    touched = true
+    answers[i - 3] = redis.call('HEXISTS', KEYS[1], pid) == 1 and 1 or 2
+  else
+    local moved = redis.call('ZSCORE', KEYS[8], ARGV[i])
+    answers[i - 3] = (moved and tonumber(moved) > now) and 3 or 0
   end
-  return 0
 end
-redis.call('ZADD', KEYS[4], string.format('%d', now + tonumber(ARGV[2])), ARGV[1])
-keep(ARGV[3])
-if redis.call('HEXISTS', KEYS[1], pid) == 0 then
-  return 2
+if touched then
+  keep(ARGV[2])
 end
-return 1
+return answers
 "#
 );
 
@@ -492,6 +499,9 @@ const EXPIRE_LIMIT: usize = 1000;
 /// Sessions taken per batch of touches, and the most calls in one operation.
 const TOUCH_SESSIONS: usize = 512;
 const BATCH_CALLS: usize = 1024;
+/// The most sessions one call of [`TOUCH_LUA`] touches: about 0.5 ms of Redis'
+/// time.
+const TOUCH_LIMIT: usize = 128;
 /// Streams per index call.
 const INDEX_STREAMS: usize = 256;
 
@@ -1443,14 +1453,17 @@ impl Presence {
     /// back what Redis no longer has. False when an operation failed.
     fn touch_batch(&self, inner: &Arc<Inner>, sids: &[String]) -> bool {
         self.settle_idle(inner, sids);
-        let mut touches: Vec<(String, String)> = Vec::new();
+        // The sessions to touch, by stream: one call touches several.
+        let mut touches: HashMap<String, Vec<String>> = HashMap::new();
         let mut unsettled: HashSet<(String, String)> = HashSet::new();
         {
             let sessions = lock(&self.sessions);
             for sid in sids {
                 if let Some(local) = sessions.get(sid) {
                     let state = lock(&local.state);
-                    touches.extend(state.streams.keys().map(|s| (sid.clone(), s.clone())));
+                    for stream in state.streams.keys() {
+                        touches.entry(stream.clone()).or_default().push(sid.clone());
+                    }
                     let replaces = state.streams.iter().filter(|(_, j)| j.replace);
                     unsettled.extend(replaces.map(|(s, _)| (sid.clone(), s.clone())));
                 }
@@ -1461,9 +1474,8 @@ impl Presence {
         }
         let reindex: Vec<String> = {
             let indexed = lock(&self.indexed);
-            let streams: HashSet<&String> = touches.iter().map(|(_, s)| s).collect();
-            streams
-                .into_iter()
+            touches
+                .keys()
                 .filter(|s| indexed.get(*s).is_none_or(|at| at.elapsed() >= self.timing.reindex))
                 .cloned()
                 .collect()
@@ -1472,9 +1484,13 @@ impl Presence {
         let mut calls: Vec<Call> =
             reindex.chunks(INDEX_STREAMS).map(|c| self.index_call(keys, self.timing.ttl_ms, c)).collect();
         let indexes = calls.len();
-        calls.extend(touches.iter().map(|(sid, stream)| {
-            let mut a = args(&[sid]);
-            a.extend([arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)]);
+        let touches: Vec<(&str, &[String])> = touches
+            .iter()
+            .flat_map(|(stream, sids)| sids.chunks(TOUCH_LIMIT).map(|sids| (stream.as_str(), sids)))
+            .collect();
+        calls.extend(touches.iter().map(|(stream, sids)| {
+            let mut a = vec![arg(self.timing.ttl_ms), arg(self.timing.lifetime_ms), arg(self.timing.lease_ms)];
+            a.extend(sids.iter().map(|sid| sid.as_bytes().to_vec()));
             Self::script(Lua::Touch, self.keys(keys, stream), a)
         }));
         let mut ok = true;
@@ -1497,13 +1513,17 @@ impl Presence {
         }
         let mut missing: Vec<(String, String)> = Vec::new();
         let mut moved: Vec<(String, String)> = Vec::new();
-        for (touch, reply) in touches.into_iter().zip(replies.into_iter().skip(indexes)) {
-            match reply.as_ref().map(int) {
-                Ok(Some(0 | 2)) => missing.push(touch),
-                Ok(Some(3)) => moved.push(touch),
-                // A replace whose outcome is unknown runs again.
-                Ok(Some(1)) if unsettled.contains(&touch) => missing.push(touch),
-                _ => {}
+        for ((stream, sids), reply) in touches.into_iter().zip(replies.into_iter().skip(indexes)) {
+            let answers = reply.as_ref().ok().and_then(items).unwrap_or_default();
+            for (sid, answer) in sids.iter().zip(answers) {
+                let touch = || (sid.clone(), stream.to_owned());
+                match int(answer) {
+                    Some(0 | 2) => missing.push(touch()),
+                    Some(3) => moved.push(touch()),
+                    // A replace whose outcome is unknown runs again.
+                    Some(1) if !unsettled.is_empty() && unsettled.contains(&touch()) => missing.push(touch()),
+                    _ => {}
+                }
             }
         }
         if !moved.is_empty() {

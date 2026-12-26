@@ -40,9 +40,15 @@
 //! epoch.
 //!
 //! The instance (`run_id:master_replid`) is read with `INFO` by the broker
-//! for each connection to a single node (and at most once a second while it
-//! is used), and passed to the scripts; on a Redis Cluster connection, which
-//! spans many nodes, the scripts read it on the node they run on.
+//! for each connection to a single node (and at most once a second while
+//! operations that need it use the connection, by one of them for all), and
+//! passed to the scripts. On a Redis Cluster connection, which spans many
+//! nodes and moves between them on its own, a copy kept here could be the one
+//! of a master that has just been replaced, so the scripts check it on the
+//! node they run on: they compare the node's `master_replid` with the one
+//! stored with the stream. A master gets a new `master_replid` whenever it
+//! starts or is promoted, so the same one means the same instance, and only
+//! another one has the scripts read `run_id` too.
 //!
 //! History reads apply the memory broker's contract: the newest
 //! `history_limit` entries (`MAXLEN ~` may keep more), without the entries
@@ -65,7 +71,10 @@ use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 use redis::Value;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo, Slot as ClusterSlot};
+use tokio::sync::OnceCell;
 
+#[cfg(test)]
+mod instance_tests;
 mod presence;
 mod pusher_cluster;
 
@@ -251,7 +260,12 @@ impl Snapshot {
 /// The Go JSON encoding of `msg` without its offset and epoch and without
 /// the closing brace: the broadcast script appends them (they come last).
 fn json_head(msg: &StreamMessage) -> Vec<u8> {
-    let mut head = cabby_core::gojson::to_vec(&StreamMessage { offset: 0, epoch: String::new(), ..msg.clone() });
+    let mut head = if msg.offset == 0 && msg.epoch.is_empty() {
+        // Not stored yet, as nearly every message is: encoded as it is.
+        cabby_core::gojson::to_vec(msg)
+    } else {
+        cabby_core::gojson::to_vec(&StreamMessage { offset: 0, epoch: String::new(), ..msg.clone() })
+    };
     head.pop();
     head
 }
@@ -429,14 +443,14 @@ fn unix_secs() -> u64 {
 fn token() -> String {
     let mut b = [0u8; 16];
     let _ = getrandom::fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    cabby_core::utils::hex(&b)
 }
 
 /// The broker's Lua scripts. Each touches the keys of one stream, those of
 /// the presence index, those of the Pusher channel counts, or one session's
-/// key (one Redis Cluster slot). Every call gets the Redis instance as its
-/// last argument; [`ADD_LUA`] and [`READ_LUA`] use it (an empty one, on a
-/// cluster connection, makes them read it on their node).
+/// key (one Redis Cluster slot). [`ADD_LUA`] and [`READ_LUA`] get the Redis
+/// instance as their last argument (an empty one, on a cluster connection,
+/// makes them read it on their node).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lua {
     /// See [`ADD_LUA`].
@@ -480,16 +494,20 @@ enum Lua {
     PusherChannels,
 }
 
-/// The node's instance, read in a script. Two single-section `INFO` calls:
-/// they work on every Redis version and measured faster than one
-/// `INFO server replication` (Redis 8.12, 16 clients).
+/// The node's instance, read in a script, given the one stored with the
+/// stream (`false`: none): the stored one when its `master_replid` is the
+/// node's (see the module docs), which saves reading `INFO server`. Two
+/// single-section `INFO` calls: they work on every Redis version and measured
+/// faster than one `INFO server replication` (Redis 8.12, 16 clients).
 macro_rules! instance_lua {
     () => {
         r#"
-local function current_instance()
-  local server = redis.call('INFO', 'server')
-  local replication = redis.call('INFO', 'replication')
-  return (string.match(server, 'run_id:(%x+)') or '') .. ':' .. (string.match(replication, 'master_replid:(%x+)') or '')
+local function current_instance(stored)
+  local replid = string.match(redis.call('INFO', 'replication'), 'master_replid:(%x+)')
+  if stored and replid and string.match(stored, ':(%x+)$') == replid then
+    return stored
+  end
+  return (string.match(redis.call('INFO', 'server'), 'run_id:(%x+)') or '') .. ':' .. (replid or '')
 end
 "#
     };
@@ -522,7 +540,7 @@ if channel ~= '' and redis.acl_check_cmd and not redis.acl_check_cmd('publish', 
 end
 local instance = ARGV[9]
 if instance == '' then
-  instance = current_instance()
+  instance = current_instance(meta[3])
 end
 local now = tonumber(redis.call('TIME')[1])
 local offset = tonumber(meta[1])
@@ -578,7 +596,7 @@ local mode = ARGV[3]
 if mode == 'from' then
   local instance = ARGV[7]
   if instance == '' then
-    instance = current_instance()
+    instance = current_instance(meta[3])
   end
   if meta[3] ~= instance then
     return {1, epoch, 0, 0, {}, 1}
@@ -808,6 +826,11 @@ impl Call {
     }
 }
 
+/// Whether a call takes the Redis instance ([`Lua::takes_instance`]).
+fn take_instance(calls: &[Call]) -> bool {
+    calls.iter().any(|call| matches!(call, Call::Eval { lua, .. } if lua.takes_instance()))
+}
+
 /// The Redis Cluster slot of each key the calls name.
 fn slots(calls: &[Call]) -> impl Iterator<Item = (ClusterSlot, &str)> {
     calls.iter().flat_map(Call::keys).map(|key| (ClusterSlot::for_key(key.as_bytes()), key))
@@ -908,11 +931,38 @@ type Connecting = futures_util::future::Shared<BoxFuture<'static, Opened>>;
 /// its node (empty for a cluster), or why it failed.
 type Opened = Result<(Commands, String), String>;
 
-/// The instance of a connection: read when it opened and again at most once
-/// a [`INSTANCE_REFRESH`] while it is used; `None` for a cluster connection
-/// (the scripts read it on their node).
-#[derive(Clone)]
-struct Instance(Option<(String, Instant)>);
+/// The instance of a connection to a single node: read when it opened, then
+/// again at most once a [`INSTANCE_REFRESH`] while operations need it.
+struct Instance {
+    /// Empty from when a read is due until it is done: the first operation
+    /// reads it, and those that need it meanwhile wait for that read.
+    read: Arc<OnceCell<String>>,
+    /// When it is read again.
+    due: Instant,
+}
+
+impl Instance {
+    fn new(read: OnceCell<String>) -> Self {
+        Self { read: Arc::new(read), due: Instant::now() + INSTANCE_REFRESH }
+    }
+
+    /// The instance read when `commands` was opened; `None` for a cluster
+    /// connection (the scripts check it on their node).
+    fn opened(commands: &Commands, instance: &str) -> Option<Self> {
+        match commands {
+            Commands::Cluster(_) => None,
+            Commands::Single(_) => Some(Self::new(OnceCell::new_with(Some(instance.to_owned())))),
+        }
+    }
+
+    /// The instance for an operation that needs it.
+    fn current(&mut self) -> Arc<OnceCell<String>> {
+        if Instant::now() >= self.due {
+            *self = Self::new(OnceCell::new());
+        }
+        self.read.clone()
+    }
+}
 
 /// The wait between the candidates that may replace a Redis Cluster
 /// connection after timeouts ([`Inner::timed_out`]): 1 s after the first,
@@ -1078,7 +1128,8 @@ impl Replacement {
 struct Ready {
     generation: u64,
     commands: Commands,
-    instance: Instance,
+    /// `None` for a cluster connection.
+    instance: Option<Instance>,
     replacement: Replacement,
     timed_out: TimedOut,
 }
@@ -1087,20 +1138,13 @@ impl Ready {
     /// Connection `generation`, opened on the node of `instance` (a single
     /// node; ignored for a cluster).
     fn new(generation: u64, commands: Commands, instance: &str, replacement: Replacement) -> Self {
-        let instance = match commands {
-            Commands::Cluster(_) => Instance(None),
-            Commands::Single(_) => Instance(Some((instance.to_owned(), Instant::now()))),
-        };
+        let instance = Instance::opened(&commands, instance);
         Ready { generation, commands, instance, replacement, timed_out: TimedOut::default() }
     }
 
-    /// The connection for an operation.
-    fn conn(&self) -> Conn {
-        let instance = match &self.instance.0 {
-            None => Some(String::new()),
-            Some((i, read_at)) if read_at.elapsed() < INSTANCE_REFRESH => Some(i.clone()),
-            Some(_) => None,
-        };
+    /// The connection for an operation of `calls`.
+    fn conn(&mut self, calls: &[Call]) -> Conn {
+        let instance = self.instance.as_mut().filter(|_| take_instance(calls)).map(Instance::current);
         Conn { generation: self.generation, commands: self.commands.clone(), instance, fresh: false }
     }
 }
@@ -1172,12 +1216,13 @@ impl Used {
 }
 
 /// A connection as an operation got it: its generation, the connection, the
-/// instance to pass to the scripts (`None`: read it first), and whether this
-/// operation waited for it to open.
+/// instance to pass to the scripts (read first while it is empty; `None` on a
+/// cluster connection, or when no call takes it), and whether this operation
+/// waited for it to open.
 struct Conn {
     generation: u64,
     commands: Commands,
-    instance: Option<String>,
+    instance: Option<Arc<OnceCell<String>>>,
     fresh: bool,
 }
 
@@ -1258,7 +1303,7 @@ impl Inner {
                         return Err(Failure::Stalled);
                     }
                     used.set(Use::Holding(ready.generation));
-                    return Ok(ready.conn());
+                    return Ok(ready.conn(&op.calls));
                 }
                 Slot::BackingOff(until) if Instant::now() < *until => return Err(Failure::Unavailable),
                 Slot::Connecting { overdue: true, .. } => return Err(Failure::Unavailable),
@@ -1274,7 +1319,8 @@ impl Inner {
         used.set(Use::Awaiting(generation));
         let (commands, instance) = attempt.await.map_err(Failure::Connect)?;
         used.set(Use::Holding(generation));
-        Ok(Conn { generation, commands, instance: Some(instance), fresh: true })
+        let instance = Instance::opened(&commands, &instance).map(|instance| instance.read);
+        Ok(Conn { generation, commands, instance, fresh: true })
     }
 
     /// Starts connection attempt `generation` on the Redis runtime and
@@ -1429,16 +1475,6 @@ impl Inner {
         Vec::new()
     }
 
-    /// Records a fresh read of connection `generation`'s instance.
-    fn refreshed(&self, generation: u64, instance: &str) {
-        let mut slot = lock(&self.slot);
-        if let Slot::Ready(ready) = &mut *slot
-            && ready.generation == generation
-        {
-            ready.instance = Instance(Some((instance.to_owned(), Instant::now())));
-        }
-    }
-
     /// Puts `next` in place of connection `generation`, when it is the
     /// current one.
     fn discard(&self, generation: u64, next: Slot) {
@@ -1582,22 +1618,22 @@ impl Inner {
         Ok(out)
     }
 
-    /// Runs the calls on `conn`, reading its instance first when it is due.
+    /// Runs the calls on `conn`, reading its instance first when they take it
+    /// and it is due.
     async fn exec_with(
         &self,
         conn: &mut Conn,
         calls: &[Call],
         parallel: bool,
     ) -> redis::RedisResult<Vec<redis::RedisResult<Value>>> {
-        let instance = match conn.instance.take() {
-            Some(i) => i,
-            None => {
-                let (i, _) = read_instance(&mut conn.commands).await?;
-                self.refreshed(conn.generation, &i);
-                i
+        let commands = &mut conn.commands;
+        let instance = match &conn.instance {
+            Some(instance) => {
+                instance.get_or_try_init(|| async { read_instance(commands).await.map(|(i, _)| i) }).await?
             }
+            None => "",
         };
-        self.exec_on(&mut conn.commands, calls, &instance, parallel).await
+        self.exec_on(commands, calls, instance, parallel).await
     }
 
     /// Runs the calls. After a connection error the connection is dropped,

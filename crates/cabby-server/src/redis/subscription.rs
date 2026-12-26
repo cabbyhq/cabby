@@ -20,9 +20,10 @@
 //!   within [`RESPONSE_TIMEOUT`] (or any lost connection) makes it reconnect and
 //!   subscribe to every desired channel again (half-open connections).
 //!
-//! Commands on the connection are sent one at a time, and replies are never
-//! used for state (pushes are): an unsolicited push can be taken by the client
-//! library as the reply of the command in flight, which is harmless here.
+//! Commands on the connection are sent one at a time, except the `SUBSCRIBE`s
+//! of many channels ([`SUBSCRIBES_AT_ONCE`]), and replies are never used for
+//! state (pushes are): an unsolicited push can be taken by the client library
+//! as the reply of a command in flight, which is harmless here.
 //!
 //! While a connection is up, a channel that becomes desired is reported to the
 //! owner's [`Activations`] until Redis confirms it (or the `SUBSCRIBE` fails,
@@ -57,6 +58,7 @@
 //! the engine gives up no sooner than on the schedule. Only the primary
 //! channel's confirmation resets the attempt count.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,6 +68,7 @@ use cabby_core::log_at;
 use cabby_core::logger::{Attr, Level, Logger};
 use cabby_core::pubsub::{Activations, CatchUp, Dropped};
 use cabby_core::utils::go_duration;
+use futures_util::StreamExt as _;
 use redis::aio::{AsyncPushSender, MultiplexedConnection, SendError};
 use redis::{PushInfo, PushKind, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -88,6 +91,9 @@ pub(crate) const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const RESUBSCRIBE_DELAY: Duration = Duration::from_secs(1);
 /// Upstream `batchSubscribeSize`.
 const BATCH_SIZE: usize = 256;
+/// How many `SUBSCRIBE`s of [`BATCH_SIZE`] channels may wait for their reply at
+/// once: a reconnect with many channels takes a fraction of their round trips.
+const SUBSCRIBES_AT_ONCE: usize = 16;
 /// At most this many pushes are applied in one pass (`Session::drain`).
 const DRAIN_MAX: usize = 1024;
 
@@ -474,10 +480,10 @@ struct Session {
     announced: bool,
 }
 
-fn text(v: &Value) -> Option<String> {
+fn text(v: &Value) -> Option<Cow<'_, str>> {
     match v {
-        Value::BulkString(b) => Some(String::from_utf8_lossy(b).into_owned()),
-        Value::SimpleString(s) => Some(s.clone()),
+        Value::BulkString(b) => Some(String::from_utf8_lossy(b)),
+        Value::SimpleString(s) => Some(s.into()),
         _ => None,
     }
 }
@@ -623,7 +629,7 @@ impl Session {
                 self.pushes.handed(1);
             }
             PushKind::Subscribe => {
-                let Some(channel) = push.data.first().and_then(text) else { return Ok(()) };
+                let Some(channel) = push.data.first().and_then(text).map(Cow::into_owned) else { return Ok(()) };
                 // Upstream subscribes once per connection and logs each
                 // confirmation of the primary channel; the periodic
                 // reconciliation re-subscribes it, so only the first one counts.
@@ -651,7 +657,7 @@ impl Session {
                 touched.insert(channel);
             }
             PushKind::Unsubscribe => {
-                let Some(channel) = push.data.first().and_then(text) else { return Ok(()) };
+                let Some(channel) = push.data.first().and_then(text).map(Cow::into_owned) else { return Ok(()) };
                 shared.log(Level::Debug, "unsubscribe", Some(&channel));
                 let solicited = take_expected(&mut self.expected_unsub, &channel);
                 self.confirmed.remove(&channel);
@@ -704,6 +710,10 @@ impl Session {
                 self.resync(engine).await?;
                 return Ok(());
             }
+            // Messages alone change no channel: `desired` is not locked.
+            if channels.is_empty() {
+                return Ok(());
+            }
             let (to_sub, to_unsub): (Vec<String>, Vec<String>) = {
                 let desired = engine.shared.desired();
                 // Still subscribed on this connection, with no UNSUBSCRIBE of
@@ -746,9 +756,17 @@ impl Session {
         self.unsubscribe(engine, extra).await
     }
 
+    /// Sends `SUBSCRIBE` for `channels` in batches, [`SUBSCRIBES_AT_ONCE`] at a
+    /// time.
     async fn subscribe(&mut self, engine: &mut Engine, channels: Vec<String>) -> Result<(), End> {
-        for batch in channels.chunks(BATCH_SIZE) {
-            if let Err(e) = self.conn.subscribe(batch).await {
+        let conn = &self.conn;
+        let requests =
+            channels.chunks(BATCH_SIZE).map(|batch| async move { (batch, conn.clone().subscribe(batch).await) });
+        // Collected first: each is sent only once it is polled.
+        let requests: Vec<_> = requests.collect();
+        let mut replies = futures_util::stream::iter(requests).buffered(SUBSCRIBES_AT_ONCE);
+        while let Some((batch, reply)) = replies.next().await {
+            if let Err(e) = reply {
                 if is_fatal(&e) {
                     return Err(End::Lost(e.to_string()));
                 }
@@ -800,12 +818,21 @@ impl Session {
         }
         // `sync` starts with a pass over the pushes received, the
         // confirmation among them, and adds the channels they change.
-        let all: HashSet<String> = {
-            let desired = engine.shared.desired();
-            desired.iter().chain(self.confirmed.iter()).cloned().collect()
-        };
-        self.sync(engine, all).await
+        let differing = differences(&engine.shared.desired(), &self.confirmed);
+        self.sync(engine, differing).await
     }
+}
+
+/// The channels in only one of the sets. Equal sets, as they nearly always
+/// are, take one pass over `desired` and allocate nothing: it is locked
+/// meanwhile, which holds the node's subscribers back.
+fn differences(desired: &HashSet<String>, confirmed: &HashSet<String>) -> HashSet<String> {
+    let mut differing: HashSet<String> = desired.difference(confirmed).cloned().collect();
+    let in_both = desired.len() - differing.len();
+    if in_both < confirmed.len() {
+        differing.extend(confirmed.difference(desired).cloned());
+    }
+    differing
 }
 
 #[cfg(test)]
@@ -1183,6 +1210,27 @@ mod tests {
         assert_nothing_left(&subscriptions, &fake, &held);
         assert_eq!(1, fake.count("PING"), "checks");
         assert!(fatal.try_recv().is_err(), "the engine gave up");
+    }
+
+    /// The reconciliation fixes the channels in one of the sets only, and
+    /// nothing when they are equal.
+    #[test]
+    fn a_reconciliation_fixes_only_what_differs() {
+        let set = |channels: &[&str]| channels.iter().map(|c| (*c).to_owned()).collect::<HashSet<_>>();
+        for (desired, confirmed, differing) in [
+            (&[][..], &[][..], &[][..]),
+            (&["a", "b"], &["b", "a"], &[]),
+            (&["a", "b"], &["a"], &["b"]),
+            (&["a"], &["a", "b"], &["b"]),
+            (&["a", "b"], &["b", "c"], &["a", "c"]),
+            (&["a"], &["b"], &["a", "b"]),
+        ] {
+            assert_eq!(
+                set(differing),
+                differences(&set(desired), &set(confirmed)),
+                "desired {desired:?}, confirmed {confirmed:?}"
+            );
+        }
     }
 
     /// An unsubscribe confirmation counts against our own `UNSUBSCRIBE`s of
