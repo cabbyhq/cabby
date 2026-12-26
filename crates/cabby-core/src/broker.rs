@@ -959,7 +959,7 @@ impl Wakes {
 /// again before it expires, so a pass would find each once per TTL just to look
 /// it up and move it.
 struct Deadlines {
-    /// By slot; [`i64::MAX`], which never comes, for a free one.
+    /// By slot; [`i64::MAX`] for a free one, and for a key that never expires.
     at: Vec<i64>,
     /// By slot; `None` for a free one.
     keys: Vec<Option<Arc<str>>>,
@@ -1022,10 +1022,10 @@ impl Deadlines {
                 continue;
             }
             for (slot, &at) in (i * DEADLINES_READ..).zip(slots) {
-                if at <= until {
-                    due.push(slot);
-                } else {
+                if at > until {
                     self.earliest = self.earliest.min(at);
+                } else if self.keys[slot].is_some() {
+                    due.push(slot);
                 }
             }
         }
@@ -3244,6 +3244,26 @@ mod tests {
         assert_eq!(n - 3 - DEADLINES_READ, taken(&mut deadlines, 25).len(), "but the late one and the one removed");
         assert_eq!(vec!["late"], taken(&mut deadlines, i64::MAX - 1));
         assert_eq!((0, 0, i64::MAX), (deadlines.at.len(), deadlines.free.len(), deadlines.earliest));
+    }
+
+    /// The latest deadline there is finds every key, one that never expires
+    /// too, and no free slot, whose deadline it is as well: freed a second
+    /// time, one would be given to two keys, or be past the end of the table
+    /// once that is emptied.
+    #[test]
+    fn deadlines_at_the_end_of_time_leave_the_free_slots() {
+        let mut deadlines = Deadlines::default();
+        assert_eq!(Vec::<usize>::new(), deadlines.due(i64::MAX));
+        let slots: Vec<usize> =
+            [5, 6, i64::MAX, 7].iter().map(|at| deadlines.add(at.to_string().into(), *at)).collect();
+        for slot in [slots[0], slots[3]] {
+            deadlines.remove(slot);
+        }
+        assert_eq!(vec![slots[1], slots[2]], deadlines.due(i64::MAX));
+        let taken: Vec<String> = deadlines.take_due(i64::MAX).iter().map(ToString::to_string).collect();
+        assert_eq!(vec!["6".to_owned(), i64::MAX.to_string()], taken);
+        assert_eq!((0, 0), (deadlines.at.len(), deadlines.free.len()));
+        assert_eq!(Vec::<Arc<str>>::new(), deadlines.take_due(i64::MAX));
     }
 
     /// Presence infos are kept as JSON: whatever a client sent comes back the

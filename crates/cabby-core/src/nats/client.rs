@@ -600,13 +600,21 @@ impl<T: Send + 'static> Dispatcher<T> {
 #[derive(Debug, Clone)]
 pub struct Incoming {
     pub subject: String,
-    /// The bytes as they were read from the connection, not copied.
-    pub payload: bytes::Bytes,
+    pub payload: Vec<u8>,
+}
+
+/// The payload is copied: the client's is a part of the buffer it was read
+/// into, with the message's headers and other messages, and would keep all of
+/// it for as long as the message is queued, uncharged (D-164).
+impl From<async_nats::Message> for Incoming {
+    fn from(m: async_nats::Message) -> Self {
+        Self { subject: m.subject.to_string(), payload: m.payload.to_vec() }
+    }
 }
 
 impl Dispatcher<Incoming> {
     fn incoming(&self, item: Incoming) {
-        let size = item.subject.capacity().saturating_add(item.payload.len());
+        let size = item.subject.capacity().saturating_add(item.payload.capacity());
         self.send_sized(item, size);
     }
 }
@@ -873,7 +881,7 @@ async fn subscribe(
         loop {
             tokio::select! {
                 msg = sub.next() => match msg {
-                    Some(m) => d.incoming(Incoming { subject: m.subject.to_string(), payload: m.payload }),
+                    Some(m) => d.incoming(m.into()),
                     None => return,
                 },
                 ack = &mut stop_rx => {
@@ -1217,7 +1225,7 @@ mod tests {
             }
             handled_tx.send(msg.payload.len()).unwrap();
         });
-        let message = |len| Incoming { subject: "s".into(), payload: vec![0; len].into() };
+        let message = |len| Incoming { subject: "s".into(), payload: vec![0; len] };
         dispatcher.incoming(message(0));
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         let len = 512 << 10;
@@ -1230,6 +1238,57 @@ mod tests {
         assert_eq!(0, handled.recv_timeout(Duration::from_secs(5)).unwrap());
         assert_eq!(len, handled.recv_timeout(Duration::from_secs(5)).unwrap());
         assert_eq!(len + 1, dispatcher.bytes.available_permits());
+    }
+
+    /// D-164: a queued message holds the bytes it is charged for, and no part
+    /// of the buffer it was read into: here one byte each out of 900 KiB,
+    /// which the queue would hold for 864 B of its budget.
+    #[test]
+    fn deviation_d164_queued_messages_do_not_hold_the_buffers_they_were_read_into() {
+        /// A read buffer, and what shows whether it is still held.
+        struct Buffer(Vec<u8>, #[expect(dead_code, reason = "held for its count")] Arc<()>);
+        impl AsRef<[u8]> for Buffer {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        let (started_tx, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let (handled_tx, handled) = mpsc::channel();
+        let dispatcher = Dispatcher::spawn("cabby-test-buffers", Logger::root(), move |msg: Incoming| {
+            if msg.payload.is_empty() {
+                started_tx.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+            handled_tx.send(msg).unwrap();
+        });
+        dispatcher.incoming(Incoming { subject: "s".into(), payload: Vec::new() });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let held = Arc::new(());
+        for _ in 0..96 {
+            let read = bytes::Bytes::from_owner(Buffer(vec![b'x'; 900 << 10], Arc::clone(&held)));
+            let message = async_nats::Message {
+                subject: "subject".into(),
+                reply: None,
+                payload: read.slice(100..101),
+                headers: None,
+                status: None,
+                description: None,
+                length: read.len(),
+            };
+            drop(read);
+            dispatcher.incoming(message.into());
+        }
+        assert_eq!(1, Arc::strong_count(&held), "read buffers held by the queue");
+        let charged = QUEUE_BYTES - dispatcher.bytes.available_permits();
+        assert_eq!(0, dispatcher.dropped.load(Ordering::Relaxed));
+        release.send(()).unwrap();
+        let messages: Vec<Incoming> =
+            (0..97).map(|_| handled.recv_timeout(Duration::from_secs(5)).unwrap()).skip(1).collect();
+        assert!(messages.iter().all(|msg| msg.subject == "subject" && msg.payload == b"x"));
+        let queued: usize = messages.iter().map(|msg| msg.subject.capacity() + msg.payload.capacity()).sum();
+        assert_eq!(queued, charged, "all that the queue held is charged");
     }
 
     #[test]
