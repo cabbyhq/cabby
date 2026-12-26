@@ -393,6 +393,14 @@ impl Fake {
         self.seen.received.lock().unwrap().iter().filter(|(_, args)| names(name, args)).count()
     }
 
+    /// The arguments after `name` ([`Script`]) of each such command, in the
+    /// order they arrived.
+    pub(crate) fn arguments(&self, name: &str) -> Vec<Vec<String>> {
+        let received = self.seen.received.lock().unwrap();
+        let named = received.iter().filter(|(_, args)| names(name, args));
+        named.map(|(_, args)| args[name.split(' ').count()..].to_vec()).collect()
+    }
+
     /// The connection on which the command `name` first arrived.
     pub(crate) fn connection_of(&self, name: &str) -> Option<usize> {
         self.seen.received.lock().unwrap().iter().find(|(_, args)| names(name, args)).map(|(id, _)| *id)
